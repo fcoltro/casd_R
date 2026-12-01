@@ -18,8 +18,9 @@ pub use arena::{Arena, CoEdgeId, EdgeId, FaceId, FeatureId, LoopId, SolidId, Tri
 pub use boolean::{BooleanOp, boolean_op};
 pub use cdt::{CdtMesh2D, constrained_delaunay_2d, point_in_polygon_2d};
 pub use curved_boolean::{
-    SolidOracle, TrimmedSolid, create_trimmed_box, create_trimmed_cylinder, create_trimmed_sphere,
-    curved_boolean_op, mesh_signed_volume, tessellate_trimmed_solid,
+    SolidOracle, TrimmedSolid, create_trimmed_box, create_trimmed_cylinder,
+    create_trimmed_cylinder_with_frame, create_trimmed_sphere, curved_boolean_op,
+    mesh_signed_volume, tessellate_trimmed_solid,
 };
 pub use provenance::{PersistentTag, ProvenanceDag, ProvenanceOp, ProvenanceRecord};
 pub use topology::{BRep, Face, ManifoldReport, Solid, SolidEdge, SurfaceGeom, Vertex};

@@ -4,9 +4,9 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use kernel_brep::{
-    BRep, BooleanOp, FeatureId, SolidId, SolidOracle, SurfaceGeom, TrimmedBRep,
-    TrimmedSolid, boolean_op, create_trimmed_box, create_trimmed_cylinder, create_trimmed_sphere,
-    curved_boolean_op, mesh_signed_volume, tessellate_trimmed_solid,
+    BRep, BooleanOp, FeatureId, SolidId, SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid,
+    boolean_op, create_trimmed_box, create_trimmed_cylinder, create_trimmed_cylinder_with_frame,
+    create_trimmed_sphere, curved_boolean_op, mesh_signed_volume, tessellate_trimmed_solid,
 };
 use kernel_class_a::{
     Continuity, SurfaceAlignOptions, align_bezier_surface, measure_surface_seam,
@@ -31,7 +31,8 @@ use kernel_sdk::viewer::{
     escape_js, pack_cage_lines, pack_f32_kh, pack_f32_vec3, pack_u32_tris,
 };
 use kernel_sketch::{
-    ParametricBracketModel, extrude_profile_brep, revolve_profile_nurbs, shell_brep_solid,
+    Constraint2D, ParametricBracketModel, Sketch2D, SolverConfig, extrude_profile_brep,
+    revolve_profile_nurbs, shell_brep_solid,
 };
 use kernel_ssi::SsiConfig;
 use kernel_subd::{
@@ -99,6 +100,7 @@ pub type IndexedMeshData = (Vec<DVec3>, Vec<DVec3>, Vec<[u32; 3]>);
 
 /// Exact geometric representation backing a body in the Aether Studio scene.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum BodyKind {
     SolidBRep {
         brep: BRep,
@@ -936,6 +938,22 @@ impl StudioDoc {
                 translate_body_kind(&mut self.bodies[idx].kind, delta);
                 self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
                 format!("Moved #{id} by ({:.2}, {:.2}, {:.2})", delta.x, delta.y, delta.z)
+            }
+            "rotate" => {
+                let id = json_u64(json, "id", 0);
+                let axis_str = json_str(json, "axis", "z");
+                let deg = json_f64(json, "deg", 90.0).clamp(-360.0, 360.0);
+                let axis = match axis_str.as_str() {
+                    "x" | "X" => DVec3::X,
+                    "y" | "Y" => DVec3::Y,
+                    _ => DVec3::Z,
+                };
+                let idx = self.find_idx(id)?;
+                let pivot = (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+                self.push_undo();
+                rotate_body_kind(&mut self.bodies[idx].kind, pivot, axis, deg.to_radians());
+                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                format!("Rotated #{id} by {deg:+.1}° around {} axis", axis_str.to_uppercase())
             }
             "scale" => {
                 let id = json_u64(json, "id", 0);
@@ -1905,7 +1923,7 @@ fn perform_smart_boolean(
             }
             // Otherwise if tool is a Cylinder, convert Cylinder to a 24-sided watertight B-Rep prism so you can drill ANY custom sketch/bracket!
             if let SolidOracle::Cylinder {
-                center,
+                frame,
                 radius,
                 height,
             } = ts2.oracle
@@ -1919,7 +1937,7 @@ fn perform_smart_boolean(
                     .collect();
                 let cyl_ext = extrude_profile_brep(
                     &mut merged,
-                    Axis3::world(center),
+                    frame,
                     &poly,
                     height,
                     0.0,
@@ -2285,7 +2303,10 @@ fn translate_oracle(o: &mut SolidOracle, delta: DVec3) {
             *min += delta;
             *max += delta;
         }
-        SolidOracle::Cylinder { center, .. } | SolidOracle::Sphere { center, .. } => {
+        SolidOracle::Cylinder { frame, .. } => {
+            frame.origin += delta;
+        }
+        SolidOracle::Sphere { center, .. } => {
             *center += delta;
         }
         SolidOracle::Union(a, b)
@@ -2295,6 +2316,319 @@ fn translate_oracle(o: &mut SolidOracle, delta: DVec3) {
             translate_oracle(b, delta);
         }
     }
+}
+
+/// Exact Rodrigues rotation of vector `v` around unit `axis` by `angle_rad`.
+fn rot_vec(v: DVec3, axis: DVec3, angle_rad: f64) -> DVec3 {
+    let (s, c) = angle_rad.sin_cos();
+    v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
+}
+
+fn rot_pt(p: DVec3, pivot: DVec3, axis: DVec3, angle_rad: f64) -> DVec3 {
+    pivot + rot_vec(p - pivot, axis, angle_rad)
+}
+
+fn rot_axis3(frame: &mut Axis3, pivot: DVec3, axis: DVec3, angle_rad: f64) {
+    frame.origin = rot_pt(frame.origin, pivot, axis, angle_rad);
+    frame.x_axis = rot_vec(frame.x_axis, axis, angle_rad).normalize();
+    frame.y_axis = rot_vec(frame.y_axis, axis, angle_rad).normalize();
+    frame.z_axis = rot_vec(frame.z_axis, axis, angle_rad).normalize();
+}
+
+fn rotate_surface_geom(s: &mut SurfaceGeom, pivot: DVec3, axis: DVec3, angle_rad: f64) {
+    match s {
+        SurfaceGeom::Plane(p) => {
+            p.origin = rot_pt(p.origin, pivot, axis, angle_rad);
+            p.x_axis = rot_vec(p.x_axis, axis, angle_rad).normalize();
+            p.y_axis = rot_vec(p.y_axis, axis, angle_rad).normalize();
+        }
+        SurfaceGeom::Cylinder(c) => rot_axis3(&mut c.frame, pivot, axis, angle_rad),
+        SurfaceGeom::Sphere(sp) => rot_axis3(&mut sp.frame, pivot, axis, angle_rad),
+        SurfaceGeom::Bezier(b) => {
+            for i in 0..=b.deg_u() {
+                for j in 0..=b.deg_v() {
+                    let pt = b.cp(i, j);
+                    *b.cp_mut(i, j) = rot_pt(pt, pivot, axis, angle_rad);
+                }
+            }
+        }
+        SurfaceGeom::Nurbs(n) => {
+            let mut pts = Vec::with_capacity(n.nu() * n.nv());
+            let mut wts = Vec::with_capacity(n.nu() * n.nv());
+            for h in n.control_points_hom() {
+                let w = h.w;
+                pts.push(rot_pt(DVec3::new(h.x / w, h.y / w, h.z / w), pivot, axis, angle_rad));
+                wts.push(w);
+            }
+            *n = NurbsSurface::new(
+                n.deg_u(),
+                n.deg_v(),
+                n.knots_u().to_vec(),
+                n.knots_v().to_vec(),
+                n.nu(),
+                n.nv(),
+                &pts,
+                &wts,
+            )
+            .expect("rotated NURBS valid");
+        }
+    }
+}
+
+fn rotate_oracle(o: &mut SolidOracle, pivot: DVec3, axis: DVec3, angle_rad: f64) {
+    match o {
+        SolidOracle::Cylinder { frame, .. } => rot_axis3(frame, pivot, axis, angle_rad),
+        SolidOracle::Sphere { center, .. } => *center = rot_pt(*center, pivot, axis, angle_rad),
+        SolidOracle::Box { min, max } => {
+            // Recompute rotated axis-aligned bounding extents for 90°-multiples
+            let corners = [
+                DVec3::new(min.x, min.y, min.z),
+                DVec3::new(max.x, min.y, min.z),
+                DVec3::new(max.x, max.y, min.z),
+                DVec3::new(min.x, max.y, min.z),
+                DVec3::new(min.x, min.y, max.z),
+                DVec3::new(max.x, min.y, max.z),
+                DVec3::new(max.x, max.y, max.z),
+                DVec3::new(min.x, max.y, max.z),
+            ];
+            let rotated: Vec<DVec3> = corners
+                .iter()
+                .map(|&c| rot_pt(c, pivot, axis, angle_rad))
+                .collect();
+            let (mn, mx) = compute_aabb(&rotated);
+            *min = mn;
+            *max = mx;
+        }
+        SolidOracle::Union(a, b)
+        | SolidOracle::Difference(a, b)
+        | SolidOracle::Intersection(a, b) => {
+            rotate_oracle(a, pivot, axis, angle_rad);
+            rotate_oracle(b, pivot, axis, angle_rad);
+        }
+    }
+}
+
+fn rotate_body_kind(kind: &mut BodyKind, pivot: DVec3, axis: DVec3, angle_rad: f64) {
+    match kind {
+        BodyKind::SolidBRep { brep, .. } => {
+            let vids: Vec<_> = brep.vertices.iter().map(|(id, _)| id).collect();
+            for vid in vids {
+                if let Some(v) = brep.vertices.get_mut(vid) {
+                    v.point = rot_pt(v.point, pivot, axis, angle_rad);
+                }
+            }
+            let fids: Vec<_> = brep.faces.iter().map(|(id, _)| id).collect();
+            for fid in fids {
+                if let Some(f) = brep.faces.get_mut(fid) {
+                    f.normal = rot_vec(f.normal, axis, angle_rad).normalize();
+                    rotate_surface_geom(&mut f.surface, pivot, axis, angle_rad);
+                }
+            }
+        }
+        BodyKind::CurvedTrimmed { tbrep, solid } => {
+            let fids: Vec<_> = tbrep.faces.iter().map(|(id, _)| id).collect();
+            for fid in fids {
+                if let Some(f) = tbrep.faces.get_mut(fid) {
+                    rotate_surface_geom(&mut f.surface, pivot, axis, angle_rad);
+                }
+            }
+            let eids: Vec<_> = tbrep.edges.iter().map(|(id, _)| id).collect();
+            for eid in eids {
+                if let Some(e) = tbrep.edges.get_mut(eid) {
+                    for p in &mut e.curve_3d {
+                        *p = rot_pt(*p, pivot, axis, angle_rad);
+                    }
+                }
+            }
+            rotate_oracle(&mut solid.oracle, pivot, axis, angle_rad);
+        }
+        BodyKind::NurbsGroup {
+            surfaces,
+            extra_mesh,
+        } => {
+            for s in surfaces {
+                let mut sg = SurfaceGeom::Nurbs(s.clone());
+                rotate_surface_geom(&mut sg, pivot, axis, angle_rad);
+                if let SurfaceGeom::Nurbs(ns) = sg {
+                    *s = ns;
+                }
+            }
+            if let Some((pos, nrm, _)) = extra_mesh {
+                for p in pos {
+                    *p = rot_pt(*p, pivot, axis, angle_rad);
+                }
+                for n in nrm {
+                    *n = rot_vec(*n, axis, angle_rad).normalize();
+                }
+            }
+        }
+        BodyKind::BezierGroup { patches, .. } => {
+            for b in patches {
+                for i in 0..=b.deg_u() {
+                    for j in 0..=b.deg_v() {
+                        let p = b.cp(i, j);
+                        *b.cp_mut(i, j) = rot_pt(p, pivot, axis, angle_rad);
+                    }
+                }
+            }
+        }
+        BodyKind::SubdCage { net, .. } => {
+            for v in &mut net.vertices {
+                *v = rot_pt(*v, pivot, axis, angle_rad);
+            }
+        }
+        BodyKind::SdfField(_) => {}
+    }
+}
+
+/// Live 2D Geometric Constraint Solver (GCS) preview endpoint for the interactive Sketcher.
+/// Solves a parametric 2D constraint system with `kernel_sketch::Sketch2D::solve` and returns
+/// the solved polygon + solver diagnostics as JSON.
+pub fn solve_gcs_preview(json: &str) -> Result<String, String> {
+    let t0 = Instant::now();
+    let template = json_str(json, "template", "bracket");
+    let mut sk = Sketch2D::new();
+
+    match template.as_str() {
+        "t_slot" => {
+            let w = json_f64(json, "w", 4.6).clamp(1.5, 9.0);
+            let h = json_f64(json, "h", 3.2).clamp(1.2, 8.0);
+            let stem_w = json_f64(json, "stem_w", 1.8).clamp(0.4, w * 0.8);
+            let flange_h = json_f64(json, "flange_h", 1.1).clamp(0.3, h * 0.7);
+            let hw = w * 0.5;
+            let hh = h * 0.5;
+            let hs = stem_w * 0.5;
+
+            // Symmetric T-profile centered on X=0
+            let ax0 = sk.add_fixed_point(0.0, -hh);
+            let ax1 = sk.add_fixed_point(0.0, hh);
+            let sym_axis = sk.add_construction_line(ax0, ax1);
+
+            let p0 = sk.add_point(-hs * 0.9, -hh * 1.05);
+            let p1 = sk.add_point(hs * 1.1, -hh * 0.95);
+            let p2 = sk.add_point(hs * 0.95, hh - flange_h + 0.1);
+            let p3 = sk.add_point(hw * 1.05, hh - flange_h - 0.1);
+            let p4 = sk.add_point(hw * 0.95, hh * 1.04);
+            let p5 = sk.add_point(-hw * 1.05, hh * 0.96);
+            let p6 = sk.add_point(-hw * 0.92, hh - flange_h + 0.08);
+            let p7 = sk.add_point(-hs * 1.05, hh - flange_h - 0.08);
+
+            let l0 = sk.add_line(p0, p1);
+            let l1 = sk.add_line(p1, p2);
+            let l2 = sk.add_line(p2, p3);
+            let l3 = sk.add_line(p3, p4);
+            let l4 = sk.add_line(p4, p5);
+            let l5 = sk.add_line(p5, p6);
+            let l6 = sk.add_line(p6, p7);
+            let l7 = sk.add_line(p7, p0);
+
+            sk.constrain(Constraint2D::FixPoint { pt: p0, target: DVec2::new(-hs, -hh) });
+            sk.constrain(Constraint2D::Horizontal { line: l0 });
+            sk.constrain(Constraint2D::Vertical { line: l1 });
+            sk.constrain(Constraint2D::Horizontal { line: l2 });
+            sk.constrain(Constraint2D::Vertical { line: l3 });
+            sk.constrain(Constraint2D::Horizontal { line: l4 });
+            sk.constrain(Constraint2D::Vertical { line: l5 });
+            sk.constrain(Constraint2D::Horizontal { line: l6 });
+            sk.constrain(Constraint2D::Vertical { line: l7 });
+            sk.constrain(Constraint2D::Symmetric { a: p0, b: p1, axis: sym_axis });
+            sk.constrain(Constraint2D::Symmetric { a: p4, b: p5, axis: sym_axis });
+            sk.constrain(Constraint2D::Symmetric { a: p2, b: p7, axis: sym_axis });
+            sk.constrain(Constraint2D::Distance { a: p0, b: p1, dist: stem_w });
+            sk.constrain(Constraint2D::Distance { a: p4, b: p5, dist: w });
+            sk.constrain(Constraint2D::Distance { a: p3, b: p4, dist: flange_h });
+            sk.constrain(Constraint2D::VerticalDistance { a: p0, b: p5, dy: h });
+        }
+        "l_angle" => {
+            let w = json_f64(json, "w", 4.6).clamp(1.5, 9.0);
+            let h = json_f64(json, "h", 3.6).clamp(1.5, 8.0);
+            let leg = json_f64(json, "leg", 1.4).clamp(0.4, w.min(h) * 0.72);
+            let hw = w * 0.5;
+            let hh = h * 0.5;
+
+            let p0 = sk.add_fixed_point(-hw, -hh);
+            let p1 = sk.add_point(hw * 0.9, -hh + 0.2);
+            let p2 = sk.add_point(hw * 1.05, -hh + leg * 0.9);
+            let p3 = sk.add_point(-hw + leg * 1.1, -hh + leg * 1.08);
+            let p4 = sk.add_point(-hw + leg * 0.92, hh * 0.96);
+            let p5 = sk.add_point(-hw - 0.15, hh * 1.05);
+
+            let l0 = sk.add_line(p0, p1);
+            let l1 = sk.add_line(p1, p2);
+            let l2 = sk.add_line(p2, p3);
+            let l3 = sk.add_line(p3, p4);
+            let l4 = sk.add_line(p4, p5);
+            let l5 = sk.add_line(p5, p0);
+
+            sk.constrain(Constraint2D::Horizontal { line: l0 });
+            sk.constrain(Constraint2D::Vertical { line: l1 });
+            sk.constrain(Constraint2D::Horizontal { line: l2 });
+            sk.constrain(Constraint2D::Vertical { line: l3 });
+            sk.constrain(Constraint2D::Horizontal { line: l4 });
+            sk.constrain(Constraint2D::Vertical { line: l5 });
+            sk.constrain(Constraint2D::Distance { a: p0, b: p1, dist: w });
+            sk.constrain(Constraint2D::Distance { a: p0, b: p5, dist: h });
+            sk.constrain(Constraint2D::Distance { a: p1, b: p2, dist: leg });
+            sk.constrain(Constraint2D::EqualLength { l1, l2: l4 });
+        }
+        _ => {
+            // Parametric 5-sided chamfered bracket centered around (0, 0)
+            let w = json_f64(json, "w", 5.0).clamp(1.5, 9.0);
+            let h = json_f64(json, "h", 3.6).clamp(1.5, 8.0);
+            let c = json_f64(json, "chamfer", 1.1).clamp(0.2, w.min(h) * 0.45);
+            let ang_deg = json_f64(json, "angle_deg", 45.0).clamp(20.0, 70.0);
+            let hw = w * 0.5;
+            let hh = h * 0.5;
+
+            let p0 = sk.add_fixed_point(-hw, -hh);
+            let p1 = sk.add_point(hw * 0.92, -hh + 0.15);
+            let p2 = sk.add_point(hw * 1.04, hh - c * 0.9);
+            let p3 = sk.add_point(hw - c * 0.95, hh * 1.05);
+            let p4 = sk.add_point(-hw - 0.15, hh * 0.94);
+
+            let l_bot = sk.add_line(p0, p1);
+            let l_right = sk.add_line(p1, p2);
+            let l_chamf = sk.add_line(p2, p3);
+            let l_top = sk.add_line(p3, p4);
+            let l_left = sk.add_line(p4, p0);
+
+            sk.constrain(Constraint2D::Horizontal { line: l_bot });
+            sk.constrain(Constraint2D::Vertical { line: l_right });
+            sk.constrain(Constraint2D::Horizontal { line: l_top });
+            sk.constrain(Constraint2D::Vertical { line: l_left });
+            sk.constrain(Constraint2D::Distance { a: p0, b: p1, dist: w });
+            sk.constrain(Constraint2D::Distance { a: p0, b: p4, dist: h });
+            sk.constrain(Constraint2D::Distance { a: p2, b: p3, dist: c * std::f64::consts::SQRT_2 });
+            sk.constrain(Constraint2D::Angle {
+                l1: l_right,
+                l2: l_chamf,
+                radians: ang_deg.to_radians(),
+            });
+        }
+    }
+
+    let rep = sk.solve(SolverConfig::default());
+    if !rep.converged {
+        return Err(format!("GCS did not converge (res={:.2e})", rep.max_residual));
+    }
+    let (outer, _) = sk
+        .extract_closed_profile(16)
+        .map_err(|e| format!("Profile extraction failed: {e:?}"))?;
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut pts_json = String::from("[");
+    for (i, p) in outer.iter().enumerate() {
+        if i > 0 {
+            pts_json.push(',');
+        }
+        let _ = write!(pts_json, "[{:.4},{:.4}]", p.x, p.y);
+    }
+    pts_json.push(']');
+
+    Ok(format!(
+        r#"{{"ok":true,"points":{},"residual":{:.3e},"iterations":{},"dofs":{},"equations":{},"ms":{:.2}}}"#,
+        pts_json, rep.max_residual, rep.iterations, rep.free_dofs, rep.constraint_equations, ms
+    ))
 }
 
 fn translate_body_kind(kind: &mut BodyKind, delta: DVec3) {
@@ -2410,15 +2744,22 @@ fn scale_body_kind(kind: &mut BodyKind, pivot: DVec3, f: DVec3) {
             // Rebuild simple primitive curved bodies uniformly around pivot
             match &solid.oracle {
                 SolidOracle::Cylinder {
-                    center,
+                    frame,
                     radius,
                     height,
                 } => {
                     let new_r = radius * (0.5 * (f.x + f.y));
                     let new_h = height * f.z;
-                    let new_c = DVec3::new(center.x, center.y, pivot.z - 0.5 * new_h);
+                    let mut new_frame = *frame;
+                    new_frame.origin = pivot - new_frame.z_axis * (0.5 * new_h);
                     let mut nt = TrimmedBRep::new();
-                    let ns = create_trimmed_cylinder(&mut nt, new_c, new_r, new_h, FeatureId(1));
+                    let ns = create_trimmed_cylinder_with_frame(
+                        &mut nt,
+                        new_frame,
+                        new_r,
+                        new_h,
+                        FeatureId(1),
+                    );
                     *tbrep = nt;
                     *solid = ns;
                 }
@@ -2796,5 +3137,34 @@ mod tests {
         let json = doc.to_scene_json();
         assert!(json.contains("\"ok\":true"));
         assert!(json.contains("\"pick_edges\":"));
+
+        // 7. Rotate Cylinder 90° around Y -> Horizontal side bore through Box!
+        doc.execute_command(r#"{"op":"create_box","w":3.0,"d":3.0,"h":3.0,"x":12.0,"y":0.0,"z":0.0}"#)
+            .expect("create box for horiz bore");
+        let h_box = doc.bodies.last().unwrap().id;
+        doc.execute_command(r#"{"op":"create_cylinder","r":0.7,"h":4.4,"x":12.0,"y":0.0,"z":-0.7}"#)
+            .expect("create cyl for horiz bore");
+        let h_cyl = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(
+            r#"{{"op":"rotate","id":{h_cyl},"axis":"y","deg":90.0}}"#
+        ))
+        .expect("rotate cyl 90° Y succeeds");
+        let h_msg = doc
+            .execute_command(&format!(
+                r#"{{"op":"boolean","target_id":{h_box},"tool_id":{h_cyl},"bool_op":"difference","keep_tool":false}}"#
+            ))
+            .expect("horizontal curved Box \\ RotatedCyl Boolean succeeds");
+        assert!(h_msg.contains("Exact Curved SSI Boolean"), "msg = {h_msg}");
+
+        // 8. Live 2D GCS solver preview for all 3 constrained templates
+        for req in [
+            r#"{"template":"bracket","w":5.2,"h":3.6,"chamfer":1.1,"angle_deg":45.0}"#,
+            r#"{"template":"t_slot","w":4.8,"h":3.2,"stem_w":1.6,"flange_h":1.0}"#,
+            r#"{"template":"l_angle","w":4.6,"h":3.8,"leg":1.3}"#,
+        ] {
+            let gcs = solve_gcs_preview(req).expect("GCS preview solves cleanly");
+            assert!(gcs.contains("\"ok\":true"), "gcs = {gcs}");
+            assert!(gcs.contains("\"points\":["), "gcs = {gcs}");
+        }
     }
 }

@@ -3,7 +3,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::document::StudioDoc;
+use crate::document::{StudioDoc, solve_gcs_preview};
 use crate::ui::studio_html;
 
 fn send_http(
@@ -124,6 +124,19 @@ fn handle_connection(mut stream: TcpStream, doc: Arc<Mutex<StudioDoc>>) {
                 )
             };
             let _ = send_http(&mut stream, resp.0, "application/json", "", resp.1.as_bytes());
+        }
+        ("POST", "/api/gcs") => {
+            let (status, resp) = match solve_gcs_preview(&body_str) {
+                Ok(ok_json) => ("200 OK", ok_json),
+                Err(e) => (
+                    "400 Bad Request",
+                    format!(
+                        r#"{{"ok":false,"error":"{}"}}"#,
+                        kernel_sdk::viewer::escape_js(&e)
+                    ),
+                ),
+            };
+            let _ = send_http(&mut stream, status, "application/json", "", resp.as_bytes());
         }
         ("POST", "/api/import/step") => {
             let filename = parse_query_str(raw_target, "name").unwrap_or_else(|| "imported".into());

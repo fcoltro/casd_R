@@ -1,6 +1,6 @@
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use kernel_geom::{Cylinder, ParametricSurface, Plane, Sphere};
+use kernel_geom::{Axis3, Cylinder, ParametricSurface, Plane, Sphere};
 use kernel_math::{Bvh3, DVec2, DVec3, IntervalBox3};
 use kernel_ssi::{SsiConfig, intersect_surfaces};
 
@@ -19,7 +19,7 @@ pub enum SolidOracle {
         max: DVec3,
     },
     Cylinder {
-        center: DVec3,
+        frame: Axis3,
         radius: f64,
         height: f64,
     },
@@ -45,13 +45,16 @@ impl SolidOracle {
                     && p.z < max.z - tol
             }
             Self::Cylinder {
-                center,
+                frame,
                 radius,
                 height,
             } => {
-                let d = p - *center;
-                let r2 = d.x * d.x + d.y * d.y;
-                r2 < (radius - tol).max(0.0).powi(2) && d.z > tol && d.z < height - tol
+                let d = p - frame.origin;
+                let lx = d.dot(frame.x_axis);
+                let ly = d.dot(frame.y_axis);
+                let lz = d.dot(frame.z_axis);
+                let r2 = lx * lx + ly * ly;
+                r2 < (radius - tol).max(0.0).powi(2) && lz > tol && lz < height - tol
             }
             Self::Sphere { center, radius } => {
                 (p - *center).length_squared() < (radius - tol).max(0.0).powi(2)
@@ -197,15 +200,15 @@ pub fn create_trimmed_box(
     }
 }
 
-/// Creates a 3-face `TrimmedSolid` Z-aligned cylinder (curved lateral wall + circular top/bottom caps).
-pub fn create_trimmed_cylinder(
+/// Creates a 3-face `TrimmedSolid` cylinder aligned along an arbitrary `Axis3` frame.
+pub fn create_trimmed_cylinder_with_frame(
     tbrep: &mut TrimmedBRep,
-    center: DVec3,
+    frame: Axis3,
     radius: f64,
     height: f64,
     feature: FeatureId,
 ) -> TrimmedSolid {
-    let cyl = Cylinder::new(center, radius, height).expect("valid cylinder");
+    let cyl = Cylinder::with_frame(frame, radius, height).expect("valid cylinder");
     let wall = tbrep.add_full_face(SurfaceGeom::Cylinder(cyl), feature, "cyl_wall");
 
     let n_seg = 48;
@@ -224,16 +227,16 @@ pub fn create_trimmed_cylinder(
     };
 
     let top_plane = Plane {
-        origin: center + DVec3::new(0.0, 0.0, height),
-        x_axis: DVec3::X,
-        y_axis: DVec3::Y,
+        origin: frame.origin + frame.z_axis * height,
+        x_axis: frame.x_axis,
+        y_axis: frame.y_axis,
         u_range: (-radius, radius),
         v_range: (-radius, radius),
     };
     let bot_plane = Plane {
-        origin: center,
-        x_axis: DVec3::X,
-        y_axis: -DVec3::Y,
+        origin: frame.origin,
+        x_axis: frame.x_axis,
+        y_axis: -frame.y_axis,
         u_range: (-radius, radius),
         v_range: (-radius, radius),
     };
@@ -262,11 +265,22 @@ pub fn create_trimmed_cylinder(
     TrimmedSolid {
         faces: vec![wall, top_cap, bot_cap],
         oracle: SolidOracle::Cylinder {
-            center,
+            frame,
             radius,
             height,
         },
     }
+}
+
+/// Creates a 3-face `TrimmedSolid` Z-aligned cylinder (curved lateral wall + circular top/bottom caps).
+pub fn create_trimmed_cylinder(
+    tbrep: &mut TrimmedBRep,
+    center: DVec3,
+    radius: f64,
+    height: f64,
+    feature: FeatureId,
+) -> TrimmedSolid {
+    create_trimmed_cylinder_with_frame(tbrep, Axis3::world(center), radius, height, feature)
 }
 
 /// Creates a `TrimmedSolid` sphere (using pole-safe latitude domain `[-π/2 + ε, π/2 - ε]`).
@@ -791,6 +805,44 @@ mod tests {
         assert!(
             (vol - exact_vol).abs() / exact_vol < 0.02,
             "Sphere\\Cyl napkin-ring volume mismatch: got {vol:.6}, exact {exact_vol:.6}"
+        );
+    }
+
+    #[test]
+    fn curved_boolean_box_minus_horizontal_rotated_cylinder_exact_volume() {
+        let mut tbrep = TrimmedBRep::new();
+        let bx = create_trimmed_box(
+            &mut tbrep,
+            DVec3::new(-2.0, -2.0, -1.5),
+            DVec3::new(2.0, 2.0, 1.5),
+            FeatureId(20),
+        );
+        // Horizontal cylinder running along +X axis from x = -3.0 to x = +3.0
+        let horiz_frame = Axis3 {
+            origin: DVec3::new(-3.0, 0.0, 0.0),
+            x_axis: DVec3::Y,
+            y_axis: DVec3::Z,
+            z_axis: DVec3::X,
+        };
+        let r = 0.75;
+        let cyl = create_trimmed_cylinder_with_frame(&mut tbrep, horiz_frame, r, 6.0, FeatureId(21));
+
+        let drilled = curved_boolean_op(
+            &mut tbrep,
+            &bx,
+            &cyl,
+            BooleanOp::Difference,
+            SsiConfig::default(),
+            FeatureId(22),
+        );
+        assert_eq!(drilled.faces.len(), 7, "horizontal bore through box has 7 trimmed faces");
+
+        let mesh = tessellate_trimmed_solid(&tbrep, &drilled, 20, 20);
+        let vol = mesh_signed_volume(&mesh);
+        let exact_vol = 4.0 * 4.0 * 3.0 - PI * r * r * 4.0;
+        assert!(
+            (vol - exact_vol).abs() / exact_vol < 0.02,
+            "Box\\HorizontalCyl volume mismatch: got {vol:.6}, exact {exact_vol:.6}"
         );
     }
 }

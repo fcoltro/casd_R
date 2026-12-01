@@ -245,13 +245,28 @@ pub fn studio_html() -> &'static str {
       </div>
       <canvas id="sketchCanvas" width="460" height="420"></canvas>
     </div>
-    <div style="display:flex;flex-direction:column;gap:9px;justify-content:space-between;">
-      <div style="display:flex;flex-direction:column;gap:8px;">
-        <div class="sec-hd">1-Click Sketch Profiles</div>
-        <div class="prop-grid" id="skPresets"></div>
+    <div style="display:flex;flex-direction:column;gap:8px;justify-content:space-between;">
+      <div style="display:flex;flex-direction:column;gap:7px;">
         <div class="prop-grid">
-          <button class="btn" onclick="sketchUndoPt()">Undo Point</button>
-          <button class="btn btn-danger" onclick="sketchClear()">Clear</button>
+          <button class="btn btn-primary" id="skTabFree" onclick="setSketchTab('free')">Free Draw</button>
+          <button class="btn" id="skTabGcs" onclick="setSketchTab('gcs')">2D GCS Solver</button>
+        </div>
+        <div id="skFreePanel" style="display:flex;flex-direction:column;gap:7px;">
+          <div class="sec-hd">1-Click Sketch Profiles</div>
+          <div class="prop-grid" id="skPresets"></div>
+          <div class="prop-grid">
+            <button class="btn" onclick="sketchUndoPt()">Undo Point</button>
+            <button class="btn btn-danger" onclick="sketchClear()">Clear</button>
+          </div>
+        </div>
+        <div id="skGcsPanel" style="display:none;flex-direction:column;gap:6px;">
+          <div class="sec-hd"><span>Parametric 2D GCS</span><span id="gcsStatus" style="color:var(--green)">Ready</span></div>
+          <select id="gcsTpl" onchange="renderGcsSliders();solveGcsLive();">
+            <option value="bracket">Chamfered Bracket (H/V/Dist/Angle)</option>
+            <option value="t_slot">Symmetric T-Slot (Mirror Sym + H/V)</option>
+            <option value="l_angle">Equal-Leg L-Angle (EqualLen + H/V)</option>
+          </select>
+          <div id="gcsSliders" style="display:flex;flex-direction:column;gap:5px;"></div>
         </div>
         <div id="skFaceModeWrap" style="display:none;">
           <div class="sec-hd" style="margin-bottom:4px;">Face Operation</div>
@@ -544,7 +559,7 @@ function renderInspector() {
         </div>
         <div class="metric"><div class="metric-k">Bounding Box (W × D × H)</div><div class="metric-v">${sz.map(v=>v.toFixed(2)).join(' × ')}</div></div>
         ${extraHtml}
-        <div class="sec-hd">Move (ΔX, ΔY, ΔZ)</div>
+        <div class="sec-hd">Move (or Drag RGB 3D Gizmo Arrows)</div>
         <div class="prop-grid-3">
           <input type="number" id="mvX" value="0" step="0.5" />
           <input type="number" id="mvY" value="0" step="0.5" />
@@ -553,6 +568,12 @@ function renderInspector() {
         <div class="prop-grid">
           <button class="btn btn-primary" onclick="doTranslate(${b.id})">Apply Move</button>
           <button class="btn" onclick="doScaleUniform(${b.id},1.2)">Scale 1.2×</button>
+        </div>
+        <div class="sec-hd">Rotate (Exact Kernel Pivot)</div>
+        <div class="prop-grid-3">
+          <button class="btn" onclick="runCmd({op:'rotate',id:${b.id},axis:'x',deg:90})">Rot X 90°</button>
+          <button class="btn" onclick="runCmd({op:'rotate',id:${b.id},axis:'y',deg:90})">Rot Y 90°</button>
+          <button class="btn" onclick="runCmd({op:'rotate',id:${b.id},axis:'z',deg:90})">Rot Z 90°</button>
         </div>
         <div class="prop-grid">
           <button class="btn" onclick="runCmd({op:'duplicate',id:${b.id}})">Duplicate</button>
@@ -567,10 +588,10 @@ function renderInspector() {
   el.innerHTML = `
     <div class="sec-hd">Direct-Modeling Quick Guide</div>
     <div style="color:var(--muted);line-height:1.55;font-size:11.5px;">
-      &bull; <b>Body Mode (1):</b> Click a body to move/scale; <b>Shift+Click</b> 2 bodies → <b>Boolean (Q)</b>.<br/>
-      &bull; <b>Face Mode (2):</b> Click any planar face → <b>Sketch on Face (K)</b>, <b>Push/Pull (E)</b>, or <b>Shell (O)</b>.<br/>
+      &bull; <b>Body Mode (1):</b> Click a body to drag its <b>3D RGB Gizmo</b> or Rotate; <b>Shift+Click</b> 2 bodies → <b>Boolean (Q)</b>.<br/>
+      &bull; <b>Face Mode (2):</b> Click any planar face → drag the <b>Orange 3D Normal Arrow</b> to Push/Pull, <b>Shell (O)</b>, or <b>Sketch on Face (K)</b>.<br/>
       &bull; <b>Edge Mode (3):</b> Click or <b>Shift+Click</b> sharp edges → <b>Chamfer (C)</b> or <b>Rolling-Ball Fillet (B)</b>.<br/>
-      &bull; Press <b>K</b> anytime to draw a <b>2D Sketch</b> &amp; extrude with Draft.<br/>
+      &bull; Press <b>K</b> for the <b>2D Sketcher + Live 2D GCS Constraint Solver</b>.<br/>
       &bull; Left-Drag: Orbit &nbsp;|&nbsp; Right/Alt-Drag: Pan &nbsp;|&nbsp; Wheel: Zoom
     </div>
     <button class="btn btn-primary" onclick="openWorldSketchModal()">Open 2D Sketcher (K)</button>
@@ -754,6 +775,7 @@ function openWorldSketchModal() {
     <button class="btn btn-orange" onclick="extrudeGcsBracket()">2D GCS Bracket</button>
   `;
   document.getElementById('sketchModal').classList.add('open');
+  setSketchTab('free');
   drawSketchCanvas();
 }
 
@@ -788,6 +810,7 @@ function openSketchOnFace(bodyId, faceIndex) {
     <button class="btn" onclick="setFacePreset('l_small')">L-Pocket</button>
   `;
   document.getElementById('sketchModal').classList.add('open');
+  setSketchTab('free');
   drawSketchCanvas();
 }
 
@@ -931,6 +954,81 @@ function extrudeGcsBracket() {
   });
 }
 
+// Live Parametric 2D GCS Solver Tab
+let gcsState = { w: 4.8, h: 3.4, chamfer: 1.0, angle_deg: 45, stem_w: 1.6, flange_h: 1.0, leg: 1.3 };
+let gcsTimer = null;
+
+function setSketchTab(tab) {
+  const isGcs = tab === 'gcs';
+  document.getElementById('skTabFree').className = 'btn ' + (!isGcs ? 'btn-primary' : '');
+  document.getElementById('skTabGcs').className = 'btn ' + (isGcs ? 'btn-gold' : '');
+  document.getElementById('skFreePanel').style.display = isGcs ? 'none' : 'flex';
+  document.getElementById('skGcsPanel').style.display = isGcs ? 'flex' : 'none';
+  if (isGcs) {
+    renderGcsSliders();
+    solveGcsLive();
+  }
+}
+
+function gcsSlider(id, label, val, min, max, step) {
+  return `<div class="field"><label>${label}: <b id="gv_${id}">${Number(val).toFixed(2)}</b></label>`
+    + `<input type="range" min="${min}" max="${max}" step="${step}" value="${val}" `
+    + `oninput="gcsState.${id}=parseFloat(this.value);document.getElementById('gv_${id}').textContent=gcsState.${id}.toFixed(2);scheduleGcsSolve();" /></div>`;
+}
+
+function renderGcsSliders() {
+  const tpl = document.getElementById('gcsTpl').value;
+  const wrap = document.getElementById('gcsSliders');
+  const maxDim = sketchTargetFace ? 4.0 : 8.0;
+  if (tpl === 't_slot') {
+    wrap.innerHTML =
+      gcsSlider('w', 'Flange Width (Sym)', gcsState.w, 1.6, maxDim, 0.1) +
+      gcsSlider('h', 'Total Height', gcsState.h, 1.4, maxDim * 0.85, 0.1) +
+      gcsSlider('stem_w', 'Stem Width (Sym)', gcsState.stem_w, 0.5, maxDim * 0.6, 0.1) +
+      gcsSlider('flange_h', 'Flange Thickness', gcsState.flange_h, 0.35, maxDim * 0.4, 0.05);
+  } else if (tpl === 'l_angle') {
+    wrap.innerHTML =
+      gcsSlider('w', 'Base Width', gcsState.w, 1.6, maxDim, 0.1) +
+      gcsSlider('h', 'Side Height', gcsState.h, 1.6, maxDim, 0.1) +
+      gcsSlider('leg', 'Equal Leg Thickness', gcsState.leg, 0.4, maxDim * 0.45, 0.05);
+  } else {
+    wrap.innerHTML =
+      gcsSlider('w', 'Width (GCS Dist)', gcsState.w, 1.6, maxDim, 0.1) +
+      gcsSlider('h', 'Height (GCS Dist)', gcsState.h, 1.6, maxDim, 0.1) +
+      gcsSlider('chamfer', 'Chamfer Leg', gcsState.chamfer, 0.25, maxDim * 0.35, 0.05) +
+      gcsSlider('angle_deg', 'Chamfer Angle (°)', gcsState.angle_deg, 25, 65, 1);
+  }
+}
+
+function scheduleGcsSolve() {
+  if (gcsTimer) clearTimeout(gcsTimer);
+  gcsTimer = setTimeout(solveGcsLive, 24);
+}
+
+async function solveGcsLive() {
+  const tpl = document.getElementById('gcsTpl').value;
+  const payload = Object.assign({ template: tpl }, gcsState);
+  try {
+    const r = await fetch('/api/gcs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      document.getElementById('gcsStatus').textContent = 'Err';
+      document.getElementById('gcsStatus').style.color = 'var(--red)';
+      return;
+    }
+    sketchPts = d.points;
+    document.getElementById('gcsStatus').textContent = `${d.residual.toExponential(1)} · ${d.iterations} it · ${d.ms.toFixed(2)}ms`;
+    document.getElementById('gcsStatus').style.color = 'var(--green)';
+    drawSketchCanvas();
+  } catch (e) {
+    console.error(e);
+  }
+}
+
 // ===================== WebGL2 Renderer & Picking =====================
 const canvas = document.getElementById('glCanvas');
 const gl = canvas.getContext('webgl2', { antialias: true });
@@ -940,8 +1038,9 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNrm;
 layout(location=2) in vec2 aKH;
 uniform mat4 uMVP;
+uniform vec3 uOffset;
 out vec3 vPos; out vec3 vNrm; out vec2 vKH;
-void main() { vPos = aPos; vNrm = normalize(aNrm); vKH = aKH; gl_Position = uMVP * vec4(aPos, 1.0); }`;
+void main() { vec3 p = aPos + uOffset; vPos = p; vNrm = normalize(aNrm); vKH = aKH; gl_Position = uMVP * vec4(p, 1.0); }`;
 
 const FS_SURF = `#version 300 es
 precision highp float;
@@ -993,7 +1092,8 @@ void main() {
 const VS_LINE = `#version 300 es
 layout(location=0) in vec3 aPos;
 uniform mat4 uMVP;
-void main() { gl_Position = uMVP * vec4(aPos, 1.0); }`;
+uniform vec3 uOffset;
+void main() { gl_Position = uMVP * vec4(aPos + uOffset, 1.0); }`;
 const FS_LINE = `#version 300 es
 precision highp float; uniform vec4 uColor; out vec4 fragColor;
 void main() { fragColor = uColor; }`;
@@ -1238,14 +1338,128 @@ function snapView(v) {
   else if (v === 'right') { cam.yaw = 0.0; cam.pitch = 0.02; }
 }
 
-// ===================== Viewport Input & Shortcuts =====================
+// ===================== Viewport Input, 3D Gizmos & Shortcuts =====================
 let drag = null;
+let gizmoDrag = null; // { kind:'move'|'push_pull', bodyId, faceIndex?, axis:[x,y,z], axisName, origin, startX, startY, pxPerUnitVec:[vx,vy], value:0 }
+let hoveredGizmoAxis = null;
+
+function getActiveGizmoHandles() {
+  const len = Math.max(1.15, cam.dist * 0.14);
+  // 1. Face Mode Push/Pull Normal Arrow
+  if (APP.selectMode === 'face' && APP.pickedFace) {
+    const b = APP.bodies.find(x => x.id === APP.pickedFace.bodyId);
+    const fm = b && b.faces ? b.faces.find(f => f.i === APP.pickedFace.faceIndex) : null;
+    if (b && fm) {
+      const n = fm.n, c = fm.c;
+      return [{
+        kind: 'push_pull', bodyId: b.id, faceIndex: fm.i, axisName: 'Normal',
+        origin: c, axis: n, tip: [c[0]+n[0]*len, c[1]+n[1]*len, c[2]+n[2]*len],
+        color: [1.0, 0.58, 0.14, 1.0]
+      }];
+    }
+  }
+  // 2. Body Mode RGB Move Gizmo (when 1 body selected)
+  if (APP.selectMode === 'body' && APP.selectedIds.length === 1) {
+    const b = APP.bodies.find(x => x.id === APP.selectedIds[0]);
+    if (b && b.visible) {
+      const c = [(b.aabb[0]+b.aabb[3])*0.5, (b.aabb[1]+b.aabb[4])*0.5, (b.aabb[2]+b.aabb[5])*0.5];
+      return [
+        { kind:'move', bodyId:b.id, axisName:'X', origin:c, axis:[1,0,0], tip:[c[0]+len,c[1],c[2]], color:[0.96,0.28,0.32,1.0] },
+        { kind:'move', bodyId:b.id, axisName:'Y', origin:c, axis:[0,1,0], tip:[c[0],c[1]+len,c[2]], color:[0.22,0.88,0.48,1.0] },
+        { kind:'move', bodyId:b.id, axisName:'Z', origin:c, axis:[0,0,1], tip:[c[0],c[1],c[2]+len], color:[0.26,0.62,1.00,1.0] },
+      ];
+    }
+  }
+  return [];
+}
+
+function pickGizmoAtScreen(clientX, clientY) {
+  if (!APP.lastMvp) return null;
+  const handles = getActiveGizmoHandles();
+  if (!handles.length) return null;
+  const rect = canvas.getBoundingClientRect();
+  let best = null;
+  for (const h of handles) {
+    const pa = projectToScreen(h.origin, APP.lastMvp, rect);
+    const pb = projectToScreen(h.tip, APP.lastMvp, rect);
+    if (!pa || !pb) continue;
+    const vx = pb[0] - pa[0], vy = pb[1] - pa[1];
+    const len2 = vx*vx + vy*vy;
+    let t = len2 > 1e-6 ? ((clientX - pa[0])*vx + (clientY - pa[1])*vy) / len2 : 0;
+    t = Math.max(0.08, Math.min(1.12, t));
+    const dist = Math.hypot(clientX - (pa[0] + t*vx), clientY - (pa[1] + t*vy));
+    if (dist <= 16.0 && (!best || dist < best.dist)) {
+      best = { dist, handle: h };
+    }
+  }
+  return best ? best.handle : null;
+}
+
+function buildArrowSegments(origin, tip, axis) {
+  // Build crisp shaft + 4-wing 3D arrowhead chevron
+  const dx = tip[0]-origin[0], dy = tip[1]-origin[1], dz = tip[2]-origin[2];
+  const len = Math.hypot(dx, dy, dz) || 1;
+  const hs = len * 0.20, hr = len * 0.085;
+  const bx = tip[0] - axis[0]*hs, by = tip[1] - axis[1]*hs, bz = tip[2] - axis[2]*hs;
+  const ref = Math.abs(axis[0]) < 0.85 ? [1,0,0] : [0,1,0];
+  let ux = ref[1]*axis[2]-ref[2]*axis[1], uy = ref[2]*axis[0]-ref[0]*axis[2], uz = ref[0]*axis[1]-ref[1]*axis[0];
+  const ul = Math.hypot(ux,uy,uz)||1; ux/=ul; uy/=ul; uz/=ul;
+  const vx = axis[1]*uz-axis[2]*uy, vy = axis[2]*ux-axis[0]*uz, vz = axis[0]*uy-axis[1]*ux;
+  const p = (su, sv) => [bx + (ux*su + vx*sv)*hr, by + (uy*su + vy*sv)*hr, bz + (uz*su + vz*sv)*hr];
+  const c0=p(1,0), c1=p(0,1), c2=p(-1,0), c3=p(0,-1);
+  return [
+    ...origin, ...tip,
+    ...tip, ...c0, ...tip, ...c1, ...tip, ...c2, ...tip, ...c3,
+    ...c0, ...c1, ...c1, ...c2, ...c2, ...c3, ...c3, ...c0
+  ];
+}
+
 canvas.oncontextmenu = e => e.preventDefault();
 canvas.onmousedown = e => {
+  if (e.button === 0 && !e.altKey) {
+    const gh = pickGizmoAtScreen(e.clientX, e.clientY);
+    if (gh && APP.lastMvp) {
+      const rect = canvas.getBoundingClientRect();
+      const p0 = projectToScreen(gh.origin, APP.lastMvp, rect);
+      const p1 = projectToScreen([gh.origin[0]+gh.axis[0], gh.origin[1]+gh.axis[1], gh.origin[2]+gh.axis[2]], APP.lastMvp, rect);
+      if (p0 && p1) {
+        const vx = p1[0] - p0[0], vy = p1[1] - p0[1];
+        const l2 = Math.max(vx*vx + vy*vy, 1.0);
+        gizmoDrag = {
+          kind: gh.kind, bodyId: gh.bodyId, faceIndex: gh.faceIndex,
+          axis: gh.axis, axisName: gh.axisName, origin: gh.origin,
+          startX: e.clientX, startY: e.clientY,
+          screenAxis: [vx / l2, vy / l2], value: 0.0
+        };
+        canvas.style.cursor = 'grabbing';
+        return;
+      }
+    }
+  }
   drag = { x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, moved: false, pan: e.button === 2 || (e.button === 1) || (e.button === 0 && e.altKey) };
 };
 window.onmousemove = e => {
-  if (!drag) return;
+  if (gizmoDrag) {
+    const dx = e.clientX - gizmoDrag.startX, dy = e.clientY - gizmoDrag.startY;
+    const raw = dx * gizmoDrag.screenAxis[0] + dy * gizmoDrag.screenAxis[1];
+    const snap = e.shiftKey ? 0.02 : 0.1;
+    gizmoDrag.value = Math.round(raw / snap) * snap;
+    const sign = gizmoDrag.value >= 0 ? '+' : '';
+    if (gizmoDrag.kind === 'move') {
+      setToast(`Drag Move ${gizmoDrag.axisName}: ${sign}${gizmoDrag.value.toFixed(2)} (hold Shift for fine snap)`);
+    } else {
+      setToast(`Drag Push/Pull Face #${gizmoDrag.faceIndex}: ${sign}${gizmoDrag.value.toFixed(2)} (release to apply)`);
+    }
+    return;
+  }
+  if (!drag) {
+    if (e.target === canvas) {
+      const gh = pickGizmoAtScreen(e.clientX, e.clientY);
+      hoveredGizmoAxis = gh ? gh.axisName : null;
+      canvas.style.cursor = gh ? 'pointer' : 'default';
+    }
+    return;
+  }
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
   if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) > 4) drag.moved = true;
   drag.x = e.clientX; drag.y = e.clientY;
@@ -1260,6 +1474,24 @@ window.onmousemove = e => {
   }
 };
 window.onmouseup = e => {
+  if (gizmoDrag) {
+    const gd = gizmoDrag;
+    gizmoDrag = null;
+    canvas.style.cursor = 'default';
+    if (Math.abs(gd.value) >= 0.01) {
+      if (gd.kind === 'move') {
+        runCmd({
+          op: 'translate', id: gd.bodyId,
+          dx: gd.axis[0] * gd.value, dy: gd.axis[1] * gd.value, dz: gd.axis[2] * gd.value
+        });
+      } else {
+        runCmd({ op: 'push_pull', id: gd.bodyId, face_index: gd.faceIndex, distance: gd.value }).then(() => {
+          APP.pickedFace = null; renderInspector();
+        });
+      }
+    }
+    return;
+  }
   if (drag && !drag.moved && e.button === 0 && e.target === canvas) {
     APP.createTool = null;
     if (APP.selectMode === 'edge') {
@@ -1395,6 +1627,7 @@ function render() {
   // 1. Ground Grid & XYZ Axes
   gl.useProgram(progLine);
   gl.uniformMatrix4fv(gl.getUniformLocation(progLine, 'uMVP'), false, mvp);
+  gl.uniform3fv(gl.getUniformLocation(progLine, 'uOffset'), [0, 0, 0]);
   const drawL = (g, col) => {
     gl.uniform4fv(gl.getUniformLocation(progLine, 'uColor'), col);
     gl.bindVertexArray(g.vao); gl.drawArrays(gl.LINES, 0, g.count);
@@ -1403,6 +1636,14 @@ function render() {
   drawL(axisX, [0.85, 0.28, 0.30, 0.60]);
   drawL(axisY, [0.24, 0.78, 0.42, 0.60]);
   drawL(axisZ, [0.24, 0.56, 0.96, 0.72]);
+
+  // Helper: live 3D drag preview offset for moved body
+  const bodyOffset = (id) => {
+    if (gizmoDrag && gizmoDrag.kind === 'move' && gizmoDrag.bodyId === id) {
+      return [gizmoDrag.axis[0]*gizmoDrag.value, gizmoDrag.axis[1]*gizmoDrag.value, gizmoDrag.axis[2]*gizmoDrag.value];
+    }
+    return [0, 0, 0];
+  };
 
   // 2. Bodies (Surfaces + Sharp Topological Edges)
   const xray = APP.shaderMode === 5;
@@ -1417,6 +1658,7 @@ function render() {
 
     gl.useProgram(progSurf);
     gl.uniformMatrix4fv(gl.getUniformLocation(progSurf, 'uMVP'), false, mvp);
+    gl.uniform3fv(gl.getUniformLocation(progSurf, 'uOffset'), bodyOffset(b.id));
     gl.uniform3fv(gl.getUniformLocation(progSurf, 'uCamPos'), eye);
     gl.uniform3fv(gl.getUniformLocation(progSurf, 'uColor'), b.color);
     gl.uniform1i(gl.getUniformLocation(progSurf, 'uMode'), APP.shaderMode);
@@ -1431,13 +1673,15 @@ function render() {
   }
   if (xray) { gl.depthMask(true); gl.disable(gl.BLEND); }
 
-  // 3. Crisp Topological B-Rep Edges, CV Cages, Picked Face & Picked Sharp Edges
+  // 3. Crisp Topological B-Rep Edges, CV Cages, Picked Face, Picked Sharp Edges & 3D Gizmos
   gl.useProgram(progLine);
   gl.uniformMatrix4fv(gl.getUniformLocation(progLine, 'uMVP'), false, mvp);
   for (const b of APP.bodies) {
     if (!b.visible) continue;
     const g = APP.gpuBodies.get(b.id);
     if (!g) continue;
+    const off = bodyOffset(b.id);
+    gl.uniform3fv(gl.getUniformLocation(progLine, 'uOffset'), off);
     const sIdx = APP.selectedIds.indexOf(b.id);
     if (APP.showEdges && g.edgeCount > 0) {
       const col = APP.selectMode === 'edge'
@@ -1461,6 +1705,15 @@ function render() {
         gl.uniform4fv(gl.getUniformLocation(progLine, 'uColor'), [1.0, 0.56, 0.16, 1.0]);
         gl.bindVertexArray(fg.vao);
         gl.drawArrays(gl.LINES, 0, fg.count);
+        // Live ghost offset loop while dragging Face Push/Pull handle!
+        if (gizmoDrag && gizmoDrag.kind === 'push_pull' && gizmoDrag.bodyId === b.id) {
+          gl.uniform3fv(gl.getUniformLocation(progLine, 'uOffset'), [
+            gizmoDrag.axis[0]*gizmoDrag.value, gizmoDrag.axis[1]*gizmoDrag.value, gizmoDrag.axis[2]*gizmoDrag.value
+          ]);
+          gl.uniform4fv(gl.getUniformLocation(progLine, 'uColor'), [0.22, 0.88, 0.98, 1.0]);
+          gl.drawArrays(gl.LINES, 0, fg.count);
+          gl.uniform3fv(gl.getUniformLocation(progLine, 'uOffset'), off);
+        }
         gl.enable(gl.DEPTH_TEST);
       }
     }
@@ -1480,6 +1733,29 @@ function render() {
         gl.enable(gl.DEPTH_TEST);
       }
     }
+  }
+
+  // 4. Interactive 3D Transform Gizmo (RGB Body Move Arrows / Orange Face Push-Pull Handle)
+  const gHandles = getActiveGizmoHandles();
+  if (gHandles.length > 0) {
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(progLine);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progLine, 'uMVP'), false, mvp);
+    for (const h of gHandles) {
+      const shift = (gizmoDrag && gizmoDrag.bodyId === h.bodyId)
+        ? [gizmoDrag.axis[0]*gizmoDrag.value, gizmoDrag.axis[1]*gizmoDrag.value, gizmoDrag.axis[2]*gizmoDrag.value]
+        : [0, 0, 0];
+      gl.uniform3fv(gl.getUniformLocation(progLine, 'uOffset'), shift);
+      const isHot = (gizmoDrag && gizmoDrag.axisName === h.axisName) || (!gizmoDrag && hoveredGizmoAxis === h.axisName);
+      const col = isHot ? [1.0, 0.96, 0.55, 1.0] : h.color;
+      const segs = buildArrowSegments(h.origin, h.tip, h.axis);
+      gl.uniform4fv(gl.getUniformLocation(progLine, 'uColor'), col);
+      gl.bindVertexArray(dynEdgeVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, dynEdgeBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(segs), gl.DYNAMIC_DRAW);
+      gl.drawArrays(gl.LINES, 0, segs.length / 3);
+    }
+    gl.enable(gl.DEPTH_TEST);
   }
 
   requestAnimationFrame(render);
