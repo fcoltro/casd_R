@@ -1,0 +1,21 @@
+[package]
+name = "kernel-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kernel-math.workspace = true
+kernel-geom.workspace = true
+kernel-class-a.workspace = true
+kernel-diag.workspace = true
+kernel-subd.workspace = true
+kernel-ssi.workspace = true
+kernel-brep.workspace = true
+kernel-fillet.workspace = true
+kernel-io.workspace = true
+kernel-sdf.workspace = true
+kernel-sketch.workspace = true
+
+[lints]
+workspace = true

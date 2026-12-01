@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/kernel-math",
+    "crates/kernel-geom",
+    "crates/kernel-class-a",
+    "crates/kernel-diag",
+    "crates/kernel-variational",
+    "crates/kernel-subd",
+    "crates/kernel-ssi",
+    "crates/kernel-brep",
+    "crates/kernel-fillet",
+    "crates/kernel-io",
+    "crates/kernel-sdf",
+    "crates/kernel-sketch",
+    "crates/kernel-sdk",
+    "crates/kernel-cli",
+    "examples/aether-studio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+kernel-math = { path = "crates/kernel-math" }
+kernel-geom = { path = "crates/kernel-geom" }
+kernel-class-a = { path = "crates/kernel-class-a" }
+kernel-diag = { path = "crates/kernel-diag" }
+kernel-variational = { path = "crates/kernel-variational" }
+kernel-subd = { path = "crates/kernel-subd" }
+kernel-ssi = { path = "crates/kernel-ssi" }
+kernel-brep = { path = "crates/kernel-brep" }
+kernel-fillet = { path = "crates/kernel-fillet" }
+kernel-io = { path = "crates/kernel-io" }
+kernel-sdf = { path = "crates/kernel-sdf" }
+kernel-sketch = { path = "crates/kernel-sketch" }
+kernel-sdk = { path = "crates/kernel-sdk" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

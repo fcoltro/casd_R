@@ -1,0 +1,792 @@
+use std::collections::HashMap;
+use std::f64::consts::TAU;
+use std::fmt;
+
+use kernel_math::{DVec2, solve_spd_multi_rhs};
+
+/// Strongly-typed 2D sketch point handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Point2Id(pub usize);
+
+/// Strongly-typed 2D sketch line segment handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Line2Id(pub usize);
+
+/// Strongly-typed 2D sketch circle handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Circle2Id(pub usize);
+
+/// Strongly-typed 2D sketch circular arc handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Arc2Id(pub usize);
+
+/// 2D parametric sketch point `(x, y)`.
+#[derive(Debug, Clone, Copy)]
+pub struct Point2 {
+    pub pos: DVec2,
+    pub fixed: bool,
+}
+
+/// 2D line segment connecting two sketch points.
+#[derive(Debug, Clone, Copy)]
+pub struct Line2 {
+    pub start: Point2Id,
+    pub end: Point2Id,
+    pub construction: bool,
+}
+
+/// 2D circle with a parametric center point and solvable radius.
+#[derive(Debug, Clone, Copy)]
+pub struct Circle2 {
+    pub center: Point2Id,
+    pub radius: f64,
+    pub radius_fixed: bool,
+    pub construction: bool,
+}
+
+/// 2D circular arc from `start` to `end` around `center` (implicitly constrains equal radii).
+#[derive(Debug, Clone, Copy)]
+pub struct Arc2 {
+    pub center: Point2Id,
+    pub start: Point2Id,
+    pub end: Point2Id,
+    pub ccw: bool,
+}
+
+/// Industrial 2D geometric & dimensional sketch constraint vocabulary (GCS).
+#[derive(Debug, Clone, Copy)]
+pub enum Constraint2D {
+    /// Pins point `pt` to exact 2D coordinate `target`.
+    FixPoint { pt: Point2Id, target: DVec2 },
+    /// Merges two points to identical `(x, y)` coordinates.
+    Coincident { a: Point2Id, b: Point2Id },
+    /// Forces line segment to be horizontal (`p2.y = p1.y`).
+    Horizontal { line: Line2Id },
+    /// Forces line segment to be vertical (`p2.x = p1.x`).
+    Vertical { line: Line2Id },
+    /// Prescribes Euclidean distance `||b - a|| = dist`.
+    Distance { a: Point2Id, b: Point2Id, dist: f64 },
+    /// Prescribes signed X offset `b.x - a.x = dx`.
+    HorizontalDistance { a: Point2Id, b: Point2Id, dx: f64 },
+    /// Prescribes signed Y offset `b.y - a.y = dy`.
+    VerticalDistance { a: Point2Id, b: Point2Id, dy: f64 },
+    /// Enforces two lines are parallel (`d1 × d2 = 0`).
+    Parallel { l1: Line2Id, l2: Line2Id },
+    /// Enforces two lines are perpendicular (`d1 · d2 = 0`).
+    Perpendicular { l1: Line2Id, l2: Line2Id },
+    /// Enforces signed angle from `l1` to `l2` equals `radians`.
+    Angle { l1: Line2Id, l2: Line2Id, radians: f64 },
+    /// Enforces two line segments have equal length (`|l1| = |l2|`).
+    EqualLength { l1: Line2Id, l2: Line2Id },
+    /// Prescribes circle radius.
+    Radius { circle: Circle2Id, radius: f64 },
+    /// Enforces line is tangent to circle (`perp_dist(center, line) = radius`).
+    TangentLineCircle { line: Line2Id, circle: Circle2Id },
+    /// Enforces point lies on circle (`||pt - center|| = radius`).
+    PointOnCircle { pt: Point2Id, circle: Circle2Id },
+    /// Enforces points `a` and `b` are mirror-symmetric across `axis`.
+    Symmetric { a: Point2Id, b: Point2Id, axis: Line2Id },
+}
+
+/// Configuration for the Levenberg–Marquardt 2D Geometric Constraint Solver.
+#[derive(Debug, Clone, Copy)]
+pub struct SolverConfig {
+    pub max_iterations: usize,
+    pub residual_tol: f64,
+    pub step_tol: f64,
+    pub initial_lambda: f64,
+}
+
+impl Default for SolverConfig {
+    fn default() -> Self {
+        Self {
+            max_iterations: 100,
+            residual_tol: 1e-11,
+            step_tol: 1e-13,
+            initial_lambda: 1e-3,
+        }
+    }
+}
+
+/// Diagnostic result returned by `Sketch2D::solve`.
+#[derive(Debug, Clone, Copy)]
+pub struct SolveReport {
+    pub converged: bool,
+    pub iterations: usize,
+    pub max_residual: f64,
+    pub free_dofs: usize,
+    pub constraint_equations: usize,
+    /// `free_dofs - constraint_equations` (`0` = well-constrained, `> 0` = under-constrained, `< 0` = over-constrained).
+    pub estimated_dof_remaining: isize,
+}
+
+/// Errors returned by sketch construction or solving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SketchError {
+    NoClosedLoop,
+    SolverDidNotConverge(String),
+    InvalidGeometry(&'static str),
+}
+
+impl fmt::Display for SketchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoClosedLoop => write!(f, "sketch contains no closed non-construction profile loop"),
+            Self::SolverDidNotConverge(msg) => write!(f, "GCS solver failed to converge: {msg}"),
+            Self::InvalidGeometry(msg) => write!(f, "invalid sketch geometry: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SketchError {}
+
+/// Complete 2D Parametric Sketch with entities, constraints, Levenberg–Marquardt GCS solver,
+/// and closed CCW loop extraction for 3D CAD feature operators.
+#[derive(Debug, Clone, Default)]
+pub struct Sketch2D {
+    pub points: Vec<Point2>,
+    pub lines: Vec<Line2>,
+    pub circles: Vec<Circle2>,
+    pub arcs: Vec<Arc2>,
+    pub constraints: Vec<Constraint2D>,
+}
+
+/// Mapping of active solver state vector indices back to sketch entities.
+struct DofMap {
+    /// For each point `i`: `Some(dof_idx)` for `(x, y)` if free, `None` if fixed.
+    pt_dof: Vec<Option<usize>>,
+    /// For each circle `i`: `Some(dof_idx)` for `radius` if free, `None` if fixed.
+    circ_dof: Vec<Option<usize>>,
+    total_dofs: usize,
+}
+
+impl Sketch2D {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_point(&mut self, x: f64, y: f64) -> Point2Id {
+        let id = Point2Id(self.points.len());
+        self.points.push(Point2 {
+            pos: DVec2::new(x, y),
+            fixed: false,
+        });
+        id
+    }
+
+    pub fn add_fixed_point(&mut self, x: f64, y: f64) -> Point2Id {
+        let id = Point2Id(self.points.len());
+        self.points.push(Point2 {
+            pos: DVec2::new(x, y),
+            fixed: true,
+        });
+        id
+    }
+
+    pub fn add_line(&mut self, start: Point2Id, end: Point2Id) -> Line2Id {
+        let id = Line2Id(self.lines.len());
+        self.lines.push(Line2 {
+            start,
+            end,
+            construction: false,
+        });
+        id
+    }
+
+    pub fn add_construction_line(&mut self, start: Point2Id, end: Point2Id) -> Line2Id {
+        let id = Line2Id(self.lines.len());
+        self.lines.push(Line2 {
+            start,
+            end,
+            construction: true,
+        });
+        id
+    }
+
+    pub fn add_circle(&mut self, center: Point2Id, radius: f64) -> Circle2Id {
+        let id = Circle2Id(self.circles.len());
+        self.circles.push(Circle2 {
+            center,
+            radius: radius.max(1e-6),
+            radius_fixed: false,
+            construction: false,
+        });
+        id
+    }
+
+    pub fn add_arc(&mut self, center: Point2Id, start: Point2Id, end: Point2Id, ccw: bool) -> Arc2Id {
+        let id = Arc2Id(self.arcs.len());
+        self.arcs.push(Arc2 {
+            center,
+            start,
+            end,
+            ccw,
+        });
+        id
+    }
+
+    pub fn constrain(&mut self, c: Constraint2D) {
+        self.constraints.push(c);
+    }
+
+    #[inline]
+    pub fn point(&self, id: Point2Id) -> DVec2 {
+        self.points[id.0].pos
+    }
+
+    fn build_dof_map(&self) -> DofMap {
+        let mut idx = 0usize;
+        let mut pt_dof = Vec::with_capacity(self.points.len());
+        for p in &self.points {
+            if p.fixed {
+                pt_dof.push(None);
+            } else {
+                pt_dof.push(Some(idx));
+                idx += 2;
+            }
+        }
+        let mut circ_dof = Vec::with_capacity(self.circles.len());
+        for c in &self.circles {
+            if c.radius_fixed {
+                circ_dof.push(None);
+            } else {
+                circ_dof.push(Some(idx));
+                idx += 1;
+            }
+        }
+        DofMap {
+            pt_dof,
+            circ_dof,
+            total_dofs: idx,
+        }
+    }
+
+    fn pack_state(&self, map: &DofMap) -> Vec<f64> {
+        let mut q = vec![0.0; map.total_dofs];
+        for (i, &opt) in map.pt_dof.iter().enumerate() {
+            if let Some(d) = opt {
+                q[d] = self.points[i].pos.x;
+                q[d + 1] = self.points[i].pos.y;
+            }
+        }
+        for (i, &opt) in map.circ_dof.iter().enumerate() {
+            if let Some(d) = opt {
+                q[d] = self.circles[i].radius;
+            }
+        }
+        q
+    }
+
+    fn unpack_state(&mut self, map: &DofMap, q: &[f64]) {
+        for (i, &opt) in map.pt_dof.iter().enumerate() {
+            if let Some(d) = opt {
+                self.points[i].pos = DVec2::new(q[d], q[d + 1]);
+            }
+        }
+        for (i, &opt) in map.circ_dof.iter().enumerate() {
+            if let Some(d) = opt {
+                self.circles[i].radius = q[d].abs().max(1e-8);
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_pt(&self, map: &DofMap, q: &[f64], id: Point2Id) -> DVec2 {
+        if let Some(d) = map.pt_dof[id.0] {
+            DVec2::new(q[d], q[d + 1])
+        } else {
+            self.points[id.0].pos
+        }
+    }
+
+    #[inline]
+    fn eval_radius(&self, map: &DofMap, q: &[f64], id: Circle2Id) -> f64 {
+        if let Some(d) = map.circ_dof[id.0] {
+            q[d]
+        } else {
+            self.circles[id.0].radius
+        }
+    }
+
+    /// Evaluates the full nonlinear constraint residual vector `r(q)` for state `q`.
+    fn eval_residuals(&self, map: &DofMap, q: &[f64], out: &mut Vec<f64>) {
+        out.clear();
+        let pt = |id: Point2Id| self.eval_pt(map, q, id);
+
+        for &con in &self.constraints {
+            match con {
+                Constraint2D::FixPoint { pt: pid, target } => {
+                    let p = pt(pid);
+                    out.push(p.x - target.x);
+                    out.push(p.y - target.y);
+                }
+                Constraint2D::Coincident { a, b } => {
+                    let pa = pt(a);
+                    let pb = pt(b);
+                    out.push(pa.x - pb.x);
+                    out.push(pa.y - pb.y);
+                }
+                Constraint2D::Horizontal { line } => {
+                    let l = self.lines[line.0];
+                    out.push(pt(l.end).y - pt(l.start).y);
+                }
+                Constraint2D::Vertical { line } => {
+                    let l = self.lines[line.0];
+                    out.push(pt(l.end).x - pt(l.start).x);
+                }
+                Constraint2D::Distance { a, b, dist } => {
+                    let d = pt(b) - pt(a);
+                    let len = (d.length_squared() + 1e-24).sqrt();
+                    out.push(len - dist);
+                }
+                Constraint2D::HorizontalDistance { a, b, dx } => {
+                    out.push((pt(b).x - pt(a).x) - dx);
+                }
+                Constraint2D::VerticalDistance { a, b, dy } => {
+                    out.push((pt(b).y - pt(a).y) - dy);
+                }
+                Constraint2D::Parallel { l1, l2 } => {
+                    let a = self.lines[l1.0];
+                    let b = self.lines[l2.0];
+                    let d1 = pt(a.end) - pt(a.start);
+                    let d2 = pt(b.end) - pt(b.start);
+                    let denom = (d1.length() * d2.length()).max(1e-12);
+                    out.push((d1.x * d2.y - d1.y * d2.x) / denom);
+                }
+                Constraint2D::Perpendicular { l1, l2 } => {
+                    let a = self.lines[l1.0];
+                    let b = self.lines[l2.0];
+                    let d1 = pt(a.end) - pt(a.start);
+                    let d2 = pt(b.end) - pt(b.start);
+                    let denom = (d1.length() * d2.length()).max(1e-12);
+                    out.push(d1.dot(d2) / denom);
+                }
+                Constraint2D::Angle { l1, l2, radians } => {
+                    let a = self.lines[l1.0];
+                    let b = self.lines[l2.0];
+                    let d1 = pt(a.end) - pt(a.start);
+                    let d2 = pt(b.end) - pt(b.start);
+                    let denom = (d1.length() * d2.length()).max(1e-12);
+                    let cross = (d1.x * d2.y - d1.y * d2.x) / denom;
+                    let dot = d1.dot(d2) / denom;
+                    let (st, ct) = radians.sin_cos();
+                    // sin(angle_actual - radians) = sin(a)cos(r) - cos(a)sin(r)
+                    out.push(cross * ct - dot * st);
+                }
+                Constraint2D::EqualLength { l1, l2 } => {
+                    let a = self.lines[l1.0];
+                    let b = self.lines[l2.0];
+                    let len1 = ((pt(a.end) - pt(a.start)).length_squared() + 1e-24).sqrt();
+                    let len2 = ((pt(b.end) - pt(b.start)).length_squared() + 1e-24).sqrt();
+                    out.push(len1 - len2);
+                }
+                Constraint2D::Radius { circle, radius } => {
+                    out.push(self.eval_radius(map, q, circle) - radius);
+                }
+                Constraint2D::TangentLineCircle { line, circle } => {
+                    let l = self.lines[line.0];
+                    let c = self.circles[circle.0];
+                    let p1 = pt(l.start);
+                    let d = pt(l.end) - p1;
+                    let len = d.length().max(1e-12);
+                    let v = pt(c.center) - p1;
+                    let perp_dist = (v.x * d.y - v.y * d.x).abs() / len;
+                    let r = self.eval_radius(map, q, circle);
+                    out.push(perp_dist - r);
+                }
+                Constraint2D::PointOnCircle { pt: pid, circle } => {
+                    let c = self.circles[circle.0];
+                    let d = pt(pid) - pt(c.center);
+                    let len = (d.length_squared() + 1e-24).sqrt();
+                    out.push(len - self.eval_radius(map, q, circle));
+                }
+                Constraint2D::Symmetric { a, b, axis } => {
+                    let l = self.lines[axis.0];
+                    let p0 = pt(l.start);
+                    let dir = pt(l.end) - p0;
+                    let len = dir.length().max(1e-12);
+                    let u = dir / len;
+                    let pa = pt(a);
+                    let pb = pt(b);
+                    let mid = (pa + pb) * 0.5;
+                    let vm = mid - p0;
+                    // 1. Midpoint lies on symmetry axis
+                    out.push(vm.x * u.y - vm.y * u.x);
+                    // 2. Segment (b - a) is perpendicular to symmetry axis
+                    out.push((pb - pa).dot(u));
+                }
+            }
+        }
+
+        // Implicit circularity constraint for every Arc2: ||start - center|| = ||end - center||
+        for arc in &self.arcs {
+            let c = pt(arc.center);
+            let r1 = ((pt(arc.start) - c).length_squared() + 1e-24).sqrt();
+            let r2 = ((pt(arc.end) - c).length_squared() + 1e-24).sqrt();
+            out.push(r1 - r2);
+        }
+    }
+
+    /// Solves the 2D Geometric Constraint System via damped **Levenberg–Marquardt** nonlinear
+    /// least squares (`(J^T J + λ diag(J^T J) + μ I) Δq = -J^T r`), updating all free points and
+    /// circle radii in place. Handles under-, well-, and over-constrained sketches robustly.
+    pub fn solve(&mut self, cfg: SolverConfig) -> SolveReport {
+        let map = self.build_dof_map();
+        let n = map.total_dofs;
+        let mut q = self.pack_state(&map);
+        let mut r = Vec::new();
+        self.eval_residuals(&map, &q, &mut r);
+        let m = r.len();
+
+        let max_res = |v: &[f64]| v.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+        let cost = |v: &[f64]| 0.5 * v.iter().map(|x| x * x).sum::<f64>();
+
+        if n == 0 || m == 0 || max_res(&r) <= cfg.residual_tol {
+            return SolveReport {
+                converged: max_res(&r) <= cfg.residual_tol,
+                iterations: 0,
+                max_residual: max_res(&r),
+                free_dofs: n,
+                constraint_equations: m,
+                estimated_dof_remaining: n as isize - m as isize,
+            };
+        }
+
+        let mut lambda = cfg.initial_lambda;
+        let mut cur_cost = cost(&r);
+        let mut jac = vec![0.0; m * n];
+        let mut r_plus = Vec::with_capacity(m);
+        let mut r_minus = Vec::with_capacity(m);
+        let mut r_trial = Vec::with_capacity(m);
+        let mut jtj = vec![0.0; n * n];
+        let mut jtr = vec![0.0; n];
+        let mut h_mat = vec![0.0; n * n];
+        let mut q_trial = vec![0.0; n];
+
+        let mut iters = 0usize;
+        for iter in 1..=cfg.max_iterations {
+            iters = iter;
+
+            // High-accuracy central finite-difference Jacobian J (O(h^2) ~ 1e-13 accuracy)
+            let h = 1e-6;
+            let inv_2h = 0.5 / h;
+            for col in 0..n {
+                let saved = q[col];
+                q[col] = saved + h;
+                self.eval_residuals(&map, &q, &mut r_plus);
+                q[col] = saved - h;
+                self.eval_residuals(&map, &q, &mut r_minus);
+                q[col] = saved;
+                for row in 0..m {
+                    jac[row * n + col] = (r_plus[row] - r_minus[row]) * inv_2h;
+                }
+            }
+
+            // Assemble normal equations J^T J and -J^T r
+            jtj.fill(0.0);
+            jtr.fill(0.0);
+            for (row, &rv) in r.iter().enumerate() {
+                let row_off = row * n;
+                for i in 0..n {
+                    let ji = jac[row_off + i];
+                    if ji == 0.0 {
+                        continue;
+                    }
+                    jtr[i] -= ji * rv;
+                    for j in i..n {
+                        jtj[i * n + j] += ji * jac[row_off + j];
+                    }
+                }
+            }
+            for i in 0..n {
+                for j in 0..i {
+                    jtj[i * n + j] = jtj[j * n + i];
+                }
+            }
+
+            let mut accepted = false;
+            for _ in 0..14 {
+                h_mat.copy_from_slice(&jtj);
+                let iso_damp = (lambda * 1e-6).max(1e-10);
+                for i in 0..n {
+                    h_mat[i * n + i] += lambda * jtj[i * n + i].max(1e-8) + iso_damp;
+                }
+
+                let Ok(dq) = solve_spd_multi_rhs(n, 1, &h_mat, &jtr) else {
+                    lambda *= 10.0;
+                    continue;
+                };
+
+                let step_norm = dq.iter().map(|x| x * x).sum::<f64>().sqrt();
+                for i in 0..n {
+                    q_trial[i] = q[i] + dq[i];
+                }
+                self.eval_residuals(&map, &q_trial, &mut r_trial);
+                let trial_cost = cost(&r_trial);
+
+                if trial_cost < cur_cost {
+                    q.copy_from_slice(&q_trial);
+                    r.copy_from_slice(&r_trial);
+                    cur_cost = trial_cost;
+                    lambda = (lambda * 0.3).max(1e-12);
+                    accepted = true;
+                    if max_res(&r) <= cfg.residual_tol || step_norm <= cfg.step_tol {
+                        self.unpack_state(&map, &q);
+                        return SolveReport {
+                            converged: max_res(&r) <= cfg.residual_tol,
+                            iterations: iters,
+                            max_residual: max_res(&r),
+                            free_dofs: n,
+                            constraint_equations: m,
+                            estimated_dof_remaining: n as isize - m as isize,
+                        };
+                    }
+                    break;
+                } else {
+                    lambda = (lambda * 4.0).min(1e10);
+                }
+            }
+
+            if !accepted {
+                break;
+            }
+        }
+
+        self.unpack_state(&map, &q);
+        let final_res = max_res(&r);
+        SolveReport {
+            converged: final_res <= cfg.residual_tol,
+            iterations: iters,
+            max_residual: final_res,
+            free_dofs: n,
+            constraint_equations: m,
+            estimated_dof_remaining: n as isize - m as isize,
+        }
+    }
+
+    /// Extracts ordered closed 2D polygon loops from non-construction sketch lines & arcs
+    /// (plus separate discretized inner circle holes), oriented CCW for outer loops.
+    pub fn extract_closed_profile(&self, arc_segments: usize) -> Result<(Vec<DVec2>, Vec<Vec<DVec2>>), SketchError> {
+        // 1. Collect directed/undirected segments from non-construction lines and arcs
+        #[derive(Clone)]
+        enum EdgeSeg {
+            Line,
+            Arc(usize),
+        }
+
+        let mut adj: HashMap<usize, Vec<(usize, EdgeSeg, bool)>> = HashMap::new();
+        for l in &self.lines {
+            if l.construction {
+                continue;
+            }
+            adj.entry(l.start.0)
+                .or_default()
+                .push((l.end.0, EdgeSeg::Line, true));
+            adj.entry(l.end.0)
+                .or_default()
+                .push((l.start.0, EdgeSeg::Line, false));
+        }
+        for (idx, a) in self.arcs.iter().enumerate() {
+            adj.entry(a.start.0)
+                .or_default()
+                .push((a.end.0, EdgeSeg::Arc(idx), true));
+            adj.entry(a.end.0)
+                .or_default()
+                .push((a.start.0, EdgeSeg::Arc(idx), false));
+        }
+
+        // Chain connected vertices into a closed loop
+        let mut loops: Vec<Vec<DVec2>> = Vec::new();
+        let mut visited_verts = vec![false; self.points.len()];
+        let segs = arc_segments.max(8);
+
+        for start_v in 0..self.points.len() {
+            if visited_verts[start_v] || adj.get(&start_v).is_none_or(|v| v.len() < 2) {
+                continue;
+            }
+            let mut poly = Vec::new();
+            let mut cur = start_v;
+            let mut prev = usize::MAX;
+            let mut closed = false;
+
+            for _ in 0..(self.points.len() + 2) {
+                visited_verts[cur] = true;
+                let Some(neighbors) = adj.get(&cur) else {
+                    break;
+                };
+                let next_opt = neighbors.iter().find(|&&(n, _, _)| n != prev);
+                let Some((next, seg, forward)) = next_opt else {
+                    break;
+                };
+                match seg {
+                    EdgeSeg::Line => {
+                        poly.push(self.points[cur].pos);
+                    }
+                    EdgeSeg::Arc(arc_idx) => {
+                        let arc = self.arcs[*arc_idx];
+                        let c = self.points[arc.center.0].pos;
+                        let p0 = self.points[cur].pos;
+                        let p1 = self.points[*next].pos;
+                        let r = (p0 - c).length();
+                        let a0 = (p0.y - c.y).atan2(p0.x - c.x);
+                        let a1 = (p1.y - c.y).atan2(p1.x - c.x);
+                        let ccw = if *forward { arc.ccw } else { !arc.ccw };
+                        let mut da = a1 - a0;
+                        if ccw && da <= 0.0 {
+                            da += TAU;
+                        } else if !ccw && da >= 0.0 {
+                            da -= TAU;
+                        }
+                        for s in 0..segs {
+                            let ang = a0 + da * (s as f64) / (segs as f64);
+                            poly.push(DVec2::new(c.x + r * ang.cos(), c.y + r * ang.sin()));
+                        }
+                    }
+                }
+                prev = cur;
+                cur = *next;
+                if cur == start_v {
+                    closed = true;
+                    break;
+                }
+            }
+            if closed && poly.len() >= 3 {
+                loops.push(poly);
+            }
+        }
+
+        // Also include non-construction circles as closed loops (e.g. outer disc or inner bolt holes)
+        for c in &self.circles {
+            if c.construction {
+                continue;
+            }
+            let ctr = self.points[c.center.0].pos;
+            let n = segs.max(24);
+            let ring: Vec<DVec2> = (0..n)
+                .map(|i| {
+                    let a = TAU * (i as f64) / (n as f64);
+                    DVec2::new(ctr.x + c.radius * a.cos(), ctr.y + c.radius * a.sin())
+                })
+                .collect();
+            loops.push(ring);
+        }
+
+        if loops.is_empty() {
+            return Err(SketchError::NoClosedLoop);
+        }
+
+        // Largest-area loop is the outer profile (oriented CCW); remaining loops are inner holes
+        let signed_area = |poly: &[DVec2]| -> f64 {
+            let n = poly.len();
+            let mut sum = 0.0;
+            for i in 0..n {
+                let a = poly[i];
+                let b = poly[(i + 1) % n];
+                sum += a.x * b.y - b.x * a.y;
+            }
+            0.5 * sum
+        };
+
+        let outer_idx = loops
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| signed_area(a).abs().total_cmp(&signed_area(b).abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        let mut outer = loops.remove(outer_idx);
+        if signed_area(&outer) < 0.0 {
+            outer.reverse();
+        }
+        for hole in &mut loops {
+            if signed_area(hole) < 0.0 {
+                hole.reverse();
+            }
+        }
+        Ok((outer, loops))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::FRAC_PI_4;
+
+    use super::*;
+
+    #[test]
+    fn gcs_solves_chamfered_parametric_bracket_to_machine_precision() {
+        // Rough initial sketch of a 5-sided chamfered rectangle (intentionally perturbed!)
+        let mut sk = Sketch2D::new();
+        let p0 = sk.add_fixed_point(0.0, 0.0);
+        let p1 = sk.add_point(5.5, 0.4);
+        let p2 = sk.add_point(6.2, 2.8);
+        let p3 = sk.add_point(4.8, 4.3);
+        let p4 = sk.add_point(-0.3, 3.8);
+
+        let l_bot = sk.add_line(p0, p1);
+        let l_right = sk.add_line(p1, p2);
+        let l_chamf = sk.add_line(p2, p3);
+        let l_top = sk.add_line(p3, p4);
+        let l_left = sk.add_line(p4, p0);
+
+        // Constrain: width = 6.0, height = 4.0, chamfer dx = 1.2 at 45° (135° from +Y right wall!)
+        sk.constrain(Constraint2D::Horizontal { line: l_bot });
+        sk.constrain(Constraint2D::Vertical { line: l_right });
+        sk.constrain(Constraint2D::Horizontal { line: l_top });
+        sk.constrain(Constraint2D::Vertical { line: l_left });
+        sk.constrain(Constraint2D::Distance { a: p0, b: p1, dist: 6.0 });
+        sk.constrain(Constraint2D::Distance { a: p0, b: p4, dist: 4.0 });
+        sk.constrain(Constraint2D::Distance { a: p2, b: p3, dist: 1.2 * std::f64::consts::SQRT_2 });
+        sk.constrain(Constraint2D::Angle {
+            l1: l_right,
+            l2: l_chamf,
+            radians: FRAC_PI_4,
+        });
+
+        let rep = sk.solve(SolverConfig::default());
+        assert!(
+            rep.converged && rep.max_residual < 1e-11,
+            "Chamfered bracket GCS did not converge: {rep:?}"
+        );
+        assert_eq!(rep.estimated_dof_remaining, 0);
+
+        // Verify exact solved coordinates: p1=(6,0), p2=(6, 2.8), p3=(4.8, 4), p4=(0, 4)
+        assert!((sk.point(p1) - DVec2::new(6.0, 0.0)).length() < 1e-10);
+        assert!((sk.point(p2) - DVec2::new(6.0, 2.8)).length() < 1e-10);
+        assert!((sk.point(p3) - DVec2::new(4.8, 4.0)).length() < 1e-10);
+        assert!((sk.point(p4) - DVec2::new(0.0, 4.0)).length() < 1e-10);
+
+        let (outer, holes) = sk.extract_closed_profile(16).unwrap();
+        assert_eq!(outer.len(), 5);
+        assert!(holes.is_empty());
+    }
+
+    #[test]
+    fn gcs_solves_tangent_circle_and_mirror_symmetry() {
+        let mut sk = Sketch2D::new();
+        let a0 = sk.add_fixed_point(0.0, 0.0);
+        let a1 = sk.add_fixed_point(0.0, 5.0);
+        let axis = sk.add_construction_line(a0, a1);
+
+        let c_left = sk.add_point(-2.3, 2.4);
+        let c_right = sk.add_point(1.8, 2.9);
+        let circ_l = sk.add_circle(c_left, 0.7);
+        let circ_r = sk.add_circle(c_right, 0.9);
+
+        let t0 = sk.add_fixed_point(-4.0, 1.0);
+        let t1 = sk.add_fixed_point(4.0, 1.0);
+        let floor = sk.add_construction_line(t0, t1);
+
+        // Left circle radius = 1.0, tangent to y=1 floor, x = -2.0; right circle symmetric across x=0!
+        sk.constrain(Constraint2D::Radius { circle: circ_l, radius: 1.0 });
+        sk.constrain(Constraint2D::Radius { circle: circ_r, radius: 1.0 });
+        sk.constrain(Constraint2D::TangentLineCircle { line: floor, circle: circ_l });
+        sk.constrain(Constraint2D::HorizontalDistance { a: a0, b: c_left, dx: -2.0 });
+        sk.constrain(Constraint2D::Symmetric { a: c_left, b: c_right, axis });
+
+        let rep = sk.solve(SolverConfig::default());
+        assert!(rep.converged && rep.max_residual < 1e-11, "{rep:?}");
+        assert!((sk.point(c_left) - DVec2::new(-2.0, 2.0)).length() < 1e-10);
+        assert!((sk.point(c_right) - DVec2::new(2.0, 2.0)).length() < 1e-10);
+    }
+}

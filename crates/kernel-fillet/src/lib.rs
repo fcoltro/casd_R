@@ -1,0 +1,19 @@
+//! Rolling-ball edge fillets & setback vertex blends for Aether Kernel:
+//! - Exact rational NURBS G1 rolling-ball fillets (constant & variable radius)
+//! - Class-A single-span Degree-5 G2 curvature-continuous surface fillets (Alias-style)
+//! - Várady & Rockwood setback vertex blends powered by `kernel-variational`'s genuine N-sided patches
+
+pub mod curved_fillet;
+pub mod edge_ops;
+pub mod rolling_ball;
+pub mod setback;
+
+pub use curved_fillet::{CurvedFilletResult, OffsetSurface, create_curved_rolling_ball_fillet};
+pub use edge_ops::{
+    EdgeChamferResult, EdgeFilletResult, chamfer_brep_edge, chamfer_brep_edges, fillet_brep_edge,
+    fillet_brep_edges,
+};
+pub use rolling_ball::{
+    FilletError, FilletRadius, create_g1_rolling_ball_fillet, create_g2_class_a_fillet,
+};
+pub use setback::{SetbackCornerResult, create_box_corner_setback_blend};

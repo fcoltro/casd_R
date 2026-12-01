@@ -1,0 +1,350 @@
+use std::collections::HashMap;
+use std::fmt;
+
+use kernel_brep::{BRep, BooleanOp, FeatureId, ManifoldReport, SolidId, boolean_op};
+use kernel_class_a::{
+    Continuity, SurfaceAlignOptions, SurfaceSeamReport, align_bezier_surface,
+    measure_surface_seam,
+};
+use kernel_geom::{BezierSurface, EdgeSide};
+use kernel_io::{
+    StepImportResult, export_bezier_surfaces_step, export_brep_solid_step, import_step_ap242,
+};
+use kernel_math::DVec3;
+
+/// Opaque surface handle returned by `AetherSession`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SurfaceHandle(pub u64);
+
+/// Opaque B-Rep solid handle returned by `AetherSession`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SolidHandle(pub u64);
+
+/// Error returned by `AetherSession` operations or JSON-RPC commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SdkError {
+    InvalidHandle(u64),
+    OperationFailed(String),
+    InvalidCommand(String),
+}
+
+impl fmt::Display for SdkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidHandle(id) => write!(f, "invalid kernel handle {id}"),
+            Self::OperationFailed(msg) => write!(f, "kernel operation failed: {msg}"),
+            Self::InvalidCommand(msg) => write!(f, "invalid SDK command: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SdkError {}
+
+/// High-level, handle-based, zero-`unsafe` SDK facade over all `aether-kernel` subsystems.
+/// Suitable for Rust embedding, CLI JSON-RPC piping, WebAssembly JS bridges, and Python/C wrappers.
+#[derive(Debug, Default)]
+pub struct AetherSession {
+    next_id: u64,
+    next_feature: u64,
+    surfaces: HashMap<SurfaceHandle, BezierSurface>,
+    brep: BRep,
+    solids: HashMap<SolidHandle, SolidId>,
+}
+
+impl AetherSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn next_feat(&mut self) -> FeatureId {
+        self.next_feature += 1;
+        FeatureId(self.next_feature)
+    }
+
+    pub fn insert_bezier_surface(&mut self, surf: BezierSurface) -> SurfaceHandle {
+        let h = SurfaceHandle(self.alloc_id());
+        self.surfaces.insert(h, surf);
+        h
+    }
+
+    pub fn get_bezier_surface(&self, h: SurfaceHandle) -> Result<&BezierSurface, SdkError> {
+        self.surfaces.get(&h).ok_or(SdkError::InvalidHandle(h.0))
+    }
+
+    pub fn align_surfaces(
+        &mut self,
+        primary: SurfaceHandle,
+        primary_edge: EdgeSide,
+        secondary: SurfaceHandle,
+        secondary_edge: EdgeSide,
+        continuity: Continuity,
+    ) -> Result<SurfaceHandle, SdkError> {
+        let p = self.get_bezier_surface(primary)?.clone();
+        let s = self.get_bezier_surface(secondary)?.clone();
+        let aligned = align_bezier_surface(
+            &p,
+            primary_edge,
+            &s,
+            secondary_edge,
+            continuity,
+            SurfaceAlignOptions::default(),
+        )
+        .map_err(|e| SdkError::OperationFailed(e.to_string()))?;
+        Ok(self.insert_bezier_surface(aligned))
+    }
+
+    pub fn measure_seam(
+        &self,
+        a: SurfaceHandle,
+        edge_a: EdgeSide,
+        b: SurfaceHandle,
+        edge_b: EdgeSide,
+        samples: usize,
+    ) -> Result<SurfaceSeamReport, SdkError> {
+        let sa = self.get_bezier_surface(a)?;
+        let sb = self.get_bezier_surface(b)?;
+        Ok(measure_surface_seam(sa, edge_a, sb, edge_b, false, samples))
+    }
+
+    pub fn create_box_solid(&mut self, min: DVec3, max: DVec3) -> SolidHandle {
+        let feat = self.next_feat();
+        let sid = self.brep.create_box(min, max, feat);
+        let h = SolidHandle(self.alloc_id());
+        self.solids.insert(h, sid);
+        h
+    }
+
+    pub fn boolean_solid(
+        &mut self,
+        a: SolidHandle,
+        b: SolidHandle,
+        op: BooleanOp,
+    ) -> Result<SolidHandle, SdkError> {
+        let sa = *self.solids.get(&a).ok_or(SdkError::InvalidHandle(a.0))?;
+        let sb = *self.solids.get(&b).ok_or(SdkError::InvalidHandle(b.0))?;
+        let feat = self.next_feat();
+        let res = boolean_op(&mut self.brep, sa, sb, op, feat)
+            .ok_or_else(|| SdkError::OperationFailed("boolean operation produced empty solid".into()))?;
+        let h = SolidHandle(self.alloc_id());
+        self.solids.insert(h, res);
+        Ok(h)
+    }
+
+    pub fn validate_solid(&self, s: SolidHandle) -> Result<ManifoldReport, SdkError> {
+        let sid = *self.solids.get(&s).ok_or(SdkError::InvalidHandle(s.0))?;
+        Ok(self.brep.validate_solid(sid))
+    }
+
+    pub fn export_solid_step(&self, s: SolidHandle, name: &str) -> Result<String, SdkError> {
+        let sid = *self.solids.get(&s).ok_or(SdkError::InvalidHandle(s.0))?;
+        Ok(export_brep_solid_step(name, &self.brep, sid))
+    }
+
+    pub fn export_surfaces_step(
+        &self,
+        handles: &[SurfaceHandle],
+        name: &str,
+    ) -> Result<String, SdkError> {
+        let mut refs = Vec::with_capacity(handles.len());
+        for &h in handles {
+            refs.push(self.get_bezier_surface(h)?);
+        }
+        Ok(export_bezier_surfaces_step(name, &refs))
+    }
+
+    pub fn import_step(&self, step_text: &str) -> Result<StepImportResult, SdkError> {
+        import_step_ap242(step_text).map_err(|e| SdkError::OperationFailed(e.to_string()))
+    }
+
+    /// Executes a lightweight zero-dependency JSON command string and returns a JSON response.
+    ///
+    /// Supported verbs (`"op"`):
+    /// - `"create_box"` (`min`: `[x,y,z]`, `max`: `[x,y,z]`)
+    /// - `"boolean_diff"` (`a`: handle, `b`: handle)
+    /// - `"validate_solid"` (`solid`: handle)
+    /// - `"create_fender_pair"`
+    /// - `"align_g3"` (`primary`: handle, `secondary`: handle)
+    /// - `"measure_seam"` (`a`: handle, `b`: handle)
+    /// - `"stats"`
+    pub fn execute_json(&mut self, cmd: &str) -> Result<String, SdkError> {
+        let op = extract_json_str(cmd, "op")
+            .ok_or_else(|| SdkError::InvalidCommand("missing \"op\" field".into()))?;
+
+        match op.as_str() {
+            "stats" => Ok(format!(
+                r#"{{"ok":true,"surfaces":{},"solids":{}}}"#,
+                self.surfaces.len(),
+                self.solids.len()
+            )),
+            "create_box" => {
+                let min = extract_json_vec3(cmd, "min")
+                    .ok_or_else(|| SdkError::InvalidCommand("missing \"min\" [x,y,z]".into()))?;
+                let max = extract_json_vec3(cmd, "max")
+                    .ok_or_else(|| SdkError::InvalidCommand("missing \"max\" [x,y,z]".into()))?;
+                let h = self.create_box_solid(min, max);
+                Ok(format!(r#"{{"ok":true,"solid":{}}}"#, h.0))
+            }
+            "boolean_diff" => {
+                let a = extract_json_u64(cmd, "a")
+                    .ok_or_else(|| SdkError::InvalidCommand("missing \"a\"".into()))?;
+                let b = extract_json_u64(cmd, "b")
+                    .ok_or_else(|| SdkError::InvalidCommand("missing \"b\"".into()))?;
+                let h = self.boolean_solid(SolidHandle(a), SolidHandle(b), BooleanOp::Difference)?;
+                let rep = self.validate_solid(h)?;
+                Ok(format!(
+                    r#"{{"ok":true,"solid":{},"faces":{},"manifold":{},"euler":{}}}"#,
+                    h.0, rep.face_count, rep.is_closed_manifold, rep.euler_characteristic
+                ))
+            }
+            "validate_solid" => {
+                let s = extract_json_u64(cmd, "solid")
+                    .ok_or_else(|| SdkError::InvalidCommand("missing \"solid\"".into()))?;
+                let rep = self.validate_solid(SolidHandle(s))?;
+                Ok(format!(
+                    r#"{{"ok":true,"vertices":{},"edges":{},"faces":{},"euler":{},"manifold":{}}}"#,
+                    rep.vertex_count,
+                    rep.undirected_edge_count,
+                    rep.face_count,
+                    rep.euler_characteristic,
+                    rep.is_closed_manifold
+                ))
+            }
+            "create_fender_pair" => {
+                let make = |x_off: f64, du: usize, crown: f64| {
+                    let mut grid = Vec::new();
+                    for i in 0..=du {
+                        let u = i as f64 / du as f64;
+                        for j in 0..=5 {
+                            let v = j as f64 / 5.0;
+                            let x = x_off + 6.0 * u;
+                            let y = 4.5 * v;
+                            let z = 0.75 * (u * std::f64::consts::PI * 0.65).sin()
+                                + 0.40 * (v * std::f64::consts::PI).sin()
+                                + crown * (u * (1.0 - u) * v * (1.0 - v));
+                            grid.push(DVec3::new(x, y, z));
+                        }
+                    }
+                    BezierSurface::new(du, 5, grid).expect("valid Bezier")
+                };
+                let h1 = self.insert_bezier_surface(make(0.0, 5, 0.35));
+                let h2 = self.insert_bezier_surface(make(6.4, 7, -0.80));
+                Ok(format!(r#"{{"ok":true,"primary":{},"secondary":{}}}"#, h1.0, h2.0))
+            }
+            "align_g3" => {
+                let p = extract_json_u64(cmd, "primary")
+                    .ok_or_else(|| SdkError::InvalidCommand("missing \"primary\"".into()))?;
+                let s = extract_json_u64(cmd, "secondary")
+                    .ok_or_else(|| SdkError::InvalidCommand("missing \"secondary\"".into()))?;
+                let h = self.align_surfaces(
+                    SurfaceHandle(p),
+                    EdgeSide::U1,
+                    SurfaceHandle(s),
+                    EdgeSide::U0,
+                    Continuity::G3,
+                )?;
+                let rep = self.measure_seam(SurfaceHandle(p), EdgeSide::U1, h, EdgeSide::U0, 32)?;
+                Ok(format!(
+                    r#"{{"ok":true,"aligned":{},"max_pos_gap":{:.3e},"max_normal_deg":{:.3e},"satisfies_g3":{}}}"#,
+                    h.0,
+                    rep.max_position_gap,
+                    rep.max_normal_angle_deg,
+                    rep.satisfies(Continuity::G3)
+                ))
+            }
+            "measure_seam" => {
+                let a = extract_json_u64(cmd, "a")
+                    .ok_or_else(|| SdkError::InvalidCommand("missing \"a\"".into()))?;
+                let b = extract_json_u64(cmd, "b")
+                    .ok_or_else(|| SdkError::InvalidCommand("missing \"b\"".into()))?;
+                let rep = self.measure_seam(SurfaceHandle(a), EdgeSide::U1, SurfaceHandle(b), EdgeSide::U0, 32)?;
+                Ok(format!(
+                    r#"{{"ok":true,"max_pos_gap":{:.3e},"max_normal_deg":{:.3e},"max_curv_diff":{:.3e},"satisfies_g3":{}}}"#,
+                    rep.max_position_gap,
+                    rep.max_normal_angle_deg,
+                    rep.max_cross_curvature_diff,
+                    rep.satisfies(Continuity::G3)
+                ))
+            }
+            other => Err(SdkError::InvalidCommand(format!("unknown op '{other}'"))),
+        }
+    }
+}
+
+fn find_json_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    Some(rest[colon + 1..].trim_start())
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let val = find_json_value(json, key)?;
+    let inner = val.strip_prefix('"')?;
+    let end = inner.find('"')?;
+    Some(inner[..end].to_string())
+}
+
+fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let val = find_json_value(json, key)?;
+    let end = val
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(val.len());
+    val[..end].parse::<u64>().ok()
+}
+
+fn extract_json_vec3(json: &str, key: &str) -> Option<DVec3> {
+    let val = find_json_value(json, key)?;
+    let inner = val.strip_prefix('[')?;
+    let end = inner.find(']')?;
+    let parts: Vec<f64> = inner[..end]
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f64>().ok())
+        .collect();
+    if parts.len() == 3 {
+        Some(DVec3::new(parts[0], parts[1], parts[2]))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_session_json_rpc_drives_booleans_and_class_a_g3_alignment() {
+        let mut sess = AetherSession::new();
+
+        let r1 = sess
+            .execute_json(r#"{"op":"create_box","min":[0,0,0],"max":[4,4,4]}"#)
+            .unwrap();
+        assert!(r1.contains(r#""solid":1"#));
+        let r2 = sess
+            .execute_json(r#"{"op":"create_box","min":[2,2,2],"max":[5,5,5]}"#)
+            .unwrap();
+        assert!(r2.contains(r#""solid":2"#));
+        let r_diff = sess
+            .execute_json(r#"{"op":"boolean_diff","a":1,"b":2}"#)
+            .unwrap();
+        assert!(r_diff.contains(r#""manifold":true"#));
+        assert!(r_diff.contains(r#""euler":2"#));
+
+        let r_fender = sess.execute_json(r#"{"op":"create_fender_pair"}"#).unwrap();
+        assert!(r_fender.contains(r#""primary":4"#));
+        assert!(r_fender.contains(r#""secondary":5"#));
+        let r_g3 = sess
+            .execute_json(r#"{"op":"align_g3","primary":4,"secondary":5}"#)
+            .unwrap();
+        assert!(r_g3.contains(r#""satisfies_g3":true"#));
+
+        let step = sess.export_solid_step(SolidHandle(3), "sdk_diff").unwrap();
+        let imp = sess.import_step(&step).unwrap();
+        assert_eq!(imp.solids.len(), 1);
+    }
+}

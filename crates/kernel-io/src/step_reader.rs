@@ -1,0 +1,834 @@
+use std::collections::HashMap;
+use std::fmt;
+
+use kernel_brep::{BRep, Face, FeatureId, ProvenanceOp, Solid, SolidId, SurfaceGeom, Vertex};
+use kernel_geom::{Axis3, Cylinder, NurbsSurface, Plane, Sphere};
+use kernel_math::DVec3;
+
+/// Error returned while parsing or reconstructing an ISO 10303-21 STEP AP242 file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepImportError {
+    MissingDataSection,
+    ParseError(String),
+    InvalidGeometry(String),
+}
+
+impl fmt::Display for StepImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingDataSection => write!(f, "STEP file missing DATA; ... ENDSEC; section"),
+            Self::ParseError(msg) => write!(f, "STEP parse error: {msg}"),
+            Self::InvalidGeometry(msg) => write!(f, "STEP geometry reconstruction error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StepImportError {}
+
+/// Reconstructed geometry and topology imported from an ISO 10303-21 STEP AP242 document.
+#[derive(Debug, Clone)]
+pub struct StepImportResult {
+    pub product_name: Option<String>,
+    pub entity_count: usize,
+    pub nurbs_surfaces: Vec<NurbsSurface>,
+    pub planes: Vec<Plane>,
+    pub cylinders: Vec<Cylinder>,
+    pub spheres: Vec<Sphere>,
+    pub brep: BRep,
+    pub solids: Vec<SolidId>,
+}
+
+/// Recursive STEP Part 21 argument value.
+#[derive(Debug, Clone)]
+enum StepVal {
+    Ref(usize),
+    Num(f64),
+    Str(String),
+    Enum(String),
+    Wildcard,
+    Unset,
+    List(Vec<StepVal>),
+}
+
+impl StepVal {
+    fn as_ref(&self) -> Option<usize> {
+        match *self {
+            Self::Ref(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match *self {
+            Self::Num(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn as_usize(&self) -> Option<usize> {
+        match *self {
+            Self::Num(v) if v >= 0.0 => Some(v.round() as usize),
+            _ => None,
+        }
+    }
+
+    fn as_list(&self) -> Option<&[StepVal]> {
+        match self {
+            Self::List(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Enum(s) if s == "T" => Some(true),
+            Self::Enum(s) if s == "F" => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed STEP Part 21 entity (either simple `TYPE(args)` or complex `(TYPE1(args) TYPE2(args) ...)`).
+#[derive(Debug, Clone)]
+enum StepEntity {
+    Simple {
+        name: String,
+        args: Vec<StepVal>,
+    },
+    Complex(Vec<(String, Vec<StepVal>)>),
+}
+
+impl StepEntity {
+    fn find_part(&self, target: &str) -> Option<&[StepVal]> {
+        match self {
+            Self::Simple { name, args } if name == target => Some(args),
+            Self::Complex(parts) => parts
+                .iter()
+                .find(|(n, _)| n == target)
+                .map(|(_, a)| a.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+/// Byte-slice cursor for ISO 10303-21 Part 21 lexing & recursive-descent parsing.
+struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else if b == b'/' && self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'*' {
+                self.pos += 2;
+                while self.pos + 1 < self.bytes.len() {
+                    if self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/' {
+                        self.pos += 2;
+                        break;
+                    }
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws_and_comments();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_ident(&mut self) -> Result<String, StepImportError> {
+        self.skip_ws_and_comments();
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(StepImportError::ParseError(format!(
+                "expected identifier at byte {}",
+                self.pos
+            )));
+        }
+        Ok(std::str::from_utf8(&self.bytes[start..self.pos])
+            .unwrap_or("")
+            .to_ascii_uppercase())
+    }
+
+    fn parse_uint(&mut self) -> Result<usize, StepImportError> {
+        self.skip_ws_and_comments();
+        let start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(StepImportError::ParseError(format!(
+                "expected unsigned integer at byte {}",
+                self.pos
+            )));
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
+        s.parse::<usize>()
+            .map_err(|_| StepImportError::ParseError(format!("invalid integer '{s}'")))
+    }
+
+    fn parse_val(&mut self) -> Result<StepVal, StepImportError> {
+        let Some(b) = self.peek() else {
+            return Err(StepImportError::ParseError("unexpected EOF in value".into()));
+        };
+        match b {
+            b'#' => {
+                self.pos += 1;
+                Ok(StepVal::Ref(self.parse_uint()?))
+            }
+            b'\'' => {
+                self.pos += 1;
+                let mut out = String::new();
+                while self.pos < self.bytes.len() {
+                    let c = self.bytes[self.pos];
+                    self.pos += 1;
+                    if c == b'\'' {
+                        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\'' {
+                            out.push('\'');
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        out.push(c as char);
+                    }
+                }
+                Ok(StepVal::Str(out))
+            }
+            b'.' => {
+                self.pos += 1;
+                let start = self.pos;
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'.' {
+                    self.pos += 1;
+                }
+                let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                if self.pos < self.bytes.len() {
+                    self.pos += 1; // consume closing '.'
+                }
+                Ok(StepVal::Enum(s))
+            }
+            b'*' => {
+                self.pos += 1;
+                Ok(StepVal::Wildcard)
+            }
+            b'$' => {
+                self.pos += 1;
+                Ok(StepVal::Unset)
+            }
+            b'(' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                if self.eat(b')') {
+                    return Ok(StepVal::List(items));
+                }
+                loop {
+                    items.push(self.parse_val()?);
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    if self.eat(b')') {
+                        break;
+                    }
+                    return Err(StepImportError::ParseError(format!(
+                        "expected ',' or ')' in list at byte {}",
+                        self.pos
+                    )));
+                }
+                Ok(StepVal::List(items))
+            }
+            c if c.is_ascii_digit() || c == b'-' || c == b'+' => {
+                let start = self.pos;
+                self.pos += 1;
+                while self.pos < self.bytes.len() {
+                    let ch = self.bytes[self.pos];
+                    if ch.is_ascii_digit()
+                        || ch == b'.'
+                        || ch == b'E'
+                        || ch == b'e'
+                        || ((ch == b'+' || ch == b'-')
+                            && self.pos > start
+                            && matches!(self.bytes[self.pos - 1], b'E' | b'e'))
+                    {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let s = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
+                let v = s
+                    .parse::<f64>()
+                    .map_err(|_| StepImportError::ParseError(format!("invalid number '{s}'")))?;
+                Ok(StepVal::Num(v))
+            }
+            c if c.is_ascii_alphabetic() => {
+                // Typed parameter wrapper e.g. LENGTH_MEASURE(1.0E-6)
+                let _type_name = self.parse_ident()?;
+                if self.peek() == Some(b'(') {
+                    let mut inner = self.parse_val()?;
+                    if let StepVal::List(ref mut l) = inner
+                        && l.len() == 1
+                    {
+                        return Ok(l.pop().unwrap());
+                    }
+                    Ok(inner)
+                } else {
+                    Ok(StepVal::Str(_type_name))
+                }
+            }
+            _ => Err(StepImportError::ParseError(format!(
+                "unexpected byte '{}' at {}",
+                b as char, self.pos
+            ))),
+        }
+    }
+
+    fn parse_arg_list(&mut self) -> Result<Vec<StepVal>, StepImportError> {
+        if !self.eat(b'(') {
+            return Err(StepImportError::ParseError(format!(
+                "expected '(' at byte {}",
+                self.pos
+            )));
+        }
+        let mut args = Vec::new();
+        if self.eat(b')') {
+            return Ok(args);
+        }
+        loop {
+            args.push(self.parse_val()?);
+            if self.eat(b',') {
+                continue;
+            }
+            if self.eat(b')') {
+                break;
+            }
+            return Err(StepImportError::ParseError(format!(
+                "expected ',' or ')' in args at byte {}",
+                self.pos
+            )));
+        }
+        Ok(args)
+    }
+
+    fn parse_data_entities(&mut self) -> Result<HashMap<usize, StepEntity>, StepImportError> {
+        let mut map = HashMap::new();
+        while let Some(b) = self.peek() {
+            if b == b'#' {
+                self.pos += 1;
+                let id = self.parse_uint()?;
+                if !self.eat(b'=') {
+                    return Err(StepImportError::ParseError(format!(
+                        "expected '=' after #{id}"
+                    )));
+                }
+                let entity = if self.eat(b'(') {
+                    let mut parts = Vec::new();
+                    while self.peek() != Some(b')') {
+                        let name = self.parse_ident()?;
+                        let args = self.parse_arg_list()?;
+                        parts.push((name, args));
+                    }
+                    self.eat(b')');
+                    StepEntity::Complex(parts)
+                } else {
+                    let name = self.parse_ident()?;
+                    let args = self.parse_arg_list()?;
+                    StepEntity::Simple { name, args }
+                };
+                if !self.eat(b';') {
+                    return Err(StepImportError::ParseError(format!(
+                        "expected ';' ending #{id}"
+                    )));
+                }
+                map.insert(id, entity);
+            } else {
+                let ident = self.parse_ident()?;
+                if ident == "ENDSEC" {
+                    let _ = self.eat(b';');
+                    break;
+                }
+                // Skip unexpected token up to ';'
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b';' {
+                    self.pos += 1;
+                }
+                let _ = self.eat(b';');
+            }
+        }
+        Ok(map)
+    }
+}
+
+fn resolve_point(entities: &HashMap<usize, StepEntity>, id: usize) -> Option<DVec3> {
+    let args = entities.get(&id)?.find_part("CARTESIAN_POINT")?;
+    let coords = args.get(1)?.as_list()?;
+    if coords.len() < 3 {
+        return None;
+    }
+    Some(DVec3::new(
+        coords[0].as_f64()?,
+        coords[1].as_f64()?,
+        coords[2].as_f64()?,
+    ))
+}
+
+fn resolve_direction(entities: &HashMap<usize, StepEntity>, id: usize) -> Option<DVec3> {
+    let args = entities.get(&id)?.find_part("DIRECTION")?;
+    let coords = args.get(1)?.as_list()?;
+    if coords.len() < 3 {
+        return None;
+    }
+    Some(DVec3::new(
+        coords[0].as_f64()?,
+        coords[1].as_f64()?,
+        coords[2].as_f64()?,
+    ))
+}
+
+fn resolve_axis3(entities: &HashMap<usize, StepEntity>, id: usize) -> Option<Axis3> {
+    let args = entities.get(&id)?.find_part("AXIS2_PLACEMENT_3D")?;
+    let origin = resolve_point(entities, args.get(1)?.as_ref()?)?;
+    let z = args
+        .get(2)
+        .and_then(StepVal::as_ref)
+        .and_then(|r| resolve_direction(entities, r))
+        .unwrap_or(DVec3::Z)
+        .normalize();
+    let x_raw = args
+        .get(3)
+        .and_then(StepVal::as_ref)
+        .and_then(|r| resolve_direction(entities, r));
+    if let Some(xr) = x_raw {
+        let x = (xr - xr.dot(z) * z).normalize();
+        if x.length_squared() > 0.5 {
+            let y = z.cross(x).normalize();
+            return Some(Axis3 {
+                origin,
+                x_axis: x,
+                y_axis: y,
+                z_axis: z,
+            });
+        }
+    }
+    Axis3::from_origin_z(origin, z).ok()
+}
+
+fn expand_knots(mults_val: &StepVal, knots_val: &StepVal) -> Option<Vec<f64>> {
+    let mults = mults_val.as_list()?;
+    let knots = knots_val.as_list()?;
+    if mults.len() != knots.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (mv, kv) in mults.iter().zip(knots.iter()) {
+        let m = mv.as_usize()?;
+        let k = kv.as_f64()?;
+        out.extend(std::iter::repeat_n(k, m));
+    }
+    Some(out)
+}
+
+fn resolve_bspline_surface(
+    entities: &HashMap<usize, StepEntity>,
+    entity: &StepEntity,
+) -> Option<NurbsSurface> {
+    match entity {
+        StepEntity::Simple { name, args } if name == "B_SPLINE_SURFACE_WITH_KNOTS" => {
+            // (name, deg_u, deg_v, cp_rows, form, u_closed, v_closed, self_int, u_mults, v_mults, u_knots, v_knots, knot_spec)
+            let deg_u = args.get(1)?.as_usize()?;
+            let deg_v = args.get(2)?.as_usize()?;
+            let rows = args.get(3)?.as_list()?;
+            let nu = rows.len();
+            let nv = rows.first()?.as_list()?.len();
+            let mut pts = Vec::with_capacity(nu * nv);
+            for row in rows {
+                for cell in row.as_list()? {
+                    pts.push(resolve_point(entities, cell.as_ref()?)?);
+                }
+            }
+            let knots_u = expand_knots(args.get(8)?, args.get(10)?)?;
+            let knots_v = expand_knots(args.get(9)?, args.get(11)?)?;
+            let weights = vec![1.0; nu * nv];
+            NurbsSurface::new(deg_u, deg_v, knots_u, knots_v, nu, nv, &pts, &weights).ok()
+        }
+        StepEntity::Complex(_) => {
+            let bss = entity.find_part("B_SPLINE_SURFACE")?;
+            let bssk = entity.find_part("B_SPLINE_SURFACE_WITH_KNOTS")?;
+            let deg_u = bss.first()?.as_usize()?;
+            let deg_v = bss.get(1)?.as_usize()?;
+            let rows = bss.get(2)?.as_list()?;
+            let nu = rows.len();
+            let nv = rows.first()?.as_list()?.len();
+            let mut pts = Vec::with_capacity(nu * nv);
+            for row in rows {
+                for cell in row.as_list()? {
+                    pts.push(resolve_point(entities, cell.as_ref()?)?);
+                }
+            }
+            let knots_u = expand_knots(bssk.first()?, bssk.get(2)?)?;
+            let knots_v = expand_knots(bssk.get(1)?, bssk.get(3)?)?;
+
+            let mut weights = Vec::with_capacity(nu * nv);
+            if let Some(rat) = entity.find_part("RATIONAL_B_SPLINE_SURFACE") {
+                let w_rows = rat.first()?.as_list()?;
+                for row in w_rows {
+                    for cell in row.as_list()? {
+                        weights.push(cell.as_f64()?);
+                    }
+                }
+            } else {
+                weights.resize(nu * nv, 1.0);
+            }
+            NurbsSurface::new(deg_u, deg_v, knots_u, knots_v, nu, nv, &pts, &weights).ok()
+        }
+        _ => None,
+    }
+}
+
+fn resolve_vertex_point(entities: &HashMap<usize, StepEntity>, id: usize) -> Option<DVec3> {
+    let args = entities.get(&id)?.find_part("VERTEX_POINT")?;
+    resolve_point(entities, args.get(1)?.as_ref()?)
+}
+
+/// Parses and reconstructs geometry and manifold solids from an ISO 10303-21 STEP AP242 string.
+pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImportError> {
+    let data_pos = step_text
+        .find("DATA;")
+        .ok_or(StepImportError::MissingDataSection)?;
+    let data_slice = &step_text[data_pos + "DATA;".len()..];
+    let mut parser = Parser::new(data_slice);
+    let entities = parser.parse_data_entities()?;
+
+    let mut sorted_ids: Vec<usize> = entities.keys().copied().collect();
+    sorted_ids.sort_unstable();
+
+    let mut product_name = None;
+    let mut nurbs_surfaces = Vec::new();
+    let mut planes = Vec::new();
+    let mut cylinders = Vec::new();
+    let mut spheres = Vec::new();
+
+    for &id in &sorted_ids {
+        let ent = &entities[&id];
+        if product_name.is_none()
+            && let Some(args) = ent.find_part("PRODUCT")
+            && let Some(name) = args.first().and_then(StepVal::as_str)
+            && !name.is_empty()
+        {
+            product_name = Some(name.to_string());
+        }
+        if let Some(nurbs) = resolve_bspline_surface(&entities, ent) {
+            nurbs_surfaces.push(nurbs);
+        }
+        if let Some(args) = ent.find_part("PLANE")
+            && let Some(ax_id) = args.get(1).and_then(StepVal::as_ref)
+            && let Some(ax) = resolve_axis3(&entities, ax_id)
+        {
+            planes.push(Plane {
+                origin: ax.origin,
+                x_axis: ax.x_axis,
+                y_axis: ax.y_axis,
+                u_range: (-1.0, 1.0),
+                v_range: (-1.0, 1.0),
+            });
+        }
+        if let Some(args) = ent.find_part("CYLINDRICAL_SURFACE")
+            && let Some(ax_id) = args.get(1).and_then(StepVal::as_ref)
+            && let Some(r) = args.get(2).and_then(StepVal::as_f64)
+            && let Some(ax) = resolve_axis3(&entities, ax_id)
+            && let Ok(cyl) = Cylinder::with_frame(ax, r, 1.0)
+        {
+            cylinders.push(cyl);
+        }
+        if let Some(args) = ent.find_part("SPHERICAL_SURFACE")
+            && let Some(ax_id) = args.get(1).and_then(StepVal::as_ref)
+            && let Some(r) = args.get(2).and_then(StepVal::as_f64)
+            && let Some(ax) = resolve_axis3(&entities, ax_id)
+            && let Ok(sph) = Sphere::with_frame(ax, r)
+        {
+            spheres.push(sph);
+        }
+    }
+
+    // Reconstruct MANIFOLD_SOLID_BREP -> CLOSED_SHELL -> ADVANCED_FACE solids into `BRep`
+    let mut brep = BRep::new();
+    let mut solids = Vec::new();
+    let mut vp_to_vid = HashMap::new();
+
+    for &id in &sorted_ids {
+        let Some(msb_args) = entities[&id].find_part("MANIFOLD_SOLID_BREP") else {
+            continue;
+        };
+        let Some(shell_id) = msb_args.get(1).and_then(StepVal::as_ref) else {
+            continue;
+        };
+        let Some(shell_args) = entities.get(&shell_id).and_then(|e| e.find_part("CLOSED_SHELL")) else {
+            continue;
+        };
+        let Some(af_list) = shell_args.get(1).and_then(StepVal::as_list) else {
+            continue;
+        };
+
+        let mut solid_faces = Vec::new();
+        for af_ref in af_list {
+            let Some(af_id) = af_ref.as_ref() else {
+                continue;
+            };
+            let Some(af_args) = entities.get(&af_id).and_then(|e| e.find_part("ADVANCED_FACE")) else {
+                continue;
+            };
+            let Some(bounds) = af_args.get(1).and_then(StepVal::as_list) else {
+                continue;
+            };
+            let same_sense = af_args.get(3).and_then(StepVal::as_bool).unwrap_or(true);
+
+            // Extract plane normal if available
+            let face_normal_opt = af_args
+                .get(2)
+                .and_then(StepVal::as_ref)
+                .and_then(|sid| entities.get(&sid))
+                .and_then(|se| se.find_part("PLANE"))
+                .and_then(|pa| pa.get(1))
+                .and_then(StepVal::as_ref)
+                .and_then(|ax| resolve_axis3(&entities, ax))
+                .map(|ax| ax.z_axis * if same_sense { 1.0 } else { -1.0 });
+
+            // Extract FACE_OUTER_BOUND -> EDGE_LOOP -> ORIENTED_EDGEs
+            let mut face_vids = Vec::new();
+            for b_ref in bounds {
+                let Some(bid) = b_ref.as_ref() else {
+                    continue;
+                };
+                let Some(fob_args) = entities.get(&bid).and_then(|e| e.find_part("FACE_OUTER_BOUND")) else {
+                    continue;
+                };
+                let Some(loop_id) = fob_args.get(1).and_then(StepVal::as_ref) else {
+                    continue;
+                };
+                let bound_sense = fob_args.get(2).and_then(StepVal::as_bool).unwrap_or(true);
+                let Some(el_args) = entities.get(&loop_id).and_then(|e| e.find_part("EDGE_LOOP")) else {
+                    continue;
+                };
+                let Some(oe_list) = el_args.get(1).and_then(StepVal::as_list) else {
+                    continue;
+                };
+
+                for oe_ref in oe_list {
+                    let Some(oe_id) = oe_ref.as_ref() else {
+                        continue;
+                    };
+                    let Some(oe_args) = entities.get(&oe_id).and_then(|e| e.find_part("ORIENTED_EDGE")) else {
+                        continue;
+                    };
+                    let Some(ec_id) = oe_args.get(3).and_then(StepVal::as_ref) else {
+                        continue;
+                    };
+                    let oe_sense = oe_args.get(4).and_then(StepVal::as_bool).unwrap_or(true);
+                    let Some(ec_args) = entities.get(&ec_id).and_then(|e| e.find_part("EDGE_CURVE")) else {
+                        continue;
+                    };
+                    let start_vp = ec_args.get(1).and_then(StepVal::as_ref);
+                    let end_vp = ec_args.get(2).and_then(StepVal::as_ref);
+                    let chosen_vp = if oe_sense { start_vp } else { end_vp };
+                    if let Some(vp_id) = chosen_vp {
+                        let vid = *vp_to_vid.entry(vp_id).or_insert_with(|| {
+                            let pt = resolve_vertex_point(&entities, vp_id).unwrap_or(DVec3::ZERO);
+                            brep.vertices.insert(Vertex { point: pt })
+                        });
+                        face_vids.push(vid);
+                    }
+                }
+                if !bound_sense {
+                    face_vids.reverse();
+                }
+                break;
+            }
+
+            if face_vids.len() < 3 {
+                continue;
+            }
+            let p0 = brep.vertices.get(face_vids[0]).unwrap().point;
+            let p1 = brep.vertices.get(face_vids[1]).unwrap().point;
+            let p2 = brep.vertices.get(face_vids[2]).unwrap().point;
+            let poly_n = (p1 - p0).cross(p2 - p0).normalize();
+            let normal = face_normal_opt.unwrap_or(poly_n);
+            let centroid = face_vids
+                .iter()
+                .map(|&v| brep.vertices.get(v).unwrap().point)
+                .fold(DVec3::ZERO, |a, b| a + b)
+                / (face_vids.len() as f64);
+            let plane = Plane::from_origin_normal(p0, normal).unwrap_or(Plane {
+                origin: p0,
+                x_axis: DVec3::X,
+                y_axis: DVec3::Y,
+                u_range: (-1.0, 1.0),
+                v_range: (-1.0, 1.0),
+            });
+            let tag = brep.provenance.record(
+                FeatureId(0),
+                ProvenanceOp::Created,
+                Vec::new(),
+                None,
+                "step_imported_face",
+                centroid,
+                normal,
+            );
+            let fid = brep.faces.insert(Face {
+                vertices: face_vids,
+                normal,
+                surface: SurfaceGeom::Plane(plane),
+                tag,
+            });
+            brep.provenance.bind_face(tag, fid);
+            solid_faces.push(fid);
+        }
+
+        if !solid_faces.is_empty() {
+            solids.push(brep.solids.insert(Solid { faces: solid_faces }));
+        }
+    }
+
+    Ok(StepImportResult {
+        product_name,
+        entity_count: entities.len(),
+        nurbs_surfaces,
+        planes,
+        cylinders,
+        spheres,
+        brep,
+        solids,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use kernel_brep::{BooleanOp, boolean_op};
+    use kernel_geom::{BezierSurface, ParametricSurface};
+
+    use crate::step_ap242::{
+        export_bezier_surfaces_step, export_brep_solid_step, export_nurbs_surfaces_step,
+    };
+
+    use super::*;
+
+    #[test]
+    fn step_ap242_roundtrip_bezier_and_rational_nurbs_lossless() {
+        // 1. Single-span Class-A BezierSurface round-trip
+        let mut grid = Vec::new();
+        for i in 0..=3 {
+            for j in 0..=3 {
+                let u = i as f64 / 3.0;
+                let v = j as f64 / 3.0;
+                grid.push(DVec3::new(4.0 * u, 3.0 * v, 0.5 * (u * 3.0).sin() + 0.2 * v * v));
+            }
+        }
+        let bez = BezierSurface::new(3, 3, grid).unwrap();
+        let step_bez = export_bezier_surfaces_step("bez_rt", &[&bez]);
+        let imp_bez = import_step_ap242(&step_bez).unwrap();
+        assert_eq!(imp_bez.nurbs_surfaces.len(), 1);
+        for iu in 0..=4 {
+            for iv in 0..=4 {
+                let u = iu as f64 / 4.0;
+                let v = iv as f64 / 4.0;
+                let p_orig = bez.evaluate(u, v).point;
+                let p_imp = imp_bez.nurbs_surfaces[0].evaluate(u, v).point;
+                assert!((p_orig - p_imp).length() < 1e-10);
+            }
+        }
+
+        // 2. Rational NURBS surface with non-unit weights (exact quarter-cylinder) round-trip
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let pts = vec![
+            DVec3::new(2.0, 0.0, 0.0),
+            DVec3::new(2.0, 0.0, 3.0),
+            DVec3::new(2.0, 2.0, 0.0),
+            DVec3::new(2.0, 2.0, 3.0),
+            DVec3::new(0.0, 2.0, 0.0),
+            DVec3::new(0.0, 2.0, 3.0),
+        ];
+        let weights = vec![1.0, 1.0, w, w, 1.0, 1.0];
+        let cyl_nurbs = NurbsSurface::new(
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            3,
+            2,
+            &pts,
+            &weights,
+        )
+        .unwrap();
+        let step_nurbs = export_nurbs_surfaces_step("nurbs_rt", &[&cyl_nurbs]);
+        let imp_nurbs = import_step_ap242(&step_nurbs).unwrap();
+        assert_eq!(imp_nurbs.nurbs_surfaces.len(), 1);
+        for iu in 0..=4 {
+            for iv in 0..=4 {
+                let u = iu as f64 / 4.0;
+                let v = iv as f64 / 4.0;
+                let p_orig = cyl_nurbs.evaluate(u, v).point;
+                let p_imp = imp_nurbs.nurbs_surfaces[0].evaluate(u, v).point;
+                assert!((p_orig - p_imp).length() < 1e-10);
+            }
+        }
+    }
+
+    #[test]
+    fn step_ap242_roundtrip_boolean_solid_preserves_closed_manifold_and_euler_chi() {
+        let mut brep = BRep::new();
+        let box_a = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 4.0), FeatureId(1));
+        let box_b = brep.create_box(
+            DVec3::new(2.0, 2.0, 2.0),
+            DVec3::new(5.0, 5.0, 5.0),
+            FeatureId(2),
+        );
+        let diff = boolean_op(&mut brep, box_a, box_b, BooleanOp::Difference, FeatureId(3)).unwrap();
+        let orig_rep = brep.validate_solid(diff);
+
+        let step = export_brep_solid_step("bool_diff_rt", &brep, diff);
+        let imp = import_step_ap242(&step).unwrap();
+        assert_eq!(imp.solids.len(), 1);
+        let imp_rep = imp.brep.validate_solid(imp.solids[0]);
+        assert!(imp_rep.is_closed_manifold);
+        assert_eq!(imp_rep.unmatched_half_edges, 0);
+        assert_eq!(imp_rep.euler_characteristic, 2);
+        assert_eq!(imp_rep.face_count, orig_rep.face_count);
+    }
+}

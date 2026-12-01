@@ -1,0 +1,11 @@
+[package]
+name = "kernel-sdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kernel-math.workspace = true
+
+[lints]
+workspace = true
