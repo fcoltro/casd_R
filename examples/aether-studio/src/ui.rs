@@ -365,6 +365,7 @@ const APP = {
   pickedEdges: null,    // { bodyId, edgeIndices: [idx, ...] }
   createTool: null,     // 'box' | 'cylinder' | 'sphere' | 'revolve' | 'fillet' | 'class_a' | 'subd' | 'sdf'
   repFilter: 'all',     // 'all' | 'solid' | 'nurbs' | 'subd' | 'polygon'
+  tangentProp: true,    // SolidWorks-style Tangent Propagation across smooth/filleted edge chains
   shaderMode: 0,
   showEdges: true,
   showWire: false,
@@ -593,7 +594,11 @@ function renderInspector() {
           <div class="metric"><div class="metric-k">Solid</div><div class="metric-v" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;"><span>${body.name}</span>${repPillHtml(body.rep, body.badge)}</div></div>
           <div class="metric"><div class="metric-k">Length / Count</div><div class="metric-v">${lenStr}</div></div>
         </div>
-        <div style="font-size:10.5px;color:var(--muted);">Tip: <b>Shift+Click</b> more edges on this solid to chamfer or fillet a multi-edge chain at once.</div>
+        <label style="display:flex;gap:6px;align-items:center;font-size:11px;cursor:pointer;color:var(--text);">
+          <input type="checkbox" ${APP.tangentProp?'checked':''} onchange="APP.tangentProp=this.checked;renderInspector();" />
+          Tangent Propagation (auto-chain across premade fillets)
+        </label>
+        <div style="font-size:10.5px;color:var(--muted);">Tip: <b>Shift+Click</b> to add/remove more edges or tangent chains on this solid.</div>
         <div class="sec-hd" style="margin-top:2px;">Bevel Chamfer (C)</div>
         <div class="field">
           <label>Chamfer Setback Distance: <b id="chVal">0.30</b></label>
@@ -610,7 +615,8 @@ function renderInspector() {
           <input type="range" id="flSeg" min="6" max="16" step="2" value="10" oninput="document.getElementById('flSegVal').textContent=this.value" />
         </div>
         <button class="btn btn-primary" onclick="doFilletEdges(${body.id})">Apply Rolling-Ball Fillet (B)</button>
-        <div class="prop-grid">
+        <div class="prop-grid-3">
+          <button class="btn" title="Expand current selection to full tangent-continuous edge chains" onclick="expandPickedTangentChains(${body.id})">Tangent</button>
           <button class="btn" onclick="selectAllConvexEdges(${body.id})">All Convex</button>
           <button class="btn" onclick="APP.pickedEdges=null;renderInspector();">Clear</button>
         </div>
@@ -890,6 +896,25 @@ function doFilletEdges(id) {
   runCmd({ op: 'fillet_edges', id, edges: APP.pickedEdges.edgeIndices, radius, segments }).then(d => {
     if (d) { APP.pickedEdges = null; renderInspector(); }
   });
+}
+function edgeSelectionForHit(bodyId, edgeIndex) {
+  const body = APP.bodies.find(b => b.id === bodyId);
+  if (APP.tangentProp && body && body.pick_edges) {
+    const em = body.pick_edges.find(e => e.i === edgeIndex);
+    if (em && em.ch && em.ch.length > 1) return em.ch.slice();
+  }
+  return [edgeIndex];
+}
+function expandPickedTangentChains(id) {
+  const body = APP.bodies.find(b => b.id === id);
+  if (!body || !body.pick_edges || !APP.pickedEdges || APP.pickedEdges.bodyId !== id) return;
+  const set = new Set(APP.pickedEdges.edgeIndices);
+  for (const ei of APP.pickedEdges.edgeIndices) {
+    const em = body.pick_edges.find(e => e.i === ei);
+    if (em && em.ch) for (const c of em.ch) set.add(c);
+  }
+  APP.pickedEdges = { bodyId: id, edgeIndices: Array.from(set) };
+  renderInspector();
 }
 function selectAllConvexEdges(id) {
   const body = APP.bodies.find(b => b.id === id);
@@ -1674,15 +1699,25 @@ window.onmouseup = e => {
       const ehit = pickEdgeAtScreen(e.clientX, e.clientY);
       if (!ehit) {
         APP.pickedEdges = null;
-      } else if (e.shiftKey && APP.pickedEdges && APP.pickedEdges.bodyId === ehit.bodyId) {
-        const list = APP.pickedEdges.edgeIndices;
-        const pos = list.indexOf(ehit.edgeIndex);
-        if (pos >= 0) list.splice(pos, 1); else list.push(ehit.edgeIndex);
-        APP.selectedIds = [ehit.bodyId];
       } else {
-        APP.selectedIds = [ehit.bodyId];
-        APP.pickedFace = null;
-        APP.pickedEdges = { bodyId: ehit.bodyId, edgeIndices: [ehit.edgeIndex] };
+        const group = edgeSelectionForHit(ehit.bodyId, ehit.edgeIndex);
+        if (e.shiftKey && APP.pickedEdges && APP.pickedEdges.bodyId === ehit.bodyId) {
+          const list = APP.pickedEdges.edgeIndices;
+          const allPresent = group.every(g => list.includes(g));
+          if (allPresent) {
+            APP.pickedEdges.edgeIndices = list.filter(x => !group.includes(x));
+          } else {
+            for (const g of group) if (!list.includes(g)) list.push(g);
+          }
+          APP.selectedIds = [ehit.bodyId];
+        } else {
+          APP.selectedIds = [ehit.bodyId];
+          APP.pickedFace = null;
+          APP.pickedEdges = { bodyId: ehit.bodyId, edgeIndices: group };
+          if (group.length > 1) {
+            setToast(`Tangent Propagation selected ${group.length}-edge smooth chain`);
+          }
+        }
       }
       renderOutliner(); renderInspector();
       drag = null;

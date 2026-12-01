@@ -13,7 +13,8 @@ use kernel_class_a::{
 };
 use kernel_diag::{ZebraConfig, tessellate_surface};
 use kernel_fillet::{
-    chamfer_brep_edges, create_curved_rolling_ball_fillet, fillet_brep_edges,
+    chamfer_brep_edges, create_curved_rolling_ball_fillet, expand_tangent_edge_chain,
+    fillet_brep_edges,
 };
 use kernel_geom::{
     Axis3, BezierSurface, Cylinder, EdgeSide, NurbsSurface, ParametricSurface, Plane,
@@ -61,6 +62,8 @@ pub struct EdgeMeta {
     pub length: f64,
     pub dihedral_deg: f64,
     pub is_convex: bool,
+    /// Full tangent-continuous edge chain containing this edge (for 1-click Tangent Propagation).
+    pub tangent_chain: Vec<usize>,
 }
 
 /// Cached GPU-ready mesh & topological edge buffers for a scene body.
@@ -1311,9 +1314,20 @@ impl StudioDoc {
                 if ei > 0 {
                     pick_edges_json.push(',');
                 }
+                let mut ch_json = String::new();
+                if em.tangent_chain.len() > 1 {
+                    ch_json.push_str(r#","ch":["#);
+                    for (ci, &cidx) in em.tangent_chain.iter().enumerate() {
+                        if ci > 0 {
+                            ch_json.push(',');
+                        }
+                        let _ = write!(ch_json, "{cidx}");
+                    }
+                    ch_json.push(']');
+                }
                 let _ = write!(
                     pick_edges_json,
-                    r#"{{"i":{},"a":[{:.5},{:.5},{:.5}],"b":[{:.5},{:.5},{:.5}],"len":{:.4},"ang":{:.1},"cvx":{}}}"#,
+                    r#"{{"i":{},"a":[{:.5},{:.5},{:.5}],"b":[{:.5},{:.5},{:.5}],"len":{:.4},"ang":{:.1},"cvx":{}{}}}"#,
                     em.edge_index,
                     em.start.x,
                     em.start.y,
@@ -1323,7 +1337,8 @@ impl StudioDoc {
                     em.end.z,
                     em.length,
                     em.dihedral_deg,
-                    em.is_convex
+                    em.is_convex,
+                    ch_json
                 );
             }
             pick_edges_json.push(']');
@@ -1535,9 +1550,9 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
 
     // Extract ONLY sharp topological feature edges (>= 20°) so flat faces have zero internal
     // coplanar split lines and curved fillets render smoothly without cross-section clutter!
-    let edges_meta: Vec<EdgeMeta> = brep
-        .extract_edges(solid_id)
-        .into_iter()
+    let solid_edges = brep.extract_edges(solid_id);
+    let edges_meta: Vec<EdgeMeta> = solid_edges
+        .iter()
         .map(|e| EdgeMeta {
             edge_index: e.edge_index,
             start: e.start,
@@ -1545,6 +1560,7 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
             length: e.length,
             dihedral_deg: e.dihedral_rad.to_degrees(),
             is_convex: e.is_convex,
+            tangent_chain: expand_tangent_edge_chain(&solid_edges, e.edge_index),
         })
         .collect();
     let edge_lines: Vec<[DVec3; 2]> = edges_meta.iter().map(|e| [e.start, e.end]).collect();
@@ -3324,6 +3340,72 @@ mod tests {
                 rep_json.contains(expected),
                 "scene JSON missing expected rep metadata: {expected}"
             );
+        }
+    }
+
+    #[test]
+    fn shelled_gcs_bracket_fillet_across_premade_concave_fillet_and_tangent_propagation() {
+        // Reproduces the exact Shelled GCS Bracket (Starter Scene Body #1, with 4° molded draft!) workflow:
+        // 1) Fillet the left inner floor concave edge (R = 0.25, 10 segs)
+        // 2) Verify StudioDoc emits `"ch":[...]` tangent chains across BOTH ends of the 10-seg premade fillet
+        // 3) Fillet BOTH perpendicular tangent chains (front 90° wall AND back 45°-chamfered wall) with R = 0.09!
+        let mut doc = StudioDoc::new();
+        let bracket = doc.bodies.iter().find(|b| b.id == 1).expect("Starter Body #1 exists");
+        // Deterministic pick: left-most inner floor concave edge (x < -4.0, horizontal in Z, running along Y)
+        let left_floor_edge = bracket
+            .cache
+            .edges_meta
+            .iter()
+            .find(|e| {
+                !e.is_convex
+                    && (e.start.z - e.end.z).abs() < 1e-4
+                    && (e.start.x - e.end.x).abs() < 1e-4
+                    && e.start.x < -4.0
+                    && e.length > 2.0
+            })
+            .expect("Shelled GCS Bracket has left inner floor concave edge")
+            .edge_index;
+
+        let msg1 = doc
+            .execute_command(&format!(
+                r#"{{"op":"fillet_edges","id":1,"edges":[{left_floor_edge}],"radius":0.25,"segments":10}}"#
+            ))
+            .expect("first concave fillet on Shelled GCS Bracket succeeds");
+        assert!(msg1.contains("closed=true"), "msg1 = {msg1}");
+
+        // Confirm JSON emits `"ch":[...]` for instant browser Tangent Propagation
+        let scene_json = doc.to_scene_json();
+        assert!(scene_json.contains(r#""ch":["#), "scene JSON must emit tangent chain arrays");
+
+        // Test BOTH perpendicular tangent chains (y < 0 front wall AND y > 0 chamfered wall)!
+        for side_sign in [-1.0_f64, 1.0_f64] {
+            let mut trial = doc.clone();
+            let b1 = trial.bodies.iter().find(|b| b.id == 1).unwrap();
+            let chain = b1
+                .cache
+                .edges_meta
+                .iter()
+                .find(|e| {
+                    !e.is_convex
+                        && e.tangent_chain.len() >= 12
+                        && (e.start.y * side_sign > 1.0)
+                })
+                .expect("premade concave fillet exposes a >=12-edge tangent chain on each end")
+                .tangent_chain
+                .clone();
+
+            let edges_csv = chain
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let msg2 = trial
+                .execute_command(&format!(
+                    r#"{{"op":"fillet_edges","id":1,"edges":[{edges_csv}],"radius":0.09,"segments":10}}"#
+                ))
+                .unwrap_or_else(|e| panic!("side={side_sign} failed: {e}"));
+            assert!(msg2.contains("closed=true"), "side={side_sign} msg2 = {msg2}");
+            assert!(msg2.contains("χ=2"), "side={side_sign} msg2 = {msg2}");
         }
     }
 }
