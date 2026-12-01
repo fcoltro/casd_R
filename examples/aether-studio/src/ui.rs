@@ -27,7 +27,7 @@ pub fn studio_html() -> &'static str {
 
   /* Top-Left Outliner */
   #outliner {
-    position: fixed; top: 14px; left: 72px; width: 256px; max-height: calc(100vh - 96px);
+    position: fixed; top: 14px; left: 72px; width: 312px; max-height: calc(100vh - 108px);
     display: flex; flex-direction: column; padding: 10px; gap: 8px; z-index: 10;
   }
   .brand { display: flex; align-items: center; justify-content: space-between; }
@@ -40,19 +40,41 @@ pub fn studio_html() -> &'static str {
     border-radius: 6px; padding: 5px 7px; font-size: 11.5px; width: 100%; outline: none;
   }
   select:focus, input:focus { border-color: var(--accent); }
-  .sec-hd { font-size: 10px; text-transform: uppercase; letter-spacing: 0.9px; color: var(--muted); font-weight: 700; display: flex; justify-content: space-between; align-items: center; }
-  #bodyList { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; max-height: 46vh; }
+  .sec-hd { font-size: 10px; text-transform: uppercase; letter-spacing: 0.9px; color: var(--muted); font-weight: 700; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  #repFilterBar { display: flex; gap: 4px; flex-wrap: wrap; }
+  .rf-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 999px;
+    font-size: 9.5px; font-weight: 700; cursor: pointer; border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.03); color: var(--muted); transition: all 0.12s;
+  }
+  .rf-chip:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
+  .rf-chip.active { color: var(--text); background: rgba(56, 189, 248, 0.16); border-color: var(--border-hi); }
+  .rf-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  #bodyList { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; max-height: 44vh; }
   .body-row {
     display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 7px;
-    background: rgba(255, 255, 255, 0.03); border: 1px solid transparent; cursor: pointer;
-    transition: background 0.1s;
+    background: rgba(255, 255, 255, 0.03); border: 1px solid transparent; border-left: 3px solid transparent;
+    cursor: pointer; transition: background 0.1s;
   }
   .body-row:hover { background: rgba(255, 255, 255, 0.07); }
   .body-row.sel-primary { background: rgba(56, 189, 248, 0.16); border-color: var(--border-hi); }
   .body-row.sel-tool { background: rgba(251, 146, 60, 0.16); border-color: rgba(251, 146, 60, 0.6); }
   .swatch { width: 9px; height: 9px; border-radius: 3px; flex-shrink: 0; }
   .b-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
-  .b-badge { font-size: 9.5px; padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,0.08); color: var(--muted); }
+  .rep-pill {
+    font-family: ui-monospace, Consolas, monospace; font-size: 9px; font-weight: 700;
+    letter-spacing: 0.3px; padding: 2px 6px; border-radius: 4px; white-space: nowrap; flex-shrink: 0;
+    border: 1px solid transparent;
+  }
+  .rep-card {
+    background: rgba(12, 15, 22, 0.78); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+    border-radius: 8px; padding: 8px 9px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .rep-card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .rep-card-title { font-weight: 700; font-size: 11.5px; color: var(--text); }
+  .rep-kv { font-size: 10.5px; color: var(--muted); line-height: 1.4; }
+  .rep-kv b { color: var(--text); font-weight: 600; }
+  .rep-ops { font-size: 10px; line-height: 1.45; color: #c7d2e4; padding-top: 3px; border-top: 1px solid rgba(255,255,255,0.06); }
   .icon-btn {
     background: none; border: none; color: var(--muted); cursor: pointer; font-size: 12px;
     padding: 2px 4px; border-radius: 4px;
@@ -62,21 +84,39 @@ pub fn studio_html() -> &'static str {
   /* Floating Left Tool Rail */
   #toolRail {
     position: fixed; top: 14px; left: 14px; width: 48px; padding: 6px;
-    display: flex; flex-direction: column; gap: 5px; z-index: 12; align-items: center;
+    display: flex; flex-direction: column; gap: 4px; z-index: 12; align-items: center;
+    max-height: calc(100vh - 28px); overflow-y: auto;
   }
   .rail-sep { width: 28px; height: 1px; background: var(--border); margin: 2px 0; }
+  .rail-cat { font-size: 7.5px; font-weight: 800; letter-spacing: 0.7px; text-transform: uppercase; opacity: 0.9; margin-top: 1px; }
   .rail-btn {
-    width: 36px; height: 34px; border-radius: 7px; border: 1px solid transparent;
+    width: 36px; height: 32px; border-radius: 7px; border: 1px solid transparent;
     background: rgba(255,255,255,0.03); color: var(--text); cursor: pointer;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    font-size: 10px; font-weight: 600; position: relative; gap: 1px;
+    font-size: 10px; font-weight: 600; position: relative; gap: 1px; flex-shrink: 0;
   }
   .rail-btn:hover { background: rgba(255,255,255,0.10); border-color: var(--border); }
   .rail-btn.active { background: var(--accent); color: #06131f; border-color: var(--accent); }
   .rail-btn.face-active { background: var(--orange); color: #1b0d03; border-color: var(--orange); }
   .rail-btn.edge-active { background: var(--gold); color: #1a1202; border-color: var(--gold); }
-  .rail-ic { font-size: 13px; line-height: 1; }
-  .rail-lb { font-size: 8.5px; opacity: 0.85; letter-spacing: 0.2px; }
+  .rail-ic { font-size: 12.5px; line-height: 1; }
+  .rail-lb { font-size: 8px; opacity: 0.88; letter-spacing: 0.2px; }
+  .rt-solid  { box-shadow: inset 0 -2px 0 rgba(56, 189, 248, 0.75); }
+  .rt-curved { box-shadow: inset 0 -2px 0 rgba(52, 211, 153, 0.75); }
+  .rt-nurbs  { box-shadow: inset 0 -2px 0 rgba(167, 139, 250, 0.75); }
+  .rt-subd   { box-shadow: inset 0 -2px 0 rgba(251, 191, 36, 0.75); }
+  .rt-poly   { box-shadow: inset 0 -2px 0 rgba(251, 113, 133, 0.75); }
+
+  /* Floating Rep Type Viewport Legend */
+  #repLegend {
+    position: fixed; bottom: 64px; left: 72px; padding: 9px 11px; z-index: 11;
+    display: none; flex-direction: column; gap: 5px; min-width: 224px;
+    border-color: rgba(56, 189, 248, 0.42);
+  }
+  #repLegend.open { display: flex; }
+  .leg-row { display: flex; align-items: center; gap: 7px; font-size: 10.5px; color: var(--text); }
+  .leg-sw { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
+  .leg-sub { color: var(--muted); font-size: 9.5px; margin-left: auto; }
 
   /* Top-Right View Gizmo */
   #viewBar {
@@ -91,7 +131,7 @@ pub fn studio_html() -> &'static str {
 
   /* Floating Right Context Inspector */
   #inspector {
-    position: fixed; top: 56px; right: 14px; width: 292px; max-height: calc(100vh - 138px);
+    position: fixed; top: 56px; right: 14px; width: 316px; max-height: calc(100vh - 138px);
     overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; z-index: 10;
   }
   .prop-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
@@ -167,17 +207,21 @@ pub fn studio_html() -> &'static str {
   <button class="rail-btn active" id="modeBody" title="Body Select Mode (1)"><span class="rail-ic">▣</span><span class="rail-lb">Body</span></button>
   <button class="rail-btn" id="modeFace" title="Face Select Mode (2) — Push/Pull, Shell, or Sketch on Face"><span class="rail-ic">◈</span><span class="rail-lb">Face</span></button>
   <button class="rail-btn" id="modeEdge" title="Edge Select Mode (3) — Click or Shift+Click Sharp Edges to Chamfer (C) or Fillet (B)"><span class="rail-ic">╱</span><span class="rail-lb">Edge</span></button>
-  <button class="rail-btn" id="openSketch" title="2D Sketch & Extrude (K)"><span class="rail-ic">✎</span><span class="rail-lb">Sketch</span></button>
+  <button class="rail-btn" id="openSketch" title="2D Sketch & Extrude to B-Rep Solid (K)"><span class="rail-ic">✎</span><span class="rail-lb">Sketch</span></button>
   <div class="rail-sep"></div>
-  <button class="rail-btn" data-tool="box" title="Create B-Rep Box"><span class="rail-ic">⬜</span><span class="rail-lb">Box</span></button>
-  <button class="rail-btn" data-tool="cylinder" title="Create Exact Curved Cylinder"><span class="rail-ic">◯</span><span class="rail-lb">Cyl</span></button>
-  <button class="rail-btn" data-tool="sphere" title="Create Exact Curved Sphere"><span class="rail-ic">●</span><span class="rail-lb">Sph</span></button>
-  <button class="rail-btn" data-tool="revolve" title="Create Exact Rational NURBS Revolve"><span class="rail-ic">◎</span><span class="rail-lb">Rev</span></button>
-  <button class="rail-btn" data-tool="fillet" title="Create Choi & Ju Rolling-Ball Fillet"><span class="rail-ic">╭</span><span class="rail-lb">BossF</span></button>
+  <span class="rail-cat" style="color:#38bdf8;">SOLID</span>
+  <button class="rail-btn rt-solid" data-tool="box" title="[SOLID · BREP] Create Closed Planar B-Rep Box Solid"><span class="rail-ic">⬜</span><span class="rail-lb">Box</span></button>
+  <button class="rail-btn rt-curved" data-tool="cylinder" title="[SOLID · CURVED] Create Closed Exact Analytic Cylinder Solid"><span class="rail-ic">◯</span><span class="rail-lb">Cyl</span></button>
+  <button class="rail-btn rt-curved" data-tool="sphere" title="[SOLID · CURVED] Create Closed Exact Analytic Sphere Solid"><span class="rail-ic">●</span><span class="rail-lb">Sph</span></button>
   <div class="rail-sep"></div>
-  <button class="rail-btn" data-tool="class_a" title="Create Class-A G3 Fender Seam"><span class="rail-ic">∿</span><span class="rail-lb">Cls-A</span></button>
-  <button class="rail-btn" data-tool="subd" title="Create Catmull-Clark SubD Body"><span class="rail-ic">❖</span><span class="rail-lb">SubD</span></button>
-  <button class="rail-btn" data-tool="sdf" title="Create Hybrid SDF QEF / Gyroid"><span class="rail-ic">▦</span><span class="rail-lb">SDF</span></button>
+  <span class="rail-cat" style="color:#a78bfa;">NURBS</span>
+  <button class="rail-btn rt-nurbs" data-tool="revolve" title="[NURBS] Create Open Exact Rational NURBS Revolve Surface"><span class="rail-ic">◎</span><span class="rail-lb">Rev</span></button>
+  <button class="rail-btn rt-nurbs" data-tool="fillet" title="[NURBS] Create Choi & Ju Rolling-Ball NURBS Fillet Surface"><span class="rail-ic">╭</span><span class="rail-lb">BossF</span></button>
+  <button class="rail-btn rt-nurbs" data-tool="class_a" title="[NURBS · CLS-A] Create Class-A Polynomial Bézier G3 Fender Pair"><span class="rail-ic">∿</span><span class="rail-lb">Cls-A</span></button>
+  <button class="rail-btn rt-subd" data-tool="subd" title="[SUBD · NURBS] Create Catmull-Clark SubD → Exact Spline Patches"><span class="rail-ic">❖</span><span class="rail-lb">SubD</span></button>
+  <div class="rail-sep"></div>
+  <span class="rail-cat" style="color:#fb7185;">POLY</span>
+  <button class="rail-btn rt-poly" data-tool="sdf" title="[POLY MESH] Create Implicit SDF → Polygon Triangle Mesh"><span class="rail-ic">▦</span><span class="rail-lb">SDF</span></button>
 </div>
 
 <!-- Floating Top-Left Scene Outliner -->
@@ -194,7 +238,18 @@ pub fn studio_html() -> &'static str {
     <option value="empty">Scene: Empty Canvas</option>
   </select>
   <div class="sec-hd"><span>Outliner (Shift-Click for Boolean)</span><span id="bodyCount">0</span></div>
+  <div id="repFilterBar"></div>
   <div id="bodyList"></div>
+</div>
+
+<!-- Floating Rep Type Viewport Color Legend (Visible in Rep Type Shader Mode) -->
+<div id="repLegend" class="glass">
+  <div class="sec-hd"><span>Viewport: Rep Type</span><button class="icon-btn" title="Back to Studio Shading" onclick="setShaderMode(0)">✕</button></div>
+  <div class="leg-row"><span class="leg-sw" style="background:rgb(56,189,247);"></span><b>SOLID · BREP</b><span class="leg-sub">Planar Solid</span></div>
+  <div class="leg-row"><span class="leg-sw" style="background:rgb(51,212,153);"></span><b>SOLID · CURVED</b><span class="leg-sub">Analytic Solid</span></div>
+  <div class="leg-row"><span class="leg-sw" style="background:rgb(166,140,250);"></span><b>NURBS / CLS-A</b><span class="leg-sub">Parametric Sheet</span></div>
+  <div class="leg-row"><span class="leg-sw" style="background:rgb(250,191,36);"></span><b>SUBD · NURBS</b><span class="leg-sub">SubD → Splines</span></div>
+  <div class="leg-row"><span class="leg-sw" style="background:rgb(250,112,133);"></span><b>POLY MESH</b><span class="leg-sub">Triangle Mesh</span></div>
 </div>
 
 <!-- Top-Right View Snap Bar -->
@@ -218,18 +273,20 @@ pub fn studio_html() -> &'static str {
   <button class="sh-btn" id="btnRedo" title="Redo (Ctrl+Y)">↷ Redo</button>
   <div class="dock-sep"></div>
   <button class="sh-btn active" data-shader="0">Studio</button>
+  <button class="sh-btn" data-shader="6" title="Color-code every body by exact geometry representation: Solid / NURBS / SubD / Polygon (T)">Rep Type</button>
   <button class="sh-btn" data-shader="1">Zebra</button>
   <button class="sh-btn" data-shader="2">Clearcoat</button>
   <button class="sh-btn" data-shader="3">Gauss K</button>
   <button class="sh-btn" data-shader="4">Normals</button>
   <button class="sh-btn" data-shader="5">X-Ray</button>
   <div class="dock-sep"></div>
-  <button class="sh-btn active" id="togEdges">Edges</button>
-  <button class="sh-btn active" id="togCage">CV Cage</button>
+  <button class="sh-btn active" id="togEdges" title="Toggle Sharp B-Rep / Patch Edges">Edges</button>
+  <button class="sh-btn" id="togWire" title="Toggle Triangle Mesh Wireframe Overlay (W)">Wire</button>
+  <button class="sh-btn active" id="togCage" title="Toggle Class-A / SubD Control Cage">CV Cage</button>
   <div class="dock-sep"></div>
   <button class="sh-btn" id="btnImportStep">Import .STEP</button>
   <input type="file" id="stepFileInput" accept=".step,.stp" style="display:none" />
-  <button class="sh-btn" onclick="doExport('step')">.STEP</button>
+  <button class="sh-btn" id="btnExportStep" onclick="doExport('step')" title="Export exact ISO 10303-21 STEP AP242">.STEP</button>
   <button class="sh-btn" onclick="doExport('glb')">.GLB</button>
   <button class="sh-btn" onclick="doExport('stl')">.STL</button>
   <button class="sh-btn" onclick="doExport('obj')">.OBJ</button>
@@ -307,13 +364,51 @@ const APP = {
   pickedFace: null,     // { bodyId, faceIndex }
   pickedEdges: null,    // { bodyId, edgeIndices: [idx, ...] }
   createTool: null,     // 'box' | 'cylinder' | 'sphere' | 'revolve' | 'fillet' | 'class_a' | 'subd' | 'sdf'
+  repFilter: 'all',     // 'all' | 'solid' | 'nurbs' | 'subd' | 'polygon'
   shaderMode: 0,
   showEdges: true,
+  showWire: false,
   showCage: true,
   canUndo: false,
   canRedo: false,
   lastMvp: null,
 };
+
+function repCss(rep) {
+  const [r, g, b] = (rep && rep.rgb) ? rep.rgb : [0.22, 0.74, 0.97];
+  const R = Math.round(r * 255), G = Math.round(g * 255), B = Math.round(b * 255);
+  return {
+    solid: `rgb(${R},${G},${B})`,
+    bg: `rgba(${R},${G},${B},0.16)`,
+    border: `rgba(${R},${G},${B},0.50)`,
+  };
+}
+function repPillHtml(rep, fallback='') {
+  const c = repCss(rep);
+  const label = (rep && rep.pill) ? rep.pill : fallback;
+  const tip = (rep && rep.title) ? `${rep.title} — ${rep.topo}` : label;
+  return `<span class="rep-pill" title="${tip}" style="color:${c.solid};background:${c.bg};border-color:${c.border};">${label}</span>`;
+}
+function repMatchesFilter(b, filter) {
+  if (filter === 'all') return true;
+  const cat = b.rep ? b.rep.cat : '';
+  if (filter === 'solid') return cat === 'solid_planar' || cat === 'solid_curved';
+  return cat === filter;
+}
+function updateExportButtons() {
+  const btn = document.getElementById('btnExportStep');
+  if (!btn) return;
+  if (APP.selectedIds.length === 1) {
+    const b = APP.bodies.find(x => x.id === APP.selectedIds[0]);
+    if (b && !b.has_step) {
+      btn.disabled = true;
+      btn.title = 'Polygon SDF meshes cannot export to STEP — use .STL, .GLB, or .OBJ';
+      return;
+    }
+  }
+  btn.disabled = false;
+  btn.title = 'Export exact ISO 10303-21 STEP AP242';
+}
 
 let cam = { yaw: 0.72, pitch: 0.48, dist: 14.5, target: [0, 0, 1.1] };
 
@@ -372,17 +467,47 @@ function applyScene(data, reframe=false) {
 
 // ===================== Outliner & Context Inspector =====================
 function renderOutliner() {
-  document.getElementById('bodyCount').textContent = APP.bodies.length;
+  const counts = {
+    all: APP.bodies.length,
+    solid: APP.bodies.filter(b => repMatchesFilter(b, 'solid')).length,
+    nurbs: APP.bodies.filter(b => repMatchesFilter(b, 'nurbs')).length,
+    subd: APP.bodies.filter(b => repMatchesFilter(b, 'subd')).length,
+    polygon: APP.bodies.filter(b => repMatchesFilter(b, 'polygon')).length,
+  };
+  const shown = APP.bodies.filter(b => repMatchesFilter(b, APP.repFilter));
+  document.getElementById('bodyCount').textContent =
+    APP.repFilter === 'all' ? `${APP.bodies.length}` : `${shown.length}/${APP.bodies.length}`;
+
+  const filters = [
+    ['all', 'All', null, counts.all],
+    ['solid', 'Solid', 'rgb(56,189,247)', counts.solid],
+    ['nurbs', 'NURBS', 'rgb(166,140,250)', counts.nurbs],
+    ['subd', 'SubD', 'rgb(250,191,36)', counts.subd],
+    ['polygon', 'Poly', 'rgb(250,112,133)', counts.polygon],
+  ];
+  document.getElementById('repFilterBar').innerHTML = filters.map(([key, label, dot, cnt]) => {
+    const dotHtml = dot ? `<span class="rf-dot" style="background:${dot};"></span>` : '';
+    const dim = cnt === 0 && key !== 'all' ? 'opacity:0.45;' : '';
+    return `<button class="rf-chip ${APP.repFilter===key?'active':''}" style="${dim}" onclick="APP.repFilter='${key}';renderOutliner();">${dotHtml}${label} <span>${cnt}</span></button>`;
+  }).join('');
+
   const list = document.getElementById('bodyList');
-  list.innerHTML = APP.bodies.map(b => {
+  if (!shown.length) {
+    list.innerHTML = `<div style="font-size:11px;color:var(--muted);padding:6px 4px;">No bodies match filter — click <b>All</b> or create one from the left rail.</div>`;
+    updateExportButtons();
+    return;
+  }
+  list.innerHTML = shown.map(b => {
     const sIdx = APP.selectedIds.indexOf(b.id);
     const cls = sIdx === 0 ? 'sel-primary' : (sIdx === 1 ? 'sel-tool' : '');
     const rgb = `rgb(${Math.round(b.color[0]*255)},${Math.round(b.color[1]*255)},${Math.round(b.color[2]*255)})`;
+    const rc = repCss(b.rep);
     const tag = sIdx === 0 ? (APP.selectedIds.length === 2 ? ' [A]' : '') : (sIdx === 1 ? ' [B]' : '');
-    return `<div class="body-row ${cls}" data-id="${b.id}">
+    const tip = b.rep ? `${b.rep.title} — ${b.rep.topo} | ${b.rep.math}` : b.badge;
+    return `<div class="body-row ${cls}" data-id="${b.id}" title="${tip}" style="border-left-color:${rc.solid};">
       <span class="swatch" style="background:${rgb};opacity:${b.visible?1:0.3}"></span>
       <span class="b-name" style="opacity:${b.visible?1:0.45}">${b.name}${tag}</span>
-      <span class="b-badge">${b.badge}</span>
+      ${repPillHtml(b.rep, b.badge)}
       <button class="icon-btn" title="Toggle Visibility" onclick="event.stopPropagation();runCmd({op:'set_visible',id:${b.id},visible:${!b.visible}})">${b.visible?'👁':'○'}</button>
       <button class="icon-btn" title="Delete" onclick="event.stopPropagation();runCmd({op:'delete',id:${b.id}})">✕</button>
     </div>`;
@@ -395,6 +520,7 @@ function renderOutliner() {
       selectBody(id, e.shiftKey);
     };
   });
+  updateExportButtons();
 }
 
 function selectBody(id, additive=false) {
@@ -414,6 +540,7 @@ function selectBody(id, additive=false) {
 }
 
 function renderInspector() {
+  updateExportButtons();
   const el = document.getElementById('inspector');
 
   // 1. Creation Tool Panel
@@ -427,10 +554,15 @@ function renderInspector() {
     const a = APP.bodies.find(b => b.id === APP.selectedIds[0]);
     const b = APP.bodies.find(b => b.id === APP.selectedIds[1]);
     if (a && b) {
+      const isSolid = x => x.rep && (x.rep.cat === 'solid_planar' || x.rep.cat === 'solid_curved');
+      const warn = (!isSolid(a) || !isSolid(b))
+        ? `<div style="font-size:10.5px;color:#fca5a5;background:rgba(248,113,113,0.12);border:1px solid rgba(248,113,113,0.35);border-radius:6px;padding:6px 8px;">Booleans require two closed Solids (<b>SOLID · BREP</b> or <b>SOLID · CURVED</b>), not open NURBS sheets or polygon meshes.</div>`
+        : '';
       el.innerHTML = `
         <div class="sec-hd"><span>Boolean Operation (Q)</span><button class="icon-btn" onclick="APP.selectedIds.reverse();renderOutliner();renderInspector();">⇄ Swap</button></div>
-        <div class="metric"><div class="metric-k">Target Solid [A] (Cyan)</div><div class="metric-v">${a.name} (${a.badge})</div></div>
-        <div class="metric"><div class="metric-k">Tool Solid [B] (Orange)</div><div class="metric-v">${b.name} (${b.badge})</div></div>
+        <div class="metric"><div class="metric-k">Target Solid [A] (Cyan)</div><div class="metric-v" style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><span>${a.name}</span>${repPillHtml(a.rep, a.badge)}</div></div>
+        <div class="metric"><div class="metric-k">Tool Solid [B] (Orange)</div><div class="metric-v" style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><span>${b.name}</span>${repPillHtml(b.rep, b.badge)}</div></div>
+        ${warn}
         <label style="display:flex;gap:6px;align-items:center;font-size:11px;cursor:pointer;">
           <input type="checkbox" id="chkKeepTool" /> Keep Tool Body [B]
         </label>
@@ -458,7 +590,7 @@ function renderInspector() {
       el.innerHTML = `
         <div class="sec-hd"><span>Edge Modeling</span><span style="color:var(--gold)">${summary}</span></div>
         <div class="prop-grid">
-          <div class="metric"><div class="metric-k">Solid</div><div class="metric-v">${body.name}</div></div>
+          <div class="metric"><div class="metric-k">Solid</div><div class="metric-v" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;"><span>${body.name}</span>${repPillHtml(body.rep, body.badge)}</div></div>
           <div class="metric"><div class="metric-k">Length / Count</div><div class="metric-v">${lenStr}</div></div>
         </div>
         <div style="font-size:10.5px;color:var(--muted);">Tip: <b>Shift+Click</b> more edges on this solid to chamfer or fillet a multi-edge chain at once.</div>
@@ -495,7 +627,7 @@ function renderInspector() {
       el.innerHTML = `
         <div class="sec-hd"><span>Face #${fm.i} Direct Modeling</span><span style="color:var(--orange)">TNP #${fm.tag}</span></div>
         <div class="prop-grid">
-          <div class="metric"><div class="metric-k">Body</div><div class="metric-v">${body.name}</div></div>
+          <div class="metric"><div class="metric-k">Body</div><div class="metric-v" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;"><span>${body.name}</span>${repPillHtml(body.rep, body.badge)}</div></div>
           <div class="metric"><div class="metric-k">Outward Normal</div><div class="metric-v">${fm.n.map(v=>v.toFixed(2)).join(', ')}</div></div>
         </div>
         <button class="btn btn-gold" onclick="openSketchOnFace(${body.id},${fm.i})">✎ Sketch on This Face (K) — Boss / Pocket</button>
@@ -521,6 +653,18 @@ function renderInspector() {
     const b = APP.bodies.find(x => x.id === APP.selectedIds[0]);
     if (b) {
       const sz = [b.aabb[3]-b.aabb[0], b.aabb[4]-b.aabb[1], b.aabb[5]-b.aabb[2]];
+      const rc = repCss(b.rep);
+      const repCardHtml = b.rep ? `
+        <div class="rep-card" style="border-left-color:${rc.solid};background:${rc.bg};">
+          <div class="rep-card-top">
+            <span class="rep-card-title">${b.rep.title}</span>
+            ${repPillHtml(b.rep, b.badge)}
+          </div>
+          <div class="rep-kv"><b>Topology:</b> ${b.rep.topo}</div>
+          <div class="rep-kv"><b>Kernel Math:</b> ${b.rep.math}</div>
+          <div class="rep-ops">${b.rep.ops}</div>
+        </div>` : '';
+
       let extraHtml = '';
       if (b.badge === 'Class-A') {
         const cur = b.continuity || 'G3';
@@ -550,10 +694,14 @@ function renderInspector() {
           <div style="font-size:10.5px;color:var(--muted);line-height:1.4;">
             Use <b>Face Mode (2)</b> for Push/Pull, Shell &amp; Sketch-on-Face, or <b>Edge Mode (3)</b> to Chamfer (C) &amp; Fillet (B) sharp edges.
           </div>`;
+      } else if (b.badge === 'SDF') {
+        extraHtml = `
+          <button class="btn" onclick="toggleWire()">${APP.showWire ? 'Hide' : 'Show'} Polygon Wireframe (W)</button>`;
       }
 
       el.innerHTML = `
-        <div class="sec-hd"><span>${b.name}</span><span style="color:var(--accent)">${b.badge}</span></div>
+        <div class="sec-hd"><span>${b.name}</span><span style="color:var(--muted)">#${b.id}</span></div>
+        ${repCardHtml}
         <div class="prop-grid">
           ${b.metrics.map(([k,v]) => `<div class="metric"><div class="metric-k">${k}</div><div class="metric-v">${v}</div></div>`).join('')}
         </div>
@@ -584,14 +732,25 @@ function renderInspector() {
     }
   }
 
-  // 6. Default Quick-Help Card
+  // 6. Default Quick-Help Card + Geometry Representation Guide
   el.innerHTML = `
-    <div class="sec-hd">Direct-Modeling Quick Guide</div>
-    <div style="color:var(--muted);line-height:1.55;font-size:11.5px;">
-      &bull; <b>Body Mode (1):</b> Click a body to drag its <b>3D RGB Gizmo</b> or Rotate; <b>Shift+Click</b> 2 bodies → <b>Boolean (Q)</b>.<br/>
-      &bull; <b>Face Mode (2):</b> Click any planar face → drag the <b>Orange 3D Normal Arrow</b> to Push/Pull, <b>Shell (O)</b>, or <b>Sketch on Face (K)</b>.<br/>
-      &bull; <b>Edge Mode (3):</b> Click or <b>Shift+Click</b> sharp edges → <b>Chamfer (C)</b> or <b>Rolling-Ball Fillet (B)</b>.<br/>
-      &bull; Press <b>K</b> for the <b>2D Sketcher + Live 2D GCS Constraint Solver</b>.<br/>
+    <div class="sec-hd">Geometry Representation Key</div>
+    <div style="display:flex;flex-direction:column;gap:5px;font-size:10.5px;">
+      <div class="leg-row">${repPillHtml({pill:'SOLID · BREP',rgb:[0.22,0.74,0.97]})}<span style="color:var(--muted)">Closed planar solid (Fillet/Shell/Bool)</span></div>
+      <div class="leg-row">${repPillHtml({pill:'SOLID · CURVED',rgb:[0.20,0.83,0.60]})}<span style="color:var(--muted)">Closed analytic solid (Curved SSI Bool)</span></div>
+      <div class="leg-row">${repPillHtml({pill:'NURBS',rgb:[0.65,0.55,0.98]})}<span style="color:var(--muted)">Open exact NURBS / Class-A sheet</span></div>
+      <div class="leg-row">${repPillHtml({pill:'SUBD · NURBS',rgb:[0.98,0.75,0.14]})}<span style="color:var(--muted)">SubD cage → exact spline patches</span></div>
+      <div class="leg-row">${repPillHtml({pill:'POLY MESH',rgb:[0.98,0.44,0.52]})}<span style="color:var(--muted)">Implicit SDF triangle polygon mesh</span></div>
+    </div>
+    <div class="prop-grid">
+      <button class="btn ${APP.shaderMode===6?'btn-primary':''}" onclick="setShaderMode(APP.shaderMode===6?0:6)">${APP.shaderMode===6?'Exit Rep Colors':'Color by Rep (T)'}</button>
+      <button class="btn ${APP.showWire?'btn-orange':''}" onclick="toggleWire()">${APP.showWire?'Hide Wireframe':'Show Wire (W)'}</button>
+    </div>
+    <div class="sec-hd" style="margin-top:2px;">Direct-Modeling Quick Guide</div>
+    <div style="color:var(--muted);line-height:1.55;font-size:11px;">
+      &bull; <b>Body Mode (1):</b> Drag <b>3D RGB Gizmo</b> or <b>Shift+Click</b> 2 Solids → <b>Boolean (Q)</b>.<br/>
+      &bull; <b>Face Mode (2):</b> Drag <b>Orange Normal Arrow</b> to Push/Pull, <b>Shell (O)</b>, or <b>Sketch on Face (K)</b>.<br/>
+      &bull; <b>Edge Mode (3):</b> Click or <b>Shift+Click</b> edges → <b>Chamfer (C)</b> or <b>Fillet (B)</b>.<br/>
       &bull; Left-Drag: Orbit &nbsp;|&nbsp; Right/Alt-Drag: Pan &nbsp;|&nbsp; Wheel: Zoom
     </div>
     <button class="btn btn-primary" onclick="openWorldSketchModal()">Open 2D Sketcher (K)</button>
@@ -600,7 +759,7 @@ function renderInspector() {
 
 function buildCreateToolHtml(tool) {
   if (tool === 'box') return `
-    <div class="sec-hd">Create B-Rep Box</div>
+    <div class="sec-hd"><span>Create B-Rep Box</span>${repPillHtml({pill:'SOLID · BREP',rgb:[0.22,0.74,0.97]})}</div>
     <div class="prop-grid-3">
       <div class="field"><label>Width</label><input type="number" id="cW" value="3.0" step="0.5"/></div>
       <div class="field"><label>Depth</label><input type="number" id="cD" value="3.0" step="0.5"/></div>
@@ -611,9 +770,9 @@ function buildCreateToolHtml(tool) {
       <div class="field"><label>Y</label><input type="number" id="cY" value="0.0" step="0.5"/></div>
       <div class="field"><label>Z</label><input type="number" id="cZ" value="0.0" step="0.5"/></div>
     </div>
-    <button class="btn btn-primary" onclick="submitCreate('box')">Create Box</button>`;
+    <button class="btn btn-primary" onclick="submitCreate('box')">Create Planar B-Rep Solid</button>`;
   if (tool === 'cylinder') return `
-    <div class="sec-hd">Create Exact Curved Cylinder</div>
+    <div class="sec-hd"><span>Create Analytic Cylinder</span>${repPillHtml({pill:'SOLID · CURVED',rgb:[0.20,0.83,0.60]})}</div>
     <div class="prop-grid">
       <div class="field"><label>Radius</label><input type="number" id="cR" value="0.9" step="0.1"/></div>
       <div class="field"><label>Height</label><input type="number" id="cH" value="3.2" step="0.5"/></div>
@@ -623,18 +782,18 @@ function buildCreateToolHtml(tool) {
       <div class="field"><label>Y</label><input type="number" id="cY" value="0.0" step="0.5"/></div>
       <div class="field"><label>Z</label><input type="number" id="cZ" value="-0.4" step="0.5"/></div>
     </div>
-    <button class="btn btn-primary" onclick="submitCreate('cylinder')">Create Cylinder</button>`;
+    <button class="btn btn-primary" onclick="submitCreate('cylinder')">Create Curved Cylinder Solid</button>`;
   if (tool === 'sphere') return `
-    <div class="sec-hd">Create Exact Curved Sphere</div>
+    <div class="sec-hd"><span>Create Analytic Sphere</span>${repPillHtml({pill:'SOLID · CURVED',rgb:[0.20,0.83,0.60]})}</div>
     <div class="field"><label>Radius</label><input type="number" id="cR" value="1.8" step="0.2"/></div>
     <div class="prop-grid-3">
       <div class="field"><label>X</label><input type="number" id="cX" value="0.0" step="0.5"/></div>
       <div class="field"><label>Y</label><input type="number" id="cY" value="0.0" step="0.5"/></div>
       <div class="field"><label>Z</label><input type="number" id="cZ" value="1.8" step="0.5"/></div>
     </div>
-    <button class="btn btn-primary" onclick="submitCreate('sphere')">Create Sphere</button>`;
+    <button class="btn btn-primary" onclick="submitCreate('sphere')">Create Curved Sphere Solid</button>`;
   if (tool === 'revolve') return `
-    <div class="sec-hd">Exact Rational NURBS Revolve</div>
+    <div class="sec-hd"><span>Rational NURBS Revolve</span>${repPillHtml({pill:'NURBS',rgb:[0.65,0.55,0.98]})}</div>
     <div class="prop-grid">
       <div class="field"><label>Base R</label><input type="number" id="cBR" value="1.8" step="0.1"/></div>
       <div class="field"><label>Neck R</label><input type="number" id="cNR" value="0.9" step="0.1"/></div>
@@ -643,16 +802,16 @@ function buildCreateToolHtml(tool) {
       <div class="field"><label>Height</label><input type="number" id="cH" value="3.8" step="0.2"/></div>
       <div class="field"><label>Sweep (°)</label><input type="number" id="cSw" value="300" step="15"/></div>
     </div>
-    <button class="btn btn-primary" onclick="submitCreate('revolve')">Create Rational Revolve</button>`;
+    <button class="btn btn-primary" onclick="submitCreate('revolve')">Create NURBS Surface Sheet</button>`;
   if (tool === 'fillet') return `
-    <div class="sec-hd">Choi &amp; Ju Curved Fillet Boss</div>
+    <div class="sec-hd"><span>Choi &amp; Ju Fillet Boss</span>${repPillHtml({pill:'NURBS',rgb:[0.65,0.55,0.98]})}</div>
     <div class="prop-grid">
       <div class="field"><label>Cylinder R</label><input type="number" id="cCR" value="1.3" step="0.1"/></div>
       <div class="field"><label>Fillet r</label><input type="number" id="cFR" value="0.42" step="0.05"/></div>
     </div>
-    <button class="btn btn-primary" onclick="submitCreate('fillet')">Create Rolling-Ball Fillet</button>`;
+    <button class="btn btn-primary" onclick="submitCreate('fillet')">Create Rolling-Ball NURBS Fillet</button>`;
   if (tool === 'class_a') return `
-    <div class="sec-hd">Class-A G3 Fender Seam</div>
+    <div class="sec-hd"><span>Class-A G3 Fender</span>${repPillHtml({pill:'NURBS · CLS-A',rgb:[0.76,0.52,0.99]})}</div>
     <div class="prop-grid">
       <div class="field"><label>Crown A</label><input type="number" id="cCA" value="0.4" step="0.1"/></div>
       <div class="field"><label>Crown B</label><input type="number" id="cCB" value="-0.8" step="0.1"/></div>
@@ -660,9 +819,9 @@ function buildCreateToolHtml(tool) {
     <div class="field"><label>Continuity</label>
       <select id="cCont"><option value="G3">G3 Curvature-Rate</option><option value="G2">G2 Curvature</option><option value="G1">G1 Tangent</option><option value="RAW">Unaligned</option></select>
     </div>
-    <button class="btn btn-primary" onclick="submitCreate('class_a')">Create Class-A Pair</button>`;
+    <button class="btn btn-primary" onclick="submitCreate('class_a')">Create Class-A Bézier Sheet</button>`;
   if (tool === 'subd') return `
-    <div class="sec-hd">Catmull-Clark SubD Body</div>
+    <div class="sec-hd"><span>Catmull-Clark SubD</span>${repPillHtml({pill:'SUBD · NURBS',rgb:[0.98,0.75,0.14]})}</div>
     <div class="field"><label>Topology</label>
       <select id="cTopo"><option value="bipyramid">N-gonal Bipyramid (Arbitrary Valence)</option><option value="cube">Cube Cage (Valence-3)</option></select>
     </div>
@@ -670,9 +829,9 @@ function buildCreateToolHtml(tool) {
       <div class="field"><label>Valence</label><input type="number" id="cVal" value="5" min="3" max="8"/></div>
       <div class="field"><label>Levels</label><input type="number" id="cLev" value="1" min="0" max="2"/></div>
     </div>
-    <button class="btn btn-primary" onclick="submitCreate('subd')">Create SubD Body</button>`;
+    <button class="btn btn-primary" onclick="submitCreate('subd')">Create SubD → Spline Body</button>`;
   return `
-    <div class="sec-hd">Hybrid SDF Primitive</div>
+    <div class="sec-hd"><span>Implicit SDF Mesh</span>${repPillHtml({pill:'POLY MESH',rgb:[0.98,0.44,0.52]})}</div>
     <div class="field"><label>SDF Mode</label>
       <select id="cSdf"><option value="sharp">Sharp Box \\ Cyl (Sparse Octree QEF)</option><option value="gyroid">TPMS Gyroid Lattice</option></select>
     </div>
@@ -680,7 +839,7 @@ function buildCreateToolHtml(tool) {
       <div class="field"><label>Blend k</label><input type="number" id="cK" value="0.0" step="0.05"/></div>
       <div class="field"><label>Grid Res</label><input type="number" id="cRes" value="32" step="4"/></div>
     </div>
-    <button class="btn btn-primary" onclick="submitCreate('sdf')">Create Hybrid SDF</button>`;
+    <button class="btn btn-primary" onclick="submitCreate('sdf')">Create Polygon SDF Mesh</button>`;
 }
 
 async function submitCreate(tool) {
@@ -1142,6 +1301,8 @@ gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
 function rebuildAllGpuBuffers() {
   for (const g of APP.gpuBodies.values()) {
     gl.deleteVertexArray(g.vao); gl.deleteVertexArray(g.edgeVao); gl.deleteVertexArray(g.cageVao);
+    if (g.wireVao) gl.deleteVertexArray(g.wireVao);
+    if (g.faceMap) for (const fg of g.faceMap.values()) gl.deleteVertexArray(fg.vao);
     g.bufs.forEach(b => gl.deleteBuffer(b));
   }
   APP.gpuBodies.clear();
@@ -1161,10 +1322,24 @@ function rebuildAllGpuBuffers() {
       const bf = gl.createBuffer(); bufs.push(bf);
       gl.bindBuffer(gl.ARRAY_BUFFER, bf); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, sz, gl.FLOAT, false, 0, 0);
+      return bf;
     };
-    bindA(0, pos, 3); bindA(1, nrm, 3); bindA(2, kh, 2);
+    const posBuf = bindA(0, pos, 3); bindA(1, nrm, 3); bindA(2, kh, 2);
     const ibo = gl.createBuffer(); bufs.push(ibo);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+
+    // Triangle mesh wireframe index buffer (for inspecting polygon / tessellation triangles)
+    const wireIdx = new Uint32Array(idx.length * 2);
+    for (let t = 0, w = 0; t + 2 < idx.length; t += 3, w += 6) {
+      wireIdx[w] = idx[t]; wireIdx[w+1] = idx[t+1];
+      wireIdx[w+2] = idx[t+1]; wireIdx[w+3] = idx[t+2];
+      wireIdx[w+4] = idx[t+2]; wireIdx[w+5] = idx[t];
+    }
+    const wireVao = gl.createVertexArray(); gl.bindVertexArray(wireVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    const wireIbo = gl.createBuffer(); bufs.push(wireIbo);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIbo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, wireIdx, gl.STATIC_DRAW);
 
     const makeLines = (arr) => {
       const v = gl.createVertexArray(); gl.bindVertexArray(v);
@@ -1186,7 +1361,8 @@ function rebuildAllGpuBuffers() {
     }
 
     APP.gpuBodies.set(b.id, {
-      vao, ibo, triCount: idx.length, edgeVao, edgeCount: edges.length/3,
+      vao, ibo, triCount: idx.length, wireVao, wireIbo, wireCount: wireIdx.length,
+      edgeVao, edgeCount: edges.length/3,
       cageVao, cageCount: cage.length/3, faceMap, bufs, pos, idx, tface
     });
   }
@@ -1554,20 +1730,31 @@ document.getElementById('openSketch').onclick = () => {
   if (APP.pickedFace) openSketchOnFace(APP.pickedFace.bodyId, APP.pickedFace.faceIndex);
   else openWorldSketchModal();
 };
-document.getElementById('presetSel').onchange = e => runCmd({ op: 'preset', preset: e.target.value }, true);
+function setShaderMode(mode) {
+  APP.shaderMode = mode;
+  document.querySelectorAll('[data-shader]').forEach(x => x.classList.toggle('active', parseInt(x.dataset.shader, 10) === mode));
+  document.getElementById('repLegend').classList.toggle('open', mode === 6);
+  if (mode === 6) setToast('Viewport colored by Geometry Representation: Cyan/Emerald = Solid, Violet = NURBS, Amber = SubD, Rose = Polygon Mesh');
+  renderInspector();
+}
+function toggleWire() {
+  APP.showWire = !APP.showWire;
+  document.getElementById('togWire').classList.toggle('active', APP.showWire);
+  renderInspector();
+}
+
+document.getElementById('presetSel').onchange = e => { APP.repFilter = 'all'; runCmd({ op: 'preset', preset: e.target.value }, true); };
 document.getElementById('btnUndo').onclick = () => runCmd({ op: 'undo' });
 document.getElementById('btnRedo').onclick = () => runCmd({ op: 'redo' });
 document.getElementById('togEdges').onclick = e => { APP.showEdges = !APP.showEdges; e.target.classList.toggle('active', APP.showEdges); };
+document.getElementById('togWire').onclick  = () => toggleWire();
 document.getElementById('togCage').onclick  = e => { APP.showCage  = !APP.showCage;  e.target.classList.toggle('active', APP.showCage); };
 
 document.querySelectorAll('[data-tool]').forEach(btn => {
   btn.onclick = () => { APP.createTool = btn.dataset.tool; renderInspector(); };
 });
 document.querySelectorAll('[data-shader]').forEach(btn => {
-  btn.onclick = () => {
-    APP.shaderMode = parseInt(btn.dataset.shader, 10);
-    document.querySelectorAll('[data-shader]').forEach(x => x.classList.toggle('active', x === btn));
-  };
+  btn.onclick = () => setShaderMode(parseInt(btn.dataset.shader, 10));
 });
 
 // Native STEP File Import
@@ -1595,6 +1782,8 @@ window.onkeydown = e => {
     else openWorldSketchModal();
   }
   else if (k === 'r') frameScene();
+  else if (k === 't') setShaderMode(APP.shaderMode === 6 ? 0 : 6);
+  else if (k === 'w') toggleWire();
   else if (k === 'q' && APP.selectedIds.length === 2) doBoolean('difference');
   else if (k === 'c' && APP.pickedEdges && APP.pickedEdges.edgeIndices.length) doChamferEdges(APP.pickedEdges.bodyId);
   else if (k === 'b' && APP.pickedEdges && APP.pickedEdges.edgeIndices.length) doFilletEdges(APP.pickedEdges.bodyId);
@@ -1647,6 +1836,7 @@ function render() {
 
   // 2. Bodies (Surfaces + Sharp Topological Edges)
   const xray = APP.shaderMode === 5;
+  const repMode = APP.shaderMode === 6;
   if (xray) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); }
 
   for (const b of APP.bodies) {
@@ -1654,14 +1844,15 @@ function render() {
     const g = APP.gpuBodies.get(b.id);
     if (!g || !g.triCount) continue;
     const sIdx = APP.selectedIds.indexOf(b.id);
-    const selState = sIdx === 0 ? 1 : (sIdx === 1 ? 2 : 0);
+    const selState = repMode ? 0 : (sIdx === 0 ? 1 : (sIdx === 1 ? 2 : 0));
+    const surfCol = (repMode && b.rep && b.rep.rgb) ? b.rep.rgb : b.color;
 
     gl.useProgram(progSurf);
     gl.uniformMatrix4fv(gl.getUniformLocation(progSurf, 'uMVP'), false, mvp);
     gl.uniform3fv(gl.getUniformLocation(progSurf, 'uOffset'), bodyOffset(b.id));
     gl.uniform3fv(gl.getUniformLocation(progSurf, 'uCamPos'), eye);
-    gl.uniform3fv(gl.getUniformLocation(progSurf, 'uColor'), b.color);
-    gl.uniform1i(gl.getUniformLocation(progSurf, 'uMode'), APP.shaderMode);
+    gl.uniform3fv(gl.getUniformLocation(progSurf, 'uColor'), surfCol);
+    gl.uniform1i(gl.getUniformLocation(progSurf, 'uMode'), repMode ? 0 : APP.shaderMode);
     gl.uniform1i(gl.getUniformLocation(progSurf, 'uSelState'), selState);
 
     gl.bindVertexArray(g.vao);
@@ -1673,7 +1864,7 @@ function render() {
   }
   if (xray) { gl.depthMask(true); gl.disable(gl.BLEND); }
 
-  // 3. Crisp Topological B-Rep Edges, CV Cages, Picked Face, Picked Sharp Edges & 3D Gizmos
+  // 3. Crisp Topological B-Rep Edges, Triangle Wireframe, CV Cages, Picked Face, Picked Sharp Edges & 3D Gizmos
   gl.useProgram(progLine);
   gl.uniformMatrix4fv(gl.getUniformLocation(progLine, 'uMVP'), false, mvp);
   for (const b of APP.bodies) {
@@ -1683,6 +1874,17 @@ function render() {
     const off = bodyOffset(b.id);
     gl.uniform3fv(gl.getUniformLocation(progLine, 'uOffset'), off);
     const sIdx = APP.selectedIds.indexOf(b.id);
+    if (APP.showWire && g.wireCount > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      const isPoly = b.rep && b.rep.cat === 'polygon';
+      const wcol = isPoly ? [1.0, 0.52, 0.58, 0.36] : [1.0, 1.0, 1.0, 0.22];
+      gl.uniform4fv(gl.getUniformLocation(progLine, 'uColor'), wcol);
+      gl.bindVertexArray(g.wireVao);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, g.wireIbo);
+      gl.drawElements(gl.LINES, g.wireCount, gl.UNSIGNED_INT, 0);
+      gl.disable(gl.BLEND);
+    }
     if (APP.showEdges && g.edgeCount > 0) {
       const col = APP.selectMode === 'edge'
         ? [0.42, 0.72, 0.92, 0.85]

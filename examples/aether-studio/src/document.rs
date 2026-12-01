@@ -126,6 +126,25 @@ pub enum BodyKind {
     SdfField(SdfBodySpec),
 }
 
+/// Explicit kernel geometry representation descriptor shown in the Outliner, Inspector, and Rep shader.
+#[derive(Debug, Clone, Copy)]
+pub struct RepInfo {
+    /// Short uppercase pill label (`SOLID · BREP`, `SOLID · CURVED`, `NURBS`, `NURBS · CLS-A`, `SUBD · NURBS`, `POLY MESH`).
+    pub pill: &'static str,
+    /// Broad representation category (`solid_planar`, `solid_curved`, `nurbs`, `subd`, `polygon`).
+    pub category: &'static str,
+    /// Human-readable representation title.
+    pub title: &'static str,
+    /// Topological form (`Closed Solid`, `Open Surface Sheet`, `Polygon Triangle Mesh`).
+    pub topology: &'static str,
+    /// Underlying mathematical representation in Aether Kernel.
+    pub math: &'static str,
+    /// Supported modeling and export capabilities.
+    pub ops: &'static str,
+    /// Distinct RGB color for Outliner pills and the `Rep Type` viewport diagnostic shader.
+    pub rgb: [f32; 3],
+}
+
 impl BodyKind {
     pub fn kind_badge(&self) -> &'static str {
         match self {
@@ -135,6 +154,73 @@ impl BodyKind {
             Self::BezierGroup { .. } => "Class-A",
             Self::SubdCage { .. } => "SubD",
             Self::SdfField(_) => "SDF",
+        }
+    }
+
+    pub fn rep_info(&self) -> RepInfo {
+        match self {
+            Self::SolidBRep { .. } => RepInfo {
+                pill: "SOLID · BREP",
+                category: "solid_planar",
+                title: "Closed Planar B-Rep Solid",
+                topology: "Closed 2-Manifold Solid",
+                math: "Exact Analytic Planes + Generational Arena + TNP",
+                ops: "✓ Boolean  ✓ Push/Pull  ✓ Shell  ✓ Sketch-on-Face  ✓ Chamfer/Fillet  ✓ STEP",
+                rgb: [0.22, 0.74, 0.97], // Cyan
+            },
+            Self::CurvedTrimmed { .. } => RepInfo {
+                pill: "SOLID · CURVED",
+                category: "solid_curved",
+                title: "Closed Curved Analytic/NURBS Solid",
+                topology: "Closed Trimmed B-Rep Solid",
+                math: "Exact Cylinder/Sphere/Plane + SSI Trim + Conforming CDT",
+                ops: "✓ Curved SSI Boolean  ✓ STEP FACE_BOUND  ✓ GLB / STL / OBJ",
+                rgb: [0.20, 0.83, 0.60], // Emerald
+            },
+            Self::NurbsGroup { .. } => RepInfo {
+                pill: "NURBS",
+                category: "nurbs",
+                title: "Exact Rational NURBS Surface",
+                topology: "Open Parametric Surface Sheet",
+                math: "Rational B-Spline Surface (Exact Circular Weights)",
+                ops: "✓ Curvature K/H  ✓ Zebra  ✓ STEP B_SPLINE_SURFACE  ✗ Solid Boolean",
+                rgb: [0.65, 0.55, 0.98], // Violet
+            },
+            Self::BezierGroup { .. } => RepInfo {
+                pill: "NURBS · CLS-A",
+                category: "nurbs",
+                title: "Class-A Polynomial Bézier Surface",
+                topology: "Open Single-Span Surface Sheet",
+                math: "Single-Span Bézier Patches (Deg 5×5 / 7×5, Exact G0–G3)",
+                ops: "✓ Live G0–G3 Align  ✓ Thin-Plate Fairing  ✓ CV Cage  ✓ STEP",
+                rgb: [0.76, 0.52, 0.99], // Lavender
+            },
+            Self::SubdCage { polynomial, .. } => RepInfo {
+                pill: "SUBD · NURBS",
+                category: "subd",
+                title: "Catmull-Clark SubD → Exact Spline Patches",
+                topology: "Closed Subdivision Surface",
+                math: if *polynomial {
+                    "Catmull-Clark → C2 Bi-Cubic + Deg-5×5 Polynomial Caps"
+                } else {
+                    "Catmull-Clark → C2 Bi-Cubic + Loop-Schaefer Exact G1 Gregory"
+                },
+                ops: "✓ Level 0–2  ✓ Gregory / Deg-5×5 Toggle  ✓ CV Cage  ✓ STEP",
+                rgb: [0.98, 0.75, 0.14], // Amber Gold
+            },
+            Self::SdfField(spec) => RepInfo {
+                pill: "POLY MESH",
+                category: "polygon",
+                title: "Polygon Triangle Mesh (Implicit SDF)",
+                topology: "Tessellated Polygon Mesh (Not B-Rep / Not NURBS)",
+                math: if spec.gyroid {
+                    "Implicit TPMS Gyroid SDF → Marching Tetrahedra Mesh"
+                } else {
+                    "Implicit Sharp CSG SDF → Sparse Octree Dual Contour QEF"
+                },
+                ops: "✓ Binary STL (3D Print)  ✓ GLB / OBJ  ✗ STEP  ✗ B-Rep Ops",
+                rgb: [0.98, 0.44, 0.52], // Rose Coral
+            },
         }
     }
 }
@@ -1252,12 +1338,22 @@ impl StudioDoc {
                 _ => String::new(),
             };
 
+            let rep = b.kind.rep_info();
             let _ = write!(
                 bodies_json,
-                r#"{{"id":{},"name":"{}","badge":"{}","visible":{},"color":[{:.3},{:.3},{:.3}],"has_step":{},"verts":{},"tris":{},"aabb":[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}],"metrics":{},"faces":{},"pick_edges":{},"pos":"{}","nrm":"{}","kh":"{}","idx":"{}","tface":"{}","edges":"{}","cage":"{}"{}}}"#,
+                r#"{{"id":{},"name":"{}","badge":"{}","rep":{{"pill":"{}","cat":"{}","title":"{}","topo":"{}","math":"{}","ops":"{}","rgb":[{:.3},{:.3},{:.3}]}},"visible":{},"color":[{:.3},{:.3},{:.3}],"has_step":{},"verts":{},"tris":{},"aabb":[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}],"metrics":{},"faces":{},"pick_edges":{},"pos":"{}","nrm":"{}","kh":"{}","idx":"{}","tface":"{}","edges":"{}","cage":"{}"{}}}"#,
                 b.id,
                 escape_js(&b.name),
                 b.kind.kind_badge(),
+                escape_js(rep.pill),
+                escape_js(rep.category),
+                escape_js(rep.title),
+                escape_js(rep.topology),
+                escape_js(rep.math),
+                escape_js(rep.ops),
+                rep.rgb[0],
+                rep.rgb[1],
+                rep.rgb[2],
                 b.visible,
                 b.color[0],
                 b.color[1],
@@ -3205,5 +3301,29 @@ mod tests {
             72,
             "all-12-edge filleted box (8 segs) should have only the 8*9=72 symmetric corner miter creases"
         );
+
+        // 10. Explicit Geometry Representation metadata emitted for Solid, NURBS, Class-A, SubD, and Polygon SDF
+        doc.execute_command(r#"{"op":"create_revolve","base_r":1.6,"neck_r":0.8,"h":3.2,"sweep_deg":270}"#)
+            .expect("create_revolve succeeds");
+        doc.execute_command(r#"{"op":"create_class_a","crown_a":0.4,"crown_b":-0.8,"continuity":"G3","fair":true}"#)
+            .expect("create_class_a succeeds");
+        doc.execute_command(r#"{"op":"create_subd","topo":"cube","valence":4,"levels":1,"polynomial":true}"#)
+            .expect("create_subd succeeds");
+        doc.execute_command(r#"{"op":"create_sdf","mode":"sharp","blend_k":0.0,"res":16}"#)
+            .expect("create_sdf succeeds");
+        let rep_json = doc.to_scene_json();
+        for expected in [
+            r#""pill":"SOLID · BREP","cat":"solid_planar""#,
+            r#""pill":"SOLID · CURVED","cat":"solid_curved""#,
+            r#""pill":"NURBS","cat":"nurbs""#,
+            r#""pill":"NURBS · CLS-A","cat":"nurbs""#,
+            r#""pill":"SUBD · NURBS","cat":"subd""#,
+            r#""pill":"POLY MESH","cat":"polygon""#,
+        ] {
+            assert!(
+                rep_json.contains(expected),
+                "scene JSON missing expected rep metadata: {expected}"
+            );
+        }
     }
 }
