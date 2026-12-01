@@ -1,5 +1,6 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -106,55 +107,87 @@ fn handle_connection(mut stream: TcpStream, doc: Arc<Mutex<StudioDoc>>) {
             let _ = send_http(&mut stream, "200 OK", "application/json", "", json.as_bytes());
         }
         ("POST", "/api/cmd") => {
-            let resp = if let Ok(mut guard) = doc.lock() {
-                match guard.execute_command(&body_str) {
-                    Ok(_) => ("200 OK", guard.to_scene_json()),
-                    Err(e) => (
+            // Run on an isolated clone inside `catch_unwind` so a kernel panic can NEVER crash
+            // the server or poison the document mutex!
+            let snapshot = doc.lock().ok().map(|g| g.clone());
+            let resp = if let Some(mut working) = snapshot {
+                let outcome = catch_unwind(AssertUnwindSafe(|| working.execute_command(&body_str)));
+                match outcome {
+                    Ok(Ok(_)) => {
+                        let json = working.to_scene_json();
+                        if let Ok(mut guard) = doc.lock() {
+                            *guard = working;
+                        }
+                        ("200 OK", json)
+                    }
+                    Ok(Err(e)) => (
                         "400 Bad Request",
                         format!(
                             r#"{{"ok":false,"error":"{}"}}"#,
                             kernel_sdk::viewer::escape_js(&e)
                         ),
                     ),
+                    Err(_) => (
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"error":"Kernel operation aborted safely (geometry limit reached — try smaller radius or undo)"}"#.into(),
+                    ),
                 }
             } else {
                 (
                     "500 Internal Server Error",
-                    r#"{"ok":false,"error":"lock poisoned"}"#.into(),
+                    r#"{"ok":false,"error":"lock unavailable"}"#.into(),
                 )
             };
             let _ = send_http(&mut stream, resp.0, "application/json", "", resp.1.as_bytes());
         }
         ("POST", "/api/gcs") => {
-            let (status, resp) = match solve_gcs_preview(&body_str) {
-                Ok(ok_json) => ("200 OK", ok_json),
-                Err(e) => (
+            let (status, resp) = match catch_unwind(|| solve_gcs_preview(&body_str)) {
+                Ok(Ok(ok_json)) => ("200 OK", ok_json),
+                Ok(Err(e)) => (
                     "400 Bad Request",
                     format!(
                         r#"{{"ok":false,"error":"{}"}}"#,
                         kernel_sdk::viewer::escape_js(&e)
                     ),
                 ),
+                Err(_) => (
+                    "500 Internal Server Error",
+                    r#"{"ok":false,"error":"GCS solver aborted safely"}"#.into(),
+                ),
             };
             let _ = send_http(&mut stream, status, "application/json", "", resp.as_bytes());
         }
         ("POST", "/api/import/step") => {
             let filename = parse_query_str(raw_target, "name").unwrap_or_else(|| "imported".into());
-            let resp = if let Ok(mut guard) = doc.lock() {
-                match guard.import_step(&filename, &body_str) {
-                    Ok(_) => ("200 OK", guard.to_scene_json()),
-                    Err(e) => (
+            let snapshot = doc.lock().ok().map(|g| g.clone());
+            let resp = if let Some(mut working) = snapshot {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    working.import_step(&filename, &body_str)
+                }));
+                match outcome {
+                    Ok(Ok(_)) => {
+                        let json = working.to_scene_json();
+                        if let Ok(mut guard) = doc.lock() {
+                            *guard = working;
+                        }
+                        ("200 OK", json)
+                    }
+                    Ok(Err(e)) => (
                         "400 Bad Request",
                         format!(
                             r#"{{"ok":false,"error":"{}"}}"#,
                             kernel_sdk::viewer::escape_js(&e)
                         ),
                     ),
+                    Err(_) => (
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"error":"STEP import aborted safely"}"#.into(),
+                    ),
                 }
             } else {
                 (
                     "500 Internal Server Error",
-                    r#"{"ok":false,"error":"lock poisoned"}"#.into(),
+                    r#"{"ok":false,"error":"lock unavailable"}"#.into(),
                 )
             };
             let _ = send_http(&mut stream, resp.0, "application/json", "", resp.1.as_bytes());
@@ -225,9 +258,24 @@ fn handle_connection(mut stream: TcpStream, doc: Arc<Mutex<StudioDoc>>) {
 
 /// Runs the local Aether Studio HTTP/1.1 + WebGL2 server until interrupted.
 pub fn serve(port: u16, open_browser: bool) -> io::Result<()> {
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let listener = TcpListener::bind(addr)?;
-    let url = format!("http://127.0.0.1:{port}");
+    let mut bound: Option<(TcpListener, u16)> = None;
+    let mut last_err = None;
+    for candidate in port..=port.saturating_add(10) {
+        let addr: SocketAddr = ([127, 0, 0, 1], candidate).into();
+        match TcpListener::bind(addr) {
+            Ok(l) => {
+                bound = Some((l, candidate));
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let (listener, actual_port) = match bound {
+        Some(pair) => pair,
+        None => return Err(last_err.unwrap_or_else(|| io::Error::other("failed to bind port"))),
+    };
+
+    let url = format!("http://127.0.0.1:{actual_port}");
     println!("=========================================================================");
     println!("  Aether Studio — Pure-Rust Direct-Modeling CAD Workbench");
     println!("  Open in browser: {url}");
@@ -245,7 +293,10 @@ pub fn serve(port: u16, open_browser: bool) -> io::Result<()> {
             continue;
         };
         let state = Arc::clone(&doc);
-        thread::spawn(move || handle_connection(stream, state));
+        let _ = thread::Builder::new()
+            .name("aether-http".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || handle_connection(stream, state));
     }
     Ok(())
 }

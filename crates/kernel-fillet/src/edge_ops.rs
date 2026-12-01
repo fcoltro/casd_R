@@ -78,11 +78,16 @@ fn build_prism_in_frame(
     let mut face_ids = Vec::with_capacity(m + 2);
 
     let mut add_face = |verts: Vec<_>, normal: DVec3, tag_label: &'static str| {
+        if verts.len() < 3 || normal.length_squared() < 1e-20 {
+            return;
+        }
         let centroid = verts.iter().fold(DVec3::ZERO, |acc, &vid| {
             acc + brep.vertices.get(vid).unwrap().point
         }) / (verts.len() as f64);
         let n = normal.normalize();
-        let pl = Plane::from_origin_normal(centroid, n).expect("valid plane normal");
+        let Ok(pl) = Plane::from_origin_normal(centroid, n) else {
+            return;
+        };
         let tag = brep.provenance.record(
             feature,
             ProvenanceOp::Created,
@@ -176,13 +181,14 @@ fn compute_edge_local_geometry(
         ));
     }
 
-    // Decide cleanly whether to extend cutter past open corners (so drafted/slanted end faces cut cleanly!)
+    // Decide cleanly whether to extend cutter past open corners (including already-filleted corners!)
+    // without gouging true blind interior corners (e.g., a boss rising from a wider base plate).
     let (z_start, z_end) = if edge.is_convex {
-        let probe_in = (u1_3 + u2_3).normalize() * (leg_dist * 0.25);
-        let probe_eps = (edge.length * 0.05).clamp(1e-3, 0.05);
+        let probe_in = (u1_3 + u2_3).normalize() * 2e-3;
+        let probe_eps = (edge.length * 0.08).clamp(0.01, 0.08);
         let start_open = !brep.contains_point(solid_id, edge.start - e_axis * probe_eps + probe_in);
         let end_open = !brep.contains_point(solid_id, edge.end + e_axis * probe_eps + probe_in);
-        let ext = leg_dist * 1.35 + 0.08;
+        let ext = leg_dist * 1.20 + 0.05;
         (
             if start_open { -ext } else { 0.0 },
             if end_open { edge.length + ext } else { edge.length },
@@ -283,16 +289,28 @@ pub fn chamfer_brep_edges(
     for (k, orig) in targets.iter().enumerate() {
         // Re-locate the matching live edge on the updated solid (handles shortened edges at shared corners!)
         let cur_edges = brep.extract_edges(cur_solid);
-        let live_edge = find_matching_edge(&cur_edges, orig).unwrap_or_else(|| orig.clone());
+        let Some(live_edge) = find_matching_edge(&cur_edges, orig) else {
+            continue;
+        };
+        let mut trial_brep = brep.clone();
         let res = chamfer_brep_edge(
-            brep,
+            &mut trial_brep,
             cur_solid,
             &live_edge,
             distance,
             FeatureId(feature_base.0 + k as u64),
         )?;
+        if !res.manifold.is_closed_manifold || res.manifold.face_count < 4 {
+            return Err(FilletError::InvalidParameter(
+                "chamfer distance too large for adjacent wall — try a smaller distance",
+            ));
+        }
+        *brep = trial_brep;
         cur_solid = res.solid;
         applied += 1;
+    }
+    if applied == 0 {
+        return Err(FilletError::InvalidParameter("no matching sharp edges found"));
     }
 
     let manifold = brep.validate_solid(cur_solid);
@@ -347,7 +365,7 @@ pub fn fillet_brep_edge(
     arc_segments: usize,
     feature: FeatureId,
 ) -> Result<EdgeFilletResult, FilletError> {
-    let n_seg = arc_segments.clamp(4, 24);
+    let n_seg = arc_segments.clamp(6, 20);
     let theta_est = edge
         .normal_a
         .normalize()
@@ -388,43 +406,26 @@ pub fn fillet_brep_edge(
     arc_pts[n_seg] = q2;
 
     let (poly, bool_op) = if edge.is_convex {
-        let delta = leg * 0.35 + 0.06;
-        // Extend first & last chords slightly outside Face 1 / Face 2 so intersections are strictly transverse
-        let first_dir = (arc_pts[0] - arc_pts[1]).normalize();
-        let first_n = DVec2::new(-first_dir.y, first_dir.x);
-        let p1_ext = intersect_lines_2d(first_n, first_n.dot(q1), g.n1, delta)
-            .unwrap_or(q1 + g.n1 * delta);
-
-        let last_dir = (arc_pts[n_seg] - arc_pts[n_seg - 1]).normalize();
-        let last_n = DVec2::new(-last_dir.y, last_dir.x);
-        let p2_ext = intersect_lines_2d(last_n, last_n.dot(q2), g.n2, delta)
-            .unwrap_or(q2 + g.n2 * delta);
-
+        // Strictly local perpendicular outer clearance — ZERO lateral overshoot past Q1/Q2!
+        let delta = (leg * 0.25 + 0.02).clamp(0.02, 0.12);
+        let p1_out = q1 + g.n1 * delta;
+        let p2_out = q2 + g.n2 * delta;
         let apex = intersect_lines_2d(g.n1, delta, g.n2, delta)
             .ok_or(FilletError::InvalidParameter("degenerate fillet cutter apex"))?;
 
         let mut poly = Vec::with_capacity(n_seg + 4);
-        poly.push(p1_ext);
+        poly.push(p1_out);
         poly.push(apex);
-        poly.push(p2_ext);
-        // Walk arc back from interior Q2 -> Q1 (omitting Q2/Q1 themselves if collinear with extended chords)
-        for &pt in arc_pts[1..n_seg].iter().rev() {
+        poly.push(p2_out);
+        for &pt in arc_pts.iter().rev() {
             poly.push(pt);
         }
         (poly, BooleanOp::Difference)
     } else {
-        // Concave fillet rib tucked slightly into both adjacent faces
-        let tuck = (leg * 0.08).clamp(1e-3, 0.05);
-        let first_dir = (arc_pts[0] - arc_pts[1]).normalize();
-        let first_n = DVec2::new(-first_dir.y, first_dir.x);
-        let p1_in = intersect_lines_2d(first_n, first_n.dot(q1), g.n1, -tuck)
-            .unwrap_or(q1 - g.n1 * tuck);
-
-        let last_dir = (arc_pts[n_seg] - arc_pts[n_seg - 1]).normalize();
-        let last_n = DVec2::new(-last_dir.y, last_dir.x);
-        let p2_in = intersect_lines_2d(last_n, last_n.dot(q2), g.n2, -tuck)
-            .unwrap_or(q2 - g.n2 * tuck);
-
+        // Concave fillet rib tucked strictly locally into both adjacent faces — ZERO lateral overshoot!
+        let tuck = (leg * 0.06).clamp(1e-3, 0.04);
+        let p1_in = q1 - g.n1 * tuck;
+        let p2_in = q2 - g.n2 * tuck;
         let apex = intersect_lines_2d(g.n1, -tuck, g.n2, -tuck)
             .ok_or(FilletError::InvalidParameter("degenerate concave fillet apex"))?;
 
@@ -432,7 +433,7 @@ pub fn fillet_brep_edge(
         poly.push(p1_in);
         poly.push(apex);
         poly.push(p2_in);
-        for &pt in arc_pts[1..n_seg].iter().rev() {
+        for &pt in arc_pts.iter().rev() {
             poly.push(pt);
         }
         (poly, BooleanOp::Union)
@@ -474,18 +475,30 @@ pub fn fillet_brep_edges(
     let mut applied = 0usize;
     for (k, orig) in targets.iter().enumerate() {
         let cur_edges = brep.extract_edges(cur_solid);
-        let live_edge = find_matching_edge(&cur_edges, orig).unwrap_or_else(|| orig.clone());
+        let Some(live_edge) = find_matching_edge(&cur_edges, orig) else {
+            continue;
+        };
+        let mut trial_brep = brep.clone();
         let res = fillet_brep_edge(
-            brep,
+            &mut trial_brep,
             cur_solid,
             &live_edge,
             radius,
             arc_segments,
             FeatureId(feature_base.0 + k as u64),
         )?;
+        if !res.manifold.is_closed_manifold || res.manifold.face_count < 4 {
+            return Err(FilletError::InvalidParameter(
+                "fillet radius too large for adjacent wall — try a smaller radius",
+            ));
+        }
+        *brep = trial_brep;
         cur_solid = res.solid;
         exact_nurbs.extend(res.exact_nurbs_fillets);
         applied += 1;
+    }
+    if applied == 0 {
+        return Err(FilletError::InvalidParameter("no matching sharp edges found"));
     }
 
     let manifold = brep.validate_solid(cur_solid);
@@ -667,5 +680,37 @@ mod tests {
             .expect("3-meeting-edge fillet succeeds");
         assert!(f_res.manifold.is_closed_manifold);
         assert_eq!(f_res.manifold.euler_characteristic, 2);
+    }
+
+    #[test]
+    fn fillet_all_twelve_box_edges_stays_fast_compact_and_closed_manifold() {
+        let mut brep = BRep::new();
+        let bx = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 3.0, 2.0), FeatureId(1));
+        let all_edges: Vec<usize> = (0..12).collect();
+
+        let res = fillet_brep_edges(&mut brep, bx, &all_edges, 0.30, 6, FeatureId(100))
+            .expect("all-12-edge box fillet succeeds");
+        assert!(
+            res.manifold.is_closed_manifold,
+            "all-12-edge filleted box must stay closed manifold"
+        );
+        assert_eq!(res.manifold.euler_characteristic, 2);
+        // Exact mathematical minimum face count: 6 flat box faces + 12 edges * 6 arc strips = 78 faces!
+        // Zero BSP cross-section splits anywhere on the entire solid!
+        assert_eq!(
+            res.manifold.face_count, 78,
+            "expected exact 78 merged faces (6 + 12*6), got {}",
+            res.manifold.face_count
+        );
+
+        // Single-edge Box fillet: exact 6 box faces + 8 arc strips = 14 faces!
+        let mut b1 = BRep::new();
+        let bx1 = b1.create_box(DVec3::ZERO, DVec3::new(4.0, 3.0, 2.0), FeatureId(1));
+        let e0 = b1.extract_edges(bx1)[0].clone();
+        let r1 = fillet_brep_edge(&mut b1, bx1, &e0, 0.30, 8, FeatureId(2))
+            .expect("single-edge fillet succeeds");
+        assert!(r1.manifold.is_closed_manifold);
+        assert_eq!(r1.manifold.euler_characteristic, 2);
+        assert_eq!(r1.manifold.face_count, 14, "expected exact 14 faces (6 + 8)");
     }
 }

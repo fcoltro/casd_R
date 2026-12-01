@@ -470,12 +470,12 @@ function renderInspector() {
         <button class="btn btn-gold" onclick="doChamferEdges(${body.id})">Apply Edge Chamfer (C)</button>
         <div class="sec-hd" style="margin-top:4px;">Rolling-Ball Edge Fillet (B)</div>
         <div class="field">
-          <label>Fillet Radius R: <b id="flVal">0.30</b></label>
-          <input type="range" id="flRad" min="0.05" max="1.20" step="0.05" value="0.30" oninput="document.getElementById('flVal').textContent=parseFloat(this.value).toFixed(2)" />
+          <label>Fillet Radius R: <b id="flVal">0.25</b></label>
+          <input type="range" id="flRad" min="0.03" max="1.20" step="0.02" value="0.25" oninput="document.getElementById('flVal').textContent=parseFloat(this.value).toFixed(2)" />
         </div>
         <div class="field">
-          <label>Arc Smoothness (Segments): <b id="flSegVal">8</b></label>
-          <input type="range" id="flSeg" min="4" max="16" step="2" value="8" oninput="document.getElementById('flSegVal').textContent=this.value" />
+          <label>Arc Smoothness (Segments): <b id="flSegVal">10</b></label>
+          <input type="range" id="flSeg" min="6" max="16" step="2" value="10" oninput="document.getElementById('flSegVal').textContent=this.value" />
         </div>
         <button class="btn btn-primary" onclick="doFilletEdges(${body.id})">Apply Rolling-Ball Fillet (B)</button>
         <div class="prop-grid">

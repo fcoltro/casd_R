@@ -226,9 +226,15 @@ impl BRep {
         }
     }
 
-    /// Extracts all sharp topological edges (`dihedral >= 1.1°`) of a closed `BRep` solid,
-    /// classified as convex (outer) or concave (inner/reflex).
+    /// Extracts all sharp topological feature edges (`dihedral >= 20°`) of a closed `BRep` solid,
+    /// filtering out both coplanar splits and smooth curved-fillet tessellation facets.
     pub fn extract_edges(&self, solid_id: SolidId) -> Vec<SolidEdge> {
+        self.extract_sharp_edges(solid_id, 20.0_f64.to_radians())
+    }
+
+    /// Extracts all topological edges of a closed `BRep` solid whose dihedral angle between
+    /// adjacent face normals is at least `min_dihedral_rad`, classified as convex or concave.
+    pub fn extract_sharp_edges(&self, solid_id: SolidId, min_dihedral_rad: f64) -> Vec<SolidEdge> {
         let Some(solid) = self.solids.get(solid_id) else {
             return Vec::new();
         };
@@ -299,8 +305,8 @@ impl BRep {
             };
             let dot = ha.normal.dot(hb.normal).clamp(-1.0, 1.0);
             let dihedral_rad = dot.acos();
-            if dihedral_rad < 0.02 {
-                // Skip coplanar split edges
+            if dihedral_rad < min_dihedral_rad {
+                // Skip coplanar split edges and smooth fillet arc creases
                 continue;
             }
             let seg = ha.pb - ha.pa;

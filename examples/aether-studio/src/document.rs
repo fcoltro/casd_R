@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -151,7 +151,7 @@ pub struct SceneBody {
 }
 
 /// Complete direct-modeling CAD document with undo/redo history and kernel operations.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StudioDoc {
     pub bodies: Vec<SceneBody>,
     next_id: u64,
@@ -1338,12 +1338,9 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
     let mut normals = Vec::new();
     let mut triangles = Vec::new();
     let mut tri_face_idx = Vec::new();
-    let mut edge_lines = Vec::new();
     let mut faces_meta = Vec::new();
 
-    // Deduplicate undirected B-Rep boundary edges cleanly
     type QuantPt = (i64, i64, i64);
-    let mut seen_edges: HashSet<(QuantPt, QuantPt)> = HashSet::new();
     let qpt = |p: DVec3| -> QuantPt {
         (
             (p.x * 1e5).round() as i64,
@@ -1351,6 +1348,25 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
             (p.z * 1e5).round() as i64,
         )
     };
+
+    // Pass 1: accumulate incident face normals per quantized 3D vertex for smooth fillet shading
+    // (vertices across smooth creases <= 28° share smooth normals; sharp corners stay crisp!)
+    let mut vert_face_normals: HashMap<QuantPt, Vec<DVec3>> = HashMap::new();
+    if let Some(solid) = brep.solids.get(solid_id) {
+        for &fid in &solid.faces {
+            let Some(face) = brep.faces.get(fid) else {
+                continue;
+            };
+            let n = face.normal.normalize();
+            for &vid in &face.vertices {
+                if let Some(v) = brep.vertices.get(vid) {
+                    vert_face_normals.entry(qpt(v.point)).or_default().push(n);
+                }
+            }
+        }
+    }
+
+    const SMOOTH_COS_THRESHOLD: f64 = 0.883; // cos(28°) — smooths rolling-ball fillets, keeps 45° chamfers & 90° edges crisp
 
     if let Some(solid) = brep.solids.get(solid_id) {
         for (fi, &fid) in solid.faces.iter().enumerate() {
@@ -1369,17 +1385,7 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
 
             let mut segs = Vec::with_capacity(m);
             for k in 0..m {
-                let pa = pts[k];
-                let pb = pts[(k + 1) % m];
-                segs.push([pa, pb]);
-                let qa = qpt(pa);
-                let qb = qpt(pb);
-                if qa != qb {
-                    let key = if qa < qb { (qa, qb) } else { (qb, qa) };
-                    if seen_edges.insert(key) {
-                        edge_lines.push([pa, pb]);
-                    }
-                }
+                segs.push([pts[k], pts[(k + 1) % m]]);
             }
 
             let n = face.normal.normalize();
@@ -1409,7 +1415,20 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
             let base = positions.len() as u32;
             for &p in &pts {
                 positions.push(p);
-                normals.push(n);
+                // Crease-angle smooth normal: average only adjacent normals within 28° of `n`
+                let mut smooth_n = n;
+                if let Some(adj) = vert_face_normals.get(&qpt(p)) {
+                    let mut sum = DVec3::ZERO;
+                    for &an in adj {
+                        if an.dot(n) >= SMOOTH_COS_THRESHOLD {
+                            sum += an;
+                        }
+                    }
+                    if sum.length_squared() > 1e-12 {
+                        smooth_n = sum.normalize();
+                    }
+                }
+                normals.push(smooth_n);
             }
             for [ia, ib, ic] in ear_clip_2d(&pts2) {
                 triangles.push([base + ia as u32, base + ib as u32, base + ic as u32]);
@@ -1418,6 +1437,8 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
         }
     }
 
+    // Extract ONLY sharp topological feature edges (>= 20°) so flat faces have zero internal
+    // coplanar split lines and curved fillets render smoothly without cross-section clutter!
     let edges_meta: Vec<EdgeMeta> = brep
         .extract_edges(solid_id)
         .into_iter()
@@ -1430,6 +1451,7 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
             is_convex: e.is_convex,
         })
         .collect();
+    let edge_lines: Vec<[DVec3; 2]> = edges_meta.iter().map(|e| [e.start, e.end]).collect();
     let rep = brep.validate_solid(solid_id);
     let (aabb_min, aabb_max) = compute_aabb(&positions);
     let curvatures_kh = vec![(0.0, 0.0); positions.len()];
@@ -3166,5 +3188,22 @@ mod tests {
             assert!(gcs.contains("\"ok\":true"), "gcs = {gcs}");
             assert!(gcs.contains("\"points\":["), "gcs = {gcs}");
         }
+
+        // 9. Fillet ALL 12 edges of a Box -> exact 102 merged faces (6 + 12*8), zero cross-sections!
+        doc.execute_command(r#"{"op":"create_box","w":4.0,"d":3.0,"h":2.0,"x":-10.0,"y":0.0,"z":0.0}"#)
+            .expect("create box for 12-edge fillet");
+        let f12_id = doc.bodies.last().unwrap().id;
+        let f12_msg = doc
+            .execute_command(&format!(
+                r#"{{"op":"fillet_edges","id":{f12_id},"edges":[0,1,2,3,4,5,6,7,8,9,10,11],"radius":0.30,"segments":8}}"#
+            ))
+            .expect("all-12-edge box fillet succeeds cleanly");
+        assert!(f12_msg.contains("102 faces"), "expected exact 102 faces, got: {f12_msg}");
+        let f12_body = doc.bodies.iter().find(|b| b.id == f12_id).unwrap();
+        assert_eq!(
+            f12_body.cache.edge_lines.len(),
+            72,
+            "all-12-edge filleted box (8 segs) should have only the 8*9=72 symmetric corner miter creases"
+        );
     }
 }

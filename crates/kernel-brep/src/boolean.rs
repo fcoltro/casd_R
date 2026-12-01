@@ -20,19 +20,31 @@ struct Poly {
     verts: Vec<DVec3>,
     normal: DVec3,
     d: f64,
-    origin_tag: PersistentTag,
+    origin_tags: Vec<PersistentTag>,
     was_split: bool,
     inverted: bool,
 }
 
 impl Poly {
     fn from_verts(
-        verts: Vec<DVec3>,
+        raw_verts: Vec<DVec3>,
         normal: DVec3,
-        origin_tag: PersistentTag,
+        origin_tags: Vec<PersistentTag>,
         was_split: bool,
         inverted: bool,
     ) -> Option<Self> {
+        let mut verts: Vec<DVec3> = Vec::with_capacity(raw_verts.len());
+        for v in raw_verts {
+            if verts
+                .last()
+                .is_none_or(|&prev| (v - prev).length_squared() > 1e-16)
+            {
+                verts.push(v);
+            }
+        }
+        while verts.len() >= 2 && (verts[0] - *verts.last().unwrap()).length_squared() <= 1e-16 {
+            verts.pop();
+        }
         if verts.len() < 3 {
             return None;
         }
@@ -46,12 +58,15 @@ impl Poly {
             return None;
         }
         let n = normal.normalize();
+        if n.length_squared() < 0.5 {
+            return None;
+        }
         let d = n.dot(verts[0]);
         Some(Self {
             verts,
             normal: n,
             d,
-            origin_tag,
+            origin_tags,
             was_split,
             inverted,
         })
@@ -66,7 +81,7 @@ impl Poly {
             verts,
             normal,
             d,
-            origin_tag: self.origin_tag,
+            origin_tags: self.origin_tags.clone(),
             was_split: self.was_split,
             inverted: !self.inverted,
         }
@@ -142,12 +157,67 @@ fn split_polygon(poly: &Poly, plane_n: DVec3, plane_d: f64) -> SplitResult {
     }
 
     SplitResult::Spanning(
-        Poly::from_verts(f_verts, poly.normal, poly.origin_tag, true, poly.inverted),
-        Poly::from_verts(b_verts, poly.normal, poly.origin_tag, true, poly.inverted),
+        Poly::from_verts(f_verts, poly.normal, poly.origin_tags.clone(), true, poly.inverted),
+        Poly::from_verts(b_verts, poly.normal, poly.origin_tags.clone(), true, poly.inverted),
     )
 }
 
-/// Exact BSP tree node for planar B-Rep solid Boolean classification.
+const MAX_BSP_DEPTH: usize = 96;
+
+/// Evaluates how balanced and split-free a candidate plane `(pn, pd)` is for `polygons`.
+fn choose_split_plane(polygons: &[Poly]) -> (DVec3, f64) {
+    let n = polygons.len();
+    if n <= 3 {
+        return (polygons[0].normal, polygons[0].d);
+    }
+    // Sample up to 16 candidate planes evenly across `polygons` for O(N) balanced BSP construction
+    let step = (n / 16).max(1);
+    let mut best_score = usize::MAX;
+    let mut best = (polygons[0].normal, polygons[0].d);
+
+    let mut idx = 0;
+    while idx < n {
+        let pn = polygons[idx].normal;
+        let pd = polygons[idx].d;
+        let mut splits = 0usize;
+        let mut front = 0usize;
+        let mut back = 0usize;
+        for p in polygons {
+            let mut has_f = false;
+            let mut has_b = false;
+            for &v in &p.verts {
+                let t = pn.dot(v) - pd;
+                if t > EPS {
+                    has_f = true;
+                } else if t < -EPS {
+                    has_b = true;
+                }
+                if has_f && has_b {
+                    break;
+                }
+            }
+            if has_f && has_b {
+                splits += 1;
+            } else if has_f {
+                front += 1;
+            } else if has_b {
+                back += 1;
+            }
+        }
+        let score = splits * 8 + front.abs_diff(back);
+        if score < best_score {
+            best_score = score;
+            best = (pn, pd);
+            if score == 0 {
+                break;
+            }
+        }
+        idx += step;
+    }
+    best
+}
+
+/// Exact balanced BSP tree node for planar B-Rep solid Boolean classification.
 struct BspNode {
     plane_n: DVec3,
     plane_d: f64,
@@ -158,11 +228,23 @@ struct BspNode {
 
 impl BspNode {
     fn build(polygons: Vec<Poly>) -> Option<Box<Self>> {
+        Self::build_depth(polygons, 0)
+    }
+
+    fn build_depth(polygons: Vec<Poly>, depth: usize) -> Option<Box<Self>> {
         if polygons.is_empty() {
             return None;
         }
-        let plane_n = polygons[0].normal;
-        let plane_d = polygons[0].d;
+        let (plane_n, plane_d) = choose_split_plane(&polygons);
+        if depth >= MAX_BSP_DEPTH {
+            return Some(Box::new(Self {
+                plane_n,
+                plane_d,
+                polys: polygons,
+                front: None,
+                back: None,
+            }));
+        }
         let mut coplanar = Vec::new();
         let mut front = Vec::new();
         let mut back = Vec::new();
@@ -187,8 +269,8 @@ impl BspNode {
             plane_n,
             plane_d,
             polys: coplanar,
-            front: Self::build(front),
-            back: Self::build(back),
+            front: Self::build_depth(front, depth + 1),
+            back: Self::build_depth(back, depth + 1),
         }))
     }
 
@@ -246,7 +328,15 @@ impl BspNode {
     }
 
     fn add_polygons(&mut self, polygons: Vec<Poly>) {
+        self.add_polygons_depth(polygons, 0);
+    }
+
+    fn add_polygons_depth(&mut self, polygons: Vec<Poly>, depth: usize) {
         if polygons.is_empty() {
+            return;
+        }
+        if depth >= MAX_BSP_DEPTH {
+            self.polys.extend(polygons);
             return;
         }
         let mut front = Vec::new();
@@ -268,16 +358,16 @@ impl BspNode {
         }
         if !front.is_empty() {
             if let Some(f) = &mut self.front {
-                f.add_polygons(front);
+                f.add_polygons_depth(front, depth + 1);
             } else {
-                self.front = Self::build(front);
+                self.front = Self::build_depth(front, depth + 1);
             }
         }
         if !back.is_empty() {
             if let Some(b) = &mut self.back {
-                b.add_polygons(back);
+                b.add_polygons_depth(back, depth + 1);
             } else {
-                self.back = Self::build(back);
+                self.back = Self::build_depth(back, depth + 1);
             }
         }
     }
@@ -293,6 +383,73 @@ impl BspNode {
     }
 }
 
+/// Ear-clipping triangulation for arbitrary simple CCW 2D polygons so non-convex faces
+/// (e.g., L-brackets, shelled rims, or concave fillet cutter end-caps) are strictly convex before BSP.
+fn ear_clip_convex_2d(pts: &[(f64, f64)]) -> Vec<[usize; 3]> {
+    let mut rem: Vec<usize> = (0..pts.len()).collect();
+    let mut tris = Vec::with_capacity(pts.len().saturating_sub(2));
+    let cross2 = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| -> f64 {
+        (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+    };
+    let pt_in_tri = |p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)| -> bool {
+        cross2(a, b, p) >= -1e-10 && cross2(b, c, p) >= -1e-10 && cross2(c, a, p) >= -1e-10
+    };
+    let mut guard = rem.len() * rem.len() + 10;
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = rem.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let prev = rem[(i + m - 1) % m];
+            let curr = rem[i];
+            let next = rem[(i + 1) % m];
+            let (a, b, c) = (pts[prev], pts[curr], pts[next]);
+            if cross2(a, b, c) <= 1e-10 {
+                continue;
+            }
+            if !rem
+                .iter()
+                .any(|&idx| idx != prev && idx != curr && idx != next && pt_in_tri(pts[idx], a, b, c))
+            {
+                tris.push([prev, curr, next]);
+                rem.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if rem.len() == 3 {
+        tris.push([rem[0], rem[1], rem[2]]);
+    } else if rem.len() > 3 {
+        for k in 1..(rem.len() - 1) {
+            tris.push([rem[0], rem[k], rem[k + 1]]);
+        }
+    }
+    tris
+}
+
+/// Checks whether a planar 3D polygon is strictly convex (with `normal` pointing outward).
+fn is_convex_3d(verts: &[DVec3], normal: DVec3) -> bool {
+    let m = verts.len();
+    if m <= 3 {
+        return true;
+    }
+    for i in 0..m {
+        let a = verts[i];
+        let b = verts[(i + 1) % m];
+        let c = verts[(i + 2) % m];
+        if (b - a).cross(c - b).dot(normal) < -1e-9 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extracts strictly convex `Poly` faces from a `BRep` solid, automatically decomposing
+/// any non-convex face (L-shapes, concave fillet caps, shelled walls) via ear-clipping.
 fn extract_solid_polys(brep: &BRep, solid_id: SolidId) -> Vec<Poly> {
     let Some(solid) = brep.solids.get(solid_id) else {
         return Vec::new();
@@ -305,8 +462,29 @@ fn extract_solid_polys(brep: &BRep, solid_id: SolidId) -> Vec<Poly> {
                 .iter()
                 .filter_map(|&vid| brep.vertices.get(vid).map(|v| v.point))
                 .collect();
-            if let Some(p) = Poly::from_verts(verts, face.normal, face.tag, false, false) {
-                polys.push(p);
+            if verts.len() < 3 {
+                continue;
+            }
+            let n = face.normal.normalize();
+            if is_convex_3d(&verts, n) {
+                if let Some(p) = Poly::from_verts(verts, n, vec![face.tag], false, false) {
+                    polys.push(p);
+                }
+            } else {
+                // Non-convex face: decompose into strictly convex triangles before BSP splitting!
+                let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+                let u_ax = ref_v.cross(n).normalize();
+                let v_ax = n.cross(u_ax);
+                let pts2: Vec<(f64, f64)> = verts
+                    .iter()
+                    .map(|&p| ((p - verts[0]).dot(u_ax), (p - verts[0]).dot(v_ax)))
+                    .collect();
+                for [ia, ib, ic] in ear_clip_convex_2d(&pts2) {
+                    let tri = vec![verts[ia], verts[ib], verts[ic]];
+                    if let Some(p) = Poly::from_verts(tri, n, vec![face.tag], false, false) {
+                        polys.push(p);
+                    }
+                }
             }
         }
     }
@@ -410,6 +588,220 @@ fn cancel_opposite_duplicate_polys(polys: Vec<Poly>) -> Vec<Poly> {
         .collect()
 }
 
+/// Removes redundant collinear intermediate vertices along straight boundary edges of a polygon.
+fn remove_collinear_verts(verts: &[DVec3], normal: DVec3) -> Vec<DVec3> {
+    let mut cur = verts.to_vec();
+    let mut changed = true;
+    while changed && cur.len() > 3 {
+        changed = false;
+        let m = cur.len();
+        let mut next = Vec::with_capacity(m);
+        for i in 0..m {
+            let prev = cur[(i + m - 1) % m];
+            let p = cur[i];
+            let nxt = cur[(i + 1) % m];
+            let e1 = p - prev;
+            let e2 = nxt - p;
+            let l1 = e1.length();
+            let l2 = e2.length();
+            if l1 < 1e-9 || l2 < 1e-9 {
+                changed = true;
+                continue;
+            }
+            let cross = e1.cross(e2);
+            let sin_ang = cross.length() / (l1 * l2);
+            let dot_dir = (e1 / l1).dot(e2 / l2);
+            if sin_ang < 1e-6 && dot_dir > 0.0 && cross.dot(normal).abs() < 1e-8 * l1 * l2 {
+                changed = true;
+                continue;
+            }
+            next.push(p);
+        }
+        if next.len() >= 3 {
+            cur = next;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+/// Computes signed area of a 3D planar polygon with respect to unit `normal`.
+fn signed_area_3d(verts: &[DVec3], normal: DVec3) -> f64 {
+    if verts.len() < 3 {
+        return 0.0;
+    }
+    let p0 = verts[0];
+    let mut acc = DVec3::ZERO;
+    for i in 1..(verts.len() - 1) {
+        acc += (verts[i] - p0).cross(verts[i + 1] - p0);
+    }
+    0.5 * acc.dot(normal)
+}
+
+/// Merges BSP-fragmented coplanar sibling polygons back into minimal clean planar faces,
+/// eliminating internal cross-section split lines while preserving TNP provenance tags and
+/// safely keeping hole-bordered faces simple (hole-free) for downstream B-Rep operations.
+fn merge_coplanar_polys(polys: Vec<Poly>) -> Vec<Poly> {
+    type QuantPt = (i64, i64, i64);
+    type PlaneKey = (i64, i64, i64, i64);
+
+    let quant_pt = |p: DVec3| -> QuantPt {
+        (
+            (p.x * 1e5).round() as i64,
+            (p.y * 1e5).round() as i64,
+            (p.z * 1e5).round() as i64,
+        )
+    };
+    let plane_key = |p: &Poly| -> PlaneKey {
+        (
+            (p.normal.x * 1e4).round() as i64,
+            (p.normal.y * 1e4).round() as i64,
+            (p.normal.z * 1e4).round() as i64,
+            (p.d * 1e4).round() as i64,
+        )
+    };
+
+    let mut groups: HashMap<PlaneKey, Vec<Poly>> = HashMap::new();
+    let mut group_order: Vec<PlaneKey> = Vec::new();
+    for p in polys {
+        let key = plane_key(&p);
+        if !groups.contains_key(&key) {
+            group_order.push(key);
+        }
+        groups.entry(key).or_default().push(p);
+    }
+
+    let mut merged_out = Vec::new();
+
+    for key in group_order {
+        let group = groups.remove(&key).unwrap_or_default();
+        if group.len() <= 1 {
+            merged_out.extend(group);
+            continue;
+        }
+
+        let normal = group[0].normal;
+        let mut merged_tags: Vec<PersistentTag> = Vec::new();
+        for p in &group {
+            for &t in &p.origin_tags {
+                if !merged_tags.contains(&t) {
+                    merged_tags.push(t);
+                }
+            }
+        }
+        let was_split = group.iter().any(|p| p.was_split);
+        let inverted = group.iter().all(|p| p.inverted);
+        let expected_area: f64 = group.iter().map(|p| signed_area_3d(&p.verts, normal)).sum();
+
+        // Collect all directed boundary half-edges and cancel exact opposite interior twins
+        let mut pt_lookup: HashMap<QuantPt, DVec3> = HashMap::new();
+        let mut edge_counts: HashMap<(QuantPt, QuantPt), isize> = HashMap::new();
+
+        for poly in &group {
+            let m = poly.verts.len();
+            for i in 0..m {
+                let pa = poly.verts[i];
+                let pb = poly.verts[(i + 1) % m];
+                let qa = quant_pt(pa);
+                let qb = quant_pt(pb);
+                if qa == qb {
+                    continue;
+                }
+                pt_lookup.entry(qa).or_insert(pa);
+                pt_lookup.entry(qb).or_insert(pb);
+                *edge_counts.entry((qa, qb)).or_insert(0) += 1;
+            }
+        }
+
+        // Cancel interior opposite twins `(qa, qb)` against `(qb, qa)`
+        let mut rem_adj: HashMap<QuantPt, Vec<QuantPt>> = HashMap::new();
+        let mut total_rem_edges = 0usize;
+        for (&(qa, qb), &cnt) in &edge_counts {
+            let rev = edge_counts.get(&(qb, qa)).copied().unwrap_or(0);
+            let net = cnt - rev;
+            if net > 0 {
+                for _ in 0..net {
+                    rem_adj.entry(qa).or_default().push(qb);
+                    total_rem_edges += 1;
+                }
+            }
+        }
+
+        // Only trace unified loops directly if every boundary vertex is non-pinched (out_degree == 1)
+        let all_simple = total_rem_edges >= 3 && rem_adj.values().all(|nexts| nexts.len() == 1);
+        if all_simple {
+            let mut visited: HashMap<QuantPt, bool> = HashMap::new();
+            let mut loops: Vec<Vec<DVec3>> = Vec::new();
+            let mut ok = true;
+
+            for &start in rem_adj.keys() {
+                if visited.get(&start).copied().unwrap_or(false) {
+                    continue;
+                }
+                let mut cur = start;
+                let mut lp = Vec::new();
+                let mut steps = 0usize;
+                loop {
+                    if visited.insert(cur, true).unwrap_or(false) {
+                        ok = false;
+                        break;
+                    }
+                    lp.push(pt_lookup[&cur]);
+                    let Some(nexts) = rem_adj.get(&cur) else {
+                        ok = false;
+                        break;
+                    };
+                    cur = nexts[0];
+                    steps += 1;
+                    if cur == start {
+                        break;
+                    }
+                    if steps > total_rem_edges + 2 {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok || lp.len() < 3 {
+                    ok = false;
+                    break;
+                }
+                loops.push(lp);
+            }
+
+            // Accept unified simple polygon(s) iff ALL loops have positive area (no inner holes!)
+            // and their total area matches the original group area cleanly!
+            if ok && !loops.is_empty() {
+                let all_positive = loops.iter().all(|lp| signed_area_3d(lp, normal) > 1e-8);
+                let sum_area: f64 = loops.iter().map(|lp| signed_area_3d(lp, normal)).sum();
+                if all_positive && (sum_area - expected_area).abs() <= expected_area.abs() * 1e-3 + 1e-5
+                {
+                    for lp in loops {
+                        let cleaned = remove_collinear_verts(&lp, normal);
+                        if let Some(p) =
+                            Poly::from_verts(cleaned, normal, merged_tags.clone(), was_split, inverted)
+                        {
+                            merged_out.push(p);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Fallback (e.g. a face containing an inner hole or pinched corner): keep original simple polygons
+        // after cleaning redundant collinear vertices on each polygon.
+        for mut p in group {
+            p.verts = remove_collinear_verts(&p.verts, normal);
+            if p.verts.len() >= 3 {
+                merged_out.push(p);
+            }
+        }
+    }
+
+    merged_out
+}
+
 /// Executes an exact 3D B-Rep Boolean operation (`Union`, `Difference`, `Intersection`)
 /// between `solid_a` and `solid_b` inside a precision-preserving `LocalFrame`, resolves all
 /// T-junctions and cancelling coplanar faces so the output is a closed 2-manifold (`χ = 2 - 2g`),
@@ -484,6 +876,8 @@ pub fn boolean_op(
     a.collect_all(&mut result_polys);
     resolve_t_junctions(&mut result_polys);
     result_polys = cancel_opposite_duplicate_polys(result_polys);
+    result_polys = merge_coplanar_polys(result_polys);
+    resolve_t_junctions(&mut result_polys);
     if result_polys.is_empty() {
         return None;
     }
@@ -527,17 +921,20 @@ pub fn boolean_op(
             ProvenanceOp::Survived
         };
 
-        let label = brep
-            .provenance
-            .get(poly.origin_tag)
+        let label = poly
+            .origin_tags
+            .first()
+            .and_then(|&t| brep.provenance.get(t))
             .map(|r| r.semantic_label)
             .unwrap_or("boolean_face");
 
-        let plane = Plane::from_origin_normal(centroid_world, poly.normal).ok()?;
+        let Ok(plane) = Plane::from_origin_normal(centroid_world, poly.normal) else {
+            continue;
+        };
         let new_tag = brep.provenance.record(
             feature,
             prov_op,
-            vec![poly.origin_tag],
+            poly.origin_tags,
             None,
             label,
             centroid_world,
