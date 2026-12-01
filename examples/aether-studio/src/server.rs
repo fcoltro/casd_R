@@ -4,7 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::document::{StudioDoc, solve_gcs_preview};
+use crate::document::{StudioDoc, failed_targets_json, solve_gcs_preview};
 use crate::ui::studio_html;
 
 fn send_http(
@@ -123,8 +123,9 @@ fn handle_connection(mut stream: TcpStream, doc: Arc<Mutex<StudioDoc>>) {
                     Ok(Err(e)) => (
                         "400 Bad Request",
                         format!(
-                            r#"{{"ok":false,"error":"{}"}}"#,
-                            kernel_sdk::viewer::escape_js(&e)
+                            r#"{{"ok":false,"error":"{}"{}}}"#,
+                            kernel_sdk::viewer::escape_js(&e),
+                            failed_targets_json(&body_str)
                         ),
                     ),
                     Err(_) => (

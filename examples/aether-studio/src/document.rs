@@ -51,6 +51,8 @@ pub struct FaceMeta {
     pub boundary_segments: Vec<[DVec3; 2]>,
     /// Face outer boundary projected onto its local `(u_ax, v_ax)` plane centered at `centroid`.
     pub poly_2d: Vec<[f64; 2]>,
+    /// Indices of sharp `EdgeMeta` edges incident to this face (enables `Ctrl+2` domain conversion).
+    pub edge_indices: Vec<usize>,
 }
 
 /// Metadata for each selectable sharp topological edge on a B-Rep solid.
@@ -79,6 +81,8 @@ pub struct DisplayCache {
     pub edge_lines: Vec<[DVec3; 2]>,
     /// Optional Class-A CV control-cage overlay segments.
     pub cage_lines: Vec<[DVec3; 2]>,
+    /// Inspectable 3D vertices / NURBS / Bézier / SubD control points for `1` CV/Vertex mode.
+    pub cv_points: Vec<DVec3>,
     pub faces_meta: Vec<FaceMeta>,
     pub edges_meta: Vec<EdgeMeta>,
     pub aabb_min: DVec3,
@@ -234,6 +238,8 @@ pub struct SceneBody {
     pub id: u64,
     pub name: String,
     pub visible: bool,
+    pub locked: bool,
+    pub group: Option<String>,
     pub color: [f32; 3],
     pub kind: BodyKind,
     pub cache: DisplayCache,
@@ -318,6 +324,8 @@ impl StudioDoc {
             id,
             name: name.into(),
             visible: true,
+            locked: false,
+            group: None,
             color,
             kind,
             cache,
@@ -1016,20 +1024,32 @@ impl StudioDoc {
                 )
             }
             "translate" => {
-                let id = json_u64(json, "id", 0);
+                let ids = target_ids_from_json(json);
                 let delta = DVec3::new(
                     json_f64(json, "dx", 0.0),
                     json_f64(json, "dy", 0.0),
                     json_f64(json, "dz", 0.0),
                 );
-                let idx = self.find_idx(id)?;
+                if ids.is_empty() {
+                    return Err("No body id provided for move".into());
+                }
+                let mut indices = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    indices.push(self.find_idx(*id)?);
+                }
                 self.push_undo();
-                translate_body_kind(&mut self.bodies[idx].kind, delta);
-                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                format!("Moved #{id} by ({:.2}, {:.2}, {:.2})", delta.x, delta.y, delta.z)
+                for idx in indices {
+                    translate_body_kind(&mut self.bodies[idx].kind, delta);
+                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                }
+                if ids.len() == 1 {
+                    format!("Moved #{} by ({:.2}, {:.2}, {:.2})", ids[0], delta.x, delta.y, delta.z)
+                } else {
+                    format!("Moved {} bodies by ({:.2}, {:.2}, {:.2})", ids.len(), delta.x, delta.y, delta.z)
+                }
             }
             "rotate" => {
-                let id = json_u64(json, "id", 0);
+                let ids = target_ids_from_json(json);
                 let axis_str = json_str(json, "axis", "z");
                 let deg = json_f64(json, "deg", 90.0).clamp(-360.0, 360.0);
                 let axis = match axis_str.as_str() {
@@ -1037,47 +1057,105 @@ impl StudioDoc {
                     "y" | "Y" => DVec3::Y,
                     _ => DVec3::Z,
                 };
-                let idx = self.find_idx(id)?;
-                let pivot = (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+                if ids.is_empty() {
+                    return Err("No body id provided for rotate".into());
+                }
+                let mut indices = Vec::with_capacity(ids.len());
+                let mut pivot_sum = DVec3::ZERO;
+                for id in &ids {
+                    let idx = self.find_idx(*id)?;
+                    pivot_sum += (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+                    indices.push(idx);
+                }
+                let pivot = pivot_sum / (indices.len() as f64);
                 self.push_undo();
-                rotate_body_kind(&mut self.bodies[idx].kind, pivot, axis, deg.to_radians());
-                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                format!("Rotated #{id} by {deg:+.1}° around {} axis", axis_str.to_uppercase())
+                for idx in indices {
+                    rotate_body_kind(&mut self.bodies[idx].kind, pivot, axis, deg.to_radians());
+                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                }
+                if ids.len() == 1 {
+                    format!("Rotated #{} by {deg:+.1}° around {} axis", ids[0], axis_str.to_uppercase())
+                } else {
+                    format!("Rotated {} bodies by {deg:+.1}° around {}", ids.len(), axis_str.to_uppercase())
+                }
             }
             "scale" => {
-                let id = json_u64(json, "id", 0);
+                let ids = target_ids_from_json(json);
                 let factor = DVec3::new(
-                    json_f64(json, "sx", 1.0).clamp(0.1, 10.0),
-                    json_f64(json, "sy", 1.0).clamp(0.1, 10.0),
-                    json_f64(json, "sz", 1.0).clamp(0.1, 10.0),
+                    json_f64(json, "sx", 1.0).clamp(0.05, 20.0),
+                    json_f64(json, "sy", 1.0).clamp(0.05, 20.0),
+                    json_f64(json, "sz", 1.0).clamp(0.05, 20.0),
                 );
-                let idx = self.find_idx(id)?;
-                let pivot = (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+                if ids.is_empty() {
+                    return Err("No body id provided for scale".into());
+                }
+                let mut indices = Vec::with_capacity(ids.len());
+                let mut pivot_sum = DVec3::ZERO;
+                for id in &ids {
+                    let idx = self.find_idx(*id)?;
+                    pivot_sum += (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+                    indices.push(idx);
+                }
+                let pivot = pivot_sum / (indices.len() as f64);
                 self.push_undo();
-                scale_body_kind(&mut self.bodies[idx].kind, pivot, factor);
-                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                format!("Scaled #{id} by ({:.2}, {:.2}, {:.2})", factor.x, factor.y, factor.z)
+                for idx in indices {
+                    scale_body_kind(&mut self.bodies[idx].kind, pivot, factor);
+                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                }
+                if ids.len() == 1 {
+                    format!("Scaled #{} by ({:.2}, {:.2}, {:.2})", ids[0], factor.x, factor.y, factor.z)
+                } else {
+                    format!("Scaled {} bodies by ({:.2}, {:.2}, {:.2})", ids.len(), factor.x, factor.y, factor.z)
+                }
             }
             "duplicate" => {
-                let id = json_u64(json, "id", 0);
-                let idx = self.find_idx(id)?;
-                let mut cloned = self.bodies[idx].clone();
-                let new_id = self.alloc_id();
-                cloned.id = new_id;
-                cloned.name = format!("{} Copy", cloned.name);
-                cloned.color = self.next_color();
-                translate_body_kind(&mut cloned.kind, DVec3::new(1.2, 0.0, 0.0));
-                cloned.cache = build_display_cache(&cloned.kind);
+                let ids = target_ids_from_json(json);
+                let shift = DVec3::new(
+                    json_f64(json, "dx", 1.2),
+                    json_f64(json, "dy", 0.0),
+                    json_f64(json, "dz", 0.0),
+                );
+                if ids.is_empty() {
+                    return Err("No body id provided for duplicate".into());
+                }
+                let mut clones = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    let idx = self.find_idx(*id)?;
+                    let mut cloned = self.bodies[idx].clone();
+                    let new_id = self.alloc_id();
+                    cloned.id = new_id;
+                    cloned.locked = false;
+                    cloned.name = format!("{} Copy", cloned.name);
+                    cloned.color = self.next_color();
+                    translate_body_kind(&mut cloned.kind, shift);
+                    cloned.cache = build_display_cache(&cloned.kind);
+                    clones.push(cloned);
+                }
                 self.push_undo();
-                self.bodies.push(cloned);
-                format!("Duplicated #{id} -> #{new_id}")
+                let n = clones.len();
+                let first_new = clones[0].id;
+                self.bodies.extend(clones);
+                if n == 1 {
+                    format!("Duplicated #{} -> #{first_new}", ids[0])
+                } else {
+                    format!("Duplicated {n} bodies")
+                }
             }
             "delete" => {
-                let id = json_u64(json, "id", 0);
-                let _ = self.find_idx(id)?;
+                let ids = target_ids_from_json(json);
+                if ids.is_empty() {
+                    return Err("No body id provided for delete".into());
+                }
+                for id in &ids {
+                    let _ = self.find_idx(*id)?;
+                }
                 self.push_undo();
-                self.bodies.retain(|b| b.id != id);
-                format!("Deleted body #{id}")
+                self.bodies.retain(|b| !ids.contains(&b.id));
+                if ids.len() == 1 {
+                    format!("Deleted body #{}", ids[0])
+                } else {
+                    format!("Deleted {} bodies", ids.len())
+                }
             }
             "set_visible" => {
                 let id = json_u64(json, "id", 0);
@@ -1085,6 +1163,98 @@ impl StudioDoc {
                 let idx = self.find_idx(id)?;
                 self.bodies[idx].visible = vis;
                 format!("{} #{}", if vis { "Shown" } else { "Hidden" }, id)
+            }
+            "set_locked" => {
+                let id = json_u64(json, "id", 0);
+                let locked = json_bool(json, "locked", false);
+                let idx = self.find_idx(id)?;
+                self.bodies[idx].locked = locked;
+                format!("{} #{}", if locked { "Locked" } else { "Unlocked" }, id)
+            }
+            "group" => {
+                let ids = target_ids_from_json(json);
+                if ids.is_empty() {
+                    return Err("Select one or more bodies to group".into());
+                }
+                let raw_name = json_str(json, "name", "");
+                let gname = if raw_name.trim().is_empty() {
+                    let existing = self
+                        .bodies
+                        .iter()
+                        .filter_map(|b| b.group.as_deref())
+                        .collect::<std::collections::HashSet<_>>()
+                        .len();
+                    format!("Group {}", existing + 1)
+                } else {
+                    raw_name.trim().to_string()
+                };
+                self.push_undo();
+                let mut count = 0usize;
+                for b in &mut self.bodies {
+                    if ids.contains(&b.id) {
+                        b.group = Some(gname.clone());
+                        count += 1;
+                    }
+                }
+                format!("Grouped {count} body(s) into '{gname}'")
+            }
+            "ungroup" => {
+                let ids = target_ids_from_json(json);
+                if ids.is_empty() {
+                    return Err("Select bodies to ungroup".into());
+                }
+                self.push_undo();
+                let mut count = 0usize;
+                for b in &mut self.bodies {
+                    if ids.contains(&b.id) && b.group.is_some() {
+                        b.group = None;
+                        count += 1;
+                    }
+                }
+                format!("Ungrouped {count} body(s)")
+            }
+            "hide_selected" => {
+                let ids = target_ids_from_json(json);
+                if ids.is_empty() {
+                    return Err("Nothing selected to hide".into());
+                }
+                self.push_undo();
+                for b in &mut self.bodies {
+                    if ids.contains(&b.id) {
+                        b.visible = false;
+                    }
+                }
+                format!("Hidden {} body(s) (Alt+H to unhide all)", ids.len())
+            }
+            "show_all" => {
+                self.push_undo();
+                for b in &mut self.bodies {
+                    b.visible = true;
+                }
+                "Unhid all bodies".into()
+            }
+            "isolate" => {
+                let ids = target_ids_from_json(json);
+                if ids.is_empty() {
+                    return Err("Select one or more bodies to isolate".into());
+                }
+                let others_already_hidden = self
+                    .bodies
+                    .iter()
+                    .filter(|b| !ids.contains(&b.id))
+                    .all(|b| !b.visible);
+                self.push_undo();
+                if others_already_hidden {
+                    for b in &mut self.bodies {
+                        b.visible = true;
+                    }
+                    "Exited Isolate mode — all bodies visible".into()
+                } else {
+                    for b in &mut self.bodies {
+                        b.visible = ids.contains(&b.id);
+                    }
+                    format!("Isolated {} body(s) (press . again to restore all)", ids.len())
+                }
             }
             "rename" => {
                 let id = json_u64(json, "id", 0);
@@ -1267,6 +1437,7 @@ impl StudioDoc {
             let tri_b64 = pack_u32_tris(&c.triangles);
             let edge_b64 = pack_cage_lines(&c.edge_lines);
             let cage_b64 = pack_cage_lines(&c.cage_lines);
+            let cvs_b64 = pack_f32_vec3(&c.cv_points);
             let tface_b64 = pack_i32_slice(&c.tri_face_idx);
 
             let mut metrics_json = String::from("[");
@@ -1292,9 +1463,17 @@ impl StudioDoc {
                     let _ = write!(poly_json, "[{px:.4},{py:.4}]");
                 }
                 poly_json.push(']');
+                let mut e_json = String::from("[");
+                for (ei, &eidx) in fm.edge_indices.iter().enumerate() {
+                    if ei > 0 {
+                        e_json.push(',');
+                    }
+                    let _ = write!(e_json, "{eidx}");
+                }
+                e_json.push(']');
                 let _ = write!(
                     faces_json,
-                    r#"{{"i":{},"tag":{},"n":[{:.4},{:.4},{:.4}],"c":[{:.4},{:.4},{:.4}],"poly":{},"segs":"{}"}}"#,
+                    r#"{{"i":{},"tag":{},"n":[{:.4},{:.4},{:.4}],"c":[{:.4},{:.4},{:.4}],"poly":{},"e":{},"segs":"{}"}}"#,
                     fm.face_index,
                     fm.tag_id,
                     fm.normal.x,
@@ -1304,6 +1483,7 @@ impl StudioDoc {
                     fm.centroid.y,
                     fm.centroid.z,
                     poly_json,
+                    e_json,
                     seg_b64
                 );
             }
@@ -1354,9 +1534,13 @@ impl StudioDoc {
             };
 
             let rep = b.kind.rep_info();
+            let group_json = match &b.group {
+                Some(g) => format!(r#""{}""#, escape_js(g)),
+                None => "null".into(),
+            };
             let _ = write!(
                 bodies_json,
-                r#"{{"id":{},"name":"{}","badge":"{}","rep":{{"pill":"{}","cat":"{}","title":"{}","topo":"{}","math":"{}","ops":"{}","rgb":[{:.3},{:.3},{:.3}]}},"visible":{},"color":[{:.3},{:.3},{:.3}],"has_step":{},"verts":{},"tris":{},"aabb":[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}],"metrics":{},"faces":{},"pick_edges":{},"pos":"{}","nrm":"{}","kh":"{}","idx":"{}","tface":"{}","edges":"{}","cage":"{}"{}}}"#,
+                r#"{{"id":{},"name":"{}","badge":"{}","rep":{{"pill":"{}","cat":"{}","title":"{}","topo":"{}","math":"{}","ops":"{}","rgb":[{:.3},{:.3},{:.3}]}},"visible":{},"locked":{},"group":{},"color":[{:.3},{:.3},{:.3}],"has_step":{},"verts":{},"tris":{},"aabb":[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}],"metrics":{},"faces":{},"pick_edges":{},"pos":"{}","nrm":"{}","kh":"{}","idx":"{}","tface":"{}","edges":"{}","cage":"{}","cvs":"{}"{}}}"#,
                 b.id,
                 escape_js(&b.name),
                 b.kind.kind_badge(),
@@ -1370,6 +1554,8 @@ impl StudioDoc {
                 rep.rgb[1],
                 rep.rgb[2],
                 b.visible,
+                b.locked,
+                group_json,
                 b.color[0],
                 b.color[1],
                 b.color[2],
@@ -1392,6 +1578,7 @@ impl StudioDoc {
                 tface_b64,
                 edge_b64,
                 cage_b64,
+                cvs_b64,
                 extra_props
             );
         }
@@ -1517,6 +1704,7 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
                 tag_id: face.tag.0,
                 boundary_segments: segs,
                 poly_2d,
+                edge_indices: Vec::new(),
             });
             let pts2: Vec<(f64, f64)> = pts
                 .iter()
@@ -1551,6 +1739,18 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
     // Extract ONLY sharp topological feature edges (>= 20°) so flat faces have zero internal
     // coplanar split lines and curved fillets render smoothly without cross-section clutter!
     let solid_edges = brep.extract_edges(solid_id);
+    for e in &solid_edges {
+        if let Some(fa) = faces_meta.get_mut(e.face_a)
+            && !fa.edge_indices.contains(&e.edge_index)
+        {
+            fa.edge_indices.push(e.edge_index);
+        }
+        if let Some(fb) = faces_meta.get_mut(e.face_b)
+            && !fb.edge_indices.contains(&e.edge_index)
+        {
+            fb.edge_indices.push(e.edge_index);
+        }
+    }
     let edges_meta: Vec<EdgeMeta> = solid_edges
         .iter()
         .map(|e| EdgeMeta {
@@ -1564,6 +1764,16 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
         })
         .collect();
     let edge_lines: Vec<[DVec3; 2]> = edges_meta.iter().map(|e| [e.start, e.end]).collect();
+    // Collect unique sharp B-Rep vertices for `1` Vertex/CV selection mode
+    let mut cv_seen: std::collections::HashSet<QuantPt> = std::collections::HashSet::new();
+    let mut cv_points: Vec<DVec3> = Vec::new();
+    for e in &edges_meta {
+        for p in [e.start, e.end] {
+            if cv_seen.insert(qpt(p)) {
+                cv_points.push(p);
+            }
+        }
+    }
     let rep = brep.validate_solid(solid_id);
     let (aabb_min, aabb_max) = compute_aabb(&positions);
     let curvatures_kh = vec![(0.0, 0.0); positions.len()];
@@ -1584,6 +1794,7 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
         tri_face_idx,
         edge_lines,
         cage_lines: Vec::new(),
+        cv_points,
         faces_meta,
         edges_meta,
         aabb_min,
@@ -1638,6 +1849,7 @@ fn build_trimmed_cache(tbrep: &TrimmedBRep, solid: &TrimmedSolid) -> DisplayCach
         tri_face_idx,
         edge_lines,
         cage_lines: Vec::new(),
+        cv_points: Vec::new(),
         faces_meta: Vec::new(),
         edges_meta: Vec::new(),
         aabb_min,
@@ -1656,6 +1868,8 @@ fn build_nurbs_cache(
     let mut curvatures_kh = Vec::new();
     let mut triangles = Vec::new();
     let mut edge_lines = Vec::new();
+    let mut cage_lines = Vec::new();
+    let mut cv_points = Vec::new();
 
     for s in surfaces {
         let m = tessellate_surface(s, 48, 36, ZebraConfig::default());
@@ -1669,6 +1883,23 @@ fn build_nurbs_cache(
             triangles.push([a + off, b + off, c + off]);
         }
         push_surface_boundary_edges(s, &mut edge_lines);
+        let proj = |i: usize, j: usize| -> DVec3 {
+            let h = s.cp_hom(i, j);
+            let inv = if h.w.abs() > 1e-12 { 1.0 / h.w } else { 1.0 };
+            DVec3::new(h.x * inv, h.y * inv, h.z * inv)
+        };
+        for i in 0..s.nu() {
+            for j in 0..s.nv() {
+                let p = proj(i, j);
+                cv_points.push(p);
+                if i + 1 < s.nu() {
+                    cage_lines.push([p, proj(i + 1, j)]);
+                }
+                if j + 1 < s.nv() {
+                    cage_lines.push([p, proj(i, j + 1)]);
+                }
+            }
+        }
     }
     if let Some((ep, en, et)) = extra {
         let off = positions.len() as u32;
@@ -1701,7 +1932,8 @@ fn build_nurbs_cache(
         triangles,
         tri_face_idx,
         edge_lines,
-        cage_lines: Vec::new(),
+        cage_lines,
+        cv_points,
         faces_meta: Vec::new(),
         edges_meta: Vec::new(),
         aabb_min,
@@ -1718,6 +1950,7 @@ fn build_bezier_cache(patches: &[BezierSurface], continuity: &str) -> DisplayCac
     let mut triangles = Vec::new();
     let mut edge_lines = Vec::new();
     let mut cage_lines = Vec::new();
+    let mut cv_points = Vec::new();
 
     for p in patches {
         let m = tessellate_surface(p, 36, 36, ZebraConfig::default());
@@ -1733,6 +1966,7 @@ fn build_bezier_cache(patches: &[BezierSurface], continuity: &str) -> DisplayCac
         push_surface_boundary_edges(p, &mut edge_lines);
         for i in 0..=p.deg_u() {
             for j in 0..=p.deg_v() {
+                cv_points.push(p.cp(i, j));
                 if i < p.deg_u() {
                     cage_lines.push([p.cp(i, j), p.cp(i + 1, j)]);
                 }
@@ -1762,6 +1996,7 @@ fn build_bezier_cache(patches: &[BezierSurface], continuity: &str) -> DisplayCac
         tri_face_idx,
         edge_lines,
         cage_lines,
+        cv_points,
         faces_meta: Vec::new(),
         edges_meta: Vec::new(),
         aabb_min,
@@ -1842,6 +2077,7 @@ fn build_subd_cache(net: &SubdControlNet, levels: usize, polynomial: bool) -> Di
         tri_face_idx,
         edge_lines,
         cage_lines,
+        cv_points: net.vertices.clone(),
         faces_meta: Vec::new(),
         edges_meta: Vec::new(),
         aabb_min,
@@ -1925,6 +2161,7 @@ fn build_sdf_cache(spec: &SdfBodySpec) -> DisplayCache {
         tri_face_idx,
         edge_lines: Vec::new(),
         cage_lines: Vec::new(),
+        cv_points: Vec::new(),
         faces_meta: Vec::new(),
         edges_meta: Vec::new(),
         aabb_min,
@@ -3190,6 +3427,59 @@ fn json_usize_array(json: &str, key: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Parses `"ids":[1,2]` numeric array into `Vec<u64>`.
+fn json_u64_array(json: &str, key: &str) -> Vec<u64> {
+    let Some(val) = json_find_val(json, key) else {
+        return Vec::new();
+    };
+    let Some(rest) = val.strip_prefix('[') else {
+        return Vec::new();
+    };
+    let Some(end) = rest.find(']') else {
+        return Vec::new();
+    };
+    rest[..end]
+        .split(',')
+        .filter_map(|s| s.trim().parse::<u64>().ok())
+        .collect()
+}
+
+/// Resolves target body IDs from either `"ids":[...]` or fallback `"id":N`.
+fn target_ids_from_json(json: &str) -> Vec<u64> {
+    let ids = json_u64_array(json, "ids");
+    if !ids.is_empty() {
+        return ids;
+    }
+    let single = json_u64(json, "id", 0);
+    if single > 0 { vec![single] } else { Vec::new() }
+}
+
+/// Extracts optional visual failure-highlight JSON fields (`failed_body`, `failed_edges`, `failed_face`)
+/// from a failed command payload so the viewport can flash offending geometry in red.
+pub fn failed_targets_json(cmd_json: &str) -> String {
+    let mut out = String::new();
+    let id = json_u64(cmd_json, "id", 0);
+    if id > 0 {
+        let _ = write!(out, r#","failed_body":{id}"#);
+    }
+    let edges = json_usize_array(cmd_json, "edges");
+    if !edges.is_empty() {
+        out.push_str(r#","failed_edges":["#);
+        for (i, e) in edges.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{e}");
+        }
+        out.push(']');
+    }
+    if json_find_val(cmd_json, "face_index").is_some() {
+        let fi = json_usize(cmd_json, "face_index", 0);
+        let _ = write!(out, r#","failed_face":{fi}"#);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3407,5 +3697,72 @@ mod tests {
             assert!(msg2.contains("closed=true"), "side={side_sign} msg2 = {msg2}");
             assert!(msg2.contains("χ=2"), "side={side_sign} msg2 = {msg2}");
         }
+    }
+
+    #[test]
+    fn phase1_outliner_groups_lock_isolate_cvs_face_edges_and_failed_highlights() {
+        let mut doc = StudioDoc::new();
+        assert_eq!(doc.bodies.len(), 3);
+
+        // 1. Outliner Group (`Ctrl+G`) & Ungroup (`Alt+G`)
+        doc.execute_command(r#"{"op":"group","ids":[1,2],"name":"Housing"}"#)
+            .expect("group succeeds");
+        assert_eq!(doc.bodies[0].group.as_deref(), Some("Housing"));
+        assert_eq!(doc.bodies[1].group.as_deref(), Some("Housing"));
+        assert_eq!(doc.bodies[2].group, None);
+
+        // 2. Lock / Unlock toggle
+        doc.execute_command(r#"{"op":"set_locked","id":2,"locked":true}"#)
+            .expect("set_locked succeeds");
+        assert!(doc.bodies[1].locked);
+
+        // 3. Isolate toggle (`.`): hides all non-selected, calling again restores all!
+        doc.execute_command(r#"{"op":"isolate","ids":[1]}"#)
+            .expect("isolate enters");
+        assert!(doc.bodies[0].visible);
+        assert!(!doc.bodies[1].visible);
+        assert!(!doc.bodies[2].visible);
+        doc.execute_command(r#"{"op":"isolate","ids":[1]}"#)
+            .expect("isolate exits");
+        assert!(doc.bodies.iter().all(|b| b.visible));
+
+        // 4. Hide selected (`H`) & Unhide All (`Alt+H`)
+        doc.execute_command(r#"{"op":"hide_selected","ids":[2,3]}"#)
+            .expect("hide_selected succeeds");
+        assert!(!doc.bodies[1].visible && !doc.bodies[2].visible);
+        doc.execute_command(r#"{"op":"show_all"}"#)
+            .expect("show_all succeeds");
+        assert!(doc.bodies.iter().all(|b| b.visible));
+
+        // 5. Multi-body modal translate / rotate / scale
+        doc.execute_command(r#"{"op":"translate","ids":[1,2],"dx":0.5,"dy":0.0,"dz":0.0}"#)
+            .expect("multi-body translate succeeds");
+        doc.execute_command(r#"{"op":"rotate","ids":[1,2],"axis":"z","deg":15.0}"#)
+            .expect("multi-body rotate succeeds");
+        doc.execute_command(r#"{"op":"scale","ids":[1,2],"sx":1.1,"sy":1.1,"sz":1.1}"#)
+            .expect("multi-body scale succeeds");
+
+        // 6. Scene JSON includes `locked`, `group`, `cvs` (CV Mode 1), and face `e` boundary edges (`Ctrl+2`)
+        let json = doc.to_scene_json();
+        assert!(json.contains(r#""group":"Housing""#), "missing group field");
+        assert!(json.contains(r#""locked":true"#), "missing locked field");
+        assert!(json.contains(r#""cvs":""#), "missing cvs buffer");
+        assert!(json.contains(r#""e":["#), "missing face boundary edge links");
+        assert!(!doc.bodies[0].cache.cv_points.is_empty(), "B-Rep solid must expose CV/vertices");
+        assert!(
+            doc.bodies[0].cache.faces_meta.iter().any(|f| !f.edge_indices.is_empty()),
+            "B-Rep faces must link to incident sharp edges for Ctrl+2 conversion"
+        );
+
+        // 7. Ungroup restores group = None
+        doc.execute_command(r#"{"op":"ungroup","ids":[1,2]}"#)
+            .expect("ungroup succeeds");
+        assert!(doc.bodies[0].group.is_none() && doc.bodies[1].group.is_none());
+
+        // 8. Structured visual failure highlight extractor
+        let fail_meta = failed_targets_json(r#"{"op":"fillet_edges","id":1,"edges":[3,4,5],"radius":9.0}"#);
+        assert_eq!(fail_meta, r#","failed_body":1,"failed_edges":[3,4,5]"#);
+        let fail_face = failed_targets_json(r#"{"op":"shell","id":2,"face_index":1,"thickness":5.0}"#);
+        assert_eq!(fail_face, r#","failed_body":2,"failed_face":1"#);
     }
 }
