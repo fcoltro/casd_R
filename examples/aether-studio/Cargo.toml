@@ -16,6 +16,7 @@ kernel-fillet.workspace = true
 kernel-io.workspace = true
 kernel-sdf.workspace = true
 kernel-sketch.workspace = true
+kernel-variational.workspace = true
 kernel-sdk.workspace = true
 
 [lints]

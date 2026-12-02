@@ -251,6 +251,29 @@ fn handle_connection(mut stream: TcpStream, doc: Arc<Mutex<StudioDoc>>) {
                 None => {}
             }
         }
+        ("GET", "/api/export/svg") => {
+            let id = parse_query_id(raw_target);
+            let yaw = parse_query_str(raw_target, "yaw")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.68);
+            let pitch = parse_query_str(raw_target, "pitch")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.52);
+            let hidden = parse_query_str(raw_target, "hidden")
+                .map(|s| s != "0" && s != "false")
+                .unwrap_or(true);
+            let res = doc.lock().ok().map(|g| g.export_svg(id, yaw, pitch, hidden));
+            match res {
+                Some(Ok((stem, svg))) => {
+                    let hdr = format!("Content-Disposition: attachment; filename=\"{stem}.svg\"\r\n");
+                    let _ = send_http(&mut stream, "200 OK", "image/svg+xml; charset=utf-8", &hdr, svg.as_bytes());
+                }
+                Some(Err(e)) => {
+                    let _ = send_http(&mut stream, "400 Bad Request", "text/plain", "", e.as_bytes());
+                }
+                None => {}
+            }
+        }
         _ => {
             let _ = send_http(&mut stream, "404 Not Found", "text/plain", "", b"Not Found");
         }
@@ -280,7 +303,7 @@ pub fn serve(port: u16, open_browser: bool) -> io::Result<()> {
     println!("=========================================================================");
     println!("  Aether Studio — Pure-Rust Direct-Modeling CAD Workbench");
     println!("  Open in browser: {url}");
-    println!("  Shortcuts: 1 Body | 2 Face | 3 Edge | K Sketch | Q Boolean | C Chamfer | B Fillet");
+    println!("  Shortcuts: 1-5 Modes | G/R/S Transform | E Extrude | B Fillet | P Pipe | L Loft | Alt+X Mirror | F Search | Shift+Q Pie");
     println!("  Press Ctrl+C to stop.");
     println!("=========================================================================");
 
@@ -325,7 +348,7 @@ mod tests {
 
         let d_srv = Arc::clone(&doc);
         let handle = thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 if let Ok((stream, _)) = listener.accept() {
                     handle_connection(stream, Arc::clone(&d_srv));
                 }
@@ -365,6 +388,12 @@ mod tests {
         let step_resp = send_req("GET /api/export/step?id=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(step_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(step_resp.contains("ISO-10303-21;"));
+
+        // 5. GET /api/export/svg?yaw=0.72&pitch=0.48&hidden=1
+        let svg_resp = send_req("GET /api/export/svg?yaw=0.72&pitch=0.48&hidden=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(svg_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(svg_resp.contains("<svg "));
+        assert!(svg_resp.contains(r#"id="visible-lines""#));
 
         handle.join().unwrap();
     }

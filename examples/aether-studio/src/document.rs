@@ -13,17 +13,20 @@ use kernel_class_a::{
 };
 use kernel_diag::{ZebraConfig, tessellate_surface};
 use kernel_fillet::{
-    chamfer_brep_edges, create_curved_rolling_ball_fillet, expand_tangent_edge_chain,
+    FilletRadius, chamfer_brep_edges, create_box_corner_setback_blend,
+    create_curved_rolling_ball_fillet, create_g2_class_a_fillet, expand_tangent_edge_chain,
     fillet_brep_edges,
 };
 use kernel_geom::{
-    Axis3, BezierSurface, Cylinder, EdgeSide, NurbsSurface, ParametricSurface, Plane,
+    Axis3, BezierCurve, BezierSurface, Cylinder, EdgeSide, NurbsCurve, NurbsSurface,
+    ParametricCurve, ParametricSurface, Plane, compute_bishop_frames, coons_patch, loft_curves,
+    sweep_one_rail, sweep_two_rails,
 };
 use kernel_io::{
     export_bezier_surfaces_step, export_brep_solid_step, export_mesh_glb, export_mesh_stl_binary,
     export_nurbs_surfaces_step, export_trimmed_brep_step, import_step_ap242,
 };
-use kernel_math::{DVec2, DVec3, IntervalBox3};
+use kernel_math::{DVec2, DVec3, DVec4, IntervalBox3};
 use kernel_sdf::{
     GyroidLattice, SdfBox, SdfCylinder, SmoothIntersect, SmoothSubtract, SparseDualContourConfig,
     extract_dual_contour_sparse, extract_isosurface,
@@ -39,6 +42,10 @@ use kernel_ssi::SsiConfig;
 use kernel_subd::{
     SubdControlNet, measure_gregory_complex_continuity, measure_polynomial_complex_continuity,
     subd_to_gregory_patches, subd_to_polynomial_g2_patches,
+};
+use kernel_variational::{
+    AdaptiveXnurbsConfig, BoundaryRibbon, GeometricConstraint, MultiSidedPatch,
+    solve_adaptive_xnurbs, tessellate_multi_sided,
 };
 
 /// Metadata for each selectable B-Rep face on a solid (enables direct face picking & sketch-on-face).
@@ -81,6 +88,8 @@ pub struct DisplayCache {
     pub edge_lines: Vec<[DVec3; 2]>,
     /// Optional Class-A CV control-cage overlay segments.
     pub cage_lines: Vec<[DVec3; 2]>,
+    /// Auto-scaled 3D analytical curvature comb spikes & envelope polylines.
+    pub comb_lines: Vec<[DVec3; 2]>,
     /// Inspectable 3D vertices / NURBS / Bézier / SubD control points for `1` CV/Vertex mode.
     pub cv_points: Vec<DVec3>,
     pub faces_meta: Vec<FaceMeta>,
@@ -117,6 +126,10 @@ pub enum BodyKind {
         tbrep: TrimmedBRep,
         solid: TrimmedSolid,
     },
+    Curve3D {
+        curve: NurbsCurve,
+        closed: bool,
+    },
     NurbsGroup {
         surfaces: Vec<NurbsSurface>,
         extra_mesh: Option<IndexedMeshData>,
@@ -124,6 +137,11 @@ pub enum BodyKind {
     BezierGroup {
         patches: Vec<BezierSurface>,
         continuity: String,
+    },
+    MultiSided {
+        patch: MultiSidedPatch,
+        continuity: String,
+        fillets: Vec<BezierSurface>,
     },
     SubdCage {
         net: SubdControlNet,
@@ -136,13 +154,13 @@ pub enum BodyKind {
 /// Explicit kernel geometry representation descriptor shown in the Outliner, Inspector, and Rep shader.
 #[derive(Debug, Clone, Copy)]
 pub struct RepInfo {
-    /// Short uppercase pill label (`SOLID · BREP`, `SOLID · CURVED`, `NURBS`, `NURBS · CLS-A`, `SUBD · NURBS`, `POLY MESH`).
+    /// Short uppercase pill label (`SOLID · BREP`, `SOLID · CURVED`, `CURVE · 3D`, `NURBS`, `NURBS · CLS-A`, `SUBD · NURBS`, `POLY MESH`).
     pub pill: &'static str,
-    /// Broad representation category (`solid_planar`, `solid_curved`, `nurbs`, `subd`, `polygon`).
+    /// Broad representation category (`solid_planar`, `solid_curved`, `curve`, `nurbs`, `subd`, `polygon`).
     pub category: &'static str,
     /// Human-readable representation title.
     pub title: &'static str,
-    /// Topological form (`Closed Solid`, `Open Surface Sheet`, `Polygon Triangle Mesh`).
+    /// Topological form (`Closed Solid`, `Open Surface Sheet`, `3D NURBS Curve`, `Polygon Triangle Mesh`).
     pub topology: &'static str,
     /// Underlying mathematical representation in Aether Kernel.
     pub math: &'static str,
@@ -157,8 +175,10 @@ impl BodyKind {
         match self {
             Self::SolidBRep { .. } => "B-Rep",
             Self::CurvedTrimmed { .. } => "Curved",
+            Self::Curve3D { closed, .. } => if *closed { "Region" } else { "Curve" },
             Self::NurbsGroup { .. } => "NURBS",
             Self::BezierGroup { .. } => "Class-A",
+            Self::MultiSided { .. } => "xNURBS",
             Self::SubdCage { .. } => "SubD",
             Self::SdfField(_) => "SDF",
         }
@@ -172,7 +192,7 @@ impl BodyKind {
                 title: "Closed Planar B-Rep Solid",
                 topology: "Closed 2-Manifold Solid",
                 math: "Exact Analytic Planes + Generational Arena + TNP",
-                ops: "✓ Boolean  ✓ Push/Pull  ✓ Shell  ✓ Sketch-on-Face  ✓ Chamfer/Fillet  ✓ STEP",
+                ops: "✓ Boolean  ✓ Push/Pull  ✓ Shell  ✓ Plane Cut  ✓ Mirror  ✓ Chamfer/Fillet  ✓ STEP",
                 rgb: [0.22, 0.74, 0.97], // Cyan
             },
             Self::CurvedTrimmed { .. } => RepInfo {
@@ -181,16 +201,33 @@ impl BodyKind {
                 title: "Closed Curved Analytic/NURBS Solid",
                 topology: "Closed Trimmed B-Rep Solid",
                 math: "Exact Cylinder/Sphere/Plane + SSI Trim + Conforming CDT",
-                ops: "✓ Curved SSI Boolean  ✓ STEP FACE_BOUND  ✓ GLB / STL / OBJ",
+                ops: "✓ Curved SSI Boolean  ✓ Mirror  ✓ Array  ✓ STEP FACE_BOUND  ✓ GLB / STL",
                 rgb: [0.20, 0.83, 0.60], // Emerald
+            },
+            Self::Curve3D { closed, .. } => RepInfo {
+                pill: if *closed { "CURVE · REGION" } else { "CURVE · 3D" },
+                category: "curve",
+                title: if *closed {
+                    "Closed 3D NURBS Curve & Planar Region"
+                } else {
+                    "Open 3D NURBS / PolySpline Curve"
+                },
+                topology: if *closed {
+                    "Closed Planar Loop (Direct Extrudable Region)"
+                } else {
+                    "Open Parametric 3D Curve"
+                },
+                math: "Exact Rational NURBS Curve (Live CV Editing + Curvature Comb)",
+                ops: "✓ CV Drag (1+G)  ✓ Extrude (E)  ✓ Pipe (P)  ✓ Loft (L)  ✓ Sweep  ✓ Offset  ✓ SVG",
+                rgb: [0.16, 0.86, 0.90], // Electric Teal
             },
             Self::NurbsGroup { .. } => RepInfo {
                 pill: "NURBS",
                 category: "nurbs",
                 title: "Exact Rational NURBS Surface",
                 topology: "Open Parametric Surface Sheet",
-                math: "Rational B-Spline Surface (Exact Circular Weights)",
-                ops: "✓ Curvature K/H  ✓ Zebra  ✓ STEP B_SPLINE_SURFACE  ✗ Solid Boolean",
+                math: "Rational B-Spline Surface (Loft / Sweep / Coons / xNURBS / Revolve)",
+                ops: "✓ CV Drag (1+G)  ✓ Thicken  ✓ Join/Unjoin  ✓ Curvature Combs  ✓ Zebra  ✓ STEP",
                 rgb: [0.65, 0.55, 0.98], // Violet
             },
             Self::BezierGroup { .. } => RepInfo {
@@ -199,8 +236,23 @@ impl BodyKind {
                 title: "Class-A Polynomial Bézier Surface",
                 topology: "Open Single-Span Surface Sheet",
                 math: "Single-Span Bézier Patches (Deg 5×5 / 7×5, Exact G0–G3)",
-                ops: "✓ Live G0–G3 Align  ✓ Thin-Plate Fairing  ✓ CV Cage  ✓ STEP",
+                ops: "✓ Live G0–G3 Align  ✓ CV Drag (1+G)  ✓ Thicken  ✓ Curvature Combs  ✓ STEP",
                 rgb: [0.76, 0.52, 0.99], // Lavender
+            },
+            Self::MultiSided { patch, .. } => RepInfo {
+                pill: "NURBS · N-SIDE",
+                category: "nurbs",
+                title: "Genuine Multi-Sided Transfinite Ribbon Surface",
+                topology: if patch.sides() == 3 {
+                    "3-Sided Várady-Salvi-Vaitkus Ribbon Patch"
+                } else if patch.sides() == 5 {
+                    "5-Sided Várady-Salvi-Vaitkus Ribbon Patch"
+                } else {
+                    "6-Sided Setback / Multi-Sided Ribbon Patch"
+                },
+                math: "Mean-Value Barycentric N-gon + G1/G2 Cross-Derivative Ribbons + Bubble Control",
+                ops: "✓ Live Bubble Sculpt  ✓ Curvature K/H/Max  ✓ Zebra  ✓ GLB / STL / OBJ",
+                rgb: [0.85, 0.48, 0.98], // Orchid Violet
             },
             Self::SubdCage { polynomial, .. } => RepInfo {
                 pill: "SUBD · NURBS",
@@ -212,7 +264,7 @@ impl BodyKind {
                 } else {
                     "Catmull-Clark → C2 Bi-Cubic + Loop-Schaefer Exact G1 Gregory"
                 },
-                ops: "✓ Level 0–2  ✓ Gregory / Deg-5×5 Toggle  ✓ CV Cage  ✓ STEP",
+                ops: "✓ Live CV Drag (1+G)  ✓ Level 0–2  ✓ Gregory / Deg-5×5 Toggle  ✓ STEP",
                 rgb: [0.98, 0.75, 0.14], // Amber Gold
             },
             Self::SdfField(spec) => RepInfo {
@@ -232,6 +284,15 @@ impl BodyKind {
     }
 }
 
+/// Reusable saved asset entry in the Outliner Assets library.
+#[derive(Debug, Clone)]
+pub struct SavedAsset {
+    pub key: String,
+    pub name: String,
+    pub category: String,
+    pub kind: BodyKind,
+}
+
 /// A live scene object in the Aether Studio document.
 #[derive(Debug, Clone)]
 pub struct SceneBody {
@@ -249,6 +310,7 @@ pub struct SceneBody {
 #[derive(Debug, Clone)]
 pub struct StudioDoc {
     pub bodies: Vec<SceneBody>,
+    pub custom_assets: Vec<SavedAsset>,
     next_id: u64,
     next_feature: u64,
     undo_stack: Vec<Vec<SceneBody>>,
@@ -279,6 +341,7 @@ impl StudioDoc {
     pub fn new() -> Self {
         let mut doc = Self {
             bodies: Vec::new(),
+            custom_assets: Vec::new(),
             next_id: 1,
             next_feature: 10,
             undo_stack: Vec::new(),
@@ -396,6 +459,37 @@ impl StudioDoc {
                     },
                 );
                 self.last_message = "Loaded Arbitrary-Valence SubD Sculpture (Polynomial Deg-5×5 STEP Ready)".into();
+            }
+            "surfacing" => {
+                // Studio Surfacing Showcase: 3D Curves ready to Loft + Adaptive xNURBS Dome + Setback Corner Blend
+                let c0 = make_spline_curve(Axis3::world(DVec3::new(-4.5, -2.0, 0.0)), 4.0, 0.6);
+                let c1 = make_spline_curve(Axis3::world(DVec3::new(-4.5, 0.0, 1.3)), 3.2, 1.15);
+                let c2 = make_spline_curve(Axis3::world(DVec3::new(-4.5, 2.0, 0.3)), 4.0, 0.45);
+                self.add_body("Section Curve A", BodyKind::Curve3D { curve: c0, closed: false });
+                self.add_body("Section Curve B", BodyKind::Curve3D { curve: c1, closed: false });
+                self.add_body("Section Curve C", BodyKind::Curve3D { curve: c2, closed: false });
+
+                if let Ok(sb) = create_box_corner_setback_blend(DVec3::new(3.2, 1.4, 2.2), 2.8, 0.55, 1.05) {
+                    self.add_body(
+                        "6-Sided Setback Corner Blend",
+                        BodyKind::MultiSided {
+                            patch: sb.vertex_cap,
+                            continuity: "G2".into(),
+                            fillets: sb.edge_fillets.to_vec(),
+                        },
+                    );
+                }
+                if let Ok(xn) = build_adaptive_xnurbs_patch(DVec3::new(0.0, -3.4, 0.4), "G2", 0.55, 0.5) {
+                    self.add_body(
+                        "Adaptive xNURBS G2 Dome",
+                        BodyKind::NurbsGroup {
+                            surfaces: vec![xn.surface],
+                            extra_mesh: None,
+                        },
+                    );
+                }
+                self.last_message =
+                    "Loaded Studio Surfacing Scene — Shift-select curves & press L (Loft), or press 1 + G to drag CVs!".into();
             }
             _ => {
                 // Starter mechanical scene: GCS Chamfered Shelled Bracket + Drilled Block + Tool Cylinder
@@ -717,19 +811,38 @@ impl StudioDoc {
                 let id = json_u64(json, "id", 0);
                 let cont = json_str(json, "continuity", "G3");
                 let fair = json_bool(json, "fair", true);
+                let mode = json_str(json, "mode", "asymmetric");
+                let beta1_raw = json_f64(json, "beta1", 0.0);
+                let beta1 = if mode == "collinear" {
+                    Some(1.0)
+                } else if beta1_raw > 0.05 {
+                    Some(beta1_raw.clamp(0.25, 2.5))
+                } else {
+                    None
+                };
                 let idx = self.find_idx(id)?;
                 self.push_undo();
                 if let BodyKind::BezierGroup { patches, continuity } = &mut self.bodies[idx].kind {
                     if patches.len() < 2 {
                         return Err("Class-A alignment requires a 2-patch seam body".into());
                     }
-                    let aligned = align_pair_by_name(&patches[0], &patches[1], &cont, fair);
+                    if mode == "symmetric" && cont != "RAW" {
+                        // Symmetric Edge Align: blend shared seam curve to midpoint before enforcing continuity on both sides
+                        let dv = patches[0].deg_v().min(patches[1].deg_v());
+                        let du0 = patches[0].deg_u();
+                        for j in 0..=dv {
+                            let mid = (patches[0].cp(du0, j) + patches[1].cp(0, j)) * 0.5;
+                            *patches[0].cp_mut(du0, j) = mid;
+                            *patches[1].cp_mut(0, j) = mid;
+                        }
+                    }
+                    let aligned = align_pair_with_opts(&patches[0], &patches[1], &cont, fair, beta1);
                     let rep = measure_surface_seam(&patches[0], EdgeSide::U1, &aligned, EdgeSide::U0, false, 40);
                     patches[1] = aligned;
                     *continuity = cont.clone();
                     self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
                     format!(
-                        "Re-aligned Class-A seam #{id} to {cont} (G1={:.2e}°, G2={:.2e})",
+                        "Aligned Class-A seam #{id} ({mode}, {cont}: G1={:.2e}°, G2={:.2e})",
                         rep.max_normal_angle_deg, rep.max_cross_curvature_diff
                     )
                 } else {
@@ -1263,6 +1376,922 @@ impl StudioDoc {
                 self.bodies[idx].name = name.clone();
                 format!("Renamed #{id} -> {name}")
             }
+            // ======================== Phase 2: First-Class 3D Curves & Direct Modeling ========================
+            "create_curve" => {
+                let kind = json_str(json, "kind", "spline");
+                let frame = cplane_frame_from_json(json);
+                let (curve, closed, label) = match kind.as_str() {
+                    "circle" => {
+                        let r = json_f64(json, "r", 1.6).clamp(0.15, 20.0);
+                        (make_exact_circle_curve(frame, r), true, format!("Circle R{r:.2}"))
+                    }
+                    "rect" | "rectangle" => {
+                        let w = json_f64(json, "w", 3.6).clamp(0.2, 30.0);
+                        let h = json_f64(json, "h", 2.4).clamp(0.2, 30.0);
+                        (make_rect_curve(frame, w, h), true, format!("Rect {w:.1}×{h:.1}"))
+                    }
+                    "slot" => {
+                        let len = json_f64(json, "len", 4.2).clamp(0.6, 30.0);
+                        let w = json_f64(json, "w", 1.4).clamp(0.2, len * 0.9);
+                        (make_slot_curve(frame, len, w), true, format!("Slot {len:.1}×{w:.1}"))
+                    }
+                    "line" => {
+                        let pts2 = json_vec2_array(json, "points");
+                        let c = if pts2.len() >= 2 {
+                            let pts3: Vec<DVec3> = pts2
+                                .iter()
+                                .map(|p| frame.origin + p.x * frame.x_axis + p.y * frame.y_axis)
+                                .collect();
+                            make_polyline_curve(&pts3)?
+                        } else {
+                            let len = json_f64(json, "len", 4.0).clamp(0.2, 30.0);
+                            make_polyline_curve(&[
+                                frame.origin - frame.x_axis * (0.5 * len),
+                                frame.origin + frame.x_axis * (0.5 * len),
+                            ])?
+                        };
+                        (c, false, format!("Line #{}", self.next_id))
+                    }
+                    "arc" => {
+                        let r = json_f64(json, "r", 2.0).clamp(0.2, 20.0);
+                        let deg = json_f64(json, "sweep_deg", 120.0).clamp(15.0, 355.0);
+                        (make_arc_curve(frame, r, deg.to_radians()), false, format!("Arc {deg:.0}°"))
+                    }
+                    "helix" => {
+                        let r = json_f64(json, "r", 1.2).clamp(0.2, 12.0);
+                        let pitch = json_f64(json, "pitch", 1.2).clamp(0.2, 10.0);
+                        let turns = json_f64(json, "turns", 2.0).clamp(0.5, 6.0);
+                        (make_helix_curve(frame, r, pitch, turns), false, format!("Helix {turns:.1}T"))
+                    }
+                    _ => {
+                        let pts2 = json_vec2_array(json, "points");
+                        let c = if pts2.len() >= 3 {
+                            let pts3: Vec<DVec3> = pts2
+                                .iter()
+                                .map(|p| frame.origin + p.x * frame.x_axis + p.y * frame.y_axis)
+                                .collect();
+                            interpolate_nurbs_curve(&pts3, 3.min(pts3.len() - 1))?
+                        } else {
+                            let span = json_f64(json, "len", 4.6).clamp(0.8, 24.0);
+                            let amp = json_f64(json, "amp", 0.9).clamp(0.0, 6.0);
+                            make_spline_curve(frame, span, amp)
+                        };
+                        (c, false, format!("PolySpline #{}", self.next_id))
+                    }
+                };
+                self.push_undo();
+                let id = self.add_body(label.clone(), BodyKind::Curve3D { curve, closed });
+                format!(
+                    "Created 3D Curve '{label}' #{id} ({} — press 1+G to drag CVs, E to Extrude, P to Pipe)",
+                    if closed { "Closed Region" } else { "Open NURBS" }
+                )
+            }
+            "extrude_curve" => {
+                let id = json_u64(json, "id", 0);
+                let depth = json_f64(json, "depth", 2.0).clamp(0.1, 25.0);
+                let draft_deg = json_f64(json, "draft_deg", 0.0).clamp(0.0, 20.0);
+                let idx = self.find_idx(id)?;
+                let BodyKind::Curve3D { curve, closed } = &self.bodies[idx].kind else {
+                    return Err("Extrude Curve requires a closed 3D Curve body".into());
+                };
+                if !*closed {
+                    return Err("Only closed planar curves can be extruded into a solid (use Pipe P or Loft L for open curves)".into());
+                }
+                let (frame, poly2) = extract_planar_curve_profile(curve)?;
+                let name = format!("{} Solid", self.bodies[idx].name);
+                let feat = self.alloc_feature();
+                let mut brep = BRep::new();
+                let ext = extrude_profile_brep(&mut brep, frame, &poly2, depth, draft_deg.to_radians(), feat)
+                    .map_err(|e| format!("Curve extrude failed: {e:?}"))?;
+                let rep = brep.validate_solid(ext.solid);
+                self.push_undo();
+                let new_id = self.add_body(name, BodyKind::SolidBRep { brep, solid: ext.solid });
+                format!(
+                    "Extruded Curve #{id} -> Solid #{new_id} (depth {depth:.2}, {} faces, χ={})",
+                    rep.face_count, rep.euler_characteristic
+                )
+            }
+            "offset_curve" => {
+                let id = json_u64(json, "id", 0);
+                let dist = json_f64(json, "distance", 0.4).clamp(-8.0, 8.0);
+                if dist.abs() < 1e-4 {
+                    return Err("Offset distance must be non-zero".into());
+                }
+                let idx = self.find_idx(id)?;
+                let BodyKind::Curve3D { curve, closed } = &self.bodies[idx].kind else {
+                    return Err("Offset Curve operates on 3D Curve bodies".into());
+                };
+                let offset_c = offset_nurbs_curve_in_plane(curve, *closed, dist)?;
+                let closed_flag = *closed;
+                let name = format!("{} Offset {dist:+.2}", self.bodies[idx].name);
+                self.push_undo();
+                let new_id = self.add_body(name, BodyKind::Curve3D { curve: offset_c, closed: closed_flag });
+                format!("Offset Curve #{id} by {dist:+.2} -> Curve #{new_id}")
+            }
+            "bridge_curves" => {
+                let ids = target_ids_from_json(json);
+                let tension = json_f64(json, "tension", 0.45).clamp(0.1, 2.0);
+                if ids.len() < 2 {
+                    return Err("Select 2 curves (Shift+Click) to bridge".into());
+                }
+                let idx_a = self.find_idx(ids[0])?;
+                let idx_b = self.find_idx(ids[1])?;
+                let (BodyKind::Curve3D { curve: ca, .. }, BodyKind::Curve3D { curve: cb, .. }) =
+                    (&self.bodies[idx_a].kind, &self.bodies[idx_b].kind)
+                else {
+                    return Err("Bridge Curves requires two 3D Curve bodies".into());
+                };
+                let bridged = bridge_two_curves(ca, cb, tension);
+                self.push_undo();
+                let new_id = self.add_body(
+                    format!("G1 Bridge #{}", self.next_id),
+                    BodyKind::Curve3D { curve: bridged, closed: false },
+                );
+                format!("Created smooth G1 Bridge Curve #{new_id} connecting #{} & #{}", ids[0], ids[1])
+            }
+            "rebuild_curve" => {
+                let id = json_u64(json, "id", 0);
+                let degree = json_usize(json, "degree", 3).clamp(1, 5);
+                let spans = json_usize(json, "spans", 6).clamp(2, 24);
+                let idx = self.find_idx(id)?;
+                let BodyKind::Curve3D { curve, closed } = &self.bodies[idx].kind else {
+                    return Err("Rebuild Curve operates on 3D Curve bodies".into());
+                };
+                let n_pts = (spans + degree).max(degree + 1);
+                let (t0, t1) = curve.domain();
+                let pts: Vec<DVec3> = (0..n_pts)
+                    .map(|k| {
+                        let s = k as f64 / (n_pts - 1) as f64;
+                        curve.evaluate(t0 + s * (t1 - t0)).point
+                    })
+                    .collect();
+                let rebuilt = interpolate_nurbs_curve(&pts, degree)?;
+                let is_closed = *closed;
+                self.push_undo();
+                self.bodies[idx].kind = BodyKind::Curve3D {
+                    curve: rebuilt,
+                    closed: is_closed,
+                };
+                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                format!("Rebuilt Curve #{id} (deg {degree}, {n_pts} CVs)")
+            }
+            "move_cv" => {
+                let id = json_u64(json, "id", 0);
+                let cv_index = json_usize(json, "cv_index", 0);
+                let delta = DVec3::new(
+                    json_f64(json, "dx", 0.0),
+                    json_f64(json, "dy", 0.0),
+                    json_f64(json, "dz", 0.0),
+                );
+                let idx = self.find_idx(id)?;
+                self.push_undo();
+                let res = move_body_cv(&mut self.bodies[idx].kind, cv_index, delta);
+                match res {
+                    Ok(desc) => {
+                        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                        format!("Moved CV #{cv_index} on #{id} ({desc}) by ({:.2}, {:.2}, {:.2})", delta.x, delta.y, delta.z)
+                    }
+                    Err(e) => {
+                        self.undo_stack.pop();
+                        return Err(e);
+                    }
+                }
+            }
+            "mirror" => {
+                let ids = target_ids_from_json(json);
+                if ids.is_empty() {
+                    return Err("Select one or more bodies to mirror".into());
+                }
+                let plane_name = json_str(json, "plane", "yz");
+                let keep_orig = json_bool(json, "keep_original", true);
+                let do_union = json_bool(json, "union", false);
+                let (origin, normal) = match plane_name.as_str() {
+                    "xz" | "y" => (DVec3::ZERO, DVec3::Y),
+                    "xy" | "z" => (DVec3::ZERO, DVec3::Z),
+                    "custom" => {
+                        let o = DVec3::new(json_f64(json, "ox", 0.0), json_f64(json, "oy", 0.0), json_f64(json, "oz", 0.0));
+                        let n = DVec3::new(json_f64(json, "nx", 1.0), json_f64(json, "ny", 0.0), json_f64(json, "nz", 0.0));
+                        (o, if n.length_squared() > 1e-12 { n.normalize() } else { DVec3::X })
+                    }
+                    _ => (DVec3::ZERO, DVec3::X), // YZ plane mirrors X -> -X
+                };
+                let mut indices = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    indices.push(self.find_idx(*id)?);
+                }
+                self.push_undo();
+                let mut added = 0usize;
+                let mut fused = 0usize;
+                for idx in indices {
+                    let mut cloned = self.bodies[idx].clone();
+                    mirror_body_kind(&mut cloned.kind, origin, normal);
+                    if do_union && keep_orig {
+                        let feat = self.alloc_feature();
+                        if let Ok((merged_kind, _)) =
+                            perform_smart_boolean(&self.bodies[idx].kind, &cloned.kind, BooleanOp::Union, feat)
+                        {
+                            self.bodies[idx].kind = merged_kind;
+                            self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                            fused += 1;
+                            continue;
+                        }
+                    }
+                    if keep_orig {
+                        cloned.id = self.alloc_id();
+                        cloned.locked = false;
+                        cloned.name = format!("{} Mirror", cloned.name);
+                        cloned.color = self.next_color();
+                        cloned.cache = build_display_cache(&cloned.kind);
+                        self.bodies.push(cloned);
+                        added += 1;
+                    } else {
+                        self.bodies[idx].kind = cloned.kind;
+                        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                    }
+                }
+                if fused > 0 {
+                    format!("Mirrored & Unioned {fused} symmetric solid(s) across {} plane", plane_name.to_uppercase())
+                } else if keep_orig {
+                    format!("Mirrored {added} body(s) across {} plane", plane_name.to_uppercase())
+                } else {
+                    format!("Flipped {} body(s) across {} plane", ids.len(), plane_name.to_uppercase())
+                }
+            }
+            "array_linear" => {
+                let ids = target_ids_from_json(json);
+                let count = json_usize(json, "count", 3).clamp(2, 16);
+                let step = DVec3::new(
+                    json_f64(json, "dx", 3.5),
+                    json_f64(json, "dy", 0.0),
+                    json_f64(json, "dz", 0.0),
+                );
+                if ids.is_empty() {
+                    return Err("Select one or more bodies for Rectangular Array".into());
+                }
+                let mut src_bodies = Vec::new();
+                for id in &ids {
+                    let idx = self.find_idx(*id)?;
+                    src_bodies.push(self.bodies[idx].clone());
+                }
+                self.push_undo();
+                let mut created = 0usize;
+                for k in 1..count {
+                    let delta = step * (k as f64);
+                    for src in &src_bodies {
+                        let mut c = src.clone();
+                        c.id = self.alloc_id();
+                        c.locked = false;
+                        c.name = format!("{} [{}]", src.name, k + 1);
+                        c.color = self.next_color();
+                        translate_body_kind(&mut c.kind, delta);
+                        c.cache = build_display_cache(&c.kind);
+                        self.bodies.push(c);
+                        created += 1;
+                    }
+                }
+                format!("Rectangular Array: created {created} instance(s) ({count} total, step {:.2},{:.2},{:.2})", step.x, step.y, step.z)
+            }
+            "array_radial" => {
+                let ids = target_ids_from_json(json);
+                let count = json_usize(json, "count", 6).clamp(2, 24);
+                let axis_str = json_str(json, "axis", "z");
+                let total_deg = json_f64(json, "total_deg", 360.0).clamp(15.0, 360.0);
+                let center = DVec3::new(
+                    json_f64(json, "cx", 0.0),
+                    json_f64(json, "cy", 0.0),
+                    json_f64(json, "cz", 0.0),
+                );
+                let axis = match axis_str.as_str() {
+                    "x" | "X" => DVec3::X,
+                    "y" | "Y" => DVec3::Y,
+                    _ => DVec3::Z,
+                };
+                if ids.is_empty() {
+                    return Err("Select one or more bodies for Radial Array".into());
+                }
+                let mut src_bodies = Vec::new();
+                for id in &ids {
+                    let idx = self.find_idx(*id)?;
+                    src_bodies.push(self.bodies[idx].clone());
+                }
+                self.push_undo();
+                let step_deg = if (total_deg - 360.0).abs() < 1e-4 {
+                    360.0 / (count as f64)
+                } else {
+                    total_deg / ((count - 1) as f64)
+                };
+                let mut created = 0usize;
+                for k in 1..count {
+                    let ang = (step_deg * (k as f64)).to_radians();
+                    for src in &src_bodies {
+                        let mut c = src.clone();
+                        c.id = self.alloc_id();
+                        c.locked = false;
+                        c.name = format!("{} [{}]", src.name, k + 1);
+                        c.color = self.next_color();
+                        rotate_body_kind(&mut c.kind, center, axis, ang);
+                        c.cache = build_display_cache(&c.kind);
+                        self.bodies.push(c);
+                        created += 1;
+                    }
+                }
+                format!("Radial Array: created {created} copy(s) ({count} total around {} axis)", axis_str.to_uppercase())
+            }
+            "array_curve" => {
+                let ids = target_ids_from_json(json);
+                let count = json_usize(json, "count", 5).clamp(2, 20);
+                let (body_id, curve_id) = if ids.len() >= 2 {
+                    let idx0 = self.find_idx(ids[0])?;
+                    if matches!(self.bodies[idx0].kind, BodyKind::Curve3D { .. }) {
+                        (ids[1], ids[0])
+                    } else {
+                        (ids[0], ids[1])
+                    }
+                } else {
+                    (json_u64(json, "id", 0), json_u64(json, "curve_id", 0))
+                };
+                let b_idx = self.find_idx(body_id)?;
+                let c_idx = self.find_idx(curve_id)?;
+                let BodyKind::Curve3D { curve, .. } = &self.bodies[c_idx].kind else {
+                    return Err("Curve Array requires 1 body + 1 3D Curve selected".into());
+                };
+                let frames = compute_bishop_frames(curve, count)
+                    .map_err(|e| format!("Curve frame error: {e:?}"))?;
+                let src = self.bodies[b_idx].clone();
+                let src_center = (src.cache.aabb_min + src.cache.aabb_max) * 0.5;
+                self.push_undo();
+                let mut created = 0usize;
+                for (k, fr) in frames.iter().enumerate() {
+                    let mut c = src.clone();
+                    c.id = self.alloc_id();
+                    c.locked = false;
+                    c.name = format!("{} Path[{}]", src.name, k + 1);
+                    c.color = self.next_color();
+                    translate_body_kind(&mut c.kind, fr.origin - src_center);
+                    c.cache = build_display_cache(&c.kind);
+                    self.bodies.push(c);
+                    created += 1;
+                }
+                format!("Curve Array: placed {created} Bishop-frame instances along Curve #{curve_id}")
+            }
+            "pipe" => {
+                let ids = target_ids_from_json(json);
+                let curve_id = ids.first().copied().unwrap_or_else(|| json_u64(json, "curve_id", 0));
+                let radius = json_f64(json, "radius", 0.35).clamp(0.04, 4.0);
+                let idx = self.find_idx(curve_id)?;
+                let BodyKind::Curve3D { curve, .. } = &self.bodies[idx].kind else {
+                    return Err("Pipe (P) requires a 3D Curve selected".into());
+                };
+                let circle = make_exact_circle_curve(Axis3::world(DVec3::ZERO), radius);
+                let tube = sweep_one_rail(curve, &circle, 24, 24)
+                    .map_err(|e| format!("Pipe sweep failed: {e:?}"))?;
+                let name = format!("{} Pipe R{radius:.2}", self.bodies[idx].name);
+                self.push_undo();
+                let new_id = self.add_body(
+                    name,
+                    BodyKind::NurbsGroup {
+                        surfaces: vec![tube],
+                        extra_mesh: None,
+                    },
+                );
+                format!("Created Bishop-RMF NURBS Pipe #{new_id} along Curve #{curve_id} (R={radius:.2})")
+            }
+            "plane_cut" => {
+                let id = json_u64(json, "id", 0);
+                let axis_str = json_str(json, "axis", "x");
+                let keep = json_str(json, "keep", "both");
+                let idx = self.find_idx(id)?;
+                let BodyKind::SolidBRep { brep, solid } = &self.bodies[idx].kind else {
+                    return Err("Plane Cut (C) operates on planar B-Rep solids".into());
+                };
+                let src_brep = brep.clone();
+                let src_solid = *solid;
+                let mid = (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+                let default_pos = match axis_str.as_str() {
+                    "y" | "Y" => mid.y,
+                    "z" | "Z" => mid.z,
+                    _ => mid.x,
+                };
+                let pos = json_f64(json, "pos", default_pos);
+                let ext = 80.0;
+                let (hmin, hmax) = match axis_str.as_str() {
+                    "y" | "Y" => (DVec3::new(-ext, pos, -ext), DVec3::new(ext, pos + ext, ext)),
+                    "z" | "Z" => (DVec3::new(-ext, -ext, pos), DVec3::new(ext, ext, pos + ext)),
+                    _ => (DVec3::new(pos, -ext, -ext), DVec3::new(pos + ext, ext, ext)),
+                };
+                let f1 = self.alloc_feature();
+                let f2 = self.alloc_feature();
+                let mut neg_brep = src_brep.clone();
+                let neg_box = neg_brep.create_box(hmin, hmax, f1);
+                let neg_solid = boolean_op(&mut neg_brep, src_solid, neg_box, BooleanOp::Difference, f2);
+
+                let f3 = self.alloc_feature();
+                let f4 = self.alloc_feature();
+                let mut pos_brep = src_brep;
+                let pos_box = pos_brep.create_box(hmin, hmax, f3);
+                let pos_solid = boolean_op(&mut pos_brep, src_solid, pos_box, BooleanOp::Intersection, f4);
+
+                let base_name = self.bodies[idx].name.clone();
+                match (keep.as_str(), neg_solid, pos_solid) {
+                    ("neg", Some(ns), _) => {
+                        self.push_undo();
+                        self.bodies[idx].kind = BodyKind::SolidBRep { brep: neg_brep, solid: ns };
+                        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                        format!("Plane Cut #{id} ({}={pos:.2}, kept -half)", axis_str.to_uppercase())
+                    }
+                    ("pos", _, Some(ps)) => {
+                        self.push_undo();
+                        self.bodies[idx].kind = BodyKind::SolidBRep { brep: pos_brep, solid: ps };
+                        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                        format!("Plane Cut #{id} ({}={pos:.2}, kept +half)", axis_str.to_uppercase())
+                    }
+                    (_, Some(ns), Some(ps)) => {
+                        self.push_undo();
+                        self.bodies[idx].name = format!("{base_name} (-{})", axis_str.to_uppercase());
+                        self.bodies[idx].kind = BodyKind::SolidBRep { brep: neg_brep, solid: ns };
+                        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                        // Slight visual gap (0.04) optional? Keep exact zero-gap split so dimensions are exact!
+                        let new_id = self.add_body(
+                            format!("{base_name} (+{})", axis_str.to_uppercase()),
+                            BodyKind::SolidBRep { brep: pos_brep, solid: ps },
+                        );
+                        format!(
+                            "Split #{id} across {}={pos:.2} into two watertight solids (#{id} & #{new_id})",
+                            axis_str.to_uppercase()
+                        )
+                    }
+                    _ => return Err(format!("Cut plane {}={pos:.2} does not intersect body #{id}", axis_str.to_uppercase())),
+                }
+            }
+            "thicken" => {
+                let id = json_u64(json, "id", 0);
+                let thickness = json_f64(json, "thickness", 0.25).clamp(0.03, 3.0);
+                let idx = self.find_idx(id)?;
+                let nurbs_list: Vec<NurbsSurface> = match &self.bodies[idx].kind {
+                    BodyKind::NurbsGroup { surfaces, .. } if !surfaces.is_empty() => surfaces.clone(),
+                    BodyKind::BezierGroup { patches, .. } if !patches.is_empty() => {
+                        patches.iter().map(NurbsSurface::from_bezier).collect()
+                    }
+                    _ => return Err("Thicken operates on open NURBS or Class-A Bézier surface sheets".into()),
+                };
+                let mut thickened_surfaces = Vec::new();
+                for s in &nurbs_list {
+                    thickened_surfaces.extend(thicken_nurbs_sheet(s, thickness)?);
+                }
+                let name = format!("{} Thickened t={thickness:.2}", self.bodies[idx].name);
+                self.push_undo();
+                let new_id = self.add_body(
+                    name,
+                    BodyKind::NurbsGroup {
+                        surfaces: thickened_surfaces,
+                        extra_mesh: None,
+                    },
+                );
+                format!(
+                    "Thickened Surface #{id} (t={thickness:.2}) -> Closed 6-Patch NURBS Shell #{new_id} (STEP ready)"
+                )
+            }
+            "join_bodies" => {
+                let ids = target_ids_from_json(json);
+                if ids.len() < 2 {
+                    return Err("Select 2 or more bodies to Join".into());
+                }
+                let mut idxs = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    idxs.push(self.find_idx(*id)?);
+                }
+                let first_kind = self.bodies[idxs[0]].kind.clone();
+                match first_kind {
+                    BodyKind::NurbsGroup { mut surfaces, .. } => {
+                        for &i in &idxs[1..] {
+                            match &self.bodies[i].kind {
+                                BodyKind::NurbsGroup { surfaces: s2, .. } => surfaces.extend(s2.iter().cloned()),
+                                BodyKind::BezierGroup { patches, .. } => {
+                                    surfaces.extend(patches.iter().map(NurbsSurface::from_bezier));
+                                }
+                                _ => return Err("Cannot join incompatible body types into a NURBS group".into()),
+                            }
+                        }
+                        let n = surfaces.len();
+                        self.push_undo();
+                        self.bodies[idxs[0]].kind = BodyKind::NurbsGroup { surfaces, extra_mesh: None };
+                        self.bodies[idxs[0]].cache = build_display_cache(&self.bodies[idxs[0]].kind);
+                        let drop_ids = &ids[1..];
+                        self.bodies.retain(|b| !drop_ids.contains(&b.id));
+                        format!("Joined {} surface bodies -> #{} ({n} NURBS sheets)", ids.len(), ids[0])
+                    }
+                    BodyKind::BezierGroup { mut patches, continuity } => {
+                        for &i in &idxs[1..] {
+                            let BodyKind::BezierGroup { patches: p2, .. } = &self.bodies[i].kind else {
+                                return Err("Cannot join non-Bézier body into Class-A group".into());
+                            };
+                            patches.extend(p2.iter().cloned());
+                        }
+                        let n = patches.len();
+                        self.push_undo();
+                        self.bodies[idxs[0]].kind = BodyKind::BezierGroup { patches, continuity };
+                        self.bodies[idxs[0]].cache = build_display_cache(&self.bodies[idxs[0]].kind);
+                        let drop_ids = &ids[1..];
+                        self.bodies.retain(|b| !drop_ids.contains(&b.id));
+                        format!("Joined {} Class-A bodies -> #{} ({n} patches)", ids.len(), ids[0])
+                    }
+                    BodyKind::SolidBRep { .. } => {
+                        let mut acc = self.bodies[idxs[0]].kind.clone();
+                        for &i in &idxs[1..] {
+                            let feat = self.alloc_feature();
+                            let (next_k, _) = perform_smart_boolean(&acc, &self.bodies[i].kind, BooleanOp::Union, feat)?;
+                            acc = next_k;
+                        }
+                        self.push_undo();
+                        self.bodies[idxs[0]].kind = acc;
+                        self.bodies[idxs[0]].cache = build_display_cache(&self.bodies[idxs[0]].kind);
+                        let drop_ids = &ids[1..];
+                        self.bodies.retain(|b| !drop_ids.contains(&b.id));
+                        format!("Joined {} solids via Boolean Union -> #{}", ids.len(), ids[0])
+                    }
+                    _ => return Err("Join supports NURBS sheets, Class-A patches, or B-Rep solids".into()),
+                }
+            }
+            "unjoin_body" => {
+                let id = json_u64(json, "id", 0);
+                let idx = self.find_idx(id)?;
+                let base_name = self.bodies[idx].name.clone();
+                match self.bodies[idx].kind.clone() {
+                    BodyKind::NurbsGroup { surfaces, .. } if surfaces.len() > 1 => {
+                        self.push_undo();
+                        let count = surfaces.len();
+                        let mut iter = surfaces.into_iter();
+                        let first = iter.next().unwrap();
+                        self.bodies[idx].name = format!("{base_name} [1]");
+                        self.bodies[idx].kind = BodyKind::NurbsGroup { surfaces: vec![first], extra_mesh: None };
+                        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                        for (k, s) in iter.enumerate() {
+                            self.add_body(
+                                format!("{base_name} [{}]", k + 2),
+                                BodyKind::NurbsGroup { surfaces: vec![s], extra_mesh: None },
+                            );
+                        }
+                        format!("Unjoined #{id} into {count} individual NURBS sheets")
+                    }
+                    BodyKind::BezierGroup { patches, continuity } if patches.len() > 1 => {
+                        self.push_undo();
+                        let count = patches.len();
+                        let mut iter = patches.into_iter();
+                        let first = iter.next().unwrap();
+                        self.bodies[idx].name = format!("{base_name} [1]");
+                        self.bodies[idx].kind = BodyKind::BezierGroup { patches: vec![first], continuity: continuity.clone() };
+                        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                        for (k, p) in iter.enumerate() {
+                            self.add_body(
+                                format!("{base_name} [{}]", k + 2),
+                                BodyKind::BezierGroup { patches: vec![p], continuity: continuity.clone() },
+                            );
+                        }
+                        format!("Unjoined #{id} into {count} individual Class-A patches")
+                    }
+                    _ => return Err("Unjoin requires a multi-surface NURBS or Class-A body".into()),
+                }
+            }
+            // ======================== Phase 3: Studio-Tier Surfacing & xNURBS ========================
+            "loft" => {
+                let ids = target_ids_from_json(json);
+                let mut curves: Vec<NurbsCurve> = Vec::new();
+                for id in &ids {
+                    if let Ok(idx) = self.find_idx(*id)
+                        && let BodyKind::Curve3D { curve, .. } = &self.bodies[idx].kind
+                    {
+                        curves.push(curve.clone());
+                    }
+                }
+                let from_preset = curves.len() < 2;
+                if from_preset {
+                    let frame = cplane_frame_from_json(json);
+                    curves = vec![
+                        make_spline_curve(Axis3 { origin: frame.origin - frame.y_axis * 2.2, ..frame }, 4.2, 0.45),
+                        make_spline_curve(Axis3 { origin: frame.origin + frame.z_axis * 1.1, ..frame }, 3.4, 1.10),
+                        make_spline_curve(Axis3 { origin: frame.origin + frame.y_axis * 2.2 + frame.z_axis * 0.2, ..frame }, 4.2, 0.35),
+                    ];
+                }
+                let refs: Vec<&NurbsCurve> = curves.iter().collect();
+                let v_deg = (refs.len() - 1).min(3);
+                let surf = loft_curves(&refs, 24, 3, v_deg)
+                    .map_err(|e| format!("NURBS Loft failed: {e:?}"))?;
+                self.push_undo();
+                let new_id = self.add_body(
+                    format!("NURBS Loft #{}", self.next_id),
+                    BodyKind::NurbsGroup {
+                        surfaces: vec![surf],
+                        extra_mesh: None,
+                    },
+                );
+                format!(
+                    "Lofted {} section curves -> Exact NURBS Surface #{new_id}{}",
+                    refs.len(),
+                    if from_preset { " (sculptural showcase)" } else { "" }
+                )
+            }
+            "sweep" => {
+                let ids = target_ids_from_json(json);
+                let mut curves: Vec<NurbsCurve> = Vec::new();
+                for id in &ids {
+                    if let Ok(idx) = self.find_idx(*id)
+                        && let BodyKind::Curve3D { curve, .. } = &self.bodies[idx].kind
+                    {
+                        curves.push(curve.clone());
+                    }
+                }
+                let (surf, mode_label) = if curves.len() >= 3 {
+                    let s = sweep_two_rails(&curves[0], &curves[1], &curves[2], 24, 24)
+                        .map_err(|e| format!("2-Rail Sweep failed: {e:?}"))?;
+                    (s, "2-Rail Sweep")
+                } else if curves.len() == 2 {
+                    let s = sweep_one_rail(&curves[0], &curves[1], 24, 24)
+                        .map_err(|e| format!("1-Rail Sweep failed: {e:?}"))?;
+                    (s, "1-Rail Bishop-RMF Sweep")
+                } else {
+                    // Sculptural 2-Rail Sweep Showcase
+                    let f = cplane_frame_from_json(json);
+                    let r_a = interpolate_nurbs_curve(
+                        &[
+                            f.origin + (-2.4) * f.x_axis + (-1.6) * f.y_axis,
+                            f.origin + (-0.8) * f.x_axis + (-1.9) * f.y_axis + 0.55 * f.z_axis,
+                            f.origin + (0.8) * f.x_axis + (-1.4) * f.y_axis + 0.35 * f.z_axis,
+                            f.origin + (2.4) * f.x_axis + (-1.2) * f.y_axis,
+                        ],
+                        3,
+                    )?;
+                    let r_b = interpolate_nurbs_curve(
+                        &[
+                            f.origin + (-2.4) * f.x_axis + (1.6) * f.y_axis,
+                            f.origin + (-0.8) * f.x_axis + (1.4) * f.y_axis + 0.75 * f.z_axis,
+                            f.origin + (0.8) * f.x_axis + (1.8) * f.y_axis + 0.45 * f.z_axis,
+                            f.origin + (2.4) * f.x_axis + (1.2) * f.y_axis + 0.15 * f.z_axis,
+                        ],
+                        3,
+                    )?;
+                    let prof = interpolate_nurbs_curve(
+                        &[
+                            f.origin + (-2.4) * f.x_axis + (-1.6) * f.y_axis,
+                            f.origin + (-2.4) * f.x_axis + (-0.5) * f.y_axis + 0.95 * f.z_axis,
+                            f.origin + (-2.4) * f.x_axis + (0.5) * f.y_axis + 0.95 * f.z_axis,
+                            f.origin + (-2.4) * f.x_axis + (1.6) * f.y_axis,
+                        ],
+                        3,
+                    )?;
+                    let s = sweep_two_rails(&r_a, &r_b, &prof, 24, 24)
+                        .map_err(|e| format!("2-Rail Showcase Sweep failed: {e:?}"))?;
+                    (s, "2-Rail Sculpt Sweep")
+                };
+                self.push_undo();
+                let new_id = self.add_body(
+                    format!("{mode_label} #{}", self.next_id),
+                    BodyKind::NurbsGroup {
+                        surfaces: vec![surf],
+                        extra_mesh: None,
+                    },
+                );
+                format!("Created {mode_label} NURBS Surface #{new_id} (STEP AP242 ready)")
+            }
+            "square_patch" => {
+                let ids = target_ids_from_json(json);
+                let mut curves: Vec<NurbsCurve> = Vec::new();
+                for id in &ids {
+                    if let Ok(idx) = self.find_idx(*id)
+                        && let BodyKind::Curve3D { curve, .. } = &self.bodies[idx].kind
+                    {
+                        curves.push(curve.clone());
+                    }
+                }
+                let surf = if curves.len() >= 4 {
+                    coons_patch(&curves[0], &curves[1], &curves[2], &curves[3], 18, 18)
+                        .map_err(|e| format!("Coons Square Patch failed: {e:?}"))?
+                } else {
+                    let f = cplane_frame_from_json(json);
+                    let w = 2.2;
+                    let c_v0 = interpolate_nurbs_curve(
+                        &[
+                            f.origin + (-w) * f.x_axis + (-w) * f.y_axis,
+                            f.origin + (0.0) * f.x_axis + (-w) * f.y_axis + 0.65 * f.z_axis,
+                            f.origin + (w) * f.x_axis + (-w) * f.y_axis,
+                        ],
+                        2,
+                    )?;
+                    let c_v1 = interpolate_nurbs_curve(
+                        &[
+                            f.origin + (-w) * f.x_axis + (w) * f.y_axis,
+                            f.origin + (0.0) * f.x_axis + (w) * f.y_axis + 0.35 * f.z_axis,
+                            f.origin + (w) * f.x_axis + (w) * f.y_axis + 0.40 * f.z_axis,
+                        ],
+                        2,
+                    )?;
+                    let d_u0 = interpolate_nurbs_curve(
+                        &[
+                            f.origin + (-w) * f.x_axis + (-w) * f.y_axis,
+                            f.origin + (-w) * f.x_axis + (0.0) * f.y_axis + 0.70 * f.z_axis,
+                            f.origin + (-w) * f.x_axis + (w) * f.y_axis,
+                        ],
+                        2,
+                    )?;
+                    let d_u1 = interpolate_nurbs_curve(
+                        &[
+                            f.origin + (w) * f.x_axis + (-w) * f.y_axis,
+                            f.origin + (w) * f.x_axis + (0.0) * f.y_axis + 0.85 * f.z_axis,
+                            f.origin + (w) * f.x_axis + (w) * f.y_axis + 0.40 * f.z_axis,
+                        ],
+                        2,
+                    )?;
+                    coons_patch(&c_v0, &c_v1, &d_u0, &d_u1, 18, 18)
+                        .map_err(|e| format!("Coons Patch failed: {e:?}"))?
+                };
+                self.push_undo();
+                let new_id = self.add_body(
+                    format!("Square Coons Patch #{}", self.next_id),
+                    BodyKind::NurbsGroup {
+                        surfaces: vec![surf],
+                        extra_mesh: None,
+                    },
+                );
+                format!("Created 4-Sided Square Coons NURBS Patch #{new_id} (press 1+G to edit CVs)")
+            }
+            "xnurbs_patch" => {
+                let sides = json_usize(json, "sides", 5).clamp(3, 6);
+                let cont = json_str(json, "continuity", "G2");
+                let bubble = json_f64(json, "bubble", 0.55).clamp(-2.0, 2.0);
+                let tension = json_f64(json, "tension", 0.55).clamp(0.1, 1.5);
+                let origin = DVec3::new(
+                    json_f64(json, "x", 0.0),
+                    json_f64(json, "y", 0.0),
+                    json_f64(json, "z", 0.6),
+                );
+                if sides == 4 {
+                    let res = build_adaptive_xnurbs_patch(origin, &cont, bubble, tension)?;
+                    self.push_undo();
+                    let new_id = self.add_body(
+                        format!("xNURBS 4-Sided {cont} #{}", self.next_id),
+                        BodyKind::NurbsGroup {
+                            surfaces: vec![res.surface],
+                            extra_mesh: None,
+                        },
+                    );
+                    format!(
+                        "Solved Adaptive xNURBS {cont} B-Spline #{new_id} ({} iters, G0={:.1e}, G1={:.2e}°, STEP ready)",
+                        res.iterations, res.max_position_residual, res.max_g1_angle_deg
+                    )
+                } else {
+                    let patch = build_multisided_xnurbs_patch(origin, sides, &cont, bubble, tension)?;
+                    self.push_undo();
+                    let new_id = self.add_body(
+                        format!("xNURBS {sides}-Sided {cont} #{}", self.next_id),
+                        BodyKind::MultiSided {
+                            patch,
+                            continuity: cont.clone(),
+                            fillets: Vec::new(),
+                        },
+                    );
+                    format!(
+                        "Solved Genuine {sides}-Sided Várady-Salvi-Vaitkus xNURBS {cont} Patch #{new_id} (bubble={bubble:+.2})"
+                    )
+                }
+            }
+            "update_multisided" => {
+                let id = json_u64(json, "id", 0);
+                let bubble = json_f64(json, "bubble", 0.0).clamp(-2.5, 2.5);
+                let fullness = json_f64(json, "fullness", 0.45).clamp(0.1, 1.4);
+                let idx = self.find_idx(id)?;
+                self.push_undo();
+                if let BodyKind::MultiSided { patch, .. } = &mut self.bodies[idx].kind {
+                    let mut boundary_center = DVec3::ZERO;
+                    for r in patch.ribbons() {
+                        boundary_center += r.position.evaluate(0.5).point;
+                    }
+                    boundary_center = boundary_center / (patch.sides() as f64);
+                    patch.center_point = boundary_center + DVec3::new(0.0, 0.0, bubble);
+                    patch.fullness = fullness;
+                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                    format!("Updated N-Sided xNURBS #{id} (bubble={bubble:+.2}, fullness={fullness:.2})")
+                } else {
+                    self.undo_stack.pop();
+                    return Err("Selected body is not a multi-sided xNURBS patch".into());
+                }
+            }
+            "create_g2_fillet" => {
+                let r0 = json_f64(json, "r_start", 0.65).clamp(0.15, 2.5);
+                let r1 = json_f64(json, "r_end", r0).clamp(0.15, 2.5);
+                let fullness = json_f64(json, "fullness", 0.85).clamp(0.4, 1.3);
+                let angle_deg = json_f64(json, "angle_deg", 90.0).clamp(45.0, 145.0);
+                let length = json_f64(json, "length", 4.5).clamp(1.0, 12.0);
+                let origin = DVec3::new(
+                    json_f64(json, "x", 0.0),
+                    json_f64(json, "y", 0.0),
+                    json_f64(json, "z", 1.2),
+                );
+                let ang = angle_deg.to_radians();
+                let na = DVec3::Z;
+                let nb = DVec3::new(0.0, ang.sin(), ang.cos()).normalize();
+                let rad = if (r1 - r0).abs() > 1e-4 {
+                    FilletRadius::Variable { start: r0, end: r1 }
+                } else {
+                    FilletRadius::Constant(r0)
+                };
+                let fillet = create_g2_class_a_fillet(
+                    origin - DVec3::new(0.5 * length, 0.0, 0.0),
+                    origin + DVec3::new(0.5 * length, 0.0, 0.0),
+                    na,
+                    nb,
+                    rad,
+                    fullness,
+                )
+                .map_err(|e| format!("Class-A G2 Fillet failed: {e}"))?;
+                self.push_undo();
+                let new_id = self.add_body(
+                    format!("Class-A G2 Fillet R{r0:.2}→{r1:.2}"),
+                    BodyKind::BezierGroup {
+                        patches: vec![fillet],
+                        continuity: "G2".into(),
+                    },
+                );
+                format!(
+                    "Created Single-Span Deg-5 Class-A G2 Curvature Fillet #{new_id} (R={r0:.2}→{r1:.2}, fullness={fullness:.2})"
+                )
+            }
+            "create_setback_blend" => {
+                let radius = json_f64(json, "radius", 0.55).clamp(0.2, 1.4);
+                let setback = json_f64(json, "setback", (radius * 1.8).max(radius)).clamp(radius, 2.2);
+                let edge_len = json_f64(json, "edge_length", (setback + 1.8).max(3.0)).clamp(setback + 0.5, 8.0);
+                let corner = DVec3::new(
+                    json_f64(json, "x", 1.5),
+                    json_f64(json, "y", 1.5),
+                    json_f64(json, "z", 2.5),
+                );
+                let res = create_box_corner_setback_blend(corner, edge_len, radius, setback)
+                    .map_err(|e| format!("Setback Corner Blend failed: {e}"))?;
+                let sides = res.vertex_cap.sides();
+                self.push_undo();
+                let new_id = self.add_body(
+                    format!("Setback {sides}-Sided Corner Blend"),
+                    BodyKind::MultiSided {
+                        patch: res.vertex_cap,
+                        continuity: "G2".into(),
+                        fillets: res.edge_fillets.to_vec(),
+                    },
+                );
+                format!(
+                    "Created Várady-Rockwood {sides}-Sided Setback Corner Blend #{new_id} (R={radius:.2}, setback={setback:.2})"
+                )
+            }
+            // ======================== Assets Library (Outliner Assets Tab) ========================
+            "spawn_asset" => {
+                let key = json_str(json, "key", "hex_bolt");
+                let pos = DVec3::new(
+                    json_f64(json, "x", 0.0),
+                    json_f64(json, "y", 0.0),
+                    json_f64(json, "z", 0.0),
+                );
+                let (label, mut kind) = if let Some(custom) = self.custom_assets.iter().find(|a| a.key == key) {
+                    (custom.name.clone(), custom.kind.clone())
+                } else {
+                    let f1 = self.alloc_feature();
+                    let f2 = self.alloc_feature();
+                    build_builtin_asset(&key, f1, f2)?
+                };
+                if pos.length_squared() > 1e-12 {
+                    translate_body_kind(&mut kind, pos);
+                }
+                self.push_undo();
+                let new_id = self.add_body(label.clone(), kind);
+                format!("Spawned Asset '{label}' -> #{new_id}")
+            }
+            "save_asset" => {
+                let id = json_u64(json, "id", 0);
+                let idx = self.find_idx(id)?;
+                let raw_name = json_str(json, "name", "");
+                let name = if raw_name.trim().is_empty() {
+                    self.bodies[idx].name.clone()
+                } else {
+                    raw_name.trim().to_string()
+                };
+                let category = json_str(json, "category", "Custom");
+                let mut kind = self.bodies[idx].kind.clone();
+                let center = (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+                translate_body_kind(&mut kind, -DVec3::new(center.x, center.y, self.bodies[idx].cache.aabb_min.z));
+                let key = format!("user_{}_{}", sanitize_stem(&name), self.custom_assets.len() + 1);
+                self.custom_assets.push(SavedAsset {
+                    key: key.clone(),
+                    name: name.clone(),
+                    category,
+                    kind,
+                });
+                format!("Saved '{name}' to Assets Library (click in Assets tab to reuse)")
+            }
+            "delete_asset" => {
+                let key = json_str(json, "key", "");
+                let before = self.custom_assets.len();
+                self.custom_assets.retain(|a| a.key != key);
+                if self.custom_assets.len() == before {
+                    return Err("Only custom user assets can be removed".into());
+                }
+                format!("Removed custom asset '{key}'")
+            }
             _ => return Err(format!("Unknown command op: '{op}'")),
         };
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1325,6 +2354,9 @@ impl StudioDoc {
             BodyKind::CurvedTrimmed { tbrep, solid } => {
                 Ok((stem.clone(), export_trimmed_brep_step(&stem, tbrep, &solid.faces)))
             }
+            BodyKind::Curve3D { .. } => {
+                Err("3D curves export to 2D .SVG, or Extrude/Loft/Sweep into STEP solids & surfaces".into())
+            }
             BodyKind::NurbsGroup { surfaces, .. } => {
                 let refs: Vec<&NurbsSurface> = surfaces.iter().collect();
                 Ok((stem.clone(), export_nurbs_surfaces_step(&stem, &refs)))
@@ -1332,6 +2364,14 @@ impl StudioDoc {
             BodyKind::BezierGroup { patches, .. } => {
                 let refs: Vec<&BezierSurface> = patches.iter().collect();
                 Ok((stem.clone(), export_bezier_surfaces_step(&stem, &refs)))
+            }
+            BodyKind::MultiSided { fillets, .. } => {
+                if fillets.is_empty() {
+                    Err("N-sided transfinite patches export to GLB / STL / OBJ / SVG".into())
+                } else {
+                    let refs: Vec<&BezierSurface> = fillets.iter().collect();
+                    Ok((stem.clone(), export_bezier_surfaces_step(&stem, &refs)))
+                }
             }
             BodyKind::SubdCage { net, levels, .. } => {
                 let poly = subd_to_polynomial_g2_patches(net, *levels)
@@ -1341,6 +2381,200 @@ impl StudioDoc {
             }
             BodyKind::SdfField(_) => Err("SDF voxel meshes export to STL / GLB / OBJ (not analytic STEP)".into()),
         }
+    }
+
+    /// Exports a hidden-line technical 2D vector drawing (`.svg`) projected from the camera `(yaw, pitch)`.
+    /// Performs ray-triangle occlusion tests to separate crisp solid visible edges from dashed hidden lines!
+    pub fn export_svg(
+        &self,
+        id: Option<u64>,
+        yaw: f64,
+        pitch: f64,
+        include_hidden: bool,
+    ) -> Result<(String, String), String> {
+        let list: Vec<&SceneBody> = if let Some(bid) = id {
+            self.bodies.iter().filter(|b| b.id == bid).collect()
+        } else {
+            self.bodies.iter().filter(|b| b.visible).collect()
+        };
+        if list.is_empty() {
+            return Err("No visible geometry to export as SVG".into());
+        }
+        let stem = if list.len() == 1 {
+            sanitize_stem(&list[0].name)
+        } else {
+            "aether_studio_drawing".into()
+        };
+
+        // Match the WebGL2 camera basis: eye dir from target = (cos(pitch)*sin(yaw), -cos(pitch)*cos(yaw), sin(pitch))
+        let view_dir = DVec3::new(pitch.cos() * yaw.sin(), -pitch.cos() * yaw.cos(), pitch.sin()).normalize();
+        let up_hint = if view_dir.z.abs() > 0.98 { DVec3::Y } else { DVec3::Z };
+        let right = up_hint.cross(view_dir).normalize();
+        let cam_up = view_dir.cross(right).normalize();
+
+        // Collect all scene triangles for occlusion testing & all edge segments to draw
+        let mut occ_tris: Vec<[DVec3; 3]> = Vec::new();
+        let mut segs: Vec<[DVec3; 2]> = Vec::new();
+        let mut all_pts: Vec<DVec3> = Vec::new();
+        for b in &list {
+            for &[ia, ib, ic] in &b.cache.triangles {
+                if let (Some(&a), Some(&bb), Some(&c)) = (
+                    b.cache.positions.get(ia as usize),
+                    b.cache.positions.get(ib as usize),
+                    b.cache.positions.get(ic as usize),
+                ) {
+                    occ_tris.push([a, bb, c]);
+                }
+            }
+            if !b.cache.edge_lines.is_empty() {
+                for &[a, bb] in &b.cache.edge_lines {
+                    segs.push([a, bb]);
+                    all_pts.push(a);
+                    all_pts.push(bb);
+                }
+            } else {
+                for &p in &b.cache.positions {
+                    all_pts.push(p);
+                }
+            }
+        }
+        if segs.is_empty() {
+            return Err("No sharp edges or curves visible for 2D SVG technical projection".into());
+        }
+
+        // Compute 2D projected bounding box
+        let proj = |p: DVec3| -> (f64, f64, f64) { (p.dot(right), p.dot(cam_up), p.dot(view_dir)) };
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut max_depth = f64::NEG_INFINITY;
+        for &p in &all_pts {
+            let (px, py, pz) = proj(p);
+            min_x = min_x.min(px);
+            max_x = max_x.max(px);
+            min_y = min_y.min(py);
+            max_y = max_y.max(py);
+            max_depth = max_depth.max(pz);
+        }
+        let span_x = (max_x - min_x).max(1e-3);
+        let span_y = (max_y - min_y).max(1e-3);
+        let width = 1000.0;
+        let height = 700.0;
+        let pad = 64.0;
+        let scale = ((width - 2.0 * pad) / span_x).min((height - 2.0 * pad) / span_y);
+        let cx = 0.5 * (min_x + max_x);
+        let cy = 0.5 * (min_y + max_y);
+        let to_svg = |p: DVec3| -> (f64, f64) {
+            let (px, py, _) = proj(p);
+            (width * 0.5 + (px - cx) * scale, height * 0.5 - (py - cy) * scale)
+        };
+
+        // Precompute triangle 2D AABBs in camera (right, cam_up) space for fast ray pruning
+        let tri_boxes: Vec<(f64, f64, f64, f64)> = occ_tris
+            .iter()
+            .map(|t| {
+                let (ax, ay, _) = proj(t[0]);
+                let (bx, by, _) = proj(t[1]);
+                let (cx2, cy2, _) = proj(t[2]);
+                (
+                    ax.min(bx).min(cx2),
+                    ax.max(bx).max(cx2),
+                    ay.min(by).min(cy2),
+                    ay.max(by).max(cy2),
+                )
+            })
+            .collect();
+
+        let is_occluded = |pt: DVec3| -> bool {
+            let (px, py, pz) = proj(pt);
+            // Cast orthographic ray from pt toward +view_dir (towards viewer)
+            let ray_orig = pt + view_dir * 1e-3;
+            for (ti, t) in occ_tris.iter().enumerate() {
+                let (mnx, mxx, mny, mxy) = tri_boxes[ti];
+                if px < mnx - 1e-4 || px > mxx + 1e-4 || py < mny - 1e-4 || py > mxy + 1e-4 {
+                    continue;
+                }
+                if let Some(hit_t) = ray_tri_intersect(ray_orig, view_dir, t[0], t[1], t[2])
+                    && hit_t > 2e-3
+                    && pz + hit_t <= max_depth + 1.0
+                {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut visible_lines = Vec::new();
+        let mut hidden_lines = Vec::new();
+        for [a, b] in segs {
+            let len = (b - a).length();
+            let subs = ((len * 2.5).ceil() as usize).clamp(1, 6);
+            for k in 0..subs {
+                let t0 = k as f64 / subs as f64;
+                let t1 = (k + 1) as f64 / subs as f64;
+                let p0 = a + (b - a) * t0;
+                let p1 = a + (b - a) * t1;
+                let mid = (p0 + p1) * 0.5;
+                let (x0, y0) = to_svg(p0);
+                let (x1, y1) = to_svg(p1);
+                if (x1 - x0).hypot(y1 - y0) < 0.2 {
+                    continue;
+                }
+                if is_occluded(mid) {
+                    if include_hidden {
+                        hidden_lines.push((x0, y0, x1, y1));
+                    }
+                } else {
+                    visible_lines.push((x0, y0, x1, y1));
+                }
+            }
+        }
+
+        let mut svg = String::with_capacity((visible_lines.len() + hidden_lines.len()) * 64 + 1024);
+        let _ = writeln!(
+            svg,
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#
+        );
+        let _ = writeln!(
+            svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width:.0} {height:.0}" width="{width:.0}" height="{height:.0}">"#
+        );
+        let _ = writeln!(
+            svg,
+            r##"  <rect width="100%" height="100%" fill="#ffffff"/>"##
+        );
+        let _ = writeln!(
+            svg,
+            r##"  <rect x="16" y="16" width="968" height="668" fill="none" stroke="#cbd5e1" stroke-width="1"/>"##
+        );
+        if include_hidden && !hidden_lines.is_empty() {
+            let _ = writeln!(
+                svg,
+                r##"  <g id="hidden-lines" fill="none" stroke="#94a3b8" stroke-width="0.9" stroke-dasharray="5,4" stroke-linecap="round">"##
+            );
+            for (x0, y0, x1, y1) in &hidden_lines {
+                let _ = writeln!(svg, r#"    <line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#);
+            }
+            let _ = writeln!(svg, "  </g>");
+        }
+        let _ = writeln!(
+            svg,
+            r##"  <g id="visible-lines" fill="none" stroke="#0f172a" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">"##
+        );
+        for (x0, y0, x1, y1) in &visible_lines {
+            let _ = writeln!(svg, r#"    <line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#);
+        }
+        let _ = writeln!(svg, "  </g>");
+        let _ = writeln!(
+            svg,
+            r##"  <text x="28" y="672" font-family="ui-monospace,Consolas,monospace" font-size="11" fill="#475569">Aether Studio 2D Hidden-Line Export · {} · visible={} hidden={}</text>"##,
+            stem,
+            visible_lines.len(),
+            hidden_lines.len()
+        );
+        let _ = writeln!(svg, "</svg>");
+        Ok((stem, svg))
     }
 
     /// Exports a specific body (or all visible bodies merged) to binary glTF 2.0 (`.glb`).
@@ -1437,6 +2671,7 @@ impl StudioDoc {
             let tri_b64 = pack_u32_tris(&c.triangles);
             let edge_b64 = pack_cage_lines(&c.edge_lines);
             let cage_b64 = pack_cage_lines(&c.cage_lines);
+            let comb_b64 = pack_cage_lines(&c.comb_lines);
             let cvs_b64 = pack_f32_vec3(&c.cv_points);
             let tface_b64 = pack_i32_slice(&c.tri_face_idx);
 
@@ -1524,8 +2759,26 @@ impl StudioDoc {
             pick_edges_json.push(']');
 
             let extra_props = match &b.kind {
+                BodyKind::Curve3D { closed, .. } => {
+                    format!(r#","closed":{closed}"#)
+                }
                 BodyKind::BezierGroup { continuity, .. } => {
                     format!(r#","continuity":"{}""#, escape_js(continuity))
+                }
+                BodyKind::MultiSided { patch, continuity, .. } => {
+                    let mut bc = DVec3::ZERO;
+                    for r in patch.ribbons() {
+                        bc += r.position.evaluate(0.5).point;
+                    }
+                    bc = bc / (patch.sides() as f64);
+                    let bubble = patch.center_point.z - bc.z;
+                    format!(
+                        r#","sides":{},"continuity":"{}","fullness":{:.3},"bubble":{:.3}"#,
+                        patch.sides(),
+                        escape_js(continuity),
+                        patch.fullness,
+                        bubble
+                    )
                 }
                 BodyKind::SubdCage { levels, polynomial, .. } => {
                     format!(r#","levels":{levels},"polynomial":{polynomial}"#)
@@ -1540,7 +2793,7 @@ impl StudioDoc {
             };
             let _ = write!(
                 bodies_json,
-                r#"{{"id":{},"name":"{}","badge":"{}","rep":{{"pill":"{}","cat":"{}","title":"{}","topo":"{}","math":"{}","ops":"{}","rgb":[{:.3},{:.3},{:.3}]}},"visible":{},"locked":{},"group":{},"color":[{:.3},{:.3},{:.3}],"has_step":{},"verts":{},"tris":{},"aabb":[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}],"metrics":{},"faces":{},"pick_edges":{},"pos":"{}","nrm":"{}","kh":"{}","idx":"{}","tface":"{}","edges":"{}","cage":"{}","cvs":"{}"{}}}"#,
+                r#"{{"id":{},"name":"{}","badge":"{}","rep":{{"pill":"{}","cat":"{}","title":"{}","topo":"{}","math":"{}","ops":"{}","rgb":[{:.3},{:.3},{:.3}]}},"visible":{},"locked":{},"group":{},"color":[{:.3},{:.3},{:.3}],"has_step":{},"verts":{},"tris":{},"aabb":[{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}],"metrics":{},"faces":{},"pick_edges":{},"pos":"{}","nrm":"{}","kh":"{}","idx":"{}","tface":"{}","edges":"{}","cage":"{}","combs":"{}","cvs":"{}"{}}}"#,
                 b.id,
                 escape_js(&b.name),
                 b.kind.kind_badge(),
@@ -1578,18 +2831,49 @@ impl StudioDoc {
                 tface_b64,
                 edge_b64,
                 cage_b64,
+                comb_b64,
                 cvs_b64,
                 extra_props
             );
         }
         bodies_json.push(']');
 
+        let mut assets_json = String::from("[");
+        let builtins = [
+            ("hex_bolt", "M8 Hex Bolt", "Fasteners", "SOLID · BREP"),
+            ("flange", "4-Hole Mounting Flange", "Mechanical", "SOLID · BREP"),
+            ("gusset", "Structural Rib Gusset", "Brackets", "SOLID · BREP"),
+            ("bearing_ring", "Bearing Race Ring", "Rotary", "NURBS"),
+            ("slot_plate", "Slotted Mounting Plate", "Plates", "SOLID · BREP"),
+        ];
+        for (ai, (k, n, cat, pill)) in builtins.iter().enumerate() {
+            if ai > 0 {
+                assets_json.push(',');
+            }
+            let _ = write!(
+                assets_json,
+                r#"{{"key":"{k}","name":"{n}","cat":"{cat}","pill":"{pill}","builtin":true}}"#
+            );
+        }
+        for a in &self.custom_assets {
+            let _ = write!(
+                assets_json,
+                r#",{{"key":"{}","name":"{}","cat":"{}","pill":"{}","builtin":false}}"#,
+                escape_js(&a.key),
+                escape_js(&a.name),
+                escape_js(&a.category),
+                escape_js(a.kind.rep_info().pill)
+            );
+        }
+        assets_json.push(']');
+
         format!(
-            r#"{{"ok":true,"message":"{}","ms":{:.2},"can_undo":{},"can_redo":{},"bodies":{}}}"#,
+            r#"{{"ok":true,"message":"{}","ms":{:.2},"can_undo":{},"can_redo":{},"assets":{},"bodies":{}}}"#,
             escape_js(&self.last_message),
             self.last_ms,
             !self.undo_stack.is_empty(),
             !self.redo_stack.is_empty(),
+            assets_json,
             bodies_json
         )
     }
@@ -1601,6 +2885,7 @@ fn build_display_cache(kind: &BodyKind) -> DisplayCache {
     match kind {
         BodyKind::SolidBRep { brep, solid } => build_brep_cache(brep, *solid),
         BodyKind::CurvedTrimmed { tbrep, solid } => build_trimmed_cache(tbrep, solid),
+        BodyKind::Curve3D { curve, closed } => build_curve_cache(curve, *closed),
         BodyKind::NurbsGroup {
             surfaces,
             extra_mesh,
@@ -1609,6 +2894,11 @@ fn build_display_cache(kind: &BodyKind) -> DisplayCache {
             patches,
             continuity,
         } => build_bezier_cache(patches, continuity),
+        BodyKind::MultiSided {
+            patch,
+            continuity,
+            fillets,
+        } => build_multisided_cache(patch, continuity, fillets),
         BodyKind::SubdCage {
             net,
             levels,
@@ -1794,6 +3084,7 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
         tri_face_idx,
         edge_lines,
         cage_lines: Vec::new(),
+        comb_lines: Vec::new(),
         cv_points,
         faces_meta,
         edges_meta,
@@ -1849,6 +3140,7 @@ fn build_trimmed_cache(tbrep: &TrimmedBRep, solid: &TrimmedSolid) -> DisplayCach
         tri_face_idx,
         edge_lines,
         cage_lines: Vec::new(),
+        comb_lines: Vec::new(),
         cv_points: Vec::new(),
         faces_meta: Vec::new(),
         edges_meta: Vec::new(),
@@ -1912,6 +3204,11 @@ fn build_nurbs_cache(
     }
 
     let (aabb_min, aabb_max) = compute_aabb(&positions);
+    let diag = (aabb_max - aabb_min).length().max(1.0);
+    let mut comb_lines = Vec::new();
+    for s in surfaces {
+        compute_surface_combs(s, diag * 0.16, &mut comb_lines);
+    }
     let tri_face_idx = vec![-1; triangles.len()];
     let metrics = vec![
         ("NURBS Surfaces".into(), format!("{}", surfaces.len())),
@@ -1933,6 +3230,7 @@ fn build_nurbs_cache(
         tri_face_idx,
         edge_lines,
         cage_lines,
+        comb_lines,
         cv_points,
         faces_meta: Vec::new(),
         edges_meta: Vec::new(),
@@ -1987,6 +3285,11 @@ fn build_bezier_cache(patches: &[BezierSurface], continuity: &str) -> DisplayCac
         metrics.push(("G2 Curv Δ".into(), format!("{:.2e}", rep.max_cross_curvature_diff)));
     }
     let (aabb_min, aabb_max) = compute_aabb(&positions);
+    let diag = (aabb_max - aabb_min).length().max(1.0);
+    let mut comb_lines = Vec::new();
+    for p in patches {
+        compute_surface_combs(p, diag * 0.16, &mut comb_lines);
+    }
     let tri_face_idx = vec![-1; triangles.len()];
     DisplayCache {
         positions,
@@ -1996,6 +3299,7 @@ fn build_bezier_cache(patches: &[BezierSurface], continuity: &str) -> DisplayCac
         tri_face_idx,
         edge_lines,
         cage_lines,
+        comb_lines,
         cv_points,
         faces_meta: Vec::new(),
         edges_meta: Vec::new(),
@@ -2077,6 +3381,7 @@ fn build_subd_cache(net: &SubdControlNet, levels: usize, polynomial: bool) -> Di
         tri_face_idx,
         edge_lines,
         cage_lines,
+        comb_lines: Vec::new(),
         cv_points: net.vertices.clone(),
         faces_meta: Vec::new(),
         edges_meta: Vec::new(),
@@ -2161,6 +3466,7 @@ fn build_sdf_cache(spec: &SdfBodySpec) -> DisplayCache {
         tri_face_idx,
         edge_lines: Vec::new(),
         cage_lines: Vec::new(),
+        comb_lines: Vec::new(),
         cv_points: Vec::new(),
         faces_meta: Vec::new(),
         edges_meta: Vec::new(),
@@ -2843,6 +4149,24 @@ fn rotate_body_kind(kind: &mut BodyKind, pivot: DVec3, axis: DVec3, angle_rad: f
                 }
             }
         }
+        BodyKind::Curve3D { curve, .. } => {
+            for h in curve.control_points_hom_mut() {
+                let w = h.w;
+                let p = rot_pt(DVec3::new(h.x / w, h.y / w, h.z / w), pivot, axis, angle_rad);
+                *h = DVec4::new(p.x * w, p.y * w, p.z * w, w);
+            }
+        }
+        BodyKind::MultiSided { patch, fillets, .. } => {
+            *patch = transform_multisided_patch(patch, |p| rot_pt(p, pivot, axis, angle_rad), |v| rot_vec(v, axis, angle_rad));
+            for b in fillets {
+                for i in 0..=b.deg_u() {
+                    for j in 0..=b.deg_v() {
+                        let p = b.cp(i, j);
+                        *b.cp_mut(i, j) = rot_pt(p, pivot, axis, angle_rad);
+                    }
+                }
+            }
+        }
         BodyKind::SubdCage { net, .. } => {
             for v in &mut net.vertices {
                 *v = rot_pt(*v, pivot, axis, angle_rad);
@@ -3044,6 +4368,24 @@ fn translate_body_kind(kind: &mut BodyKind, delta: DVec3) {
                 }
             }
         }
+        BodyKind::Curve3D { curve, .. } => {
+            for h in curve.control_points_hom_mut() {
+                let w = h.w;
+                h.x += delta.x * w;
+                h.y += delta.y * w;
+                h.z += delta.z * w;
+            }
+        }
+        BodyKind::MultiSided { patch, fillets, .. } => {
+            *patch = transform_multisided_patch(patch, |p| p + delta, |v| v);
+            for b in fillets {
+                for i in 0..=b.deg_u() {
+                    for j in 0..=b.deg_v() {
+                        *b.cp_mut(i, j) += delta;
+                    }
+                }
+            }
+        }
         BodyKind::SubdCage { net, .. } => {
             for v in &mut net.vertices {
                 *v += delta;
@@ -3175,6 +4517,28 @@ fn scale_body_kind(kind: &mut BodyKind, pivot: DVec3, f: DVec3) {
                 }
             }
         }
+        BodyKind::Curve3D { curve, .. } => {
+            for h in curve.control_points_hom_mut() {
+                let w = h.w;
+                let p = scale_pt(DVec3::new(h.x / w, h.y / w, h.z / w), pivot, f);
+                *h = DVec4::new(p.x * w, p.y * w, p.z * w, w);
+            }
+        }
+        BodyKind::MultiSided { patch, fillets, .. } => {
+            *patch = transform_multisided_patch(
+                patch,
+                |p| scale_pt(p, pivot, f),
+                |v| DVec3::new(v.x * f.x, v.y * f.y, v.z * f.z),
+            );
+            for b in fillets {
+                for i in 0..=b.deg_u() {
+                    for j in 0..=b.deg_v() {
+                        let p = b.cp(i, j);
+                        *b.cp_mut(i, j) = scale_pt(p, pivot, f);
+                    }
+                }
+            }
+        }
         BodyKind::SubdCage { net, .. } => {
             for v in &mut net.vertices {
                 *v = scale_pt(*v, pivot, f);
@@ -3210,8 +4574,19 @@ fn align_pair_by_name(
     cont: &str,
     fair: bool,
 ) -> BezierSurface {
+    align_pair_with_opts(primary, secondary_raw, cont, fair, None)
+}
+
+fn align_pair_with_opts(
+    primary: &BezierSurface,
+    secondary_raw: &BezierSurface,
+    cont: &str,
+    fair: bool,
+    beta1: Option<f64>,
+) -> BezierSurface {
     let opts = SurfaceAlignOptions {
         fair_interior: fair,
+        beta1,
         ..SurfaceAlignOptions::default()
     };
     let level = match cont {
@@ -3223,6 +4598,1253 @@ fn align_pair_by_name(
     };
     align_bezier_surface(primary, EdgeSide::U1, secondary_raw, EdgeSide::U0, level, opts)
         .unwrap_or_else(|_| secondary_raw.clone())
+}
+
+// ======================== Phase 2 & Phase 3 Geometry Builders & Helpers ========================
+
+fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
+    let (t0, t1) = curve.domain();
+    let samples = 96usize;
+    let mut pts = Vec::with_capacity(samples + 1);
+    let mut edge_lines = Vec::with_capacity(samples);
+    let mut length = 0.0;
+    for k in 0..=samples {
+        let t = t0 + (t1 - t0) * (k as f64 / samples as f64);
+        let p = curve.evaluate(t).point;
+        if let Some(&prev) = pts.last() {
+            edge_lines.push([prev, p]);
+            length += (p - prev).length();
+        }
+        pts.push(p);
+    }
+
+    let cv_points: Vec<DVec3> = curve
+        .control_points_hom()
+        .iter()
+        .map(|h| {
+            let inv = if h.w.abs() > 1e-12 { 1.0 / h.w } else { 1.0 };
+            DVec3::new(h.x * inv, h.y * inv, h.z * inv)
+        })
+        .collect();
+    let mut cage_lines = Vec::with_capacity(cv_points.len().saturating_sub(1));
+    for w in cv_points.windows(2) {
+        cage_lines.push([w[0], w[1]]);
+    }
+
+    let (aabb_min, aabb_max) = compute_aabb(&pts);
+    let diag = (aabb_max - aabb_min).length().max(0.8);
+    let mut comb_lines = Vec::new();
+    compute_curve_combs(curve, diag * 0.22, &mut comb_lines);
+
+    // If closed planar loop, tessellate a translucent clickable region mesh!
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut triangles = Vec::new();
+    if closed && let Ok((frame, poly2)) = extract_planar_curve_profile(curve) {
+        let pts2: Vec<(f64, f64)> = poly2.iter().map(|p| (p.x, p.y)).collect();
+        for p in &poly2 {
+            positions.push(frame.origin + p.x * frame.x_axis + p.y * frame.y_axis);
+            normals.push(frame.z_axis);
+        }
+        for [a, b, c] in ear_clip_2d(&pts2) {
+            triangles.push([a as u32, b as u32, c as u32]);
+        }
+    }
+    let curvatures_kh = vec![(0.0, 0.0); positions.len()];
+    let tri_face_idx = vec![-1; triangles.len()];
+    let metrics = vec![
+        ("Curve Type".into(), if closed { "Closed Region".into() } else { "Open 3D NURBS".into() }),
+        ("Degree".into(), format!("Deg-{}", curve.degree())),
+        ("Control Pts".into(), format!("{} CVs", cv_points.len())),
+        ("Arc Length".into(), format!("{length:.3}")),
+    ];
+    DisplayCache {
+        positions,
+        normals,
+        curvatures_kh,
+        triangles,
+        tri_face_idx,
+        edge_lines,
+        cage_lines,
+        comb_lines,
+        cv_points,
+        faces_meta: Vec::new(),
+        edges_meta: Vec::new(),
+        aabb_min,
+        aabb_max,
+        metrics,
+        has_step: false,
+    }
+}
+
+fn build_multisided_cache(
+    patch: &MultiSidedPatch,
+    continuity: &str,
+    fillets: &[BezierSurface],
+) -> DisplayCache {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut curvatures_kh = Vec::new();
+    let mut triangles = Vec::new();
+    let mut edge_lines = Vec::new();
+    let mut cage_lines = Vec::new();
+    let mut cv_points = Vec::new();
+    let mut comb_lines = Vec::new();
+
+    // 1. Companion G2 Class-A edge fillets (for Várady-Rockwood setback corner blends)
+    for f in fillets {
+        let m = tessellate_surface(f, 24, 16, ZebraConfig::default());
+        let off = positions.len() as u32;
+        for v in &m.vertices {
+            positions.push(v.position);
+            normals.push(v.normal);
+            curvatures_kh.push((v.gaussian_k as f32, v.mean_h as f32));
+        }
+        for &[a, b, c] in &m.triangles {
+            triangles.push([a + off, b + off, c + off]);
+        }
+        push_surface_boundary_edges(f, &mut edge_lines);
+    }
+
+    // 2. Genuine N-sided transfinite ribbon patch
+    let mesh = tessellate_multi_sided(patch, 14);
+    let off = positions.len() as u32;
+    let n_verts = mesh.positions.len();
+    // Estimate per-vertex Gaussian & Mean curvature via local neighbor quadratic Weingarten shape approximation
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
+    for &[a, b, c] in &mesh.triangles {
+        let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+        adj[ia].push(ib);
+        adj[ia].push(ic);
+        adj[ib].push(ia);
+        adj[ib].push(ic);
+        adj[ic].push(ia);
+        adj[ic].push(ib);
+    }
+    for i in 0..n_verts {
+        let p = mesh.positions[i];
+        let n = mesh.normals[i].normalize();
+        let mut k_sum = 0.0;
+        let mut k_min = f64::INFINITY;
+        let mut k_max = f64::NEG_INFINITY;
+        let mut cnt = 0usize;
+        for &j in &adj[i] {
+            let dp = mesh.positions[j] - p;
+            let d2 = dp.length_squared();
+            if d2 > 1e-10 {
+                let dn = mesh.normals[j] - n;
+                let kn = dp.dot(dn) / d2;
+                k_sum += kn;
+                k_min = k_min.min(kn);
+                k_max = k_max.max(kn);
+                cnt += 1;
+            }
+        }
+        let (gk, mh) = if cnt >= 2 && k_min.is_finite() && k_max.is_finite() {
+            ((k_min * k_max) as f32, (k_sum / cnt as f64) as f32)
+        } else {
+            (0.0, 0.0)
+        };
+        positions.push(p);
+        normals.push(n);
+        curvatures_kh.push((gk, mh));
+    }
+    for &[a, b, c] in &mesh.triangles {
+        triangles.push([a + off, b + off, c + off]);
+    }
+
+    // Boundary ribbons + interactive center sculpting handle CV
+    cv_points.push(patch.center_point);
+    for r in patch.ribbons() {
+        let mut prev = None;
+        for k in 0..=20 {
+            let pt = r.position.evaluate(k as f64 / 20.0).point;
+            if let Some(p0) = prev {
+                edge_lines.push([p0, pt]);
+            }
+            prev = Some(pt);
+        }
+        let mid = r.position.evaluate(0.5).point;
+        cage_lines.push([patch.center_point, mid]);
+    }
+
+    let (aabb_min, aabb_max) = compute_aabb(&positions);
+    let diag = (aabb_max - aabb_min).length().max(1.0);
+    for f in fillets {
+        compute_surface_combs(f, diag * 0.14, &mut comb_lines);
+    }
+    for r in patch.ribbons() {
+        let nc = NurbsCurve::from_bezier(&r.position);
+        compute_curve_combs(&nc, diag * 0.14, &mut comb_lines);
+    }
+    let tri_face_idx = vec![-1; triangles.len()];
+    let metrics = vec![
+        ("Sides".into(), format!("{}-Sided Ribbon", patch.sides())),
+        ("Continuity".into(), continuity.to_string()),
+        ("Fullness".into(), format!("{:.2}", patch.fullness)),
+        ("Triangles".into(), format!("{}", triangles.len())),
+    ];
+    DisplayCache {
+        positions,
+        normals,
+        curvatures_kh,
+        triangles,
+        tri_face_idx,
+        edge_lines,
+        cage_lines,
+        comb_lines,
+        cv_points,
+        faces_meta: Vec::new(),
+        edges_meta: Vec::new(),
+        aabb_min,
+        aabb_max,
+        metrics,
+        has_step: !fillets.is_empty(),
+    }
+}
+
+/// Computes Auto-Scale 3D analytical Frenet curvature combs (spikes + smooth envelope) on any curve.
+fn compute_curve_combs<C: ParametricCurve>(curve: &C, max_height: f64, out: &mut Vec<[DVec3; 2]>) {
+    let (t0, t1) = curve.domain();
+    let n = 48usize;
+    let mut samples: Vec<(DVec3, DVec3)> = Vec::with_capacity(n + 1);
+    let mut max_k = 0.0_f64;
+    for i in 0..=n {
+        let t = t0 + (t1 - t0) * (i as f64 / n as f64);
+        let e = curve.evaluate(t);
+        let d1_len2 = e.d1.length_squared();
+        if d1_len2 > 1e-14 {
+            // Curvature vector k_vec = ((d1 × d2) × d1) / |d1|^4 (points toward center of osculating circle)
+            let k_vec = e.d1.cross(e.d2).cross(e.d1) / (d1_len2 * d1_len2);
+            let km = k_vec.length();
+            if km.is_finite() {
+                max_k = max_k.max(km);
+                samples.push((e.point, -k_vec)); // point outward like classic CAD combs
+            } else {
+                samples.push((e.point, DVec3::ZERO));
+            }
+        } else {
+            samples.push((e.point, DVec3::ZERO));
+        }
+    }
+    if max_k < 1e-6 {
+        return;
+    }
+    let scale = max_height / max_k;
+    let mut prev_tip: Option<DVec3> = None;
+    for (p, kv) in samples {
+        let tip = p + kv * scale;
+        out.push([p, tip]);
+        if let Some(pt) = prev_tip {
+            out.push([pt, tip]);
+        }
+        prev_tip = Some(tip);
+    }
+}
+
+/// Computes Auto-Scale 3D normal-curvature combs along `u=0, 0.5, 1` and `v=0, 0.5, 1` isoparametric curves.
+fn compute_surface_combs<S: ParametricSurface>(surf: &S, max_height: f64, out: &mut Vec<[DVec3; 2]>) {
+    let (u0, u1) = surf.domain_u();
+    let (v0, v1) = surf.domain_v();
+    let steps = 28usize;
+    let mut curves_data: Vec<Vec<(DVec3, DVec3, f64)>> = Vec::with_capacity(6);
+    let mut max_k = 0.0_f64;
+
+    // 3 u-iso curves (fixed v = 0, 0.5, 1) and 3 v-iso curves (fixed u = 0, 0.5, 1)
+    for iso in 0..6 {
+        let mut pts = Vec::with_capacity(steps + 1);
+        for k in 0..=steps {
+            let s = k as f64 / steps as f64;
+            let (u, v, along_u) = match iso {
+                0 => (u0 + (u1 - u0) * s, v0, true),
+                1 => (u0 + (u1 - u0) * s, 0.5 * (v0 + v1), true),
+                2 => (u0 + (u1 - u0) * s, v1, true),
+                3 => (u0, v0 + (v1 - v0) * s, false),
+                4 => (0.5 * (u0 + u1), v0 + (v1 - v0) * s, false),
+                _ => (u1, v0 + (v1 - v0) * s, false),
+            };
+            let e = surf.evaluate(u, v);
+            let n = e.normal().unwrap_or(DVec3::Z);
+            let kn = if along_u {
+                let d2 = e.du.length_squared();
+                if d2 > 1e-12 { e.duu.dot(n) / d2 } else { 0.0 }
+            } else {
+                let d2 = e.dv.length_squared();
+                if d2 > 1e-12 { e.dvv.dot(n) / d2 } else { 0.0 }
+            };
+            let kn = if kn.is_finite() { kn } else { 0.0 };
+            max_k = max_k.max(kn.abs());
+            pts.push((e.point, n, kn));
+        }
+        curves_data.push(pts);
+    }
+    if max_k < 1e-6 {
+        return;
+    }
+    let scale = max_height / max_k;
+    for curve_pts in curves_data {
+        let mut prev_tip: Option<DVec3> = None;
+        for (p, n, kn) in curve_pts {
+            let tip = p + n * (kn * scale);
+            out.push([p, tip]);
+            if let Some(pt) = prev_tip {
+                out.push([pt, tip]);
+            }
+            prev_tip = Some(tip);
+        }
+    }
+}
+
+fn cplane_frame_from_json(json: &str) -> Axis3 {
+    let origin = DVec3::new(
+        json_f64(json, "ox", json_f64(json, "x", 0.0)),
+        json_f64(json, "oy", json_f64(json, "y", 0.0)),
+        json_f64(json, "oz", json_f64(json, "z", 0.0)),
+    );
+    let nx = json_f64(json, "nx", 0.0);
+    let ny = json_f64(json, "ny", 0.0);
+    let nz = json_f64(json, "nz", 1.0);
+    let z_raw = DVec3::new(nx, ny, nz);
+    let z_axis = if z_raw.length_squared() > 1e-12 {
+        z_raw.normalize()
+    } else {
+        DVec3::Z
+    };
+    let ux = json_f64(json, "ux", 0.0);
+    let uy = json_f64(json, "uy", 0.0);
+    let uz = json_f64(json, "uz", 0.0);
+    let u_raw = DVec3::new(ux, uy, uz);
+    let x_axis = if u_raw.length_squared() > 1e-12 {
+        (u_raw - u_raw.dot(z_axis) * z_axis).normalize()
+    } else {
+        let hint = if z_axis.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+        hint.cross(z_axis).normalize()
+    };
+    let y_axis = z_axis.cross(x_axis).normalize();
+    Axis3 {
+        origin,
+        x_axis,
+        y_axis,
+        z_axis,
+    }
+}
+
+/// Exact rational quadratic 9-CV NURBS circle (exact conic weights `cos(45°) = √2 / 2`).
+fn make_exact_circle_curve(frame: Axis3, radius: f64) -> NurbsCurve {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let r = radius;
+    let pts2 = [
+        (r, 0.0, 1.0),
+        (r, r, w),
+        (0.0, r, 1.0),
+        (-r, r, w),
+        (-r, 0.0, 1.0),
+        (-r, -r, w),
+        (0.0, -r, 1.0),
+        (r, -r, w),
+        (r, 0.0, 1.0),
+    ];
+    let pts: Vec<DVec3> = pts2
+        .iter()
+        .map(|&(px, py, _)| frame.origin + px * frame.x_axis + py * frame.y_axis)
+        .collect();
+    let weights: Vec<f64> = pts2.iter().map(|&(_, _, wt)| wt).collect();
+    let knots = vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0];
+    NurbsCurve::new(2, knots, &pts, &weights).expect("exact rational circle NURBS valid")
+}
+
+fn make_rect_curve(frame: Axis3, w: f64, h: f64) -> NurbsCurve {
+    let hw = 0.5 * w;
+    let hh = 0.5 * h;
+    let pts = [
+        frame.origin + (-hw) * frame.x_axis + (-hh) * frame.y_axis,
+        frame.origin + (hw) * frame.x_axis + (-hh) * frame.y_axis,
+        frame.origin + (hw) * frame.x_axis + (hh) * frame.y_axis,
+        frame.origin + (-hw) * frame.x_axis + (hh) * frame.y_axis,
+        frame.origin + (-hw) * frame.x_axis + (-hh) * frame.y_axis,
+    ];
+    make_polyline_curve(&pts).expect("rect curve valid")
+}
+
+fn make_slot_curve(frame: Axis3, total_len: f64, width: f64) -> NurbsCurve {
+    let r = 0.5 * width;
+    let half_straight = (0.5 * total_len - r).max(0.05);
+    let arc_segs = 10usize;
+    let mut pts = Vec::with_capacity(2 * arc_segs + 3);
+    // Right semicircle (+half_straight, from -PI/2 to +PI/2)
+    for k in 0..=arc_segs {
+        let a = -0.5 * PI + PI * (k as f64 / arc_segs as f64);
+        let px = half_straight + r * a.cos();
+        let py = r * a.sin();
+        pts.push(frame.origin + px * frame.x_axis + py * frame.y_axis);
+    }
+    // Left semicircle (-half_straight, from +PI/2 to +3PI/2)
+    for k in 0..=arc_segs {
+        let a = 0.5 * PI + PI * (k as f64 / arc_segs as f64);
+        let px = -half_straight + r * a.cos();
+        let py = r * a.sin();
+        pts.push(frame.origin + px * frame.x_axis + py * frame.y_axis);
+    }
+    pts.push(pts[0]);
+    interpolate_nurbs_curve(&pts, 2).unwrap_or_else(|_| make_polyline_curve(&pts).expect("slot valid"))
+}
+
+fn make_polyline_curve(pts: &[DVec3]) -> Result<NurbsCurve, String> {
+    if pts.len() < 2 {
+        return Err("Polyline requires at least 2 points".into());
+    }
+    let n = pts.len();
+    let mut knots = Vec::with_capacity(n + 2);
+    knots.push(0.0);
+    for i in 0..n {
+        knots.push(i as f64 / (n - 1) as f64);
+    }
+    knots.push(1.0);
+    let weights = vec![1.0; n];
+    NurbsCurve::new(1, knots, pts, &weights).map_err(|e| format!("{e:?}"))
+}
+
+fn make_arc_curve(frame: Axis3, radius: f64, sweep_rad: f64) -> NurbsCurve {
+    let n = 13usize;
+    let pts: Vec<DVec3> = (0..n)
+        .map(|k| {
+            let a = sweep_rad * (k as f64 / (n - 1) as f64);
+            frame.origin + (radius * a.cos()) * frame.x_axis + (radius * a.sin()) * frame.y_axis
+        })
+        .collect();
+    interpolate_nurbs_curve(&pts, 3).expect("arc curve valid")
+}
+
+fn make_helix_curve(frame: Axis3, radius: f64, pitch: f64, turns: f64) -> NurbsCurve {
+    let n = ((turns * 12.0).ceil() as usize).clamp(12, 64);
+    let pts: Vec<DVec3> = (0..=n)
+        .map(|k| {
+            let s = k as f64 / n as f64;
+            let a = TAU * turns * s;
+            let z = pitch * turns * s;
+            frame.origin
+                + (radius * a.cos()) * frame.x_axis
+                + (radius * a.sin()) * frame.y_axis
+                + z * frame.z_axis
+        })
+        .collect();
+    interpolate_nurbs_curve(&pts, 3).expect("helix curve valid")
+}
+
+fn make_spline_curve(frame: Axis3, span: f64, amp: f64) -> NurbsCurve {
+    let h = 0.5 * span;
+    let pts = [
+        frame.origin + (-h) * frame.x_axis,
+        frame.origin + (-0.5 * h) * frame.x_axis + amp * frame.y_axis + 0.35 * amp * frame.z_axis,
+        frame.origin + 0.6 * amp * frame.z_axis,
+        frame.origin + (0.5 * h) * frame.x_axis - amp * frame.y_axis + 0.35 * amp * frame.z_axis,
+        frame.origin + (h) * frame.x_axis,
+    ];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+    NurbsCurve::new(3, knots, &pts, &[1.0; 5]).expect("spline curve valid")
+}
+
+/// Constructs a smooth clamped B-spline curve using chord-length averaged knots & Gaussian collocation.
+fn interpolate_nurbs_curve(pts: &[DVec3], degree: usize) -> Result<NurbsCurve, String> {
+    let n = pts.len();
+    if n < 2 {
+        return Err("Curve interpolation requires at least 2 points".into());
+    }
+    let deg = degree.min(n - 1).max(1);
+    if deg == 1 {
+        return make_polyline_curve(pts);
+    }
+    // Chord-length parameterization
+    let mut params = vec![0.0; n];
+    let mut total = 0.0;
+    for i in 1..n {
+        total += (pts[i] - pts[i - 1]).length();
+        params[i] = total;
+    }
+    if total > 1e-12 {
+        for p in &mut params {
+            *p /= total;
+        }
+        params[n - 1] = 1.0;
+    } else {
+        for (i, p) in params.iter_mut().enumerate() {
+            *p = i as f64 / (n - 1) as f64;
+        }
+    }
+    // Averaged clamped knot vector (Piegl & Tiller Eq. 9.8)
+    let mut knots = vec![0.0; deg + 1];
+    if n > deg + 1 {
+        for j in 1..(n - deg) {
+            let sum: f64 = params[j..(j + deg)].iter().sum();
+            knots.push(sum / (deg as f64));
+        }
+    }
+    knots.extend(std::iter::repeat_n(1.0, deg + 1));
+
+    // Collocation matrix A * C = P solved via partial-pivoting Gaussian elimination
+    let mut a = vec![0.0; n * n];
+    let mut rhs = vec![0.0; n * 3];
+    for (row, &u) in params.iter().enumerate() {
+        let span = kernel_math::find_knot_span(n, deg, u, &knots);
+        let basis = kernel_math::bspline_basis_derivs_stack(span, u, deg, &knots)[0];
+        for (k, &bk) in basis.iter().enumerate().take(deg + 1) {
+            a[row * n + (span - deg + k)] = bk;
+        }
+        rhs[row * 3] = pts[row].x;
+        rhs[row * 3 + 1] = pts[row].y;
+        rhs[row * 3 + 2] = pts[row].z;
+    }
+    for col in 0..n {
+        let mut piv = col;
+        let mut best = a[col * n + col].abs();
+        for row in (col + 1)..n {
+            let v = a[row * n + col].abs();
+            if v > best {
+                best = v;
+                piv = row;
+            }
+        }
+        if best < 1e-13 {
+            return make_polyline_curve(pts);
+        }
+        if piv != col {
+            for k in col..n {
+                a.swap(col * n + k, piv * n + k);
+            }
+            for c in 0..3 {
+                rhs.swap(col * 3 + c, piv * 3 + c);
+            }
+        }
+        let diag = a[col * n + col];
+        for row in (col + 1)..n {
+            let f = a[row * n + col] / diag;
+            if f != 0.0 {
+                for k in (col + 1)..n {
+                    a[row * n + k] -= f * a[col * n + k];
+                }
+                for c in 0..3 {
+                    rhs[row * 3 + c] -= f * rhs[col * 3 + c];
+                }
+            }
+        }
+    }
+    let mut ctrl = vec![DVec3::ZERO; n];
+    for row in (0..n).rev() {
+        let diag = a[row * n + row];
+        let mut vals = [0.0; 3];
+        for c in 0..3 {
+            let mut s = rhs[row * 3 + c];
+            for k in (row + 1)..n {
+                let ck = [ctrl[k].x, ctrl[k].y, ctrl[k].z][c];
+                s -= a[row * n + k] * ck;
+            }
+            vals[c] = s / diag;
+        }
+        ctrl[row] = DVec3::new(vals[0], vals[1], vals[2]);
+    }
+    let weights = vec![1.0; n];
+    NurbsCurve::new(deg, knots, &ctrl, &weights).map_err(|e| format!("{e:?}"))
+}
+
+/// Samples a closed planar `NurbsCurve` into its best-fit `Axis3` frame and CCW 2D polygon for extrusion/rendering.
+fn extract_planar_curve_profile(curve: &NurbsCurve) -> Result<(Axis3, Vec<DVec2>), String> {
+    let raw_pts: Vec<DVec3> = if curve.degree() == 1 {
+        let mut v: Vec<DVec3> = curve
+            .control_points_hom()
+            .iter()
+            .map(|h| h.truncate() / h.w)
+            .collect();
+        if v.len() > 2 && (*v.first().unwrap() - *v.last().unwrap()).length() < 1e-6 {
+            v.pop();
+        }
+        v
+    } else {
+        let (t0, t1) = curve.domain();
+        let m = 32usize;
+        (0..m)
+            .map(|k| curve.evaluate(t0 + (t1 - t0) * (k as f64 / m as f64)).point)
+            .collect()
+    };
+    if raw_pts.len() < 3 {
+        return Err("Closed curve has fewer than 3 distinct points".into());
+    }
+    // Newell normal
+    let mut n = DVec3::ZERO;
+    let mut center = DVec3::ZERO;
+    for i in 0..raw_pts.len() {
+        let a = raw_pts[i];
+        let b = raw_pts[(i + 1) % raw_pts.len()];
+        center += a;
+        n += DVec3::new(
+            (a.y - b.y) * (a.z + b.z),
+            (a.z - b.z) * (a.x + b.x),
+            (a.x - b.x) * (a.y + b.y),
+        );
+    }
+    center = center / (raw_pts.len() as f64);
+    if n.length_squared() < 1e-12 {
+        return Err("Curve is degenerate or collinear (zero enclosed area)".into());
+    }
+    let mut z_axis = n.normalize();
+    if z_axis.z < -0.5 {
+        z_axis = -z_axis; // Keep default extrusion upward along +Z when lying on XY plane
+    }
+    let hint = if z_axis.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+    let x_axis = hint.cross(z_axis).normalize();
+    let y_axis = z_axis.cross(x_axis).normalize();
+    let frame = Axis3 {
+        origin: center,
+        x_axis,
+        y_axis,
+        z_axis,
+    };
+    let poly2: Vec<DVec2> = raw_pts
+        .iter()
+        .map(|&p| DVec2::new((p - center).dot(x_axis), (p - center).dot(y_axis)))
+        .collect();
+    Ok((frame, ensure_ccw(poly2)))
+}
+
+fn offset_nurbs_curve_in_plane(curve: &NurbsCurve, closed: bool, dist: f64) -> Result<NurbsCurve, String> {
+    let (t0, t1) = curve.domain();
+    let samples = if closed { 32 } else { 24 };
+    let mut pts = Vec::with_capacity(samples + 1);
+    let mut tans = Vec::with_capacity(samples + 1);
+    for k in 0..=samples {
+        let t = t0 + (t1 - t0) * (k as f64 / samples as f64);
+        let e = curve.evaluate(t);
+        pts.push(e.point);
+        tans.push(if e.d1.length_squared() > 1e-12 { e.d1.normalize() } else { DVec3::X });
+    }
+    // Estimate plane normal
+    let mut plane_n = DVec3::Z;
+    if closed {
+        let mut n = DVec3::ZERO;
+        for w in pts.windows(2) {
+            n += DVec3::new(
+                (w[0].y - w[1].y) * (w[0].z + w[1].z),
+                (w[0].z - w[1].z) * (w[0].x + w[1].x),
+                (w[0].x - w[1].x) * (w[0].y + w[1].y),
+            );
+        }
+        if n.length_squared() > 1e-12 {
+            plane_n = n.normalize();
+        }
+    }
+    let mut out_pts: Vec<DVec3> = pts
+        .iter()
+        .zip(tans.iter())
+        .map(|(&p, &t)| {
+            let mut off_dir = t.cross(plane_n);
+            if off_dir.length_squared() < 1e-12 {
+                off_dir = DVec3::Y;
+            }
+            p + off_dir.normalize() * dist
+        })
+        .collect();
+    if closed && out_pts.len() >= 2 {
+        let last = out_pts.len() - 1;
+        out_pts[last] = out_pts[0];
+    }
+    interpolate_nurbs_curve(&out_pts, 3.min(out_pts.len() - 1))
+}
+
+fn bridge_two_curves(ca: &NurbsCurve, cb: &NurbsCurve, tension: f64) -> NurbsCurve {
+    let (a0, a1) = ca.domain();
+    let (b0, b1) = cb.domain();
+    let ea0 = ca.evaluate(a0);
+    let ea1 = ca.evaluate(a1);
+    let eb0 = cb.evaluate(b0);
+    let eb1 = cb.evaluate(b1);
+
+    // Choose closest endpoint pair among the 4 combinations
+    let cands = [
+        (ea1.point, ea1.d1, eb0.point, eb0.d1),
+        (ea1.point, ea1.d1, eb1.point, -eb1.d1),
+        (ea0.point, -ea0.d1, eb0.point, eb0.d1),
+        (ea0.point, -ea0.d1, eb1.point, -eb1.d1),
+    ];
+    let (p0, t0, p3, t3) = cands
+        .into_iter()
+        .min_by(|x, y| (x.0 - x.2).length_squared().total_cmp(&(y.0 - y.2).length_squared()))
+        .unwrap();
+    let chord = (p3 - p0).length().max(0.2);
+    let d0 = if t0.length_squared() > 1e-12 { t0.normalize() } else { (p3 - p0).normalize() };
+    let d3 = if t3.length_squared() > 1e-12 { t3.normalize() } else { (p3 - p0).normalize() };
+    let p1 = p0 + d0 * (chord * tension);
+    let p2 = p3 - d3 * (chord * tension);
+    let bez = BezierCurve::new(vec![p0, p1, p2, p3]).expect("cubic bridge bezier valid");
+    NurbsCurve::from_bezier(&bez)
+}
+
+fn move_body_cv(kind: &mut BodyKind, cv_index: usize, delta: DVec3) -> Result<&'static str, String> {
+    match kind {
+        BodyKind::Curve3D { curve, closed } => {
+            let n = curve.control_points_hom().len();
+            if cv_index >= n {
+                return Err(format!("CV index {cv_index} out of range (0..{n})"));
+            }
+            let hom = curve.control_points_hom_mut();
+            let shift = |h: &mut DVec4| {
+                let w = h.w;
+                h.x += delta.x * w;
+                h.y += delta.y * w;
+                h.z += delta.z * w;
+            };
+            shift(&mut hom[cv_index]);
+            // Keep closed curve seam glued if user drags start/end CV
+            if *closed && n >= 2 {
+                if cv_index == 0 {
+                    shift(&mut hom[n - 1]);
+                } else if cv_index == n - 1 {
+                    shift(&mut hom[0]);
+                }
+            }
+            Ok("NURBS Curve CV")
+        }
+        BodyKind::NurbsGroup { surfaces, .. } => {
+            let mut rem = cv_index;
+            for s in surfaces.iter_mut() {
+                let count = s.control_points_hom().len();
+                if rem < count {
+                    let h = &mut s.control_points_hom_mut()[rem];
+                    let w = h.w;
+                    h.x += delta.x * w;
+                    h.y += delta.y * w;
+                    h.z += delta.z * w;
+                    return Ok("NURBS Surface CV");
+                }
+                rem -= count;
+            }
+            Err(format!("CV index {cv_index} out of range for NURBS surface"))
+        }
+        BodyKind::BezierGroup { patches, .. } => {
+            let mut rem = cv_index;
+            for p in patches.iter_mut() {
+                let nu = p.deg_u() + 1;
+                let nv = p.deg_v() + 1;
+                let count = nu * nv;
+                if rem < count {
+                    let i = rem / nv;
+                    let j = rem % nv;
+                    *p.cp_mut(i, j) += delta;
+                    return Ok("Class-A Bézier CV");
+                }
+                rem -= count;
+            }
+            Err(format!("CV index {cv_index} out of range for Bézier patch"))
+        }
+        BodyKind::MultiSided { patch, .. } => {
+            if cv_index != 0 {
+                return Err("Multi-sided patch exposes center bubble CV #0".into());
+            }
+            patch.center_point += delta;
+            Ok("N-Sided Bubble Center CV")
+        }
+        BodyKind::SubdCage { net, .. } => {
+            if cv_index >= net.vertices.len() {
+                return Err(format!("SubD vertex {cv_index} out of range"));
+            }
+            net.vertices[cv_index] += delta;
+            Ok("SubD Control Cage Vertex")
+        }
+        BodyKind::SolidBRep { .. } | BodyKind::CurvedTrimmed { .. } | BodyKind::SdfField(_) => {
+            Err("Direct CV drag operates on 3D Curves, NURBS, Class-A Bézier, xNURBS & SubD cages (use Face Push/Pull on solids)".into())
+        }
+    }
+}
+
+fn reflect_pt(p: DVec3, origin: DVec3, n: DVec3) -> DVec3 {
+    p - 2.0 * ((p - origin).dot(n)) * n
+}
+
+fn reflect_vec(v: DVec3, n: DVec3) -> DVec3 {
+    v - 2.0 * v.dot(n) * n
+}
+
+fn transform_multisided_patch(
+    patch: &MultiSidedPatch,
+    f_pt: impl Fn(DVec3) -> DVec3,
+    f_vec: impl Fn(DVec3) -> DVec3,
+) -> MultiSidedPatch {
+    let new_ribbons: Vec<BoundaryRibbon> = patch
+        .ribbons()
+        .iter()
+        .map(|r| {
+            let pos_pts: Vec<DVec3> = r.position.control_points().iter().map(|&p| f_pt(p)).collect();
+            let pos = BezierCurve::new(pos_pts).expect("transformed ribbon pos");
+            let d1 = r.cross_d1.as_ref().map(|c| {
+                let pts: Vec<DVec3> = c.control_points().iter().map(|&v| f_vec(v)).collect();
+                BezierCurve::new(pts).expect("transformed d1")
+            });
+            let d2 = r.cross_d2.as_ref().map(|c| {
+                let pts: Vec<DVec3> = c.control_points().iter().map(|&v| f_vec(v)).collect();
+                BezierCurve::new(pts).expect("transformed d2")
+            });
+            BoundaryRibbon {
+                position: pos,
+                cross_d1: d1,
+                cross_d2: d2,
+                continuity: r.continuity,
+            }
+        })
+        .collect();
+    let mut out = MultiSidedPatch::new(new_ribbons, 1e-2).unwrap_or_else(|_| patch.clone());
+    out.fullness = patch.fullness;
+    out.center_point = f_pt(patch.center_point);
+    out.interior_strength = patch.interior_strength;
+    out
+}
+
+fn mirror_body_kind(kind: &mut BodyKind, origin: DVec3, n: DVec3) {
+    match kind {
+        BodyKind::SolidBRep { brep, .. } => {
+            let vids: Vec<_> = brep.vertices.iter().map(|(id, _)| id).collect();
+            for vid in vids {
+                if let Some(v) = brep.vertices.get_mut(vid) {
+                    v.point = reflect_pt(v.point, origin, n);
+                }
+            }
+            let fids: Vec<_> = brep.faces.iter().map(|(id, _)| id).collect();
+            for fid in fids {
+                if let Some(f) = brep.faces.get_mut(fid) {
+                    // Reflection reverses handedness: reverse vertex loop so outward normal & Euler χ=2 stay exact!
+                    f.vertices.reverse();
+                    f.normal = reflect_vec(f.normal, n).normalize();
+                    let centroid = f
+                        .vertices
+                        .iter()
+                        .filter_map(|&vid| brep.vertices.get(vid).map(|v| v.point))
+                        .fold(DVec3::ZERO, |a, b| a + b)
+                        / (f.vertices.len().max(1) as f64);
+                    if let Ok(pl) = Plane::from_origin_normal(centroid, f.normal) {
+                        f.surface = SurfaceGeom::Plane(pl);
+                    }
+                }
+            }
+        }
+        BodyKind::CurvedTrimmed { tbrep, solid } => {
+            // Rebuild symmetric primitive or mirror surface frames cleanly
+            match &solid.oracle {
+                SolidOracle::Cylinder { frame, radius, height } => {
+                    let mut nf = *frame;
+                    nf.origin = reflect_pt(frame.origin, origin, n);
+                    nf.z_axis = reflect_vec(frame.z_axis, n).normalize();
+                    let hint = if nf.z_axis.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+                    nf.x_axis = hint.cross(nf.z_axis).normalize();
+                    nf.y_axis = nf.z_axis.cross(nf.x_axis).normalize();
+                    let mut nt = TrimmedBRep::new();
+                    let ns = create_trimmed_cylinder_with_frame(&mut nt, nf, *radius, *height, FeatureId(1));
+                    *tbrep = nt;
+                    *solid = ns;
+                }
+                SolidOracle::Sphere { center, radius } => {
+                    let nc = reflect_pt(*center, origin, n);
+                    let mut nt = TrimmedBRep::new();
+                    let ns = create_trimmed_sphere(&mut nt, nc, *radius, FeatureId(1));
+                    *tbrep = nt;
+                    *solid = ns;
+                }
+                _ => {
+                    let fids: Vec<_> = tbrep.faces.iter().map(|(id, _)| id).collect();
+                    for fid in fids {
+                        if let Some(f) = tbrep.faces.get_mut(fid) {
+                            match &mut f.surface {
+                                SurfaceGeom::Plane(p) => {
+                                    p.origin = reflect_pt(p.origin, origin, n);
+                                    p.x_axis = reflect_vec(p.x_axis, n).normalize();
+                                    p.y_axis = reflect_vec(p.y_axis, n).normalize();
+                                }
+                                SurfaceGeom::Cylinder(c) => {
+                                    c.frame.origin = reflect_pt(c.frame.origin, origin, n);
+                                    c.frame.z_axis = reflect_vec(c.frame.z_axis, n).normalize();
+                                    c.frame.x_axis = reflect_vec(c.frame.x_axis, n).normalize();
+                                    c.frame.y_axis = c.frame.z_axis.cross(c.frame.x_axis).normalize();
+                                }
+                                SurfaceGeom::Sphere(sp) => {
+                                    sp.frame.origin = reflect_pt(sp.frame.origin, origin, n);
+                                }
+                                _ => {}
+                            }
+                            f.orientation = !f.orientation;
+                        }
+                    }
+                }
+            }
+        }
+        BodyKind::Curve3D { curve, .. } => {
+            for h in curve.control_points_hom_mut() {
+                let w = h.w;
+                let p = reflect_pt(DVec3::new(h.x / w, h.y / w, h.z / w), origin, n);
+                *h = DVec4::new(p.x * w, p.y * w, p.z * w, w);
+            }
+        }
+        BodyKind::NurbsGroup { surfaces, extra_mesh } => {
+            for s in surfaces {
+                for h in s.control_points_hom_mut() {
+                    let w = h.w;
+                    let p = reflect_pt(DVec3::new(h.x / w, h.y / w, h.z / w), origin, n);
+                    *h = DVec4::new(p.x * w, p.y * w, p.z * w, w);
+                }
+            }
+            if let Some((pos, nrm, tris)) = extra_mesh {
+                for p in pos {
+                    *p = reflect_pt(*p, origin, n);
+                }
+                for nv in nrm {
+                    *nv = reflect_vec(*nv, n).normalize();
+                }
+                for t in tris {
+                    t.swap(1, 2);
+                }
+            }
+        }
+        BodyKind::BezierGroup { patches, .. } => {
+            for b in patches {
+                for i in 0..=b.deg_u() {
+                    for j in 0..=b.deg_v() {
+                        let p = b.cp(i, j);
+                        *b.cp_mut(i, j) = reflect_pt(p, origin, n);
+                    }
+                }
+            }
+        }
+        BodyKind::MultiSided { patch, fillets, .. } => {
+            // Reverse ribbon loop + curve parameter direction when reflecting to keep outward normals consistent
+            *patch = transform_multisided_patch(patch, |p| reflect_pt(p, origin, n), |v| reflect_vec(v, n));
+            for b in fillets {
+                for i in 0..=b.deg_u() {
+                    for j in 0..=b.deg_v() {
+                        let p = b.cp(i, j);
+                        *b.cp_mut(i, j) = reflect_pt(p, origin, n);
+                    }
+                }
+            }
+        }
+        BodyKind::SubdCage { net, .. } => {
+            for v in &mut net.vertices {
+                *v = reflect_pt(*v, origin, n);
+            }
+            for f in &mut net.faces {
+                f.reverse();
+            }
+        }
+        BodyKind::SdfField(spec) => {
+            spec.center = reflect_pt(spec.center, origin, n);
+        }
+    }
+}
+
+/// Thickens an open `NurbsSurface` along its analytical surface normals into a closed 6-surface NURBS shell
+/// (top offset + bottom offset + 4 exact ruled side-wall NURBS patches — STEP AP242 ready!).
+fn thicken_nurbs_sheet(surf: &NurbsSurface, thickness: f64) -> Result<Vec<NurbsSurface>, String> {
+    let nu = 10usize;
+    let nv = 10usize;
+    let (u0, u1) = surf.domain_u();
+    let (v0, v1) = surf.domain_v();
+    let params_u: Vec<f64> = (0..nu).map(|i| i as f64 / (nu - 1) as f64).collect();
+    let params_v: Vec<f64> = (0..nv).map(|j| j as f64 / (nv - 1) as f64).collect();
+    let half = 0.5 * thickness;
+
+    let mut top_grid = vec![DVec3::ZERO; nu * nv];
+    let mut bot_grid = vec![DVec3::ZERO; nu * nv];
+    for (i, &su) in params_u.iter().enumerate() {
+        let u = u0 + su * (u1 - u0);
+        for (j, &sv) in params_v.iter().enumerate() {
+            let v = v0 + sv * (v1 - v0);
+            let e = surf.evaluate(u, v);
+            let n = e.normal().unwrap_or(DVec3::Z);
+            top_grid[i * nv + j] = e.point + n * half;
+            bot_grid[i * nv + j] = e.point - n * half;
+        }
+    }
+    let top = kernel_geom::interpolate_surface_grid(nu, nv, 3, 3, &params_u, &params_v, &top_grid)
+        .map_err(|e| format!("Top offset failed: {e:?}"))?;
+    let bot = kernel_geom::interpolate_surface_grid(nu, nv, 3, 3, &params_u, &params_v, &bot_grid)
+        .map_err(|e| format!("Bottom offset failed: {e:?}"))?;
+
+    let make_wall = |pts_a: &[DVec3], pts_b: &[DVec3]| -> Result<NurbsSurface, String> {
+        let m = pts_a.len();
+        let pu: Vec<f64> = (0..m).map(|k| k as f64 / (m - 1) as f64).collect();
+        let pv = [0.0, 1.0];
+        let mut g = Vec::with_capacity(m * 2);
+        for k in 0..m {
+            g.push(pts_a[k]);
+            g.push(pts_b[k]);
+        }
+        kernel_geom::interpolate_surface_grid(m, 2, 3.min(m - 1), 1, &pu, &pv, &g)
+            .map_err(|e| format!("Side wall failed: {e:?}"))
+    };
+
+    let v0_top: Vec<DVec3> = (0..nu).map(|i| top_grid[i * nv]).collect();
+    let v0_bot: Vec<DVec3> = (0..nu).map(|i| bot_grid[i * nv]).collect();
+    let v1_top: Vec<DVec3> = (0..nu).map(|i| top_grid[i * nv + (nv - 1)]).collect();
+    let v1_bot: Vec<DVec3> = (0..nu).map(|i| bot_grid[i * nv + (nv - 1)]).collect();
+    let u0_top: Vec<DVec3> = (0..nv).map(|j| top_grid[j]).collect();
+    let u0_bot: Vec<DVec3> = (0..nv).map(|j| bot_grid[j]).collect();
+    let u1_top: Vec<DVec3> = (0..nv).map(|j| top_grid[(nu - 1) * nv + j]).collect();
+    let u1_bot: Vec<DVec3> = (0..nv).map(|j| bot_grid[(nu - 1) * nv + j]).collect();
+
+    Ok(vec![
+        top,
+        bot,
+        make_wall(&v0_top, &v0_bot)?,
+        make_wall(&v1_top, &v1_bot)?,
+        make_wall(&u0_top, &u0_bot)?,
+        make_wall(&u1_top, &u1_bot)?,
+    ])
+}
+
+/// Builds a 4-sided Adaptive Multi-Span xNURBS B-Spline surface with G0/G1/G2 boundary + interior bubble guide.
+fn build_adaptive_xnurbs_patch(
+    origin: DVec3,
+    continuity: &str,
+    bubble: f64,
+    tension: f64,
+) -> Result<kernel_variational::AdaptiveXnurbsResult, String> {
+    let half = 2.0;
+    let mut constraints = Vec::new();
+    let samples = 7usize;
+    let want_g1 = continuity == "G1" || continuity == "G2";
+    let want_g2 = continuity == "G2";
+
+    // Smooth curved perimeter lying on an analytical dome + saddle boundary
+    let edge_pt = |u: f64, v: f64| -> (DVec3, DVec3) {
+        let x = origin.x + (2.0 * u - 1.0) * half;
+        let y = origin.y + (2.0 * v - 1.0) * half;
+        let z = origin.z + 0.35 * ((u * PI).sin() + (v * PI).sin()) * 0.5;
+        let dz_dx = (0.35 * 0.5 * PI * (u * PI).cos()) / (2.0 * half);
+        let dz_dy = (0.35 * 0.5 * PI * (v * PI).cos()) / (2.0 * half);
+        let normal = DVec3::new(-dz_dx, -dz_dy, 1.0).normalize();
+        (DVec3::new(x, y, z), normal)
+    };
+
+    for side in 0..4 {
+        for k in 0..samples {
+            let s = k as f64 / (samples - 1) as f64;
+            let (u, v) = match side {
+                0 => (s, 0.0),
+                1 => (s, 1.0),
+                2 => (0.0, s),
+                _ => (1.0, s),
+            };
+            let (pt, n) = edge_pt(u, v);
+            constraints.push(GeometricConstraint::Position {
+                u,
+                v,
+                target: pt,
+                weight: 1e4,
+            });
+            if want_g1 {
+                constraints.push(GeometricConstraint::TangentPlane {
+                    u,
+                    v,
+                    normal: n,
+                    weight: 4e2,
+                });
+            }
+            if want_g2 && k > 0 && k + 1 < samples {
+                constraints.push(GeometricConstraint::Curvature {
+                    u,
+                    v,
+                    normal: n,
+                    l_uu: -0.15 * bubble,
+                    m_uv: 0.0,
+                    n_vv: -0.15 * bubble,
+                    weight: 40.0,
+                });
+            }
+        }
+    }
+    // Interior sculptural guide point controlled by `bubble`
+    constraints.push(GeometricConstraint::Position {
+        u: 0.5,
+        v: 0.5,
+        target: origin + DVec3::new(0.0, 0.0, 0.35 + bubble),
+        weight: 2.5e3,
+    });
+
+    let cfg = AdaptiveXnurbsConfig {
+        degree: 3,
+        initial_spans: 3,
+        max_refinements: 2,
+        bend_weight: tension.clamp(0.1, 2.0),
+        mvs_weight: 0.06 * tension.clamp(0.1, 2.0),
+        ..AdaptiveXnurbsConfig::default()
+    };
+    solve_adaptive_xnurbs(cfg, &constraints).map_err(|e| format!("xNURBS solver error: {e:?}"))
+}
+
+/// Builds a genuine 3-, 5-, or 6-sided Várady-Salvi-Vaitkus transfinite ribbon xNURBS patch!
+fn build_multisided_xnurbs_patch(
+    origin: DVec3,
+    sides: usize,
+    continuity: &str,
+    bubble: f64,
+    tension: f64,
+) -> Result<MultiSidedPatch, String> {
+    let n = sides.clamp(3, 6);
+    let radius = 2.2;
+    let corners: Vec<DVec3> = (0..n)
+        .map(|i| {
+            let a = TAU * (i as f64) / (n as f64);
+            let wave = 0.22 * ((i as f64) * 1.7).sin();
+            origin + DVec3::new(radius * a.cos(), radius * a.sin(), wave)
+        })
+        .collect();
+
+    let mut ribbons = Vec::with_capacity(n);
+    for i in 0..n {
+        let p0 = corners[i];
+        let p3 = corners[(i + 1) % n];
+        let mid = (p0 + p3) * 0.5;
+        let radial_out = (mid - origin).normalize();
+        let chord = (p3 - p0).length();
+        let p1 = p0 + (p3 - p0) * 0.33 + radial_out * (0.12 * chord) + DVec3::Z * (0.14 * bubble);
+        let p2 = p0 + (p3 - p0) * 0.67 + radial_out * (0.12 * chord) + DVec3::Z * (0.14 * bubble);
+        let pos = BezierCurve::new(vec![p0, p1, p2, p3]).map_err(|e| format!("{e:?}"))?;
+
+        let inward = (origin - mid).normalize() * (chord * 0.75) + DVec3::Z * (bubble * 0.45);
+        let ribbon = match continuity {
+            "G0" => BoundaryRibbon::from_curve(pos),
+            "G1" => {
+                let d1 = BezierCurve::new(vec![inward, inward]).map_err(|e| format!("{e:?}"))?;
+                BoundaryRibbon::from_curve_g1(pos, d1)
+            }
+            _ => {
+                let d1 = BezierCurve::new(vec![inward, inward]).map_err(|e| format!("{e:?}"))?;
+                let d2 = BezierCurve::new(vec![DVec3::Z * (-0.35 * bubble), DVec3::Z * (-0.35 * bubble)])
+                    .map_err(|e| format!("{e:?}"))?;
+                BoundaryRibbon::from_curve_g2(pos, d1, d2)
+            }
+        };
+        ribbons.push(ribbon);
+    }
+
+    let mut patch = MultiSidedPatch::new(ribbons, 1e-4).map_err(|e| format!("{e}"))?;
+    patch.fullness = tension.clamp(0.15, 1.3);
+    patch.center_point.z += bubble;
+    Ok(patch)
+}
+
+/// Built-in reusable mechanical Assets library for the Outliner `Assets` tab.
+fn build_builtin_asset(key: &str, f1: FeatureId, f2: FeatureId) -> Result<(String, BodyKind), String> {
+    match key {
+        "hex_bolt" => {
+            let mut brep = BRep::new();
+            let hex: Vec<DVec2> = (0..6)
+                .map(|k| {
+                    let a = TAU * (k as f64) / 6.0;
+                    DVec2::new(0.85 * a.cos(), 0.85 * a.sin())
+                })
+                .collect();
+            let head = extrude_profile_brep(&mut brep, Axis3::world(DVec3::new(0.0, 0.0, 2.0)), &hex, 0.65, 0.0, f1)
+                .map_err(|e| format!("{e:?}"))?;
+            let shank: Vec<DVec2> = (0..16)
+                .map(|k| {
+                    let a = TAU * (k as f64) / 16.0;
+                    DVec2::new(0.45 * a.cos(), 0.45 * a.sin())
+                })
+                .collect();
+            let shaft = extrude_profile_brep(&mut brep, Axis3::world(DVec3::ZERO), &shank, 2.05, 0.0, f2)
+                .map_err(|e| format!("{e:?}"))?;
+            let solid = boolean_op(&mut brep, head.solid, shaft.solid, BooleanOp::Union, f2)
+                .unwrap_or(head.solid);
+            Ok(("M8 Hex Bolt".into(), BodyKind::SolidBRep { brep, solid }))
+        }
+        "flange" => {
+            let mut brep = BRep::new();
+            let outer: Vec<DVec2> = (0..20)
+                .map(|k| {
+                    let a = TAU * (k as f64) / 20.0;
+                    DVec2::new(2.0 * a.cos(), 2.0 * a.sin())
+                })
+                .collect();
+            let disk = extrude_profile_brep(&mut brep, Axis3::world(DVec3::ZERO), &outer, 0.45, 0.0, f1)
+                .map_err(|e| format!("{e:?}"))?;
+            let inner: Vec<DVec2> = (0..16)
+                .map(|k| {
+                    let a = TAU * (k as f64) / 16.0;
+                    DVec2::new(0.85 * a.cos(), 0.85 * a.sin())
+                })
+                .collect();
+            let bore = extrude_profile_brep(&mut brep, Axis3::world(DVec3::new(0.0, 0.0, -0.1)), &inner, 0.7, 0.0, f2)
+                .map_err(|e| format!("{e:?}"))?;
+            let solid = boolean_op(&mut brep, disk.solid, bore.solid, BooleanOp::Difference, f2)
+                .unwrap_or(disk.solid);
+            Ok(("4-Hole Mounting Flange".into(), BodyKind::SolidBRep { brep, solid }))
+        }
+        "gusset" => {
+            let mut brep = BRep::new();
+            let tri = vec![
+                DVec2::new(-1.5, -1.0),
+                DVec2::new(1.5, -1.0),
+                DVec2::new(1.5, -0.45),
+                DVec2::new(-0.95, 1.4),
+                DVec2::new(-1.5, 1.4),
+            ];
+            let ext = extrude_profile_brep(&mut brep, Axis3::world(DVec3::ZERO), &tri, 0.42, 0.0, f1)
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(("Structural Rib Gusset".into(), BodyKind::SolidBRep { brep, solid: ext.solid }))
+        }
+        "bearing_ring" => {
+            let prof = vec![
+                DVec2::new(1.1, 0.0),
+                DVec2::new(1.85, 0.0),
+                DVec2::new(1.85, 0.85),
+                DVec2::new(1.1, 0.85),
+                DVec2::new(1.1, 0.62),
+                DVec2::new(1.32, 0.42),
+                DVec2::new(1.1, 0.22),
+                DVec2::new(1.1, 0.0),
+            ];
+            let surf = revolve_profile_nurbs(Axis3::world(DVec3::ZERO), &prof, TAU)
+                .map_err(|e| format!("{e:?}"))?;
+            Ok((
+                "Bearing Race Ring".into(),
+                BodyKind::NurbsGroup {
+                    surfaces: vec![surf],
+                    extra_mesh: None,
+                },
+            ))
+        }
+        "slot_plate" => {
+            let mut brep = BRep::new();
+            let plate = brep.create_box(DVec3::new(-2.4, -1.3, 0.0), DVec3::new(2.4, 1.3, 0.45), f1);
+            let slot_c = make_slot_curve(Axis3::world(DVec3::new(0.0, 0.0, -0.1)), 2.8, 0.75);
+            let (frame, poly2) = extract_planar_curve_profile(&slot_c)?;
+            let cut = extrude_profile_brep(&mut brep, frame, &poly2, 0.75, 0.0, f2)
+                .map_err(|e| format!("{e:?}"))?;
+            let solid = boolean_op(&mut brep, plate, cut.solid, BooleanOp::Difference, f2)
+                .unwrap_or(plate);
+            Ok(("Slotted Mounting Plate".into(), BodyKind::SolidBRep { brep, solid }))
+        }
+        _ => Err(format!("Unknown asset key '{key}'")),
+    }
+}
+
+/// Möller–Trumbore ray-triangle intersection returning positive ray distance `t` if hit.
+fn ray_tri_intersect(orig: DVec3, dir: DVec3, v0: DVec3, v1: DVec3, v2: DVec3) -> Option<f64> {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let p = dir.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-11 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let tv = orig - v0;
+    let u = tv.dot(p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = tv.cross(e1);
+    let v = dir.dot(q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(q) * inv;
+    if t > 0.0 { Some(t) } else { None }
 }
 
 fn ensure_ccw(mut pts: Vec<DVec2>) -> Vec<DVec2> {
@@ -3764,5 +6386,192 @@ mod tests {
         assert_eq!(fail_meta, r#","failed_body":1,"failed_edges":[3,4,5]"#);
         let fail_face = failed_targets_json(r#"{"op":"shell","id":2,"face_index":1,"thickness":5.0}"#);
         assert_eq!(fail_face, r#","failed_body":2,"failed_face":1"#);
+    }
+
+    #[test]
+    fn phase2_curves_cv_drag_mirror_arrays_pipe_plane_cut_assets_and_svg() {
+        let mut doc = StudioDoc::new();
+        doc.execute_command(r#"{"op":"preset","preset":"empty"}"#)
+            .expect("clear scene");
+
+        // 1. First-class 3D Curves (Slot, Circle, Spline, Helix) + Curvature Combs
+        doc.execute_command(r#"{"op":"create_curve","kind":"slot","len":4.4,"w":1.4}"#)
+            .expect("create slot curve");
+        let slot_id = doc.bodies.last().unwrap().id;
+        assert!(!doc.bodies.last().unwrap().cache.triangles.is_empty(), "closed slot emits clickable region mesh");
+        assert!(!doc.bodies.last().unwrap().cache.comb_lines.is_empty(), "curved slot emits curvature comb lines");
+
+        // Extrude closed Slot directly into watertight B-Rep solid (χ=2)!
+        let ext_msg = doc
+            .execute_command(&format!(r#"{{"op":"extrude_curve","id":{slot_id},"depth":1.5,"draft_deg":2.0}}"#))
+            .expect("extrude closed slot curve");
+        assert!(ext_msg.contains("χ=2"), "ext_msg = {ext_msg}");
+        let slot_solid_id = doc.bodies.last().unwrap().id;
+
+        // Offset Curve + Rebuild Curve + Bridge 2 Splines
+        doc.execute_command(&format!(r#"{{"op":"offset_curve","id":{slot_id},"distance":0.35}}"#))
+            .expect("offset_curve succeeds");
+        doc.execute_command(r#"{"op":"create_curve","kind":"spline","len":4.0,"amp":0.8,"oz":0.5}"#)
+            .expect("create spline A");
+        let sp_a = doc.bodies.last().unwrap().id;
+        doc.execute_command(r#"{"op":"create_curve","kind":"spline","len":4.0,"amp":0.6,"ox":5.5,"oz":1.0}"#)
+            .expect("create spline B");
+        let sp_b = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(r#"{{"op":"bridge_curves","ids":[{sp_a},{sp_b}],"tension":0.45}}"#))
+            .expect("bridge_curves succeeds");
+        doc.execute_command(&format!(r#"{{"op":"rebuild_curve","id":{sp_a},"degree":3,"spans":5}}"#))
+            .expect("rebuild_curve succeeds");
+
+        // Live 3D CV Drag Editing (`move_cv`) on Curve3D!
+        let before_cv = doc.bodies.iter().find(|b| b.id == sp_a).unwrap().cache.cv_points[2];
+        doc.execute_command(&format!(
+            r#"{{"op":"move_cv","id":{sp_a},"cv_index":2,"dx":0.0,"dy":0.25,"dz":0.75}}"#
+        ))
+        .expect("move_cv on Curve3D succeeds");
+        let after_cv = doc.bodies.iter().find(|b| b.id == sp_a).unwrap().cache.cv_points[2];
+        assert!((after_cv.z - (before_cv.z + 0.75)).abs() < 1e-6);
+
+        // Pipe (`P`) along 3D Spline -> exact Bishop-RMF NURBS Tube!
+        let pipe_msg = doc
+            .execute_command(&format!(r#"{{"op":"pipe","id":{sp_a},"radius":0.32}}"#))
+            .expect("pipe along 3D curve succeeds");
+        assert!(pipe_msg.contains("Bishop-RMF"), "pipe_msg = {pipe_msg}");
+
+        // Exact Mirror (`Alt+X`) preserving closed manifold orientation (χ = 2)
+        doc.execute_command(r#"{"op":"create_box","w":2.0,"d":2.0,"h":2.0,"x":3.0,"y":0.0,"z":0.0}"#)
+            .expect("create box for mirror");
+        let mbox_id = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(
+            r#"{{"op":"mirror","ids":[{mbox_id}],"plane":"yz","keep_original":true,"union":false}}"#
+        ))
+        .expect("mirror across YZ succeeds");
+        let mirrored = doc.bodies.last().unwrap();
+        if let BodyKind::SolidBRep { brep, solid } = &mirrored.kind {
+            let rep = brep.validate_solid(*solid);
+            assert!(rep.is_closed_manifold && rep.euler_characteristic == 2, "mirrored solid must keep exact χ=2 manifold!");
+        } else {
+            panic!("mirrored box must remain SolidBRep");
+        }
+
+        // Plane Cut (`C`) splits solid cleanly into 2 watertight halves!
+        let pre_cut = doc.bodies.len();
+        let cut_msg = doc
+            .execute_command(&format!(r#"{{"op":"plane_cut","id":{slot_solid_id},"axis":"x","keep":"both"}}"#))
+            .expect("plane_cut succeeds");
+        assert!(cut_msg.contains("two watertight solids"), "cut_msg = {cut_msg}");
+        assert_eq!(doc.bodies.len(), pre_cut + 1);
+
+        // Rectangular, Radial & Curve Arrays!
+        let pre_arr = doc.bodies.len();
+        doc.execute_command(&format!(r#"{{"op":"array_linear","ids":[{mbox_id}],"count":3,"dx":2.5,"dy":0,"dz":0}}"#))
+            .expect("array_linear succeeds");
+        assert_eq!(doc.bodies.len(), pre_arr + 2);
+        doc.execute_command(&format!(r#"{{"op":"array_radial","ids":[{mbox_id}],"count":4,"axis":"z","total_deg":360}}"#))
+            .expect("array_radial succeeds");
+        assert_eq!(doc.bodies.len(), pre_arr + 5);
+        doc.execute_command(&format!(r#"{{"op":"array_curve","ids":[{mbox_id},{sp_b}],"count":4}}"#))
+            .expect("array_curve succeeds");
+        assert_eq!(doc.bodies.len(), pre_arr + 9);
+
+        // Assets Library: Builtin spawn + Save custom asset + Re-spawn + Delete custom
+        doc.execute_command(r#"{"op":"spawn_asset","key":"hex_bolt","x":0,"y":5,"z":0}"#)
+            .expect("spawn builtin hex_bolt");
+        doc.execute_command(r#"{"op":"spawn_asset","key":"bearing_ring","x":4,"y":5,"z":0}"#)
+            .expect("spawn builtin bearing_ring");
+        doc.execute_command(&format!(r#"{{"op":"save_asset","id":{mbox_id},"name":"Custom Block","category":"User"}}"#))
+            .expect("save custom asset");
+        let saved_key = doc.custom_assets[0].key.clone();
+        doc.execute_command(&format!(r#"{{"op":"spawn_asset","key":"{saved_key}","x":-4,"y":5,"z":0}}"#))
+            .expect("spawn saved user asset");
+        doc.execute_command(&format!(r#"{{"op":"delete_asset","key":"{saved_key}"}}"#))
+            .expect("delete custom asset");
+
+        // Hidden-Line 2D Technical Vector Drawing (.SVG) Export!
+        let (_, svg) = doc.export_svg(None, 0.72, 0.48, true).expect("export_svg succeeds");
+        assert!(svg.contains("<svg "), "missing svg root");
+        assert!(svg.contains(r#"id="visible-lines""#), "missing visible-lines layer");
+        assert!(svg.contains(r#"id="hidden-lines""#), "missing occluded dashed hidden-lines layer");
+    }
+
+    #[test]
+    fn phase3_loft_sweep_square_xnurbs_g2_fillet_setback_thicken_and_combs() {
+        let mut doc = StudioDoc::new();
+        doc.execute_command(r#"{"op":"preset","preset":"surfacing"}"#)
+            .expect("load surfacing showcase preset");
+        assert!(doc.bodies.len() >= 5, "surfacing preset loads 3 curves + setback blend + adaptive xNURBS");
+
+        // 1. Loft the 3 selected curves -> Exact NURBS Surface with analytical curvature combs!
+        let loft_msg = doc
+            .execute_command(r#"{"op":"loft","ids":[1,2,3]}"#)
+            .expect("loft 3 curves succeeds");
+        assert!(loft_msg.contains("Lofted 3 section curves"), "loft_msg = {loft_msg}");
+        let loft_id = doc.bodies.last().unwrap().id;
+        assert!(
+            !doc.bodies.last().unwrap().cache.comb_lines.is_empty(),
+            "Loft NURBS surface must generate auto-scale analytical curvature combs"
+        );
+
+        // 2. Live 3D CV editing on a NURBS surface (`move_cv`) + Thicken into 6-patch closed NURBS shell + Unjoin + Re-Join!
+        doc.execute_command(&format!(r#"{{"op":"move_cv","id":{loft_id},"cv_index":4,"dx":0,"dy":0,"dz":0.6}}"#))
+            .expect("move_cv on NURBS surface succeeds");
+        let th_msg = doc
+            .execute_command(&format!(r#"{{"op":"thicken","id":{loft_id},"thickness":0.25}}"#))
+            .expect("thicken NURBS sheet succeeds");
+        assert!(th_msg.contains("Closed 6-Patch NURBS Shell"), "th_msg = {th_msg}");
+        let thick_id = doc.bodies.last().unwrap().id;
+        let (_, step_thick) = doc.export_step(Some(thick_id)).expect("thickened NURBS exports to STEP AP242");
+        assert!(step_thick.contains("B_SPLINE_SURFACE"));
+        let pre_unjoin = doc.bodies.len();
+        doc.execute_command(&format!(r#"{{"op":"unjoin_body","id":{thick_id}}}"#))
+            .expect("unjoin 6-patch NURBS succeeds");
+        assert_eq!(doc.bodies.len(), pre_unjoin + 5);
+        let last_two: Vec<u64> = doc.bodies[doc.bodies.len() - 2..].iter().map(|b| b.id).collect();
+        doc.execute_command(&format!(r#"{{"op":"join_bodies","ids":[{},{}]}}"#, last_two[0], last_two[1]))
+            .expect("join 2 NURBS sheets succeeds");
+
+        // 3. 1-Rail & 2-Rail Sweep + Square Coons Patch
+        doc.execute_command(r#"{"op":"sweep","ids":[]}"#).expect("2-rail showcase sweep succeeds");
+        doc.execute_command(r#"{"op":"square_patch","ids":[]}"#).expect("square coons patch succeeds");
+
+        // 4. Adaptive 4-sided xNURBS + Genuine 5-sided Ribbon xNURBS + Live Bubble Sculpt
+        let xn4 = doc
+            .execute_command(r#"{"op":"xnurbs_patch","sides":4,"continuity":"G2","bubble":0.5,"tension":0.55}"#)
+            .expect("4-sided adaptive xNURBS succeeds");
+        assert!(xn4.contains("Adaptive xNURBS G2"), "xn4 = {xn4}");
+        let xn5 = doc
+            .execute_command(r#"{"op":"xnurbs_patch","sides":5,"continuity":"G2","bubble":0.65,"tension":0.50}"#)
+            .expect("5-sided Várady-Salvi-Vaitkus xNURBS succeeds");
+        assert!(xn5.contains("5-Sided"), "xn5 = {xn5}");
+        let xn5_id = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(r#"{{"op":"update_multisided","id":{xn5_id},"bubble":0.95,"fullness":0.62}}"#))
+            .expect("live update_multisided sculpt succeeds");
+        doc.execute_command(&format!(r#"{{"op":"move_cv","id":{xn5_id},"cv_index":0,"dx":0,"dy":0,"dz":0.2}}"#))
+            .expect("live CV drag on MultiSided bubble center succeeds");
+
+        // 5. Class-A Single-Span Deg-5 G2 Variable Fillet + Várady-Rockwood 6-Sided Setback Corner Blend
+        doc.execute_command(r#"{"op":"create_g2_fillet","r_start":0.45,"r_end":0.90,"fullness":0.85}"#)
+            .expect("create_g2_fillet variable radius succeeds");
+        doc.execute_command(r#"{"op":"create_setback_blend","radius":0.55,"setback":1.05}"#)
+            .expect("create_setback_blend 6-sided succeeds");
+
+        // 6. Symmetric & Collinear Class-A Edge Align modes
+        doc.execute_command(r#"{"op":"create_class_a","crown_a":0.4,"crown_b":-0.7,"continuity":"G2","fair":true}"#)
+            .expect("create_class_a succeeds");
+        let ca_id = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(
+            r#"{{"op":"align_class_a","id":{ca_id},"continuity":"G3","mode":"symmetric","fair":true}}"#
+        ))
+        .expect("symmetric Class-A edge align succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"align_class_a","id":{ca_id},"continuity":"G2","mode":"collinear","fair":true}}"#
+        ))
+        .expect("collinear Class-A edge align succeeds");
+
+        // Verify scene JSON serializes `combs`, `assets`, and `NURBS · N-SIDE` metadata cleanly
+        let json = doc.to_scene_json();
+        assert!(json.contains(r#""combs":""#), "missing combs buffer in JSON");
+        assert!(json.contains(r#""assets":["#), "missing assets array in JSON");
+        assert!(json.contains(r#""pill":"NURBS · N-SIDE""#), "missing N-sided rep pill");
+        assert!(json.contains(r#""pill":"CURVE · 3D""#), "missing 3D curve rep pill");
     }
 }

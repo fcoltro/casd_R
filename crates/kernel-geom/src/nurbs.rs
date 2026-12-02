@@ -90,6 +90,11 @@ impl NurbsCurve {
         &self.ctrl_hom
     }
 
+    #[inline]
+    pub fn control_points_hom_mut(&mut self) -> &mut [DVec4] {
+        &mut self.ctrl_hom
+    }
+
     /// Boehm knot insertion: inserts knot `u` once without altering the curve geometry.
     pub fn insert_knot(&self, u: f64) -> Result<Self, GeomError> {
         let (u_min, u_max) = self.domain();
@@ -316,6 +321,11 @@ impl NurbsSurface {
     #[inline]
     pub fn control_points_hom(&self) -> &[DVec4] {
         &self.ctrl_hom
+    }
+
+    #[inline]
+    pub fn control_points_hom_mut(&mut self) -> &mut [DVec4] {
+        &mut self.ctrl_hom
     }
 
     #[inline]

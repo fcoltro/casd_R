@@ -18,6 +18,7 @@ dependencies = [
  "kernel-sketch",
  "kernel-ssi",
  "kernel-subd",
+ "kernel-variational",
 ]
 
 [[package]]
