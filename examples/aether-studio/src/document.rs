@@ -31,6 +31,7 @@ use kernel_sdf::{
     GyroidLattice, SdfBox, SdfCylinder, SmoothIntersect, SmoothSubtract, SparseDualContourConfig,
     extract_dual_contour_sparse, extract_isosurface,
 };
+#[cfg(test)]
 use kernel_sdk::viewer::{
     escape_js, pack_cage_lines, pack_f32_kh, pack_f32_vec3, pack_u32_tris,
 };
@@ -171,6 +172,7 @@ pub struct RepInfo {
 }
 
 impl BodyKind {
+    #[cfg(test)]
     pub fn kind_badge(&self) -> &'static str {
         match self {
             Self::SolidBRep { .. } => "B-Rep",
@@ -2657,7 +2659,8 @@ impl StudioDoc {
             .ok_or_else(|| format!("Body #{id} not found"))
     }
 
-    /// Serializes the entire scene (including packed binary WebGL2 buffers & face metadata) to JSON.
+    /// Serializes the entire scene (including packed binary buffers & face metadata) to JSON for tests.
+    #[cfg(test)]
     pub fn to_scene_json(&self) -> String {
         let mut bodies_json = String::from("[");
         for (idx, b) in self.bodies.iter().enumerate() {
@@ -5922,6 +5925,7 @@ fn sanitize_stem(name: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -5946,6 +5950,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(test)]
 fn pack_i32_slice(vals: &[i32]) -> String {
     let mut bytes = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
@@ -6078,6 +6083,7 @@ fn target_ids_from_json(json: &str) -> Vec<u64> {
 
 /// Extracts optional visual failure-highlight JSON fields (`failed_body`, `failed_edges`, `failed_face`)
 /// from a failed command payload so the viewport can flash offending geometry in red.
+#[cfg(test)]
 pub fn failed_targets_json(cmd_json: &str) -> String {
     let mut out = String::new();
     let id = json_u64(cmd_json, "id", 0);

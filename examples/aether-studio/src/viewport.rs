@@ -1,0 +1,1886 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+use eframe::egui::{self, PaintCallbackInfo};
+use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
+use kernel_math::DVec3;
+
+use crate::camera::{MAT4_IDENTITY, Mat4};
+use crate::document::{DisplayCache, StudioDoc};
+
+const MSAA_SAMPLES: u32 = 4;
+const UNIFORM_STRIDE: usize = 256;
+
+/// Snapshot of a single body's mesh/edge/cage/comb/CV buffers queued for GPU upload when `doc_rev` changes.
+#[derive(Debug, Clone)]
+pub struct BodyUpload {
+    pub id: u64,
+    pub surface_verts: Vec<u8>,
+    pub surface_indices: Vec<u8>,
+    pub tri_count: u32,
+    pub edge_segs: Vec<u8>,
+    pub edge_count: u32,
+    pub wire_segs: Vec<u8>,
+    pub wire_count: u32,
+    pub cage_segs: Vec<u8>,
+    pub cage_count: u32,
+    pub comb_segs: Vec<u8>,
+    pub comb_count: u32,
+    pub cv_pts: Vec<u8>,
+    pub cv_count: u32,
+}
+
+impl BodyUpload {
+    pub fn from_cache(id: u64, c: &DisplayCache) -> Self {
+        let mut sv = Vec::with_capacity(c.positions.len() * 32);
+        for (i, &p) in c.positions.iter().enumerate() {
+            let n = c.normals.get(i).copied().unwrap_or(DVec3::Z);
+            let (k, h) = c.curvatures_kh.get(i).copied().unwrap_or((0.0, 0.0));
+            push_f32(&mut sv, p.x as f32);
+            push_f32(&mut sv, p.y as f32);
+            push_f32(&mut sv, p.z as f32);
+            push_f32(&mut sv, n.x as f32);
+            push_f32(&mut sv, n.y as f32);
+            push_f32(&mut sv, n.z as f32);
+            push_f32(&mut sv, k);
+            push_f32(&mut sv, h);
+        }
+        let mut si = Vec::with_capacity(c.triangles.len() * 12);
+        let mut wire = Vec::with_capacity(c.triangles.len() * 72);
+        for &[a, b, cc] in &c.triangles {
+            si.extend_from_slice(&a.to_le_bytes());
+            si.extend_from_slice(&b.to_le_bytes());
+            si.extend_from_slice(&cc.to_le_bytes());
+            if let (Some(&pa), Some(&pb), Some(&pc)) = (
+                c.positions.get(a as usize),
+                c.positions.get(b as usize),
+                c.positions.get(cc as usize),
+            ) {
+                push_seg(&mut wire, pa, pb);
+                push_seg(&mut wire, pb, pc);
+                push_seg(&mut wire, pc, pa);
+            }
+        }
+        let edge_segs = pack_segments(&c.edge_lines);
+        let cage_segs = pack_segments(&c.cage_lines);
+        let comb_segs = pack_segments(&c.comb_lines);
+        let cv_pts = pack_points(&c.cv_points);
+        Self {
+            id,
+            surface_verts: sv,
+            surface_indices: si,
+            tri_count: (c.triangles.len() * 3) as u32,
+            edge_count: c.edge_lines.len() as u32,
+            edge_segs,
+            wire_count: (c.triangles.len() * 3) as u32,
+            wire_segs: wire,
+            cage_count: c.cage_lines.len() as u32,
+            cage_segs,
+            comb_count: c.comb_lines.len() as u32,
+            comb_segs,
+            cv_count: c.cv_points.len() as u32,
+            cv_pts,
+        }
+    }
+}
+
+/// Per-body draw parameters for the current frame.
+#[derive(Debug, Clone)]
+pub struct BodyDrawCmd {
+    pub id: u64,
+    pub model: Mat4,
+    pub color: [f32; 3],
+    pub alpha: f32,
+    pub sel_state: i32,
+    pub is_curve: bool,
+    pub is_polygon: bool,
+    pub edge_color: [f32; 4],
+    pub edge_width: f32,
+    pub draw_edges: bool,
+    pub draw_wire: bool,
+    pub draw_cage: bool,
+    pub draw_combs: bool,
+    pub draw_cvs: bool,
+    pub cv_size: f32,
+}
+
+/// Dynamic line batch rendered either depth-tested or as a crisp foreground overlay.
+#[derive(Debug, Clone)]
+pub struct DynamicLineBatch {
+    pub segments: Vec<[DVec3; 2]>,
+    pub model: Mat4,
+    pub color: [f32; 4],
+    pub width_px: f32,
+    pub depth_test: bool,
+}
+
+/// Dynamic point batch rendered as anti-aliased screen-space circular handles.
+#[derive(Debug, Clone)]
+pub struct DynamicPointBatch {
+    pub points: Vec<DVec3>,
+    pub color: [f32; 4],
+    pub size_px: f32,
+}
+
+/// Complete immutable per-frame render description passed to `egui_wgpu::Callback`.
+#[derive(Debug, Clone)]
+pub struct ViewportFrame {
+    pub doc_rev: u64,
+    pub uploads: Option<Arc<Vec<BodyUpload>>>,
+    pub vp: Mat4,
+    pub eye: [f32; 3],
+    pub shader_mode: i32,
+    pub rep_mode: bool,
+    pub xray: bool,
+    pub mat_tint: [f32; 3],
+    pub clip_axis: i32,
+    pub clip_pos: f32,
+    pub clip_sign: f32,
+    pub bodies: Vec<BodyDrawCmd>,
+    pub dyn_lines: Vec<DynamicLineBatch>,
+    pub dyn_points: Vec<DynamicPointBatch>,
+}
+
+/// Builds GPU upload snapshots for every body in `doc`.
+pub fn build_doc_uploads(doc: &StudioDoc) -> Arc<Vec<BodyUpload>> {
+    Arc::new(
+        doc.bodies
+            .iter()
+            .map(|b| BodyUpload::from_cache(b.id, &b.cache))
+            .collect(),
+    )
+}
+
+/// Creates the `egui::PaintCallback` that renders the full 3D CAD viewport via `wgpu`.
+pub fn viewport_paint_callback(rect: egui::Rect, frame: ViewportFrame) -> egui::PaintCallback {
+    egui_wgpu::Callback::new_paint_callback(rect, ViewportCallback { frame })
+}
+
+/// Initializes persistent `wgpu` pipelines & static grid buffers inside `egui_wgpu::CallbackResources`.
+pub fn init_viewport_renderer(render_state: &egui_wgpu::RenderState) {
+    let device = &render_state.device;
+    let queue = &render_state.queue;
+    let renderer = CadGpuRenderer::new(device, queue, render_state.target_format);
+    render_state
+        .renderer
+        .write()
+        .callback_resources
+        .insert(renderer);
+}
+
+struct ViewportCallback {
+    frame: ViewportFrame,
+}
+
+impl CallbackTrait for ViewportCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        screen_descriptor: &ScreenDescriptor,
+        egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let Some(gpu) = callback_resources.get_mut::<CadGpuRenderer>() else {
+            return Vec::new();
+        };
+        let w = screen_descriptor.size_in_pixels[0].max(1);
+        let h = screen_descriptor.size_in_pixels[1].max(1);
+        gpu.render_offscreen(device, queue, egui_encoder, w, h, &self.frame);
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &CallbackResources,
+    ) {
+        if let Some(gpu) = callback_resources.get::<CadGpuRenderer>() {
+            gpu.blit_to_egui(render_pass);
+        }
+    }
+}
+
+struct GpuBodyBuffers {
+    surf_vb: Option<wgpu::Buffer>,
+    surf_ib: Option<wgpu::Buffer>,
+    tri_count: u32,
+    edge_vb: Option<wgpu::Buffer>,
+    edge_count: u32,
+    wire_vb: Option<wgpu::Buffer>,
+    wire_count: u32,
+    cage_vb: Option<wgpu::Buffer>,
+    cage_count: u32,
+    comb_vb: Option<wgpu::Buffer>,
+    comb_count: u32,
+    cv_vb: Option<wgpu::Buffer>,
+    cv_count: u32,
+}
+
+struct OffscreenTargets {
+    width: u32,
+    height: u32,
+    msaa_color_view: wgpu::TextureView,
+    resolved_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    blit_bg: wgpu::BindGroup,
+}
+
+struct CadGpuRenderer {
+    // Pipelines
+    backdrop_pipeline: wgpu::RenderPipeline,
+    surf_opaque_pipeline: wgpu::RenderPipeline,
+    surf_blend_pipeline: wgpu::RenderPipeline,
+    line_depth_pipeline: wgpu::RenderPipeline,
+    line_overlay_pipeline: wgpu::RenderPipeline,
+    point_overlay_pipeline: wgpu::RenderPipeline,
+    blit_pipeline: wgpu::RenderPipeline,
+    // Shared dynamic uniform layouts & growing staging buffers
+    surf_bgl: wgpu::BindGroupLayout,
+    line_bgl: wgpu::BindGroupLayout,
+    point_bgl: wgpu::BindGroupLayout,
+    blit_bgl: wgpu::BindGroupLayout,
+    blit_sampler: wgpu::Sampler,
+    surf_ub: wgpu::Buffer,
+    surf_bg: wgpu::BindGroup,
+    surf_cap_slots: usize,
+    line_ub: wgpu::Buffer,
+    line_bg: wgpu::BindGroup,
+    line_cap_slots: usize,
+    point_ub: wgpu::Buffer,
+    point_bg: wgpu::BindGroup,
+    point_cap_slots: usize,
+    // Static floor grid & world axes
+    grid_vb: wgpu::Buffer,
+    grid_count: u32,
+    axis_x_vb: wgpu::Buffer,
+    axis_y_vb: wgpu::Buffer,
+    axis_z_vb: wgpu::Buffer,
+    // Dynamic per-frame line & point vertex buffers
+    dyn_line_vb: wgpu::Buffer,
+    dyn_line_cap_bytes: usize,
+    dyn_point_vb: wgpu::Buffer,
+    dyn_point_cap_bytes: usize,
+    // Cached scene body GPU buffers
+    uploaded_rev: u64,
+    bodies: HashMap<u64, GpuBodyBuffers>,
+    targets: Option<OffscreenTargets>,
+}
+
+impl CadGpuRenderer {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        egui_target_format: wgpu::TextureFormat,
+    ) -> Self {
+        let color_fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let depth_fmt = wgpu::TextureFormat::Depth32Float;
+
+        let shader_backdrop = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aether_backdrop_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_BACKDROP)),
+        });
+        let shader_surf = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aether_surface_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_SURFACE)),
+        });
+        let shader_line = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aether_thick_line_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_THICK_LINE)),
+        });
+        let shader_point = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aether_point_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_POINT)),
+        });
+        let shader_blit = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aether_blit_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_BLIT)),
+        });
+
+        let make_dyn_ub_bgl = |label: &str, min_size: u64| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(min_size),
+                    },
+                    count: None,
+                }],
+            })
+        };
+
+        let surf_bgl = make_dyn_ub_bgl("surf_bgl", 192);
+        let line_bgl = make_dyn_ub_bgl("line_bgl", 160);
+        let point_bgl = make_dyn_ub_bgl("point_bgl", 160);
+
+        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("blit_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let msaa = wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        };
+
+        // 1. Backdrop radial vignette pipeline
+        let backdrop_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("backdrop_pl"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let backdrop_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("backdrop_pipe"),
+            layout: Some(&backdrop_pl),
+            vertex: wgpu::VertexState {
+                module: &shader_backdrop,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_fmt,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: msaa,
+            fragment: Some(wgpu::FragmentState {
+                module: &shader_backdrop,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_fmt,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 2. CAD Surface pipelines (Opaque + Alpha-Blended X-Ray/Regions)
+        let surf_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("surf_pl"),
+            bind_group_layouts: &[Some(&surf_bgl)],
+            immediate_size: 0,
+        });
+        let surf_attrs = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 12,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 24,
+                shader_location: 2,
+            },
+        ];
+        let surf_vb_layout = wgpu::VertexBufferLayout {
+            array_stride: 32,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &surf_attrs,
+        };
+        let make_surf_pipe = |label: &str, blend: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&surf_pl),
+                vertex: wgpu::VertexState {
+                    module: &shader_surf,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(surf_vb_layout.clone())],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_fmt,
+                    depth_write_enabled: Some(!blend),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 1.5,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: msaa,
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader_surf,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_fmt,
+                        blend: if blend {
+                            Some(wgpu::BlendState::ALPHA_BLENDING)
+                        } else {
+                            None
+                        },
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let surf_opaque_pipeline = make_surf_pipe("surf_opaque_pipe", false);
+        let surf_blend_pipeline = make_surf_pipe("surf_blend_pipe", true);
+
+        // 3. Screen-Space Anti-Aliased Variable-Width Line pipelines (Depth + Overlay)
+        let line_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("line_pl"),
+            bind_group_layouts: &[Some(&line_bgl)],
+            immediate_size: 0,
+        });
+        let line_attrs = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 12,
+                shader_location: 1,
+            },
+        ];
+        let line_vb_layout = wgpu::VertexBufferLayout {
+            array_stride: 24,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &line_attrs,
+        };
+        let make_line_pipe = |label: &str, depth_test: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&line_pl),
+                vertex: wgpu::VertexState {
+                    module: &shader_line,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(line_vb_layout.clone())],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_fmt,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(if depth_test {
+                        wgpu::CompareFunction::LessEqual
+                    } else {
+                        wgpu::CompareFunction::Always
+                    }),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: msaa,
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader_line,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_fmt,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let line_depth_pipeline = make_line_pipe("line_depth_pipe", true);
+        let line_overlay_pipeline = make_line_pipe("line_overlay_pipe", false);
+
+        // 4. Anti-Aliased Circular Point Overlay pipeline (CV Handles)
+        let point_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("point_pl"),
+            bind_group_layouts: &[Some(&point_bgl)],
+            immediate_size: 0,
+        });
+        let pt_attrs = [wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        }];
+        let pt_vb_layout = wgpu::VertexBufferLayout {
+            array_stride: 12,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &pt_attrs,
+        };
+        let point_overlay_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("point_overlay_pipe"),
+                layout: Some(&point_pl),
+                vertex: wgpu::VertexState {
+                    module: &shader_point,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(pt_vb_layout)],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_fmt,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: msaa,
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader_point,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_fmt,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        // 5. Blit pipeline targeting egui's exact swapchain format
+        let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit_pl"),
+            bind_group_layouts: &[Some(&blit_bgl)],
+            immediate_size: 0,
+        });
+        let blit_fs = if egui_target_format.is_srgb() {
+            "fs_to_linear"
+        } else {
+            "fs_gamma_passthrough"
+        };
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blit_pipe"),
+            layout: Some(&blit_pl),
+            vertex: wgpu::VertexState {
+                module: &shader_blit,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader_blit,
+                entry_point: Some(blit_fs),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: egui_target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let (surf_ub, surf_bg) = make_dyn_ub(device, &surf_bgl, "surf_ub", 64, 192);
+        let (line_ub, line_bg) = make_dyn_ub(device, &line_bgl, "line_ub", 128, 160);
+        let (point_ub, point_bg) = make_dyn_ub(device, &point_bgl, "point_ub", 64, 160);
+
+        // Static studio floor grid + RGB world axes
+        let mut grid_segs = Vec::new();
+        for i in -12..=12 {
+            if i == 0 {
+                continue;
+            }
+            let f = f64::from(i);
+            grid_segs.push([DVec3::new(f, -12.0, 0.0), DVec3::new(f, 12.0, 0.0)]);
+            grid_segs.push([DVec3::new(-12.0, f, 0.0), DVec3::new(12.0, f, 0.0)]);
+        }
+        let grid_bytes = pack_segments(&grid_segs);
+        let grid_vb = create_buffer_with_data(
+            device,
+            queue,
+            "grid_vb",
+            wgpu::BufferUsages::VERTEX,
+            &grid_bytes,
+        );
+        let axis_x_vb = create_buffer_with_data(
+            device,
+            queue,
+            "axis_x_vb",
+            wgpu::BufferUsages::VERTEX,
+            &pack_segments(&[[DVec3::new(-12.0, 0.0, 0.0), DVec3::new(12.0, 0.0, 0.0)]]),
+        );
+        let axis_y_vb = create_buffer_with_data(
+            device,
+            queue,
+            "axis_y_vb",
+            wgpu::BufferUsages::VERTEX,
+            &pack_segments(&[[DVec3::new(0.0, -12.0, 0.0), DVec3::new(0.0, 12.0, 0.0)]]),
+        );
+        let axis_z_vb = create_buffer_with_data(
+            device,
+            queue,
+            "axis_z_vb",
+            wgpu::BufferUsages::VERTEX,
+            &pack_segments(&[[DVec3::ZERO, DVec3::new(0.0, 0.0, 5.0)]]),
+        );
+
+        let dyn_line_cap_bytes = 64 * 1024;
+        let dyn_line_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dyn_line_vb"),
+            size: dyn_line_cap_bytes as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dyn_point_cap_bytes = 16 * 1024;
+        let dyn_point_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dyn_point_vb"),
+            size: dyn_point_cap_bytes as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            backdrop_pipeline,
+            surf_opaque_pipeline,
+            surf_blend_pipeline,
+            line_depth_pipeline,
+            line_overlay_pipeline,
+            point_overlay_pipeline,
+            blit_pipeline,
+            surf_bgl,
+            line_bgl,
+            point_bgl,
+            blit_bgl,
+            blit_sampler,
+            surf_ub,
+            surf_bg,
+            surf_cap_slots: 64,
+            line_ub,
+            line_bg,
+            line_cap_slots: 128,
+            point_ub,
+            point_bg,
+            point_cap_slots: 64,
+            grid_vb,
+            grid_count: grid_segs.len() as u32,
+            axis_x_vb,
+            axis_y_vb,
+            axis_z_vb,
+            dyn_line_vb,
+            dyn_line_cap_bytes,
+            dyn_point_vb,
+            dyn_point_cap_bytes,
+            uploaded_rev: 0,
+            bodies: HashMap::new(),
+            targets: None,
+        }
+    }
+
+    fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        if self
+            .targets
+            .as_ref()
+            .is_some_and(|t| t.width == width && t.height == height)
+        {
+            return;
+        }
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let msaa_color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("aether_msaa_color"),
+            size,
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let resolved = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("aether_resolved_color"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("aether_msaa_depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let msaa_color_view = msaa_color.create_view(&wgpu::TextureViewDescriptor::default());
+        let resolved_view = resolved.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("aether_blit_bg"),
+            layout: &self.blit_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&resolved_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.blit_sampler),
+                },
+            ],
+        });
+        self.targets = Some(OffscreenTargets {
+            width,
+            height,
+            msaa_color_view,
+            resolved_view,
+            depth_view,
+            blit_bg,
+        });
+    }
+
+    fn sync_uploads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &ViewportFrame) {
+        if frame.doc_rev == self.uploaded_rev {
+            return;
+        }
+        let Some(uploads) = &frame.uploads else {
+            return;
+        };
+        self.bodies.clear();
+        for u in uploads.iter() {
+            let opt_buf = |label: &str, usage: wgpu::BufferUsages, bytes: &[u8]| {
+                if bytes.is_empty() {
+                    None
+                } else {
+                    Some(create_buffer_with_data(device, queue, label, usage, bytes))
+                }
+            };
+            self.bodies.insert(
+                u.id,
+                GpuBodyBuffers {
+                    surf_vb: opt_buf("b_svb", wgpu::BufferUsages::VERTEX, &u.surface_verts),
+                    surf_ib: opt_buf("b_sib", wgpu::BufferUsages::INDEX, &u.surface_indices),
+                    tri_count: u.tri_count,
+                    edge_vb: opt_buf("b_evb", wgpu::BufferUsages::VERTEX, &u.edge_segs),
+                    edge_count: u.edge_count,
+                    wire_vb: opt_buf("b_wvb", wgpu::BufferUsages::VERTEX, &u.wire_segs),
+                    wire_count: u.wire_count,
+                    cage_vb: opt_buf("b_cvb", wgpu::BufferUsages::VERTEX, &u.cage_segs),
+                    cage_count: u.cage_count,
+                    comb_vb: opt_buf("b_kvb", wgpu::BufferUsages::VERTEX, &u.comb_segs),
+                    comb_count: u.comb_count,
+                    cv_vb: opt_buf("b_pvb", wgpu::BufferUsages::VERTEX, &u.cv_pts),
+                    cv_count: u.cv_count,
+                },
+            );
+        }
+        self.uploaded_rev = frame.doc_rev;
+    }
+
+    fn render_offscreen(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        width: u32,
+        height: u32,
+        frame: &ViewportFrame,
+    ) {
+        self.ensure_targets(device, width, height);
+        self.sync_uploads(device, queue, frame);
+
+        let vp_size = [width as f32, height as f32];
+
+        // 1. Pack all uniform slots for this frame
+        let mut surf_u_bytes: Vec<u8> = Vec::new();
+        let mut surf_draws: Vec<(u64, u32, bool)> = Vec::new(); // (body_id, slot, is_blend)
+        let eff_mode = if frame.rep_mode { 0 } else { frame.shader_mode };
+
+        for b in &frame.bodies {
+            let Some(gb) = self.bodies.get(&b.id) else {
+                continue;
+            };
+            if gb.tri_count == 0 {
+                continue;
+            }
+            let slot = (surf_u_bytes.len() / UNIFORM_STRIDE) as u32;
+            let is_blend = frame.xray || b.is_curve;
+            let alpha = if b.is_curve {
+                b.alpha
+            } else if frame.xray {
+                0.40
+            } else {
+                1.0
+            };
+            pack_surface_uniform(
+                &mut surf_u_bytes,
+                &frame.vp,
+                &b.model,
+                frame.eye,
+                b.color,
+                frame.mat_tint,
+                alpha,
+                eff_mode,
+                b.sel_state,
+                frame.clip_axis,
+                frame.clip_pos,
+                frame.clip_sign,
+            );
+            surf_draws.push((b.id, slot, is_blend));
+        }
+
+        // Pack all line uniforms & dynamic line vertices
+        let mut line_u_bytes: Vec<u8> = Vec::new();
+        let mut dyn_line_bytes: Vec<u8> = Vec::new();
+
+        enum LineSource {
+            Grid,
+            AxisX,
+            AxisY,
+            AxisZ,
+            BodyEdges(u64),
+            BodyWire(u64),
+            BodyCage(u64),
+            BodyCombs(u64),
+            DynRange { start_inst: u32, count: u32 },
+        }
+        let mut line_draws_depth: Vec<(LineSource, u32)> = Vec::new();
+        let mut line_draws_overlay: Vec<(LineSource, u32)> = Vec::new();
+
+        let mut push_line_u = |model: &Mat4, color: [f32; 4], width_px: f32| -> u32 {
+            let slot = (line_u_bytes.len() / UNIFORM_STRIDE) as u32;
+            pack_line_uniform(&mut line_u_bytes, &frame.vp, model, color, vp_size, width_px);
+            slot
+        };
+
+        // Floor grid + XYZ axes
+        let s_grid = push_line_u(&MAT4_IDENTITY, [1.0, 1.0, 1.0, 0.06], 1.1);
+        line_draws_depth.push((LineSource::Grid, s_grid));
+        let s_ax = push_line_u(&MAT4_IDENTITY, [0.88, 0.30, 0.34, 0.58], 1.5);
+        line_draws_depth.push((LineSource::AxisX, s_ax));
+        let s_ay = push_line_u(&MAT4_IDENTITY, [0.22, 0.80, 0.45, 0.58], 1.5);
+        line_draws_depth.push((LineSource::AxisY, s_ay));
+        let s_az = push_line_u(&MAT4_IDENTITY, [0.26, 0.60, 0.98, 0.72], 1.6);
+        line_draws_depth.push((LineSource::AxisZ, s_az));
+
+        // Body edges, wireframe, cages, curvature combs
+        for b in &frame.bodies {
+            let Some(gb) = self.bodies.get(&b.id) else {
+                continue;
+            };
+            if b.draw_wire && gb.wire_count > 0 && !b.is_curve {
+                let wcol = if b.is_polygon {
+                    [1.0, 0.52, 0.58, 0.38]
+                } else {
+                    [1.0, 1.0, 1.0, 0.18]
+                };
+                let slot = push_line_u(&b.model, wcol, 1.0);
+                line_draws_depth.push((LineSource::BodyWire(b.id), slot));
+            }
+            if b.draw_edges && gb.edge_count > 0 {
+                let slot = push_line_u(&b.model, b.edge_color, b.edge_width);
+                line_draws_depth.push((LineSource::BodyEdges(b.id), slot));
+            }
+            if b.draw_cage && gb.cage_count > 0 {
+                let slot = push_line_u(&b.model, [0.96, 0.66, 0.16, 0.80], 1.4);
+                line_draws_depth.push((LineSource::BodyCage(b.id), slot));
+            }
+            if b.draw_combs && gb.comb_count > 0 {
+                let slot = push_line_u(&b.model, [0.18, 0.96, 0.68, 0.92], 1.5);
+                line_draws_depth.push((LineSource::BodyCombs(b.id), slot));
+            }
+        }
+
+        // Dynamic line batches (CPlane grid, Picked Face/Edges, Failure Flash, Modal Axis Guidelines, Gizmos)
+        for batch in &frame.dyn_lines {
+            if batch.segments.is_empty() {
+                continue;
+            }
+            let start_inst = (dyn_line_bytes.len() / 24) as u32;
+            for &[a, b] in &batch.segments {
+                push_seg(&mut dyn_line_bytes, a, b);
+            }
+            let count = batch.segments.len() as u32;
+            let slot = push_line_u(&batch.model, batch.color, batch.width_px);
+            let src = LineSource::DynRange { start_inst, count };
+            if batch.depth_test {
+                line_draws_depth.push((src, slot));
+            } else {
+                line_draws_overlay.push((src, slot));
+            }
+        }
+
+        // Point overlay uniforms & dynamic point vertices
+        let mut pt_u_bytes: Vec<u8> = Vec::new();
+        let mut dyn_pt_bytes: Vec<u8> = Vec::new();
+        enum PtSource {
+            BodyCvs(u64),
+            DynRange { start_inst: u32, count: u32 },
+        }
+        let mut pt_draws: Vec<(PtSource, u32)> = Vec::new();
+        for b in &frame.bodies {
+            let Some(gb) = self.bodies.get(&b.id) else {
+                continue;
+            };
+            if b.draw_cvs && gb.cv_count > 0 {
+                let slot = (pt_u_bytes.len() / UNIFORM_STRIDE) as u32;
+                pack_line_uniform(
+                    &mut pt_u_bytes,
+                    &frame.vp,
+                    &b.model,
+                    [0.78, 0.58, 1.0, 0.95],
+                    vp_size,
+                    b.cv_size,
+                );
+                pt_draws.push((PtSource::BodyCvs(b.id), slot));
+            }
+        }
+        for batch in &frame.dyn_points {
+            if batch.points.is_empty() {
+                continue;
+            }
+            let start_inst = (dyn_pt_bytes.len() / 12) as u32;
+            for &p in &batch.points {
+                push_f32(&mut dyn_pt_bytes, p.x as f32);
+                push_f32(&mut dyn_pt_bytes, p.y as f32);
+                push_f32(&mut dyn_pt_bytes, p.z as f32);
+            }
+            let slot = (pt_u_bytes.len() / UNIFORM_STRIDE) as u32;
+            pack_line_uniform(
+                &mut pt_u_bytes,
+                &frame.vp,
+                &MAT4_IDENTITY,
+                batch.color,
+                vp_size,
+                batch.size_px,
+            );
+            pt_draws.push((
+                PtSource::DynRange {
+                    start_inst,
+                    count: batch.points.len() as u32,
+                },
+                slot,
+            ));
+        }
+
+        // Grow & upload uniform / dynamic buffers cleanly
+        let surf_slots = (surf_u_bytes.len() / UNIFORM_STRIDE).max(1);
+        if surf_slots > self.surf_cap_slots {
+            self.surf_cap_slots = surf_slots.next_power_of_two();
+            let (b, bg) = make_dyn_ub(device, &self.surf_bgl, "surf_ub", self.surf_cap_slots, 192);
+            self.surf_ub = b;
+            self.surf_bg = bg;
+        }
+        if !surf_u_bytes.is_empty() {
+            queue.write_buffer(&self.surf_ub, 0, &surf_u_bytes);
+        }
+
+        let line_slots = (line_u_bytes.len() / UNIFORM_STRIDE).max(1);
+        if line_slots > self.line_cap_slots {
+            self.line_cap_slots = line_slots.next_power_of_two();
+            let (b, bg) = make_dyn_ub(device, &self.line_bgl, "line_ub", self.line_cap_slots, 160);
+            self.line_ub = b;
+            self.line_bg = bg;
+        }
+        if !line_u_bytes.is_empty() {
+            queue.write_buffer(&self.line_ub, 0, &line_u_bytes);
+        }
+
+        let pt_slots = (pt_u_bytes.len() / UNIFORM_STRIDE).max(1);
+        if pt_slots > self.point_cap_slots {
+            self.point_cap_slots = pt_slots.next_power_of_two();
+            let (b, bg) = make_dyn_ub(device, &self.point_bgl, "point_ub", self.point_cap_slots, 160);
+            self.point_ub = b;
+            self.point_bg = bg;
+        }
+        if !pt_u_bytes.is_empty() {
+            queue.write_buffer(&self.point_ub, 0, &pt_u_bytes);
+        }
+
+        if dyn_line_bytes.len() > self.dyn_line_cap_bytes {
+            self.dyn_line_cap_bytes = dyn_line_bytes.len().next_power_of_two();
+            self.dyn_line_vb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dyn_line_vb"),
+                size: self.dyn_line_cap_bytes as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !dyn_line_bytes.is_empty() {
+            queue.write_buffer(&self.dyn_line_vb, 0, &dyn_line_bytes);
+        }
+
+        if dyn_pt_bytes.len() > self.dyn_point_cap_bytes {
+            self.dyn_point_cap_bytes = dyn_pt_bytes.len().next_power_of_two();
+            self.dyn_point_vb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dyn_point_vb"),
+                size: self.dyn_point_cap_bytes as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !dyn_pt_bytes.is_empty() {
+            queue.write_buffer(&self.dyn_point_vb, 0, &dyn_pt_bytes);
+        }
+
+        // 2. Record the 4x MSAA + Depth32Float Offscreen Render Pass!
+        let Some(targets) = &self.targets else {
+            return;
+        };
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("aether_3d_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &targets.msaa_color_view,
+                depth_slice: None,
+                resolve_target: Some(&targets.resolved_view),
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.04,
+                        g: 0.05,
+                        b: 0.08,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Discard,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        // Pass 0: Fullscreen studio radial gradient backdrop
+        rpass.set_pipeline(&self.backdrop_pipeline);
+        rpass.draw(0..3, 0..1);
+
+        // Pass 1: Opaque CAD Surfaces
+        rpass.set_pipeline(&self.surf_opaque_pipeline);
+        for &(bid, slot, is_blend) in &surf_draws {
+            if is_blend {
+                continue;
+            }
+            if let Some(gb) = self.bodies.get(&bid)
+                && let (Some(vb), Some(ib)) = (&gb.surf_vb, &gb.surf_ib)
+            {
+                rpass.set_bind_group(0, &self.surf_bg, &[slot * UNIFORM_STRIDE as u32]);
+                rpass.set_vertex_buffer(0, vb.slice(..));
+                rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..gb.tri_count, 0, 0..1);
+            }
+        }
+
+        // Pass 2: Alpha-blended X-Ray / Translucent Planar Curve Regions
+        rpass.set_pipeline(&self.surf_blend_pipeline);
+        for &(bid, slot, is_blend) in &surf_draws {
+            if !is_blend {
+                continue;
+            }
+            if let Some(gb) = self.bodies.get(&bid)
+                && let (Some(vb), Some(ib)) = (&gb.surf_vb, &gb.surf_ib)
+            {
+                rpass.set_bind_group(0, &self.surf_bg, &[slot * UNIFORM_STRIDE as u32]);
+                rpass.set_vertex_buffer(0, vb.slice(..));
+                rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..gb.tri_count, 0, 0..1);
+            }
+        }
+
+        // Pass 3: Depth-tested thick lines (Grid, Axes, CPlane, Sharp B-Rep Edges, 3D Curves, Wire, Cages, Combs)
+        rpass.set_pipeline(&self.line_depth_pipeline);
+        for (src, slot) in &line_draws_depth {
+            rpass.set_bind_group(0, &self.line_bg, &[*slot * UNIFORM_STRIDE as u32]);
+            match *src {
+                LineSource::Grid => {
+                    rpass.set_vertex_buffer(0, self.grid_vb.slice(..));
+                    rpass.draw(0..6, 0..self.grid_count);
+                }
+                LineSource::AxisX => {
+                    rpass.set_vertex_buffer(0, self.axis_x_vb.slice(..));
+                    rpass.draw(0..6, 0..1);
+                }
+                LineSource::AxisY => {
+                    rpass.set_vertex_buffer(0, self.axis_y_vb.slice(..));
+                    rpass.draw(0..6, 0..1);
+                }
+                LineSource::AxisZ => {
+                    rpass.set_vertex_buffer(0, self.axis_z_vb.slice(..));
+                    rpass.draw(0..6, 0..1);
+                }
+                LineSource::BodyEdges(bid) => {
+                    if let Some(gb) = self.bodies.get(&bid)
+                        && let Some(vb) = &gb.edge_vb
+                    {
+                        rpass.set_vertex_buffer(0, vb.slice(..));
+                        rpass.draw(0..6, 0..gb.edge_count);
+                    }
+                }
+                LineSource::BodyWire(bid) => {
+                    if let Some(gb) = self.bodies.get(&bid)
+                        && let Some(vb) = &gb.wire_vb
+                    {
+                        rpass.set_vertex_buffer(0, vb.slice(..));
+                        rpass.draw(0..6, 0..gb.wire_count);
+                    }
+                }
+                LineSource::BodyCage(bid) => {
+                    if let Some(gb) = self.bodies.get(&bid)
+                        && let Some(vb) = &gb.cage_vb
+                    {
+                        rpass.set_vertex_buffer(0, vb.slice(..));
+                        rpass.draw(0..6, 0..gb.cage_count);
+                    }
+                }
+                LineSource::BodyCombs(bid) => {
+                    if let Some(gb) = self.bodies.get(&bid)
+                        && let Some(vb) = &gb.comb_vb
+                    {
+                        rpass.set_vertex_buffer(0, vb.slice(..));
+                        rpass.draw(0..6, 0..gb.comb_count);
+                    }
+                }
+                LineSource::DynRange { start_inst, count } => {
+                    rpass.set_vertex_buffer(0, self.dyn_line_vb.slice(..));
+                    rpass.draw(0..6, start_inst..(start_inst + count));
+                }
+            }
+        }
+
+        // Pass 4: Depth-disabled overlay lines (Picked Face, Picked Edges, Error Flash, Modal Axes, 3D Gizmos)
+        rpass.set_pipeline(&self.line_overlay_pipeline);
+        for (src, slot) in &line_draws_overlay {
+            rpass.set_bind_group(0, &self.line_bg, &[*slot * UNIFORM_STRIDE as u32]);
+            if let LineSource::DynRange { start_inst, count } = *src {
+                rpass.set_vertex_buffer(0, self.dyn_line_vb.slice(..));
+                rpass.draw(0..6, start_inst..(start_inst + count));
+            }
+        }
+
+        // Pass 5: Depth-disabled circular CV Handles
+        if !pt_draws.is_empty() {
+            rpass.set_pipeline(&self.point_overlay_pipeline);
+            for (src, slot) in &pt_draws {
+                rpass.set_bind_group(0, &self.point_bg, &[*slot * UNIFORM_STRIDE as u32]);
+                match *src {
+                    PtSource::BodyCvs(bid) => {
+                        if let Some(gb) = self.bodies.get(&bid)
+                            && let Some(vb) = &gb.cv_vb
+                        {
+                            rpass.set_vertex_buffer(0, vb.slice(..));
+                            rpass.draw(0..6, 0..gb.cv_count);
+                        }
+                    }
+                    PtSource::DynRange { start_inst, count } => {
+                        rpass.set_vertex_buffer(0, self.dyn_point_vb.slice(..));
+                        rpass.draw(0..6, start_inst..(start_inst + count));
+                    }
+                }
+            }
+        }
+    }
+
+    fn blit_to_egui(&self, render_pass: &mut wgpu::RenderPass<'static>) {
+        let Some(targets) = &self.targets else {
+            return;
+        };
+        render_pass.set_pipeline(&self.blit_pipeline);
+        render_pass.set_bind_group(0, &targets.blit_bg, &[]);
+        render_pass.draw(0..3, 0..1);
+    }
+}
+
+// ===================== Safe Buffer & Uniform Packing Helpers (Zero Unsafe) =====================
+
+fn create_buffer_with_data(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    usage: wgpu::BufferUsages,
+    bytes: &[u8],
+) -> wgpu::Buffer {
+    let size = (bytes.len().max(4) as u64).next_multiple_of(4);
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !bytes.is_empty() {
+        queue.write_buffer(&buf, 0, bytes);
+    }
+    buf
+}
+
+fn make_dyn_ub(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    label: &str,
+    slots: usize,
+    bind_size: u64,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (slots * UNIFORM_STRIDE) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout: bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buf,
+                offset: 0,
+                size: NonZeroU64::new(bind_size),
+            }),
+        }],
+    });
+    (buf, bg)
+}
+
+#[inline]
+fn push_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn push_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn push_mat4(out: &mut Vec<u8>, m: &Mat4) {
+    for col in m {
+        for &v in col {
+            push_f32(out, v);
+        }
+    }
+}
+
+#[inline]
+fn push_seg(out: &mut Vec<u8>, a: DVec3, b: DVec3) {
+    push_f32(out, a.x as f32);
+    push_f32(out, a.y as f32);
+    push_f32(out, a.z as f32);
+    push_f32(out, b.x as f32);
+    push_f32(out, b.y as f32);
+    push_f32(out, b.z as f32);
+}
+
+fn pack_segments(segs: &[[DVec3; 2]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(segs.len() * 24);
+    for &[a, b] in segs {
+        push_seg(&mut out, a, b);
+    }
+    out
+}
+
+fn pack_points(pts: &[DVec3]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pts.len() * 12);
+    for &p in pts {
+        push_f32(&mut out, p.x as f32);
+        push_f32(&mut out, p.y as f32);
+        push_f32(&mut out, p.z as f32);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_surface_uniform(
+    out: &mut Vec<u8>,
+    vp: &Mat4,
+    model: &Mat4,
+    cam_pos: [f32; 3],
+    color: [f32; 3],
+    tint: [f32; 3],
+    alpha: f32,
+    mode: i32,
+    sel_state: i32,
+    clip_axis: i32,
+    clip_pos: f32,
+    clip_sign: f32,
+) {
+    let start = out.len();
+    push_mat4(out, vp); // 0..64
+    push_mat4(out, model); // 64..128
+    push_f32(out, cam_pos[0]);
+    push_f32(out, cam_pos[1]);
+    push_f32(out, cam_pos[2]);
+    push_f32(out, alpha); // 128..144
+    push_f32(out, color[0]);
+    push_f32(out, color[1]);
+    push_f32(out, color[2]);
+    push_f32(out, clip_pos); // 144..160
+    push_f32(out, tint[0]);
+    push_f32(out, tint[1]);
+    push_f32(out, tint[2]);
+    push_f32(out, clip_sign); // 160..176
+    push_i32(out, mode);
+    push_i32(out, sel_state);
+    push_i32(out, clip_axis);
+    push_i32(out, 0); // 176..192
+    out.resize(start + UNIFORM_STRIDE, 0);
+}
+
+fn pack_line_uniform(
+    out: &mut Vec<u8>,
+    vp: &Mat4,
+    model: &Mat4,
+    color: [f32; 4],
+    viewport_px: [f32; 2],
+    width_px: f32,
+) {
+    let start = out.len();
+    push_mat4(out, vp); // 0..64
+    push_mat4(out, model); // 64..128
+    for c in color {
+        push_f32(out, c);
+    } // 128..144
+    push_f32(out, viewport_px[0]);
+    push_f32(out, viewport_px[1]);
+    push_f32(out, width_px);
+    push_f32(out, 0.0); // 144..160
+    out.resize(start + UNIFORM_STRIDE, 0);
+}
+
+// ===================== WGSL Shaders =====================
+
+const WGSL_BACKDROP: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    let p = pts[vid];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.9999, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let d = length((in.uv - vec2<f32>(0.5, 0.42)) * vec2<f32>(1.15, 1.0));
+    let t = smoothstep(0.0, 0.92, d);
+    let center = vec3<f32>(0.106, 0.133, 0.192);
+    let edge   = vec3<f32>(0.036, 0.048, 0.074);
+    return vec4<f32>(mix(center, edge, t), 1.0);
+}
+"#;
+
+const WGSL_SURFACE: &str = r#"
+struct SurfUniform {
+    vp: mat4x4<f32>,
+    model: mat4x4<f32>,
+    cam_alpha: vec4<f32>,
+    color_clip_pos: vec4<f32>,
+    tint_clip_sign: vec4<f32>,
+    flags: vec4<i32>, // x=mode, y=sel_state, z=clip_axis
+};
+
+@group(0) @binding(0) var<uniform> u: SurfUniform;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+    @location(2) kh: vec2<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) w_pos: vec3<f32>,
+    @location(1) w_nrm: vec3<f32>,
+    @location(2) kh: vec2<f32>,
+};
+
+@vertex
+fn vs_main(v: VsIn) -> VsOut {
+    let wp = u.model * vec4<f32>(v.pos, 1.0);
+    let m3 = mat3x3<f32>(u.model[0].xyz, u.model[1].xyz, u.model[2].xyz);
+    var out: VsOut;
+    out.w_pos = wp.xyz;
+    out.w_nrm = normalize(m3 * v.nrm);
+    out.kh = v.kh;
+    out.clip_pos = u.vp * wp;
+    return out;
+}
+
+fn turbo(v: f32) -> vec3<f32> {
+    let t = clamp(v * 0.5 + 0.5, 0.0, 1.0);
+    let c0 = vec3<f32>(0.08, 0.25, 0.85);
+    let c1 = vec3<f32>(0.05, 0.78, 0.82);
+    let c2 = vec3<f32>(0.18, 0.82, 0.35);
+    let c3 = vec3<f32>(0.98, 0.82, 0.14);
+    let c4 = vec3<f32>(0.90, 0.16, 0.14);
+    if (t < 0.25) { return mix(c0, c1, t * 4.0); }
+    if (t < 0.50) { return mix(c1, c2, (t - 0.25) * 4.0); }
+    if (t < 0.75) { return mix(c2, c3, (t - 0.50) * 4.0); }
+    return mix(c3, c4, (t - 0.75) * 4.0);
+}
+
+@fragment
+fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    let n = normalize(select(-in.w_nrm, in.w_nrm, is_front));
+    let v = normalize(u.cam_alpha.xyz - in.w_pos);
+    let r = reflect(-v, n);
+    let zebra_s = sin(acos(clamp(r.z, -1.0, 1.0)) * 16.0);
+    let zebra_aa = max(fwidth(zebra_s), 0.02);
+
+    let clip_axis = u.flags.z;
+    if (clip_axis > 0) {
+        var coord = in.w_pos.z;
+        if (clip_axis == 1) { coord = in.w_pos.x; }
+        else if (clip_axis == 2) { coord = in.w_pos.y; }
+        if ((coord - u.color_clip_pos.w) * u.tint_clip_sign.w > 0.0) {
+            discard;
+        }
+    }
+
+    let l1 = normalize(vec3<f32>(0.55, 0.72, 0.92));
+    let l2 = normalize(vec3<f32>(-0.70, -0.45, 0.45));
+    let ndl1 = max(dot(n, l1), 0.0);
+    let ndl2 = max(dot(n, l2), 0.0);
+    let hemi = 0.5 + 0.5 * n.z;
+    let fres = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+    let spec = pow(max(dot(n, normalize(l1 + v)), 0.0), 48.0);
+
+    var base = u.color_clip_pos.xyz * u.tint_clip_sign.xyz;
+    let sel_state = u.flags.y;
+    if (sel_state == 1) {
+        base = mix(base, vec3<f32>(0.26, 0.80, 0.99), 0.28);
+    } else if (sel_state == 2) {
+        base = mix(base, vec3<f32>(0.99, 0.58, 0.20), 0.34);
+    }
+
+    if (clip_axis > 0 && !is_front) {
+        return vec4<f32>(vec3<f32>(0.96, 0.52, 0.16) * (0.45 + 0.50 * ndl1), 1.0);
+    }
+
+    let mode = u.flags.x;
+    let alpha = u.cam_alpha.w;
+    if (mode == 0) {
+        let col = base * (0.26 + 0.22 * hemi + 0.62 * ndl1 + 0.22 * ndl2)
+            + vec3<f32>(0.26) * spec
+            + vec3<f32>(0.18, 0.26, 0.36) * fres;
+        return vec4<f32>(col, alpha);
+    } else if (mode == 1) {
+        let band = smoothstep(-zebra_aa, zebra_aa, zebra_s);
+        let zcol = mix(vec3<f32>(0.06, 0.07, 0.10), vec3<f32>(0.95, 0.97, 1.0), band) * (0.88 + 0.12 * ndl1);
+        return vec4<f32>(zcol, alpha);
+    } else if (mode == 7) {
+        let cc1 = pow(max(dot(n, normalize(l1 + v)), 0.0), 140.0) * 0.95;
+        let cc2 = pow(max(dot(n, normalize(l2 + v)), 0.0), 65.0) * 0.40;
+        let col = mix(base, vec3<f32>(0.92, 0.94, 0.98) * u.tint_clip_sign.xyz, 0.36) * (0.24 + 0.20 * hemi + 0.62 * ndl1)
+            + vec3<f32>(1.0) * (cc1 + cc2)
+            + vec3<f32>(0.28, 0.45, 0.68) * fres * 0.65;
+        return vec4<f32>(col, alpha);
+    } else if (mode == 8) {
+        let h = smoothstep(-0.12, 0.14, r.z);
+        let ground = mix(vec3<f32>(0.10, 0.12, 0.16), vec3<f32>(0.32, 0.36, 0.42), clamp(r.z + 1.0, 0.0, 1.0));
+        let sky = mix(vec3<f32>(0.88, 0.93, 1.0), vec3<f32>(0.24, 0.36, 0.56), pow(max(r.z, 0.0), 0.55));
+        let strip = smoothstep(0.86, 0.97, dot(r, normalize(vec3<f32>(0.4, 0.6, 0.7))));
+        let env = mix(ground, sky, h) + vec3<f32>(0.9) * strip;
+        return vec4<f32>(env * mix(u.tint_clip_sign.xyz, base + vec3<f32>(0.32), 0.24), alpha);
+    } else if (mode == 3) {
+        return vec4<f32>(turbo(in.kh.x * 8.0) * (0.68 + 0.32 * ndl1), alpha);
+    } else if (mode == 9) {
+        return vec4<f32>(turbo(in.kh.y * 3.5) * (0.68 + 0.32 * ndl1), alpha);
+    } else if (mode == 10) {
+        let max_k = abs(in.kh.y) + sqrt(max(0.0, in.kh.y * in.kh.y - in.kh.x));
+        return vec4<f32>(turbo(max_k * 2.2 - 1.0) * (0.68 + 0.32 * ndl1), alpha);
+    } else if (mode == 4) {
+        return vec4<f32>(n * 0.5 + vec3<f32>(0.5), alpha);
+    } else {
+        let col = base * (0.35 + 0.55 * ndl1) + vec3<f32>(0.20, 0.50, 0.80) * fres;
+        return vec4<f32>(col, 0.40);
+    }
+}
+"#;
+
+const WGSL_THICK_LINE: &str = r#"
+struct LineUniform {
+    vp: mat4x4<f32>,
+    model: mat4x4<f32>,
+    color: vec4<f32>,
+    vp_width: vec4<f32>, // xy=viewport_px, z=width_px
+};
+
+@group(0) @binding(0) var<uniform> u: LineUniform;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) edge: f32,
+};
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @location(0) a_in: vec3<f32>,
+    @location(1) b_in: vec3<f32>,
+) -> VsOut {
+    let mvp = u.vp * u.model;
+    var ca = mvp * vec4<f32>(a_in, 1.0);
+    var cb = mvp * vec4<f32>(b_in, 1.0);
+
+    var out: VsOut;
+    if (ca.w <= 0.001 && cb.w <= 0.001) {
+        out.pos = vec4<f32>(0.0, 0.0, -2.0, 1.0);
+        out.edge = 0.0;
+        return out;
+    }
+    // Clip segment cleanly against near plane w = 0.005 so lines never invert behind camera
+    let w_near = 0.005;
+    if (ca.w < w_near) {
+        let t = (w_near - ca.w) / (cb.w - ca.w);
+        ca = mix(ca, cb, t);
+    } else if (cb.w < w_near) {
+        let t = (w_near - cb.w) / (ca.w - cb.w);
+        cb = mix(cb, ca, t);
+    }
+
+    let vp = max(u.vp_width.xy, vec2<f32>(1.0, 1.0));
+    let sa = (ca.xy / ca.w) * vp * 0.5;
+    let sb = (cb.xy / cb.w) * vp * 0.5;
+    var dir = sb - sa;
+    let len = length(dir);
+    if (len > 1e-4) {
+        dir = dir / len;
+    } else {
+        dir = vec2<f32>(1.0, 0.0);
+    }
+    let perp = vec2<f32>(-dir.y, dir.x);
+
+    // 6 vertices forming 2 triangles for this line quad
+    var end_idx = array<u32, 6>(0u, 1u, 1u, 0u, 1u, 0u);
+    var side_s  = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0);
+
+    let is_b = end_idx[vid] == 1u;
+    let s = side_s[vid];
+    let c = select(ca, cb, is_b);
+    let half_px = max(u.vp_width.z, 1.0) * 0.5 + 0.55;
+    let offset_ndc = (perp * s * half_px) * (2.0 / vp);
+
+    out.pos = vec4<f32>(c.xy + offset_ndc * c.w, c.z, c.w);
+    out.edge = s;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let aa = 1.0 - smoothstep(0.58, 1.0, abs(in.edge));
+    return vec4<f32>(u.color.rgb, u.color.a * aa);
+}
+"#;
+
+const WGSL_POINT: &str = r#"
+struct PtUniform {
+    vp: mat4x4<f32>,
+    model: mat4x4<f32>,
+    color: vec4<f32>,
+    vp_size: vec4<f32>, // xy=viewport_px, z=diameter_px
+};
+
+@group(0) @binding(0) var<uniform> u: PtUniform;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) local: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, @location(0) pt: vec3<f32>) -> VsOut {
+    let c = (u.vp * u.model) * vec4<f32>(pt, 1.0);
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0),  vec2<f32>(-1.0, 1.0),
+    );
+    let loc = corners[vid];
+    let vp = max(u.vp_size.xy, vec2<f32>(1.0, 1.0));
+    let rad_px = u.vp_size.z * 0.5;
+    let off = (loc * rad_px) * (2.0 / vp);
+    var out: VsOut;
+    out.pos = vec4<f32>(c.xy + off * c.w, c.z, c.w);
+    out.local = loc;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let r = length(in.local);
+    if (r > 1.0) { discard; }
+    let rim = smoothstep(0.68, 0.94, r);
+    let aa = 1.0 - smoothstep(0.86, 1.0, r);
+    let col = mix(u.color.rgb, vec3<f32>(0.04, 0.06, 0.10), rim * 0.72);
+    return vec4<f32>(col, u.color.a * aa);
+}
+"#;
+
+const WGSL_BLIT: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    let p = pts[vid];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_gamma_passthrough(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(src_tex, src_smp, in.uv);
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+@fragment
+fn fs_to_linear(in: VsOut) -> @location(0) vec4<f32> {
+    let s = textureSample(src_tex, src_smp, in.uv);
+    return vec4<f32>(srgb_to_linear(s.rgb), s.a);
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::Camera;
+    use crate::document::BodyKind;
+
+    fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        loop {
+            if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn build_doc_uploads_and_uniform_packing_match_wgsl_layouts() {
+        let mut doc = StudioDoc::new();
+        let uploads = build_doc_uploads(&doc);
+        assert!(!uploads.is_empty());
+        assert!(uploads.iter().any(|u| u.tri_count > 0 && u.edge_count > 0));
+
+        // Surfacing preset exercises NURBS cages, curvature combs, and CVs
+        doc.execute_command(r#"{"op":"preset","preset":"surfacing"}"#)
+            .expect("load surfacing preset");
+        let surf_uploads = build_doc_uploads(&doc);
+        assert!(surf_uploads.iter().any(|u| u.cage_count > 0 && u.cv_count > 0));
+
+        // Exact WGSL uniform stride verification (SurfUniform 192B -> 256B, LineUniform 160B -> 256B)
+        let mut su = Vec::new();
+        pack_surface_uniform(
+            &mut su,
+            &MAT4_IDENTITY,
+            &MAT4_IDENTITY,
+            [5.0, 5.0, 5.0],
+            [0.6, 0.7, 0.8],
+            [1.0, 1.0, 1.0],
+            1.0,
+            0,
+            0,
+            0,
+            0.0,
+            1.0,
+        );
+        assert_eq!(su.len(), UNIFORM_STRIDE);
+
+        let mut lu = Vec::new();
+        pack_line_uniform(
+            &mut lu,
+            &MAT4_IDENTITY,
+            &MAT4_IDENTITY,
+            [1.0, 0.8, 0.2, 1.0],
+            [1280.0, 720.0],
+            2.0,
+        );
+        assert_eq!(lu.len(), UNIFORM_STRIDE);
+    }
+
+    #[test]
+    fn headless_wgpu_compiles_all_wgsl_shaders_and_renders_starter_scene() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .or_else(|_| {
+            block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        });
+
+        let Ok(adapter) = adapter else {
+            // Headless CI without GPU or software adapter: skip device execution gracefully.
+            return;
+        };
+        let info = adapter.get_info();
+        println!("wgpu headless test adapter: {} ({:?})", info.name, info.backend);
+        let Ok((device, queue)) =
+            block_on_ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut renderer = CadGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        // Also verify non-sRGB blit path shader/pipeline creation
+        let _linear_renderer = CadGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        let mut doc = StudioDoc::new();
+        doc.execute_command(r#"{"op":"create_curve","kind":"circle","radius":2.0,"z":0.0}"#)
+            .expect("add closed curve region");
+        let uploads = build_doc_uploads(&doc);
+        let mut cam = Camera::default();
+        cam.frame_scene(&doc, &[]);
+        let vp = cam.view_proj(640.0 / 480.0);
+        let eye = cam.basis().eye;
+
+        let bodies: Vec<BodyDrawCmd> = doc
+            .bodies
+            .iter()
+            .map(|b| BodyDrawCmd {
+                id: b.id,
+                model: MAT4_IDENTITY,
+                color: b.color,
+                alpha: if matches!(b.kind, BodyKind::Curve3D { .. }) { 0.25 } else { 1.0 },
+                sel_state: 1,
+                is_curve: matches!(b.kind, BodyKind::Curve3D { .. }),
+                is_polygon: false,
+                draw_edges: true,
+                edge_color: [0.3, 0.7, 1.0, 0.9],
+                edge_width: 1.5,
+                draw_wire: true,
+                draw_cage: true,
+                draw_combs: true,
+                draw_cvs: true,
+                cv_size: 7.0,
+            })
+            .collect();
+
+        let frame = ViewportFrame {
+            doc_rev: 1,
+            uploads: Some(uploads),
+            vp,
+            eye: [eye.x as f32, eye.y as f32, eye.z as f32],
+            shader_mode: 1, // Zebra exercises fwidth() path in WGSL_SURFACE
+            rep_mode: false,
+            mat_tint: [1.0, 1.0, 1.0],
+            xray: false,
+            clip_axis: 3,
+            clip_pos: 1.5,
+            clip_sign: 1.0,
+            bodies,
+            dyn_lines: vec![DynamicLineBatch {
+                segments: vec![[DVec3::ZERO, DVec3::new(1.0, 1.0, 1.0)]],
+                model: MAT4_IDENTITY,
+                color: [1.0, 0.8, 0.2, 1.0],
+                width_px: 2.5,
+                depth_test: false,
+            }],
+            dyn_points: vec![DynamicPointBatch {
+                points: vec![DVec3::new(0.0, 0.0, 1.0)],
+                color: [0.2, 0.95, 1.0, 1.0],
+                size_px: 10.0,
+            }],
+        };
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("headless_test_enc"),
+        });
+        renderer.render_offscreen(&device, &queue, &mut enc, 320, 240, &frame);
+        queue.submit(Some(enc.finish()));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        let err = block_on_ready(guard.pop());
+        assert!(err.is_none(), "wgpu validation error during CAD rendering: {err:?}");
+    }
+}

@@ -1,0 +1,2224 @@
+use std::collections::BTreeMap;
+
+use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use kernel_math::DVec3;
+
+use crate::app::{
+    CreateTool, ModalAxis, ModalKind, OutlinerTab, RepFilter, SelectMode, StudioApp, TopPopover,
+};
+use crate::document::{BodyKind, RepInfo};
+use crate::theme::{
+    ACCENT, BORDER, DARK_INK, GOLD, GREEN, MUTED, ORANGE, RED, TEAL, TEXT, VIOLET, accent_button,
+    glass_frame, metric_frame, modal_frame, rep_colors, rep_pill, section_header, soft_button,
+};
+use crate::widgets::{PieItem, show_radial_pie_menu, show_view_cube};
+
+struct PaletteCmd {
+    cat: &'static str,
+    name: &'static str,
+    kbd: &'static str,
+    action: &'static str,
+}
+
+const PALETTE_CMDS: &[PaletteCmd] = &[
+    PaletteCmd { cat: "Transform", name: "Move / Drag Selected or CV (Modal)", kbd: "G", action: "move" },
+    PaletteCmd { cat: "Transform", name: "Rotate Selected (Modal)", kbd: "R", action: "rotate" },
+    PaletteCmd { cat: "Transform", name: "Scale Selected (Modal)", kbd: "S", action: "scale" },
+    PaletteCmd { cat: "Transform", name: "Mirror Across Symmetry Plane", kbd: "Alt+X", action: "tool_mirror" },
+    PaletteCmd { cat: "Transform", name: "Rectangular / Radial Array", kbd: "", action: "tool_array" },
+    PaletteCmd { cat: "Transform", name: "Curve Path Array (Body + Curve)", kbd: "", action: "array_curve" },
+    PaletteCmd { cat: "Transform", name: "Duplicate Selected", kbd: "⇧D", action: "duplicate" },
+    PaletteCmd { cat: "Curves", name: "Create 3D PolySpline Curve", kbd: "", action: "tool_spline" },
+    PaletteCmd { cat: "Curves", name: "Create Exact Rational NURBS Circle", kbd: "", action: "tool_circle" },
+    PaletteCmd { cat: "Curves", name: "Create Rounded Slot Region", kbd: "", action: "tool_slot" },
+    PaletteCmd { cat: "Curves", name: "Create Line / Rect / Arc / Helix", kbd: "", action: "tool_line" },
+    PaletteCmd { cat: "Curves", name: "Extrude Closed Curve -> B-Rep Solid", kbd: "E", action: "extrude_curve" },
+    PaletteCmd { cat: "Curves", name: "Pipe Tube Along 3D Curve (Bishop RMF)", kbd: "P", action: "pipe" },
+    PaletteCmd { cat: "Curves", name: "Offset 3D Curve In-Plane", kbd: "O", action: "offset_curve" },
+    PaletteCmd { cat: "Curves", name: "Bridge Two Curves (G1 Smooth)", kbd: "", action: "bridge_curves" },
+    PaletteCmd { cat: "Surfacing", name: "Loft Curves -> NURBS Surface", kbd: "L", action: "loft" },
+    PaletteCmd { cat: "Surfacing", name: "Sweep (1-Rail Bishop RMF / 2-Rail)", kbd: "⇧P", action: "sweep" },
+    PaletteCmd { cat: "Surfacing", name: "Square 4-Sided Coons Patch", kbd: "", action: "square" },
+    PaletteCmd { cat: "Surfacing", name: "xNURBS Multi-Sided G0/G1/G2 Patch (3–6 Sides)", kbd: "", action: "tool_xnurbs" },
+    PaletteCmd { cat: "Surfacing", name: "Class-A Single-Span Deg-5 G2 Fillet", kbd: "", action: "tool_g2" },
+    PaletteCmd { cat: "Surfacing", name: "Várady-Rockwood 6-Sided Setback Corner Blend", kbd: "", action: "setback" },
+    PaletteCmd { cat: "Surfacing", name: "Thicken Open Surface -> Closed NURBS Shell", kbd: "", action: "tool_thicken" },
+    PaletteCmd { cat: "Surfacing", name: "Join Selected Surfaces / Solids", kbd: "", action: "join" },
+    PaletteCmd { cat: "Surfacing", name: "Unjoin Multi-Surface Body", kbd: "", action: "unjoin" },
+    PaletteCmd { cat: "Solid", name: "Fillet / Bevel Edges (Interactive Drag)", kbd: "B", action: "bevel" },
+    PaletteCmd { cat: "Solid", name: "Push / Pull Face", kbd: "E", action: "push_pull" },
+    PaletteCmd { cat: "Solid", name: "Shell / Hollow Solid", kbd: "O", action: "shell" },
+    PaletteCmd { cat: "Solid", name: "Plane Cut / Split Solid", kbd: "C", action: "tool_cut" },
+    PaletteCmd { cat: "Solid", name: "Boolean Difference (A \\ B)", kbd: "Q", action: "bool_diff" },
+    PaletteCmd { cat: "Solid", name: "Boolean Union (A ∪ B)", kbd: "", action: "bool_union" },
+    PaletteCmd { cat: "Solid", name: "Boolean Intersection (A ∩ B)", kbd: "", action: "bool_inter" },
+    PaletteCmd { cat: "Sketch", name: "Open 2D Sketcher / Sketch on Face", kbd: "K", action: "sketch" },
+    PaletteCmd { cat: "Plane", name: "Align / Reset Temporary Construction Plane", kbd: "␣", action: "cplane" },
+    PaletteCmd { cat: "Create", name: "Create B-Rep Box (Solid)", kbd: "", action: "tool_box" },
+    PaletteCmd { cat: "Create", name: "Create Analytic Cylinder (Curved Solid)", kbd: "", action: "tool_cyl" },
+    PaletteCmd { cat: "Create", name: "Create Analytic Sphere (Curved Solid)", kbd: "", action: "tool_sph" },
+    PaletteCmd { cat: "Create", name: "Create Rational NURBS Revolve", kbd: "", action: "tool_rev" },
+    PaletteCmd { cat: "Create", name: "Create Class-A G3 Fender Pair", kbd: "", action: "tool_class_a" },
+    PaletteCmd { cat: "Create", name: "Create Catmull-Clark SubD Body", kbd: "", action: "tool_subd" },
+    PaletteCmd { cat: "Create", name: "Create Hybrid SDF Polygon Mesh", kbd: "", action: "tool_sdf" },
+    PaletteCmd { cat: "Assets", name: "Save Selected Body to Assets Library", kbd: "", action: "save_asset" },
+    PaletteCmd { cat: "Select", name: "Mode: Control Vertex / CV (Live 3D Drag)", kbd: "1", action: "mode_cv" },
+    PaletteCmd { cat: "Select", name: "Mode: Sharp Edges", kbd: "2", action: "mode_edge" },
+    PaletteCmd { cat: "Select", name: "Mode: Planar Faces", kbd: "3", action: "mode_face" },
+    PaletteCmd { cat: "Select", name: "Mode: Solid / Body", kbd: "4", action: "mode_body" },
+    PaletteCmd { cat: "Select", name: "Mode: Smart All", kbd: "5", action: "mode_all" },
+    PaletteCmd { cat: "Outliner", name: "Group Selected Bodies", kbd: "^G", action: "group" },
+    PaletteCmd { cat: "Outliner", name: "Ungroup Selected Bodies", kbd: "Alt+G", action: "ungroup" },
+    PaletteCmd { cat: "Outliner", name: "Hide Selected Bodies", kbd: "H", action: "hide" },
+    PaletteCmd { cat: "Outliner", name: "Unhide All Bodies", kbd: "Alt+H", action: "show_all" },
+    PaletteCmd { cat: "Outliner", name: "Isolate Selected Bodies", kbd: ".", action: "isolate" },
+    PaletteCmd { cat: "Analysis", name: "Toggle Auto-Scale 3D Curvature Combs", kbd: "", action: "toggle_combs" },
+    PaletteCmd { cat: "Analysis", name: "Curvature Shader: Gaussian K", kbd: "", action: "sh_3" },
+    PaletteCmd { cat: "Analysis", name: "Curvature Shader: Mean H", kbd: "", action: "sh_9" },
+    PaletteCmd { cat: "Analysis", name: "Curvature Shader: Max Principal κ", kbd: "", action: "sh_10" },
+    PaletteCmd { cat: "Analysis", name: "Shader: Zebra Reflection Stripes", kbd: "", action: "sh_1" },
+    PaletteCmd { cat: "Analysis", name: "Shader: Glossy Ceramic MatCap", kbd: "", action: "sh_7" },
+    PaletteCmd { cat: "Analysis", name: "Shader: Brushed Chrome MatCap", kbd: "", action: "sh_8" },
+    PaletteCmd { cat: "Analysis", name: "Toggle Rep Type Geometry Colors", kbd: "T", action: "toggle_rep" },
+    PaletteCmd { cat: "Analysis", name: "Toggle Triangle Wireframe Overlay", kbd: "W", action: "toggle_wire" },
+    PaletteCmd { cat: "View", name: "Toggle Perspective / Orthographic", kbd: "", action: "toggle_ortho" },
+    PaletteCmd { cat: "View", name: "Frame Scene / Selection", kbd: "/", action: "frame" },
+    PaletteCmd { cat: "File", name: "Import ISO STEP AP242 (.step)", kbd: "", action: "import_step" },
+    PaletteCmd { cat: "File", name: "Export ISO STEP AP242 (.step)", kbd: "", action: "exp_step" },
+    PaletteCmd { cat: "File", name: "Export 2D Hidden-Line Technical Drawing (.svg)", kbd: "", action: "exp_svg" },
+    PaletteCmd { cat: "File", name: "Export glTF 2.0 (.glb)", kbd: "", action: "exp_glb" },
+    PaletteCmd { cat: "File", name: "Export Binary STL (.stl)", kbd: "", action: "exp_stl" },
+    PaletteCmd { cat: "File", name: "Export Wavefront OBJ (.obj)", kbd: "", action: "exp_obj" },
+    PaletteCmd { cat: "Edit", name: "Undo", kbd: "^Z", action: "undo" },
+    PaletteCmd { cat: "Edit", name: "Redo", kbd: "^Y", action: "redo" },
+    PaletteCmd { cat: "Edit", name: "Delete Selected", kbd: "X", action: "delete" },
+];
+
+impl StudioApp {
+    /// Dispatches a named command action from the Command Palette or Radial Pie Menu.
+    pub fn run_action(&mut self, action: &str) {
+        match action {
+            "move" => self.start_modal_move(),
+            "rotate" => self.start_modal_rotate(),
+            "scale" => self.start_modal_scale(),
+            "bevel" => self.start_modal_bevel(),
+            "push_pull" => self.start_modal_push_pull(),
+            "shell" => self.start_modal_shell(),
+            "extrude_curve" => {
+                if let Some(&id) = self.selected_curve_ids().first() {
+                    self.start_modal_extrude_curve(id);
+                } else {
+                    self.set_toast("Select a closed 3D curve first", true);
+                }
+            }
+            "pipe" => {
+                if let Some(&id) = self.selected_curve_ids().first() {
+                    self.start_modal_pipe(id);
+                } else {
+                    self.set_toast("Select a 3D curve first", true);
+                }
+            }
+            "offset_curve" => {
+                if let Some(&id) = self.selected_curve_ids().first() {
+                    self.start_modal_offset_curve(id);
+                } else {
+                    self.set_toast("Select a 3D curve first", true);
+                }
+            }
+            "bridge_curves" => {
+                self.exec_cmd(&format!(r#"{{"op":"bridge_curves","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+            }
+            "loft" => {
+                if self.selected_curve_ids().len() >= 2 {
+                    self.exec_cmd(&format!(r#"{{"op":"loft","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                } else {
+                    self.open_tool(CreateTool::Loft);
+                }
+            }
+            "sweep" => {
+                if self.selected_curve_ids().len() >= 2 {
+                    self.exec_cmd(&format!(r#"{{"op":"sweep","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                } else {
+                    self.open_tool(CreateTool::Sweep);
+                }
+            }
+            "square" => {
+                if self.selected_curve_ids().len() >= 4 {
+                    self.exec_cmd(&format!(r#"{{"op":"square_patch","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                } else {
+                    self.open_tool(CreateTool::Square);
+                }
+            }
+            "setback" => {
+                self.exec_cmd(r#"{"op":"create_setback_blend","radius":0.55,"setback":1.05}"#, false);
+            }
+            "join" => {
+                self.exec_cmd(&format!(r#"{{"op":"join_bodies","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+            }
+            "unjoin" => {
+                if let Some(&id) = self.selected_ids.first() {
+                    self.exec_cmd(&format!(r#"{{"op":"unjoin_body","id":{id}}}"#), false);
+                }
+            }
+            "array_curve" => {
+                self.exec_cmd(
+                    &format!(r#"{{"op":"array_curve","ids":{},"count":{}}}"#, Self::ids_json(&self.selected_ids), self.params.curve_array_count),
+                    false,
+                );
+            }
+            "duplicate" => {
+                if !self.selected_ids.is_empty() {
+                    self.exec_cmd(&format!(r#"{{"op":"duplicate","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                }
+            }
+            "delete" => {
+                if !self.selected_ids.is_empty() {
+                    self.exec_cmd(&format!(r#"{{"op":"delete","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                }
+            }
+            "bool_diff" => self.do_boolean("difference"),
+            "bool_union" => self.do_boolean("union"),
+            "bool_inter" => self.do_boolean("intersection"),
+            "sketch" => self.open_sketch_context(),
+            "cplane" => self.toggle_construction_plane(),
+            "tool_spline" => self.open_tool(CreateTool::CurveSpline),
+            "tool_circle" => self.open_tool(CreateTool::CurveCircle),
+            "tool_slot" => self.open_tool(CreateTool::CurveSlot),
+            "tool_line" => self.open_tool(CreateTool::CurveLine),
+            "tool_box" => self.open_tool(CreateTool::Box),
+            "tool_cyl" => self.open_tool(CreateTool::Cylinder),
+            "tool_sph" => self.open_tool(CreateTool::Sphere),
+            "tool_xnurbs" => self.open_tool(CreateTool::Xnurbs),
+            "tool_g2" => self.open_tool(CreateTool::G2Fillet),
+            "tool_rev" => self.open_tool(CreateTool::Revolve),
+            "tool_class_a" => self.open_tool(CreateTool::ClassA),
+            "tool_subd" => self.open_tool(CreateTool::Subd),
+            "tool_sdf" => self.open_tool(CreateTool::Sdf),
+            "tool_mirror" => self.open_tool(CreateTool::Mirror),
+            "tool_array" => self.open_tool(CreateTool::Array),
+            "tool_cut" => self.open_tool(CreateTool::PlaneCut),
+            "tool_thicken" => self.open_tool(CreateTool::Thicken),
+            "save_asset" => self.save_selected_asset(),
+            "mode_cv" => self.set_select_mode(SelectMode::Cv),
+            "mode_edge" => self.set_select_mode(SelectMode::Edge),
+            "mode_face" => self.set_select_mode(SelectMode::Face),
+            "mode_body" => self.set_select_mode(SelectMode::Body),
+            "mode_all" => self.set_select_mode(SelectMode::All),
+            "conv_edge" => self.convert_selection(SelectMode::Edge),
+            "conv_body" => self.convert_selection(SelectMode::Body),
+            "expand_tangent" => self.expand_picked_tangent_chains(),
+            "all_convex" => self.select_all_convex_edges(),
+            "group" => {
+                if !self.selected_ids.is_empty() {
+                    self.exec_cmd(&format!(r#"{{"op":"group","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                }
+            }
+            "ungroup" => {
+                if !self.selected_ids.is_empty() {
+                    self.exec_cmd(&format!(r#"{{"op":"ungroup","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                }
+            }
+            "hide" => {
+                if !self.selected_ids.is_empty() {
+                    self.exec_cmd(&format!(r#"{{"op":"hide_selected","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                }
+            }
+            "show_all" => { self.exec_cmd(r#"{"op":"show_all"}"#, false); }
+            "isolate" => {
+                if self.selected_ids.is_empty() {
+                    self.exec_cmd(r#"{"op":"show_all"}"#, false);
+                } else {
+                    self.exec_cmd(&format!(r#"{{"op":"isolate","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                }
+            }
+            "toggle_combs" => {
+                self.show_combs = !self.show_combs;
+                self.set_toast(if self.show_combs { "Auto-Scale 3D Curvature Combs ON" } else { "Curvature Combs OFF" }, false);
+            }
+            "sh_0" => self.shader_mode = 0,
+            "sh_1" => self.shader_mode = 1,
+            "sh_3" => self.shader_mode = 3,
+            "sh_7" => self.shader_mode = 7,
+            "sh_8" => self.shader_mode = 8,
+            "sh_9" => self.shader_mode = 9,
+            "sh_10" => self.shader_mode = 10,
+            "toggle_rep" => self.shader_mode = if self.shader_mode == 6 { 0 } else { 6 },
+            "toggle_wire" => self.show_wire = !self.show_wire,
+            "toggle_ortho" => {
+                self.cam.ortho = !self.cam.ortho;
+                self.set_toast(if self.cam.ortho { "Orthographic Camera" } else { "Perspective Camera" }, false);
+            }
+            "frame" => self.cam.frame_scene(&self.doc, &self.selected_ids),
+            "import_step" => self.import_step_dialog(),
+            "exp_step" => self.export_file_dialog("step"),
+            "exp_svg" => self.export_file_dialog("svg"),
+            "exp_glb" => self.export_file_dialog("glb"),
+            "exp_stl" => self.export_file_dialog("stl"),
+            "exp_obj" => self.export_file_dialog("obj"),
+            "undo" => { self.exec_cmd(r#"{"op":"undo"}"#, false); }
+            "redo" => { self.exec_cmd(r#"{"op":"redo"}"#, false); }
+            "search" => {
+                self.palette_open = true;
+                self.palette_query.clear();
+                self.palette_sel = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn save_selected_asset(&mut self) {
+        if self.selected_ids.len() != 1 {
+            self.set_toast("Select 1 body to save into Assets Library", true);
+            return;
+        }
+        let id = self.selected_ids[0];
+        if self.exec_cmd(&format!(r#"{{"op":"save_asset","id":{id},"category":"User"}}"#), false) {
+            self.ol_tab = OutlinerTab::Assets;
+            self.ol_collapsed = false;
+        }
+    }
+
+    fn expand_picked_tangent_chains(&mut self) {
+        let Some(pe) = &mut self.picked_edges else { return };
+        let Some(b) = self.doc.bodies.iter().find(|x| x.id == pe.body_id) else { return };
+        let mut set: Vec<usize> = pe.edge_indices.clone();
+        for &ei in &pe.edge_indices {
+            if let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == ei) {
+                for &c in &em.tangent_chain {
+                    if !set.contains(&c) {
+                        set.push(c);
+                    }
+                }
+            }
+        }
+        pe.edge_indices = set;
+    }
+
+    fn select_all_convex_edges(&mut self) {
+        let Some(pe) = &mut self.picked_edges else { return };
+        let Some(b) = self.doc.bodies.iter().find(|x| x.id == pe.body_id) else { return };
+        pe.edge_indices = b
+            .cache
+            .edges_meta
+            .iter()
+            .filter(|e| e.is_convex)
+            .map(|e| e.edge_index)
+            .collect();
+    }
+
+    // ===================== 1. Top-Center Selection Mode & CPlane Bar =====================
+
+    pub fn show_top_selection_bar(&mut self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::unique("aether_sel_bar"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
+            .show(ctx, |ui| {
+                glass_frame(4).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let modes = [
+                            (SelectMode::Cv,   "1 CV",   VIOLET, "Control Vertex / Point Mode (1) — Select CV + G to drag live in 3D"),
+                            (SelectMode::Edge, "2 Edge", GOLD,   "Edge Mode (2) — Tangent Propagation + Fillet/Chamfer (B)"),
+                            (SelectMode::Face, "3 Face", ORANGE, "Face Mode (3) — Push/Pull (E), Shell (O), Sketch (K), CPlane (Space)"),
+                            (SelectMode::Body, "4 Body", ACCENT, "Body Mode (4) — Move (G), Rotate (R), Scale (S), Boolean (Q)"),
+                            (SelectMode::All,  "5 All",  GREEN,  "Smart All Mode (5) — Auto-picks Edges, Curves, Faces & Bodies"),
+                        ];
+                        for (mode, lbl, col, tip) in modes {
+                            let active = self.select_mode == mode;
+                            let resp = if active {
+                                accent_button(ui, lbl, col, DARK_INK)
+                            } else {
+                                ui.button(RichText::new(lbl).size(11.0).color(MUTED))
+                            };
+                            if resp.on_hover_text(tip).clicked() {
+                                self.set_select_mode(mode);
+                            }
+                        }
+                        ui.separator();
+                        let cp_resp = if self.cplane.is_some() {
+                            soft_button(ui, "␣ CPlane", TEAL)
+                        } else {
+                            ui.button(RichText::new("␣ CPlane").size(11.0).color(MUTED))
+                        };
+                        if cp_resp
+                            .on_hover_text("Temporary Construction Plane from selected Face/Body (Space)")
+                            .clicked()
+                        {
+                            self.toggle_construction_plane();
+                        }
+                        if ui
+                            .button(RichText::new("F Search").size(11.0).color(TEXT))
+                            .on_hover_text("Fuzzy Command Palette (F)")
+                            .clicked()
+                        {
+                            self.palette_open = true;
+                            self.palette_query.clear();
+                            self.palette_sel = 0;
+                        }
+                        if ui
+                            .button(RichText::new("⇧Q Pie").size(11.0).color(TEXT))
+                            .on_hover_text("Context-Aware Radial Pie Menu (Shift+Q)")
+                            .clicked()
+                        {
+                            self.pie_open = true;
+                            self.pie_center = ctx.content_rect().center();
+                        }
+                    });
+                });
+            });
+    }
+
+    // ===================== 2. Slim Floating Left Creation Rail =====================
+
+    pub fn show_left_tool_rail(&mut self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::unique("aether_tool_rail"))
+            .anchor(Align2::LEFT_TOP, Vec2::new(10.0, 10.0))
+            .show(ctx, |ui| {
+                glass_frame(5).show(ui, |ui| {
+                    ui.set_width(48.0);
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 36.0).max(200.0))
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                let rail_cat = |ui: &mut egui::Ui, name: &str, col: Color32| {
+                                    ui.label(RichText::new(name).size(8.0).strong().color(col));
+                                };
+                                let rail_btn = |ui: &mut egui::Ui, label: &str, tip: &str, stripe: Color32, active: bool| -> bool {
+                                    let fill = if active {
+                                        ACCENT
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                    };
+                                    let fg = if active { DARK_INK } else { TEXT };
+                                    let resp = ui
+                                        .add_sized(
+                                            Vec2::new(42.0, 26.0),
+                                            egui::Button::new(RichText::new(label).size(9.5).strong().color(fg))
+                                                .fill(fill)
+                                                .stroke(Stroke::new(1.0, if active { ACCENT } else { Color32::from_rgba_unmultiplied(stripe.r(), stripe.g(), stripe.b(), 105) }))
+                                                .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .on_hover_text(tip);
+                                    resp.clicked()
+                                };
+
+                                rail_cat(ui, "CURVE", TEAL);
+                                if rail_btn(ui, "Sketch", "2D Sketch & GCS Extrude (K)", TEAL, self.sketch.open) {
+                                    self.open_sketch_context();
+                                }
+                                let curve_tools = [
+                                    (CreateTool::CurveSpline, "Spline", "Editable 3D PolySpline Curve"),
+                                    (CreateTool::CurveCircle, "Circle", "Exact Rational NURBS Circle Region"),
+                                    (CreateTool::CurveSlot,   "Slot",   "Rounded Slot Loop Region"),
+                                    (CreateTool::CurveLine,   "Line+",  "Line / Rect / Arc / 3D Helix"),
+                                ];
+                                for (t, lbl, tip) in curve_tools {
+                                    if rail_btn(ui, lbl, tip, TEAL, self.create_tool == Some(t)) {
+                                        self.open_tool(t);
+                                    }
+                                }
+
+                                ui.separator();
+                                rail_cat(ui, "SOLID", ACCENT);
+                                for (t, lbl, tip, col) in [
+                                    (CreateTool::Box,      "Box", "Closed Planar B-Rep Box", ACCENT),
+                                    (CreateTool::Cylinder, "Cyl", "Closed Analytic Cylinder", GREEN),
+                                    (CreateTool::Sphere,   "Sph", "Closed Analytic Sphere", GREEN),
+                                ] {
+                                    if rail_btn(ui, lbl, tip, col, self.create_tool == Some(t)) {
+                                        self.open_tool(t);
+                                    }
+                                }
+
+                                ui.separator();
+                                rail_cat(ui, "SURF", VIOLET);
+                                for (t, lbl, tip, col) in [
+                                    (CreateTool::Loft,     "Loft",   "NURBS Loft (L)", VIOLET),
+                                    (CreateTool::Sweep,    "Sweep",  "1/2-Rail Sweep (Shift+P)", VIOLET),
+                                    (CreateTool::Square,   "Square", "4-Sided Coons Patch", VIOLET),
+                                    (CreateTool::Xnurbs,   "xNRB",   "3–6 Sided Adaptive xNURBS", VIOLET),
+                                    (CreateTool::G2Fillet, "G2Fil",  "Class-A G2 Fillet / Setback", VIOLET),
+                                    (CreateTool::Revolve,  "Rev",    "Rational NURBS Revolve", VIOLET),
+                                    (CreateTool::ClassA,   "Cls-A",  "Class-A G3 Fender Pair", VIOLET),
+                                    (CreateTool::Subd,     "SubD",   "Catmull-Clark SubD -> Splines", GOLD),
+                                ] {
+                                    if rail_btn(ui, lbl, tip, col, self.create_tool == Some(t)) {
+                                        self.open_tool(t);
+                                    }
+                                }
+
+                                ui.separator();
+                                rail_cat(ui, "POLY", RED);
+                                if rail_btn(ui, "SDF", "Implicit SDF Polygon Mesh", RED, self.create_tool == Some(CreateTool::Sdf)) {
+                                    self.open_tool(CreateTool::Sdf);
+                                }
+                            });
+                        });
+                });
+            });
+    }
+
+    // ===================== 3. Collapsible Left Scene / Assets Outliner =====================
+
+    pub fn show_outliner(&mut self, ctx: &egui::Context) {
+        if self.ol_collapsed {
+            egui::Area::new(egui::Id::unique("aether_ol_reopen"))
+                .anchor(Align2::LEFT_TOP, Vec2::new(68.0, 10.0))
+                .show(ctx, |ui| {
+                    glass_frame(5).show(ui, |ui| {
+                        if ui.button(RichText::new("☰ Scene ([)").size(11.0).strong()).clicked() {
+                            self.ol_collapsed = false;
+                        }
+                    });
+                });
+            return;
+        }
+
+        egui::Area::new(egui::Id::unique("aether_outliner"))
+            .anchor(Align2::LEFT_TOP, Vec2::new(68.0, 10.0))
+            .show(ctx, |ui| {
+                glass_frame(9).show(ui, |ui| {
+                    ui.set_width(272.0);
+                    // Brand header
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("●").color(ACCENT).size(11.0));
+                        ui.label(RichText::new("Aether Studio").strong().size(12.8));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("⟨").on_hover_text("Collapse Outliner ([)").clicked() {
+                                self.ol_collapsed = true;
+                            }
+                            ui.label(
+                                RichText::new(format!("{:.1} ms", self.doc.last_ms))
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(GREEN),
+                            );
+                        });
+                    });
+
+                    // Scene Tree | Assets Library segmented tabs
+                    ui.columns(2, |c| {
+                        let s_act = self.ol_tab == OutlinerTab::Scene;
+                        if accent_button(
+                            &mut c[0],
+                            "Scene Tree",
+                            if s_act { Color32::from_rgba_unmultiplied(56, 189, 248, 48) } else { Color32::from_white_alpha(10) },
+                            if s_act { Color32::from_rgb(224, 242, 254) } else { MUTED },
+                        ).clicked() {
+                            self.ol_tab = OutlinerTab::Scene;
+                        }
+                        let a_act = self.ol_tab == OutlinerTab::Assets;
+                        if accent_button(
+                            &mut c[1],
+                            "Assets Library",
+                            if a_act { Color32::from_rgba_unmultiplied(45, 212, 191, 48) } else { Color32::from_white_alpha(10) },
+                            if a_act { TEAL } else { MUTED },
+                        ).clicked() {
+                            self.ol_tab = OutlinerTab::Assets;
+                        }
+                    });
+
+                    if self.ol_tab == OutlinerTab::Assets {
+                        self.show_assets_tab(ui);
+                        return;
+                    }
+
+                    // Scene preset selector
+                    let mut next_preset = self.preset_name.clone();
+                    egui::ComboBox::from_id_salt("preset_combo")
+                        .width(268.0)
+                        .selected_text(match self.preset_name.as_str() {
+                            "surfacing" => "Scene: Studio Surfacing & xNURBS",
+                            "archimedes" => "Scene: Archimedes Sphere \\ Cyl",
+                            "class_a" => "Scene: Class-A G3 Fender",
+                            "subd_sculpture" => "Scene: SubD Valence-5 Sculpture",
+                            "empty" => "Scene: Empty Canvas",
+                            _ => "Scene: Starter Mechanical",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut next_preset, "starter".into(), "Scene: Starter Mechanical");
+                            ui.selectable_value(&mut next_preset, "surfacing".into(), "Scene: Studio Surfacing & xNURBS");
+                            ui.selectable_value(&mut next_preset, "archimedes".into(), "Scene: Archimedes Sphere \\ Cyl");
+                            ui.selectable_value(&mut next_preset, "class_a".into(), "Scene: Class-A G3 Fender");
+                            ui.selectable_value(&mut next_preset, "subd_sculpture".into(), "Scene: SubD Valence-5 Sculpture");
+                            ui.selectable_value(&mut next_preset, "empty".into(), "Scene: Empty Canvas");
+                        });
+                    if next_preset != self.preset_name {
+                        self.preset_name = next_preset.clone();
+                        self.cancel_modal(true);
+                        self.rep_filter = RepFilter::All;
+                        self.exec_cmd(&format!(r#"{{"op":"preset","preset":"{next_preset}"}}"#), true);
+                    }
+
+                    // Search + Quick Group/Iso/All buttons
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.search_query)
+                                .desired_width(156.0)
+                                .hint_text("Filter scene..."),
+                        );
+                        if ui.small_button("Grp").on_hover_text("Group Selected (Ctrl+G)").clicked() {
+                            self.run_action("group");
+                        }
+                        if ui.small_button("Iso").on_hover_text("Isolate Selected (.)").clicked() {
+                            self.run_action("isolate");
+                        }
+                        if ui.small_button("All").on_hover_text("Unhide All (Alt+H)").clicked() {
+                            self.run_action("show_all");
+                        }
+                    });
+
+                    // Rep Filter Chips
+                    ui.horizontal_wrapped(|ui| {
+                        let chips = [
+                            (RepFilter::All,     "All"),
+                            (RepFilter::Solid,   "Solid"),
+                            (RepFilter::Curve,   "Curve"),
+                            (RepFilter::Nurbs,   "NURBS"),
+                            (RepFilter::Subd,    "SubD"),
+                            (RepFilter::Polygon, "Poly"),
+                        ];
+                        for (rf, lbl) in chips {
+                            let active = self.rep_filter == rf;
+                            let btn = egui::Button::new(
+                                RichText::new(lbl).size(9.5).strong().color(if active { TEXT } else { MUTED }),
+                            )
+                            .fill(if active {
+                                Color32::from_rgba_unmultiplied(56, 189, 248, 42)
+                            } else {
+                                Color32::from_white_alpha(8)
+                            })
+                            .corner_radius(CornerRadius::same(10));
+                            if ui.add(btn).clicked() {
+                                self.rep_filter = rf;
+                            }
+                        }
+                    });
+
+                    // Scene Tree List (Grouped + Ungrouped)
+                    let q = self.search_query.trim().to_lowercase();
+                    let matches_filter = |rep: RepInfo| -> bool {
+                        match self.rep_filter {
+                            RepFilter::All => true,
+                            RepFilter::Solid => rep.category == "solid_planar" || rep.category == "solid_curved",
+                            RepFilter::Curve => rep.category == "curve",
+                            RepFilter::Nurbs => rep.category == "nurbs",
+                            RepFilter::Subd => rep.category == "subd",
+                            RepFilter::Polygon => rep.category == "polygon",
+                        }
+                    };
+
+                    let mut groups: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+                    let mut ungrouped: Vec<u64> = Vec::new();
+                    for b in &self.doc.bodies {
+                        let rep = b.kind.rep_info();
+                        if !matches_filter(rep) {
+                            continue;
+                        }
+                        if !q.is_empty()
+                            && !b.name.to_lowercase().contains(&q)
+                            && !rep.pill.to_lowercase().contains(&q)
+                            && !b.group.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                        {
+                            continue;
+                        }
+                        if let Some(g) = &b.group {
+                            groups.entry(g.clone()).or_default().push(b.id);
+                        } else {
+                            ungrouped.push(b.id);
+                        }
+                    }
+
+                    section_header(
+                        ui,
+                        "Outliner (Shift-Click Multi)",
+                        Some((&format!("{}", self.doc.bodies.len()), MUTED)),
+                    );
+
+                    let mut pending_cmd: Option<String> = None;
+                    let mut pending_select: Option<(u64, bool)> = None;
+                    let mut pending_select_group: Option<Vec<u64>> = None;
+                    let shift = ui.input(|i| i.modifiers.shift);
+
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 290.0).clamp(140.0, 440.0))
+                        .show(ui, |ui| {
+                            for (gname, member_ids) in &groups {
+                                let collapsed = self.collapsed_groups.contains(gname);
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 22))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(6, 3))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let arrow = if collapsed { "▸" } else { "▾" };
+                                            if ui
+                                                .selectable_label(false, RichText::new(format!("{arrow} 📁 {gname} ({})", member_ids.len())).size(10.5).strong().color(Color32::from_rgb(186, 230, 253)))
+                                                .clicked()
+                                            {
+                                                if collapsed { self.collapsed_groups.remove(gname); }
+                                                else { self.collapsed_groups.insert(gname.clone()); }
+                                            }
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui.small_button("⊟").on_hover_text("Ungroup").clicked() {
+                                                    pending_cmd = Some(format!(r#"{{"op":"ungroup","ids":{}}}"#, Self::ids_json(member_ids)));
+                                                }
+                                                if ui.small_button("◎").on_hover_text("Select Group").clicked() {
+                                                    pending_select_group = Some(member_ids.clone());
+                                                }
+                                            });
+                                        });
+                                    });
+                                if !collapsed {
+                                    ui.indent(gname, |ui| {
+                                        for &bid in member_ids {
+                                            self.draw_body_row(ui, bid, shift, &mut pending_select, &mut pending_cmd);
+                                        }
+                                    });
+                                }
+                            }
+                            for &bid in &ungrouped {
+                                self.draw_body_row(ui, bid, shift, &mut pending_select, &mut pending_cmd);
+                            }
+                        });
+
+                    if let Some(ids) = pending_select_group {
+                        self.selected_ids = ids;
+                        self.picked_face = None;
+                        self.picked_edges = None;
+                        self.picked_cv = None;
+                    }
+                    if let Some((bid, add)) = pending_select {
+                        self.cancel_modal(true);
+                        self.create_tool = None;
+                        self.select_body(bid, add);
+                    }
+                    if let Some(cmd) = pending_cmd {
+                        self.exec_cmd(&cmd, false);
+                    }
+                });
+            });
+    }
+
+    fn draw_body_row(
+        &self,
+        ui: &mut egui::Ui,
+        bid: u64,
+        shift: bool,
+        pending_select: &mut Option<(u64, bool)>,
+        pending_cmd: &mut Option<String>,
+    ) {
+        let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid) else {
+            return;
+        };
+        let s_idx = self.selected_ids.iter().position(|&id| id == bid);
+        let rep = b.kind.rep_info();
+        let (solid_c, _, _) = rep_colors(rep.rgb);
+        let row_bg = match s_idx {
+            Some(0) => Color32::from_rgba_unmultiplied(56, 189, 248, 42),
+            Some(_) => Color32::from_rgba_unmultiplied(251, 146, 60, 42),
+            None => Color32::from_white_alpha(7),
+        };
+        let row_stroke = match s_idx {
+            Some(0) => Stroke::new(1.0, ACCENT),
+            Some(_) => Stroke::new(1.0, ORANGE),
+            None => Stroke::new(1.0, Color32::TRANSPARENT),
+        };
+
+        egui::Frame::NONE
+            .fill(row_bg)
+            .stroke(row_stroke)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Colored rep strip dot
+                    ui.label(RichText::new("▮").color(solid_c).size(11.0));
+                    let tag = if s_idx == Some(0) && self.selected_ids.len() == 2 {
+                        " [A]"
+                    } else if s_idx == Some(1) && self.selected_ids.len() == 2 {
+                        " [B]"
+                    } else {
+                        ""
+                    };
+                    let name_col = if b.visible { TEXT } else { MUTED };
+                    let name_lbl = egui::Label::new(
+                        RichText::new(format!("{}{}", b.name, tag)).size(11.0).color(name_col),
+                    )
+                    .truncate()
+                    .sense(egui::Sense::click());
+                    if ui.add_sized(Vec2::new(108.0, 18.0), name_lbl).clicked() {
+                        *pending_select = Some((bid, shift));
+                    }
+                    rep_pill(ui, rep);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕").on_hover_text("Delete").clicked() {
+                            *pending_cmd = Some(format!(r#"{{"op":"delete","id":{bid}}}"#));
+                        }
+                        let eye = if b.visible { "👁" } else { "○" };
+                        if ui.small_button(eye).on_hover_text("Hide / Show").clicked() {
+                            *pending_cmd = Some(format!(r#"{{"op":"set_visible","id":{bid},"visible":{}}}"#, !b.visible));
+                        }
+                        let lk = if b.locked { "🔒" } else { "🔓" };
+                        if ui.small_button(lk).on_hover_text("Lock / Unlock").clicked() {
+                            *pending_cmd = Some(format!(r#"{{"op":"set_locked","id":{bid},"locked":{}}}"#, !b.locked));
+                        }
+                    });
+                });
+            });
+    }
+
+    fn show_assets_tab(&mut self, ui: &mut egui::Ui) {
+        section_header(ui, "Reusable Mechanical & User Assets", None);
+        if soft_button(ui, "＋ Save Selected Body as Asset", TEAL).clicked() {
+            self.save_selected_asset();
+        }
+        let builtins = [
+            ("hex_bolt",     "M8 Hex Bolt",            "Fasteners",  "SOLID · BREP"),
+            ("flange",       "4-Hole Mounting Flange", "Mechanical", "SOLID · BREP"),
+            ("gusset",       "Structural Rib Gusset",  "Brackets",   "SOLID · BREP"),
+            ("bearing_ring", "Bearing Race Ring",      "Rotary",     "NURBS"),
+            ("slot_plate",   "Slotted Mounting Plate", "Plates",     "SOLID · BREP"),
+        ];
+        let mut spawn_key: Option<String> = None;
+        let mut del_key: Option<String> = None;
+        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            for (key, name, cat, pill) in builtins {
+                metric_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new(name).size(11.0).strong()).clicked() {
+                            spawn_key = Some(key.to_string());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(pill).monospace().size(8.8).color(ACCENT));
+                            ui.label(RichText::new(cat).size(9.5).color(MUTED));
+                        });
+                    });
+                });
+            }
+            for a in &self.doc.custom_assets {
+                metric_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new(&a.name).size(11.0).strong()).clicked() {
+                            spawn_key = Some(a.key.clone());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✕").clicked() {
+                                del_key = Some(a.key.clone());
+                            }
+                            ui.label(RichText::new(a.kind.rep_info().pill).monospace().size(8.8).color(TEAL));
+                            ui.label(RichText::new(&a.category).size(9.5).color(MUTED));
+                        });
+                    });
+                });
+            }
+        });
+        if let Some(k) = spawn_key {
+            let pos = self.cplane.as_ref().map(|c| c.origin).unwrap_or_default();
+            if self.exec_cmd(
+                &format!(r#"{{"op":"spawn_asset","key":"{k}","x":{:.4},"y":{:.4},"z":{:.4}}}"#, pos.x, pos.y, pos.z),
+                false,
+            ) && let Some(last) = self.doc.bodies.last()
+            {
+                self.select_body(last.id, false);
+            }
+        }
+        if let Some(k) = del_key {
+            self.exec_cmd(&format!(r#"{{"op":"delete_asset","key":"{k}"}}"#), false);
+        }
+    }
+
+    // ===================== 4. Top-Right 3D View Cube & Popover Triggers =====================
+
+    pub fn show_top_right_rig(&mut self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::unique("aether_view_rig"))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 10.0))
+            .show(ctx, |ui| {
+                glass_frame(6).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        show_view_cube(ui, &mut self.cam);
+                        ui.vertical(|ui| {
+                            ui.set_width(142.0);
+                            ui.columns(2, |c| {
+                                let o_lbl = if self.cam.ortho { "Ortho" } else { "Persp" };
+                                let o_resp = if self.cam.ortho {
+                                    accent_button(&mut c[0], o_lbl, ACCENT, DARK_INK)
+                                } else {
+                                    c[0].button(o_lbl)
+                                };
+                                if o_resp.clicked() {
+                                    self.run_action("toggle_ortho");
+                                }
+                                if c[1].button("Frame").on_hover_text("Frame Scene (/)").clicked() {
+                                    self.cam.frame_scene(&self.doc, &self.selected_ids);
+                                }
+                            });
+                            ui.columns(2, |c| {
+                                let s_open = self.open_popover == Some(TopPopover::Shade);
+                                let s_resp = if s_open {
+                                    accent_button(&mut c[0], "◐ Shade", ACCENT, DARK_INK)
+                                } else {
+                                    c[0].button("◐ Shade")
+                                };
+                                if s_resp.clicked() {
+                                    self.open_popover = if s_open { None } else { Some(TopPopover::Shade) };
+                                }
+                                let f_open = self.open_popover == Some(TopPopover::File);
+                                let f_resp = if f_open {
+                                    accent_button(&mut c[1], "⤓ File", ACCENT, DARK_INK)
+                                } else {
+                                    c[1].button("⤓ File")
+                                };
+                                if f_resp.clicked() {
+                                    self.open_popover = if f_open { None } else { Some(TopPopover::File) };
+                                }
+                            });
+                            let i_lbl = if self.insp_collapsed { "⟨ Inspector" } else { "Inspector ⟩" };
+                            if ui.add_sized(Vec2::new(142.0, 22.0), egui::Button::new(i_lbl)).clicked() {
+                                self.insp_collapsed = !self.insp_collapsed;
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    // ===================== 5. Top-Right Popovers (`Shade` & `File`) =====================
+
+    pub fn show_top_popovers(&mut self, ctx: &egui::Context) {
+        let Some(pop) = self.open_popover else {
+            return;
+        };
+        let x_off = if self.insp_collapsed { -10.0 } else { -316.0 };
+        egui::Area::new(egui::Id::unique("aether_top_pop"))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(x_off, 102.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                modal_frame(10).show(ui, |ui| match pop {
+                    TopPopover::Shade => {
+                        ui.set_width(256.0);
+                        section_header(ui, "Viewport Shading & MatCaps", None);
+                        ui.columns(3, |c| {
+                            for (idx, (mode, lbl)) in [(0, "Studio"), (7, "Ceramic"), (8, "Chrome")].into_iter().enumerate() {
+                                if accent_button(
+                                    &mut c[idx],
+                                    lbl,
+                                    if self.shader_mode == mode { ACCENT } else { Color32::from_white_alpha(14) },
+                                    if self.shader_mode == mode { DARK_INK } else { TEXT },
+                                ).clicked() {
+                                    self.shader_mode = mode;
+                                }
+                            }
+                        });
+                        ui.columns(3, |c| {
+                            for (idx, (mode, lbl)) in [(6, "Rep Type"), (1, "Zebra"), (5, "X-Ray")].into_iter().enumerate() {
+                                if accent_button(
+                                    &mut c[idx],
+                                    lbl,
+                                    if self.shader_mode == mode { ACCENT } else { Color32::from_white_alpha(14) },
+                                    if self.shader_mode == mode { DARK_INK } else { TEXT },
+                                ).clicked() {
+                                    self.shader_mode = mode;
+                                }
+                            }
+                        });
+
+                        section_header(ui, "MatCap Tint", None);
+                        ui.horizontal(|ui| {
+                            let tints: [([f32; 3], Color32, &str); 6] = [
+                                ([1.0, 1.0, 1.0],  Color32::from_rgb(216, 225, 238), "Neutral Titanium"),
+                                ([0.82, 0.92, 1.0], Color32::from_rgb(125, 211, 252), "Arctic Steel"),
+                                ([1.0, 0.84, 0.68], Color32::from_rgb(245, 185, 122), "Warm Bronze"),
+                                ([0.72, 0.96, 0.82], Color32::from_rgb(94, 234, 212),  "Anodized Jade"),
+                                ([0.96, 0.72, 0.78], Color32::from_rgb(253, 164, 175), "Clay Rose"),
+                                ([0.86, 0.78, 1.0],  Color32::from_rgb(196, 181, 253), "Studio Violet"),
+                            ];
+                            for (t, col, tip) in tints {
+                                let is_cur = (self.mat_tint[0] - t[0]).abs() < 0.02 && (self.mat_tint[1] - t[1]).abs() < 0.02;
+                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::click());
+                                ui.painter().circle(
+                                    r.center(),
+                                    8.0,
+                                    col,
+                                    Stroke::new(if is_cur { 2.0 } else { 1.0 }, if is_cur { Color32::WHITE } else { BORDER }),
+                                );
+                                if resp.on_hover_text(tip).clicked() {
+                                    self.mat_tint = t;
+                                }
+                            }
+                        });
+
+                        section_header(ui, "3-Mode Curvature & Normals", None);
+                        ui.columns(4, |c| {
+                            for (idx, (mode, lbl)) in [(3, "Gauss K"), (9, "Mean H"), (10, "Max κ"), (4, "Norm")].into_iter().enumerate() {
+                                if accent_button(
+                                    &mut c[idx],
+                                    lbl,
+                                    if self.shader_mode == mode { ACCENT } else { Color32::from_white_alpha(14) },
+                                    if self.shader_mode == mode { DARK_INK } else { TEXT },
+                                ).clicked() {
+                                    self.shader_mode = mode;
+                                }
+                            }
+                        });
+
+                        section_header(ui, "Overlays & Analysis", None);
+                        ui.columns(4, |c| {
+                            if accent_button(&mut c[0], "Edges", if self.show_edges { ACCENT } else { Color32::from_white_alpha(14) }, if self.show_edges { DARK_INK } else { TEXT }).clicked() {
+                                self.show_edges = !self.show_edges;
+                            }
+                            if accent_button(&mut c[1], "Wire", if self.show_wire { ACCENT } else { Color32::from_white_alpha(14) }, if self.show_wire { DARK_INK } else { TEXT }).clicked() {
+                                self.show_wire = !self.show_wire;
+                            }
+                            if accent_button(&mut c[2], "CVs", if self.show_cage { ACCENT } else { Color32::from_white_alpha(14) }, if self.show_cage { DARK_INK } else { TEXT }).clicked() {
+                                self.show_cage = !self.show_cage;
+                            }
+                            if accent_button(&mut c[3], "Combs", if self.show_combs { TEAL } else { Color32::from_white_alpha(14) }, if self.show_combs { DARK_INK } else { TEXT }).clicked() {
+                                self.show_combs = !self.show_combs;
+                            }
+                        });
+
+                        section_header(
+                            ui,
+                            "Section Cutaway Plane",
+                            Some((
+                                &if self.section_axis == 0 { "Off".into() } else { format!("{:.2}", self.section_pos) },
+                                ORANGE,
+                            )),
+                        );
+                        ui.columns(4, |c| {
+                            for (ax, lbl) in [(0, "Off"), (1, "X"), (2, "Y"), (3, "Z")] {
+                                let col = if self.section_axis == ax { if ax == 0 { ACCENT } else { ORANGE } } else { Color32::from_white_alpha(14) };
+                                let fg = if self.section_axis == ax { DARK_INK } else { TEXT };
+                                if accent_button(&mut c[ax as usize], lbl, col, fg).clicked() {
+                                    self.section_axis = ax;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Slider::new(&mut self.section_pos, -8.0..=8.0).show_value(false));
+                            if ui.small_button("⇄ Flip").clicked() {
+                                self.section_sign *= -1.0;
+                            }
+                        });
+                    }
+                    TopPopover::File => {
+                        ui.set_width(220.0);
+                        section_header(ui, "Native File Import & Export", None);
+                        if accent_button(ui, "⤒ Import ISO STEP AP242 (.step)", ACCENT, DARK_INK).clicked() {
+                            self.import_step_dialog();
+                        }
+                        section_header(ui, "Exact B-Rep & 2D Drawings", None);
+                        ui.columns(2, |c| {
+                            if soft_button(&mut c[0], ".STEP", TEAL).clicked() {
+                                self.export_file_dialog("step");
+                            }
+                            if accent_button(&mut c[1], ".SVG 2D", GOLD, DARK_INK).clicked() {
+                                self.export_file_dialog("svg");
+                            }
+                        });
+                        section_header(ui, "Mesh Formats", None);
+                        ui.columns(3, |c| {
+                            if c[0].button(".GLB").clicked() { self.export_file_dialog("glb"); }
+                            if c[1].button(".STL").clicked() { self.export_file_dialog("stl"); }
+                            if c[2].button(".OBJ").clicked() { self.export_file_dialog("obj"); }
+                        });
+                    }
+                });
+            });
+    }
+
+    // ===================== 6. Collapsible Right Context Inspector =====================
+
+    pub fn show_inspector(&mut self, ctx: &egui::Context) {
+        if self.insp_collapsed && self.modal.is_none() {
+            return;
+        }
+        let is_modal = self.modal.is_some();
+        egui::Area::new(egui::Id::unique("aether_inspector"))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 102.0))
+            .show(ctx, |ui| {
+                let frame = if is_modal { modal_frame(10) } else { glass_frame(10) };
+                frame.show(ui, |ui| {
+                    ui.set_width(284.0);
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 180.0).max(200.0))
+                        .show(ui, |ui| {
+                            if is_modal {
+                                self.show_modal_inspector(ui);
+                            } else if let Some(tool) = self.create_tool {
+                                self.show_create_tool_inspector(ui, tool);
+                            } else {
+                                self.show_context_inspector(ui);
+                            }
+                        });
+                });
+            });
+    }
+
+    fn show_modal_inspector(&mut self, ui: &mut egui::Ui) {
+        let mut do_confirm = false;
+        let mut do_cancel = false;
+        if let Some(m) = &mut self.modal {
+            let focus = std::mem::take(&mut m.focus_num);
+            let is_cv = matches!(m.kind, ModalKind::MoveCv { .. });
+            match &mut m.kind {
+                ModalKind::Move { axis, vec, value, .. } | ModalKind::MoveCv { axis, vec, value, .. } => {
+                    section_header(ui, if is_cv { "Live 3D CV Drag (G)" } else { "Move Command (G)" }, Some((axis.label(), ACCENT)));
+                    ui.columns(4, |c| {
+                        for (i, ax) in [ModalAxis::Free, ModalAxis::X, ModalAxis::Y, ModalAxis::Z].into_iter().enumerate() {
+                            if accent_button(&mut c[i], ax.label(), if *axis == ax { ACCENT } else { Color32::from_white_alpha(14) }, if *axis == ax { DARK_INK } else { TEXT }).clicked() {
+                                *axis = ax;
+                            }
+                        }
+                    });
+                    let mut dv = *value;
+                    let resp = ui.add(egui::DragValue::new(&mut dv).speed(0.05).prefix("Dist: "));
+                    if focus { resp.request_focus(); }
+                    if resp.changed() {
+                        *value = dv;
+                        *vec = match *axis {
+                            ModalAxis::Y => DVec3::new(0.0, dv, 0.0),
+                            ModalAxis::Z => DVec3::new(0.0, 0.0, dv),
+                            _ => DVec3::new(dv, 0.0, 0.0),
+                        };
+                    }
+                    metric_frame().show(ui, |ui| {
+                        ui.label(RichText::new(format!("Δ ({:.2}, {:.2}, {:.2})", vec.x, vec.y, vec.z)).monospace());
+                    });
+                }
+                ModalKind::Rotate { axis, deg, .. } => {
+                    section_header(ui, "Rotate Command (R)", Some((axis.label(), ACCENT)));
+                    ui.columns(3, |c| {
+                        for (i, ax) in [ModalAxis::X, ModalAxis::Y, ModalAxis::Z].into_iter().enumerate() {
+                            if accent_button(&mut c[i], ax.label(), if *axis == ax { ACCENT } else { Color32::from_white_alpha(14) }, if *axis == ax { DARK_INK } else { TEXT }).clicked() {
+                                *axis = ax;
+                            }
+                        }
+                    });
+                    let resp = ui.add(egui::DragValue::new(deg).speed(1.0).suffix("°"));
+                    if focus { resp.request_focus(); }
+                    ui.columns(3, |c| {
+                        if c[0].button("-90°").clicked() { *deg = -90.0; }
+                        if c[1].button("+45°").clicked() { *deg = 45.0; }
+                        if c[2].button("+90°").clicked() { *deg = 90.0; }
+                    });
+                }
+                ModalKind::Scale { axis, factor, .. } => {
+                    section_header(ui, "Scale Command (S)", Some((axis.label(), ACCENT)));
+                    ui.columns(4, |c| {
+                        for (i, ax) in [ModalAxis::Xyz, ModalAxis::X, ModalAxis::Y, ModalAxis::Z].into_iter().enumerate() {
+                            if accent_button(&mut c[i], ax.label(), if *axis == ax { ACCENT } else { Color32::from_white_alpha(14) }, if *axis == ax { DARK_INK } else { TEXT }).clicked() {
+                                *axis = ax;
+                            }
+                        }
+                    });
+                    let resp = ui.add(egui::DragValue::new(factor).speed(0.02).range(0.05..=20.0).suffix("×"));
+                    if focus { resp.request_focus(); }
+                }
+                ModalKind::Bevel { edges, value, segments, .. } => {
+                    let is_fil = *value >= 0.0;
+                    section_header(
+                        ui,
+                        if is_fil { "Rolling-Ball Fillet (B+)" } else { "Bevel Chamfer (B−)" },
+                        Some((&format!("{} edge(s)", edges.len()), GOLD)),
+                    );
+                    let resp = ui.add(egui::DragValue::new(value).speed(0.01).range(-1.5..=1.5).prefix(if is_fil { "R = " } else { "d = " }));
+                    if focus { resp.request_focus(); }
+                    ui.add(egui::Slider::new(segments, 6..=16).step_by(2.0).text("Arc Segs (D)"));
+                    ui.columns(2, |c| {
+                        if accent_button(&mut c[0], "Fillet (+)", if is_fil { ACCENT } else { Color32::from_white_alpha(14) }, if is_fil { DARK_INK } else { TEXT }).clicked() {
+                            *value = value.abs().max(0.20);
+                        }
+                        if accent_button(&mut c[1], "Chamfer (−)", if !is_fil { GOLD } else { Color32::from_white_alpha(14) }, if !is_fil { DARK_INK } else { TEXT }).clicked() {
+                            *value = -(value.abs().max(0.20));
+                        }
+                    });
+                }
+                ModalKind::PushPull { face_index, value, .. } => {
+                    section_header(ui, &format!("Push / Pull Face #{face_index} (E)"), Some(("Direct", ORANGE)));
+                    let resp = ui.add(egui::DragValue::new(value).speed(0.05).prefix("Offset: "));
+                    if focus { resp.request_focus(); }
+                }
+                ModalKind::Shell { face_index, thickness, .. } => {
+                    section_header(ui, &format!("Shell Hollow Face #{face_index} (O)"), Some(("TNP", ORANGE)));
+                    let resp = ui.add(egui::DragValue::new(thickness).speed(0.02).range(0.05..=2.0).prefix("Wall: "));
+                    if focus { resp.request_focus(); }
+                }
+                ModalKind::ExtrudeCurve { depth, draft_deg, .. } => {
+                    section_header(ui, "Extrude Closed Curve (E)", Some(("B-Rep", TEAL)));
+                    let resp = ui.add(egui::DragValue::new(depth).speed(0.05).range(0.1..=20.0).prefix("Depth: "));
+                    if focus { resp.request_focus(); }
+                    ui.add(egui::Slider::new(draft_deg, 0.0..=15.0).text("Draft°"));
+                }
+                ModalKind::Pipe { radius, .. } => {
+                    section_header(ui, "NURBS Pipe Along Curve (P)", Some(("Bishop RMF", TEAL)));
+                    let resp = ui.add(egui::DragValue::new(radius).speed(0.02).range(0.05..=3.0).prefix("Radius: "));
+                    if focus { resp.request_focus(); }
+                }
+                ModalKind::OffsetCurve { distance, .. } => {
+                    section_header(ui, "Offset 3D Curve (O)", Some(("NURBS", TEAL)));
+                    let resp = ui.add(egui::DragValue::new(distance).speed(0.02).range(-6.0..=6.0).prefix("Offset: "));
+                    if focus { resp.request_focus(); }
+                }
+            }
+            ui.add_space(4.0);
+            ui.columns(2, |c| {
+                if accent_button(&mut c[0], "OK (RMB / Enter)", GREEN, DARK_INK).clicked() {
+                    do_confirm = true;
+                }
+                if accent_button(&mut c[1], "Cancel (Esc)", Color32::from_rgba_unmultiplied(248, 113, 113, 45), RED).clicked() {
+                    do_cancel = true;
+                }
+            });
+        }
+        if do_confirm { self.confirm_modal(); }
+        if do_cancel { self.cancel_modal(false); }
+    }
+
+    fn show_create_tool_inspector(&mut self, ui: &mut egui::Ui, tool: CreateTool) {
+        if let Some(cp) = &self.cplane {
+            ui.label(RichText::new(format!("Active CPlane: {} (Space resets)", cp.label)).size(10.0).color(TEAL));
+        }
+        let cp_str = self.cplane_json_fields();
+        let mut submit_json: Option<(String, bool)> = None; // (cmd, select_last)
+
+        match tool {
+            CreateTool::CurveSpline => {
+                section_header(ui, "3D PolySpline Curve", Some(("CURVE · 3D", TEAL)));
+                ui.add(egui::Slider::new(&mut self.params.curve_len, 1.0..=14.0).text("Span"));
+                ui.add(egui::Slider::new(&mut self.params.curve_amp, 0.0..=3.0).text("Wave Amp"));
+                if accent_button(ui, "Create Editable 3D Spline", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(r#"{{"op":"create_curve","kind":"spline","len":{:.3},"amp":{:.3}{cp_str}}}"#, self.params.curve_len, self.params.curve_amp), true));
+                }
+            }
+            CreateTool::CurveCircle => {
+                section_header(ui, "Rational NURBS Circle", Some(("CURVE · REGION", TEAL)));
+                ui.add(egui::Slider::new(&mut self.params.curve_r, 0.2..=10.0).text("Radius"));
+                if accent_button(ui, "Create Circle Region (E to Extrude)", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(r#"{{"op":"create_curve","kind":"circle","r":{:.3}{cp_str}}}"#, self.params.curve_r), true));
+                }
+            }
+            CreateTool::CurveSlot => {
+                section_header(ui, "Rounded Slot Curve", Some(("CURVE · REGION", TEAL)));
+                ui.add(egui::Slider::new(&mut self.params.curve_len, 1.0..=14.0).text("Length"));
+                ui.add(egui::Slider::new(&mut self.params.curve_w, 0.3..=5.0).text("Width"));
+                if accent_button(ui, "Create Slot Region (E to Extrude)", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(r#"{{"op":"create_curve","kind":"slot","len":{:.3},"w":{:.3}{cp_str}}}"#, self.params.curve_len, self.params.curve_w), true));
+                }
+            }
+            CreateTool::CurveLine => {
+                section_header(ui, "Line / Rect / Arc / Helix", Some(("CURVE · 3D", TEAL)));
+                egui::ComboBox::from_id_salt("csub_combo")
+                    .selected_text(&self.params.curve_subkind)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.params.curve_subkind, "rect".into(), "Closed Rectangle");
+                        ui.selectable_value(&mut self.params.curve_subkind, "arc".into(), "Smooth Circular Arc");
+                        ui.selectable_value(&mut self.params.curve_subkind, "helix".into(), "3D Spiral Helix");
+                        ui.selectable_value(&mut self.params.curve_subkind, "line".into(), "Straight Line");
+                    });
+                ui.add(egui::Slider::new(&mut self.params.curve_r, 0.4..=8.0).text("Size / R"));
+                ui.add(egui::Slider::new(&mut self.params.curve_turns, 0.5..=5.0).text("Turns / Sweep"));
+                if accent_button(ui, "Create 3D Curve", ACCENT, DARK_INK).clicked() {
+                    let r = self.params.curve_r;
+                    submit_json = Some((format!(
+                        r#"{{"op":"create_curve","kind":"{}","r":{r:.3},"w":{:.3},"h":{:.3},"len":{:.3},"turns":{:.2},"sweep_deg":{:.1}{cp_str}}}"#,
+                        self.params.curve_subkind, r * 2.0, r * 1.3, r * 2.2, self.params.curve_turns, (self.params.curve_turns * 60.0).max(30.0)
+                    ), true));
+                }
+            }
+            CreateTool::Box => {
+                section_header(ui, "Create B-Rep Box", Some(("SOLID · BREP", ACCENT)));
+                ui.add(egui::Slider::new(&mut self.params.box_w, 0.4..=12.0).text("Width"));
+                ui.add(egui::Slider::new(&mut self.params.box_d, 0.4..=12.0).text("Depth"));
+                ui.add(egui::Slider::new(&mut self.params.box_h, 0.4..=12.0).text("Height"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.params.pos_x).prefix("X:").speed(0.1));
+                    ui.add(egui::DragValue::new(&mut self.params.pos_y).prefix("Y:").speed(0.1));
+                    ui.add(egui::DragValue::new(&mut self.params.pos_z).prefix("Z:").speed(0.1));
+                });
+                if accent_button(ui, "Create Planar B-Rep Solid", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(
+                        r#"{{"op":"create_box","w":{:.3},"d":{:.3},"h":{:.3},"x":{:.3},"y":{:.3},"z":{:.3}}}"#,
+                        self.params.box_w, self.params.box_d, self.params.box_h, self.params.pos_x, self.params.pos_y, self.params.pos_z
+                    ), true));
+                }
+            }
+            CreateTool::Cylinder => {
+                section_header(ui, "Create Analytic Cylinder", Some(("SOLID · CURVED", GREEN)));
+                ui.add(egui::Slider::new(&mut self.params.cyl_r, 0.2..=6.0).text("Radius"));
+                ui.add(egui::Slider::new(&mut self.params.cyl_h, 0.4..=12.0).text("Height"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.params.pos_x).prefix("X:").speed(0.1));
+                    ui.add(egui::DragValue::new(&mut self.params.pos_y).prefix("Y:").speed(0.1));
+                    ui.add(egui::DragValue::new(&mut self.params.pos_z).prefix("Z:").speed(0.1));
+                });
+                if accent_button(ui, "Create Curved Cylinder", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(
+                        r#"{{"op":"create_cylinder","r":{:.3},"h":{:.3},"x":{:.3},"y":{:.3},"z":{:.3}}}"#,
+                        self.params.cyl_r, self.params.cyl_h, self.params.pos_x, self.params.pos_y, self.params.pos_z
+                    ), true));
+                }
+            }
+            CreateTool::Sphere => {
+                section_header(ui, "Create Analytic Sphere", Some(("SOLID · CURVED", GREEN)));
+                ui.add(egui::Slider::new(&mut self.params.sph_r, 0.3..=8.0).text("Radius"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.params.pos_x).prefix("X:").speed(0.1));
+                    ui.add(egui::DragValue::new(&mut self.params.pos_y).prefix("Y:").speed(0.1));
+                    ui.add(egui::DragValue::new(&mut self.params.pos_z).prefix("Z:").speed(0.1));
+                });
+                if accent_button(ui, "Create Curved Sphere", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(
+                        r#"{{"op":"create_sphere","r":{:.3},"x":{:.3},"y":{:.3},"z":{:.3}}}"#,
+                        self.params.sph_r, self.params.pos_x, self.params.pos_y, self.params.pos_z.max(self.params.sph_r)
+                    ), true));
+                }
+            }
+            CreateTool::Loft => {
+                section_header(ui, "Global NURBS Loft (L)", Some(("NURBS", VIOLET)));
+                ui.label(RichText::new("Select 2+ curves to loft them, or click below to spawn a 3-section sculptural Loft.").size(10.5).color(MUTED));
+                if accent_button(ui, "Create NURBS Loft Surface", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(r#"{{"op":"loft","ids":{}{cp_str}}}"#, Self::ids_json(&self.selected_ids)), true));
+                }
+            }
+            CreateTool::Sweep => {
+                section_header(ui, "1/2-Rail Sweep (⇧P)", Some(("NURBS", VIOLET)));
+                ui.label(RichText::new("Select 2 curves (1-Rail Bishop RMF) or 3 curves (2-Rail), or create a 2-Rail sculpt showcase.").size(10.5).color(MUTED));
+                if accent_button(ui, "Create NURBS Sweep Surface", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(r#"{{"op":"sweep","ids":{}{cp_str}}}"#, Self::ids_json(&self.selected_ids)), true));
+                }
+            }
+            CreateTool::Square => {
+                section_header(ui, "4-Sided Square Coons Patch", Some(("NURBS", VIOLET)));
+                ui.label(RichText::new("Select 4 boundary curves or spawn a curved 4-sided Bilinear Coons surface sheet.").size(10.5).color(MUTED));
+                if accent_button(ui, "Create Square Coons Patch", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(r#"{{"op":"square_patch","ids":{}{cp_str}}}"#, Self::ids_json(&self.selected_ids)), true));
+                }
+            }
+            CreateTool::Xnurbs => {
+                section_header(ui, "Adaptive xNURBS Patch", Some(("NURBS · N-SIDE", VIOLET)));
+                ui.horizontal(|ui| {
+                    ui.label("Sides:");
+                    for s in 3..=6 {
+                        if ui.selectable_label(self.params.xnurbs_sides == s, format!("{s}")).clicked() {
+                            self.params.xnurbs_sides = s;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Continuity:");
+                    for c in ["G0", "G1", "G2"] {
+                        if ui.selectable_label(self.params.xnurbs_cont == c, c).clicked() {
+                            self.params.xnurbs_cont = c.into();
+                        }
+                    }
+                });
+                ui.add(egui::Slider::new(&mut self.params.xnurbs_bubble, -1.5..=1.8).text("Bubble Dome"));
+                ui.add(egui::Slider::new(&mut self.params.xnurbs_tension, 0.15..=1.2).text("Tension"));
+                if accent_button(ui, "Solve xNURBS Surface", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(
+                        r#"{{"op":"xnurbs_patch","sides":{},"continuity":"{}","bubble":{:.3},"tension":{:.3}}}"#,
+                        self.params.xnurbs_sides, self.params.xnurbs_cont, self.params.xnurbs_bubble, self.params.xnurbs_tension
+                    ), true));
+                }
+            }
+            CreateTool::G2Fillet => {
+                section_header(ui, "Class-A G2 Fillet / Setback", Some(("NURBS · CLS-A", VIOLET)));
+                egui::ComboBox::from_id_salt("g2_mode_combo")
+                    .selected_text(match self.params.g2_mode.as_str() {
+                        "setback" => "Várady-Rockwood 6-Sided Setback",
+                        "boss" => "Choi-Ju Cylinder Boss Fillet",
+                        _ => "Single-Span Deg-5 G2 Fillet",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.params.g2_mode, "g2".into(), "Single-Span Deg-5 G2 Fillet");
+                        ui.selectable_value(&mut self.params.g2_mode, "setback".into(), "Várady-Rockwood 6-Sided Setback");
+                        ui.selectable_value(&mut self.params.g2_mode, "boss".into(), "Choi-Ju Cylinder Boss Fillet");
+                    });
+                ui.add(egui::Slider::new(&mut self.params.g2_r0, 0.2..=1.4).text("Start R"));
+                ui.add(egui::Slider::new(&mut self.params.g2_r1, 0.2..=2.0).text("End R / Setback"));
+                if accent_button(ui, "Create Surface Blend", ACCENT, DARK_INK).clicked() {
+                    let cmd = match self.params.g2_mode.as_str() {
+                        "setback" => format!(r#"{{"op":"create_setback_blend","radius":{:.3},"setback":{:.3}}}"#, self.params.g2_r0, self.params.g2_r1.max(self.params.g2_r0)),
+                        "boss" => format!(r#"{{"op":"create_fillet_boss","cyl_r":{:.3},"fillet_r":{:.3}}}"#, self.params.g2_r1.max(0.8), self.params.g2_r0.min(0.8)),
+                        _ => format!(r#"{{"op":"create_g2_fillet","r_start":{:.3},"r_end":{:.3}}}"#, self.params.g2_r0, self.params.g2_r1),
+                    };
+                    submit_json = Some((cmd, true));
+                }
+            }
+            CreateTool::Revolve => {
+                section_header(ui, "Rational NURBS Revolve", Some(("NURBS", VIOLET)));
+                ui.add(egui::Slider::new(&mut self.params.rev_base_r, 0.5..=5.0).text("Base R"));
+                ui.add(egui::Slider::new(&mut self.params.rev_neck_r, 0.2..=4.0).text("Neck R"));
+                ui.add(egui::Slider::new(&mut self.params.rev_h, 1.0..=10.0).text("Height"));
+                ui.add(egui::Slider::new(&mut self.params.rev_sweep, 60.0..=360.0).text("Sweep°"));
+                if accent_button(ui, "Create NURBS Revolve", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(
+                        r#"{{"op":"create_revolve","base_r":{:.3},"neck_r":{:.3},"h":{:.3},"sweep_deg":{:.1}}}"#,
+                        self.params.rev_base_r, self.params.rev_neck_r, self.params.rev_h, self.params.rev_sweep
+                    ), true));
+                }
+            }
+            CreateTool::ClassA => {
+                section_header(ui, "Class-A G3 Fender Pair", Some(("NURBS · CLS-A", VIOLET)));
+                ui.add(egui::Slider::new(&mut self.params.ca_crown_a, -2.0..=2.0).text("Crown A"));
+                ui.add(egui::Slider::new(&mut self.params.ca_crown_b, -2.0..=2.0).text("Crown B"));
+                ui.horizontal(|ui| {
+                    for c in ["RAW", "G0", "G1", "G2", "G3"] {
+                        if ui.selectable_label(self.params.ca_cont == c, c).clicked() {
+                            self.params.ca_cont = c.into();
+                        }
+                    }
+                });
+                if accent_button(ui, "Create Class-A Sheet Pair", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(
+                        r#"{{"op":"create_class_a","crown_a":{:.3},"crown_b":{:.3},"continuity":"{}","fair":true}}"#,
+                        self.params.ca_crown_a, self.params.ca_crown_b, self.params.ca_cont
+                    ), true));
+                }
+            }
+            CreateTool::Subd => {
+                section_header(ui, "Catmull-Clark SubD", Some(("SUBD · NURBS", GOLD)));
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.params.subd_topo, "bipyramid".into(), "Bipyramid (Valence-N)");
+                    ui.selectable_value(&mut self.params.subd_topo, "cube".into(), "Cube Cage");
+                });
+                ui.add(egui::Slider::new(&mut self.params.subd_valence, 3..=8).text("Valence"));
+                ui.add(egui::Slider::new(&mut self.params.subd_levels, 0..=2).text("Levels"));
+                if accent_button(ui, "Create SubD -> Splines", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(
+                        r#"{{"op":"create_subd","topo":"{}","valence":{},"levels":{},"polynomial":true}}"#,
+                        self.params.subd_topo, self.params.subd_valence, self.params.subd_levels
+                    ), true));
+                }
+            }
+            CreateTool::Sdf => {
+                section_header(ui, "Implicit SDF Mesh", Some(("POLY MESH", RED)));
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.params.sdf_mode, "sharp".into(), "Sharp Dual-Contour");
+                    ui.selectable_value(&mut self.params.sdf_mode, "gyroid".into(), "TPMS Gyroid");
+                });
+                ui.add(egui::Slider::new(&mut self.params.sdf_k, 0.0..=0.45).text("Blend k"));
+                ui.add(egui::Slider::new(&mut self.params.sdf_res, 16..=48).step_by(4.0).text("Grid Res"));
+                if accent_button(ui, "Create Polygon SDF Mesh", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(
+                        r#"{{"op":"create_sdf","mode":"{}","blend_k":{:.3},"res":{}}}"#,
+                        self.params.sdf_mode, self.params.sdf_k, self.params.sdf_res
+                    ), true));
+                }
+            }
+            CreateTool::Mirror => {
+                section_header(ui, "Exact Plane Mirror (Alt+X)", Some((&format!("{} sel", self.selected_ids.len()), TEAL)));
+                ui.columns(3, |c| {
+                    for (i, (p, lbl)) in [("yz", "YZ (X)"), ("xz", "XZ (Y)"), ("xy", "XY (Z)")].into_iter().enumerate() {
+                        if accent_button(&mut c[i], lbl, if self.params.mirror_plane == p { TEAL } else { Color32::from_white_alpha(14) }, if self.params.mirror_plane == p { DARK_INK } else { TEXT }).clicked() {
+                            self.params.mirror_plane = p.into();
+                        }
+                    }
+                });
+                ui.checkbox(&mut self.params.mirror_union, "Auto-Union into Single Symmetric Solid");
+                if accent_button(ui, "Apply Exact Mirror", ACCENT, DARK_INK).clicked() {
+                    submit_json = Some((format!(
+                        r#"{{"op":"mirror","ids":{},"plane":"{}","keep_original":true,"union":{}}}"#,
+                        Self::ids_json(&self.selected_ids), self.params.mirror_plane, self.params.mirror_union
+                    ), false));
+                }
+            }
+            CreateTool::Array => {
+                section_header(ui, "Rectangular / Radial Array", Some((&format!("{} sel", self.selected_ids.len()), TEAL)));
+                ui.columns(2, |c| {
+                    if accent_button(&mut c[0], "Radial 360°", if self.params.array_radial { ACCENT } else { Color32::from_white_alpha(14) }, if self.params.array_radial { DARK_INK } else { TEXT }).clicked() {
+                        self.params.array_radial = true;
+                    }
+                    if accent_button(&mut c[1], "Linear Step", if !self.params.array_radial { ACCENT } else { Color32::from_white_alpha(14) }, if !self.params.array_radial { DARK_INK } else { TEXT }).clicked() {
+                        self.params.array_radial = false;
+                    }
+                });
+                ui.add(egui::Slider::new(&mut self.params.array_count, 2..=16).text("Count"));
+                if !self.params.array_radial {
+                    ui.add(egui::Slider::new(&mut self.params.array_step, 0.5..=10.0).text("Step dX"));
+                }
+                if accent_button(ui, "Generate Array", ACCENT, DARK_INK).clicked() {
+                    let cmd = if self.params.array_radial {
+                        format!(r#"{{"op":"array_radial","ids":{},"count":{},"axis":"z","total_deg":360}}"#, Self::ids_json(&self.selected_ids), self.params.array_count)
+                    } else {
+                        format!(r#"{{"op":"array_linear","ids":{},"count":{},"dx":{:.3},"dy":0,"dz":0}}"#, Self::ids_json(&self.selected_ids), self.params.array_count, self.params.array_step)
+                    };
+                    submit_json = Some((cmd, false));
+                }
+            }
+            CreateTool::PlaneCut => {
+                section_header(ui, "Plane Cut / Split Solid (C)", Some(("Watertight", ORANGE)));
+                ui.columns(3, |c| {
+                    for (i, ax) in ["x", "y", "z"].into_iter().enumerate() {
+                        if accent_button(&mut c[i], &ax.to_uppercase(), if self.params.plane_cut_axis == ax { ORANGE } else { Color32::from_white_alpha(14) }, if self.params.plane_cut_axis == ax { DARK_INK } else { TEXT }).clicked() {
+                            self.params.plane_cut_axis = ax.into();
+                        }
+                    }
+                });
+                ui.columns(3, |c| {
+                    for (i, (k, lbl)) in [("both", "Both"), ("neg", "− Half"), ("pos", "+ Half")].into_iter().enumerate() {
+                        if accent_button(&mut c[i], lbl, if self.params.plane_cut_keep == k { ACCENT } else { Color32::from_white_alpha(14) }, if self.params.plane_cut_keep == k { DARK_INK } else { TEXT }).clicked() {
+                            self.params.plane_cut_keep = k.into();
+                        }
+                    }
+                });
+                if accent_button(ui, "Split Solid at Midplane", ORANGE, DARK_INK).clicked() {
+                    let id = self.selected_ids.first().copied().unwrap_or(0);
+                    submit_json = Some((format!(r#"{{"op":"plane_cut","id":{id},"axis":"{}","keep":"{}"}}"#, self.params.plane_cut_axis, self.params.plane_cut_keep), false));
+                }
+            }
+            CreateTool::Thicken => {
+                section_header(ui, "Thicken Open Surface", Some(("6-Patch NURBS", ORANGE)));
+                ui.add(egui::Slider::new(&mut self.params.thicken_val, 0.05..=2.0).text("Thickness"));
+                if accent_button(ui, "Thicken to Closed NURBS Shell", ORANGE, DARK_INK).clicked() {
+                    let id = self.selected_ids.first().copied().unwrap_or(0);
+                    submit_json = Some((format!(r#"{{"op":"thicken","id":{id},"thickness":{:.3}}}"#, self.params.thicken_val), true));
+                }
+            }
+        }
+
+        if ui.button("Close Panel").clicked() {
+            self.create_tool = None;
+        }
+        if let Some((cmd, select_last)) = submit_json {
+            self.create_tool = None;
+            if self.exec_cmd(&cmd, false) && select_last && let Some(last) = self.doc.bodies.last() {
+                self.select_body(last.id, false);
+            }
+        }
+    }
+
+    fn show_context_inspector(&mut self, ui: &mut egui::Ui) {
+        let curve_ids = self.selected_curve_ids();
+
+        // 1. Multi-Curve Surfacing
+        if curve_ids.len() >= 2 && curve_ids.len() == self.selected_ids.len() {
+            section_header(ui, "Multi-Curve Surfacing", Some((&format!("{} Curves", curve_ids.len()), TEAL)));
+            if accent_button(ui, &format!("≋ NURBS Loft ({}) (L)", curve_ids.len()), ACCENT, DARK_INK).clicked() {
+                self.run_action("loft");
+            }
+            if soft_button(ui, if curve_ids.len() >= 3 { "➰ 2-Rail Sweep (⇧P)" } else { "➰ 1-Rail Bishop-RMF Sweep (⇧P)" }, TEAL).clicked() {
+                self.run_action("sweep");
+            }
+            if curve_ids.len() == 2 && ui.button("⌒ Bridge Endpoints (G1 Smooth)").clicked() {
+                self.run_action("bridge_curves");
+            }
+            if curve_ids.len() == 4 && accent_button(ui, "⬚ 4-Sided Square Coons Patch", GOLD, DARK_INK).clicked() {
+                self.run_action("square");
+            }
+            return;
+        }
+
+        // 2. Two-Body Boolean / Curve-Array
+        if self.selected_ids.len() == 2 {
+            let a = self.doc.bodies.iter().find(|b| b.id == self.selected_ids[0]).cloned();
+            let b = self.doc.bodies.iter().find(|b| b.id == self.selected_ids[1]).cloned();
+            if let (Some(a), Some(b)) = (a, b) {
+                if matches!(a.kind, BodyKind::Curve3D { .. }) != matches!(b.kind, BodyKind::Curve3D { .. }) {
+                    section_header(ui, "Curve Path Array", Some(("Bishop RMF", TEAL)));
+                    ui.label(format!("{} → {}", a.name, b.name));
+                    ui.add(egui::Slider::new(&mut self.params.curve_array_count, 2..=16).text("Instances"));
+                    if accent_button(ui, "Place Along 3D Curve", ACCENT, DARK_INK).clicked() {
+                        self.run_action("array_curve");
+                    }
+                    return;
+                }
+                section_header(ui, "Boolean / Join (Q)", None);
+                metric_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| { ui.label(RichText::new("[A]").color(ACCENT).strong()); ui.label(&a.name); rep_pill(ui, a.kind.rep_info()); });
+                });
+                metric_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| { ui.label(RichText::new("[B]").color(ORANGE).strong()); ui.label(&b.name); rep_pill(ui, b.kind.rep_info()); });
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.params.keep_tool_bool, "Keep Tool [B]");
+                    if ui.small_button("⇄ Swap").clicked() { self.selected_ids.reverse(); }
+                });
+                if accent_button(ui, "Boolean Cut (A \\ B) [Q]", ORANGE, DARK_INK).clicked() { self.do_boolean("difference"); }
+                ui.columns(2, |c| {
+                    if accent_button(&mut c[0], "Union A∪B", ACCENT, DARK_INK).clicked() { self.do_boolean("union"); }
+                    if c[1].button("Intersect A∩B").clicked() { self.do_boolean("intersection"); }
+                });
+                if soft_button(ui, "Join Selected Bodies", TEAL).clicked() { self.run_action("join"); }
+                return;
+            }
+        }
+
+        // 3. Picked Control Vertex (`1` Mode)
+        if let Some(cv) = self.picked_cv.clone()
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == cv.body_id).cloned()
+        {
+            let rep = b.kind.rep_info();
+            let editable = matches!(rep.category, "curve" | "nurbs" | "subd");
+            section_header(ui, &format!("Control Vertex #{}", cv.cv_index), Some(("Mode 1", VIOLET)));
+            metric_frame().show(ui, |ui| {
+                ui.horizontal(|ui| { ui.label(&b.name); rep_pill(ui, rep); });
+                ui.label(RichText::new(format!("({:.3}, {:.3}, {:.3})", cv.pt.x, cv.pt.y, cv.pt.z)).monospace());
+            });
+            if editable {
+                if accent_button(ui, "✦ Drag CV Live in 3D (G)", ACCENT, DARK_INK).clicked() {
+                    self.start_modal_move();
+                }
+                ui.columns(3, |c| {
+                    if c[0].button("+Z 0.35").clicked() {
+                        self.exec_cmd(&format!(r#"{{"op":"move_cv","id":{},"cv_index":{},"dx":0,"dy":0,"dz":0.35}}"#, b.id, cv.cv_index), false);
+                    }
+                    if c[1].button("−Z 0.35").clicked() {
+                        self.exec_cmd(&format!(r#"{{"op":"move_cv","id":{},"cv_index":{},"dx":0,"dy":0,"dz":-0.35}}"#, b.id, cv.cv_index), false);
+                    }
+                    if soft_button(&mut c[2], "Combs", TEAL).clicked() {
+                        self.show_combs = !self.show_combs;
+                    }
+                });
+            }
+            if ui.button("Select Parent Body (Ctrl+4)").clicked() {
+                self.convert_selection(SelectMode::Body);
+            }
+            return;
+        }
+
+        // 4. Picked Sharp Edge(s) (`2` Mode)
+        if let Some(pe) = self.picked_edges.clone()
+            && !pe.edge_indices.is_empty()
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pe.body_id).cloned()
+        {
+            section_header(ui, "Edge Modeling", Some((&format!("{} edge(s)", pe.edge_indices.len()), GOLD)));
+            let total_len: f64 = pe
+                .edge_indices
+                .iter()
+                .filter_map(|&ei| b.cache.edges_meta.iter().find(|e| e.edge_index == ei))
+                .map(|e| e.length)
+                .sum();
+            let first_dihedral = pe
+                .edge_indices
+                .first()
+                .and_then(|&ei| b.cache.edges_meta.iter().find(|e| e.edge_index == ei))
+                .map(|e| e.dihedral_deg);
+            metric_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("ΣL = {total_len:.3}")).monospace().size(10.5));
+                    if let Some(deg) = first_dihedral {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("Dihedral {deg:.1}°")).monospace().size(10.0).color(GOLD));
+                        });
+                    }
+                });
+            });
+            if accent_button(ui, "✦ Drag Fillet (+) / Chamfer (−) (B)", GOLD, DARK_INK).clicked() {
+                self.start_modal_bevel();
+            }
+            ui.checkbox(&mut self.tangent_prop, "Tangent Propagation (auto-chain)");
+            ui.add(egui::Slider::new(&mut self.params.quick_fillet_r, 0.03..=1.20).text("Fillet R"));
+            ui.add(egui::Slider::new(&mut self.params.quick_fillet_segs, 6..=16).step_by(2.0).text("Segments"));
+            ui.columns(2, |c| {
+                if accent_button(&mut c[0], "Apply Fillet", ACCENT, DARK_INK).clicked()
+                    && self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"fillet_edges","id":{},"edges":{},"radius":{:.4},"segments":{}}}"#,
+                            b.id, Self::usize_json(&pe.edge_indices), self.params.quick_fillet_r, self.params.quick_fillet_segs
+                        ),
+                        false,
+                    )
+                {
+                    self.picked_edges = None;
+                }
+                if c[1].button("Chamfer 0.25").clicked()
+                    && self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"chamfer_edges","id":{},"edges":{},"distance":0.25}}"#,
+                            b.id, Self::usize_json(&pe.edge_indices)
+                        ),
+                        false,
+                    )
+                {
+                    self.picked_edges = None;
+                }
+            });
+            ui.columns(3, |c| {
+                if c[0].button("Tangent").clicked() { self.expand_picked_tangent_chains(); }
+                if c[1].button("Convex").clicked() { self.select_all_convex_edges(); }
+                if c[2].button("Clear").clicked() { self.picked_edges = None; }
+            });
+            return;
+        }
+
+        // 5. Picked Planar Face (`3` Mode)
+        if let Some(pf) = self.picked_face.clone()
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id).cloned()
+            && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index).cloned()
+        {
+            section_header(ui, &format!("Face #{} Direct Modeling", fm.face_index), Some((&format!("TNP #{}", fm.tag_id), ORANGE)));
+            ui.columns(3, |c| {
+                if accent_button(&mut c[0], "✎ Sketch (K)", GOLD, DARK_INK).clicked() {
+                    self.sketch.open_on_face(b.id, fm.face_index, b.name.clone(), fm.poly_2d.clone());
+                }
+                if soft_button(&mut c[1], "CPlane (␣)", TEAL).clicked() {
+                    self.toggle_construction_plane();
+                }
+                if c[2].button("Edges (^2)").clicked() {
+                    self.convert_selection(SelectMode::Edge);
+                }
+            });
+            ui.add(egui::Slider::new(&mut self.params.quick_pp_dist, -2.0..=2.5).text("Push/Pull"));
+            if accent_button(ui, "Apply Push / Pull (E)", ACCENT, DARK_INK).clicked()
+                && self.exec_cmd(
+                    &format!(r#"{{"op":"push_pull","id":{},"face_index":{},"distance":{:.4}}}"#, b.id, fm.face_index, self.params.quick_pp_dist),
+                    false,
+                )
+            {
+                self.picked_face = None;
+            }
+            ui.add(egui::Slider::new(&mut self.params.quick_shell_t, 0.08..=1.0).text("Shell Wall"));
+            if accent_button(ui, "Shell Hollow (O)", ORANGE, DARK_INK).clicked()
+                && self.exec_cmd(
+                    &format!(r#"{{"op":"shell","id":{},"face_index":{},"thickness":{:.4}}}"#, b.id, fm.face_index, self.params.quick_shell_t),
+                    false,
+                )
+            {
+                self.picked_face = None;
+            }
+            return;
+        }
+
+        // 6. Single Selected Body Inspector
+        if self.selected_ids.len() == 1
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0]).cloned()
+        {
+            let rep = b.kind.rep_info();
+            let (solid_c, bg_c, _) = rep_colors(rep.rgb);
+            section_header(ui, &b.name, Some((&format!("#{}", b.id), MUTED)));
+
+            egui::Frame::NONE
+                .fill(bg_c)
+                .stroke(Stroke::new(1.0, solid_c))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::same(7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(rep.title).strong().size(11.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            rep_pill(ui, rep);
+                        });
+                    });
+                    ui.label(RichText::new(rep.math).size(9.8).color(MUTED));
+                    ui.label(RichText::new(rep.ops).size(9.5).color(TEXT));
+                });
+
+            ui.columns(2, |c| {
+                for (i, (k, v)) in b.cache.metrics.iter().enumerate() {
+                    metric_frame().show(&mut c[i % 2], |ui| {
+                        ui.label(RichText::new(k).size(9.0).color(MUTED));
+                        ui.label(RichText::new(v).monospace().size(10.5));
+                    });
+                }
+            });
+
+            // Representation-specific live controls
+            match &b.kind {
+                BodyKind::Curve3D { closed, .. } => {
+                    section_header(ui, "3D Curve Modeling", None);
+                    ui.columns(2, |c| {
+                        if *closed {
+                            if accent_button(&mut c[0], "Extrude Solid (E)", ORANGE, DARK_INK).clicked() {
+                                self.start_modal_extrude_curve(b.id);
+                            }
+                        } else if accent_button(&mut c[0], "Drag CVs (1+G)", ACCENT, DARK_INK).clicked() {
+                            self.set_select_mode(SelectMode::Cv);
+                        }
+                        if soft_button(&mut c[1], "Pipe Tube (P)", TEAL).clicked() {
+                            self.start_modal_pipe(b.id);
+                        }
+                    });
+                    ui.columns(2, |c| {
+                        if c[0].button("Offset (O)").clicked() { self.start_modal_offset_curve(b.id); }
+                        if c[1].button("Rebuild Deg-3").clicked() {
+                            self.exec_cmd(&format!(r#"{{"op":"rebuild_curve","id":{},"degree":3,"spans":6}}"#, b.id), false);
+                        }
+                    });
+                    if soft_button(ui, if self.show_combs { "Hide Curvature Comb" } else { "Show Curvature Comb" }, TEAL).clicked() {
+                        self.show_combs = !self.show_combs;
+                    }
+                }
+                BodyKind::BezierGroup { continuity, .. } => {
+                    section_header(ui, "Class-A Continuity & Edge Align", None);
+                    ui.columns(5, |c| {
+                        for (i, lv) in ["RAW", "G0", "G1", "G2", "G3"].into_iter().enumerate() {
+                            let act = continuity == lv;
+                            if accent_button(&mut c[i], lv, if act { ORANGE } else { Color32::from_white_alpha(14) }, if act { DARK_INK } else { TEXT }).clicked() {
+                                self.exec_cmd(&format!(r#"{{"op":"align_class_a","id":{},"continuity":"{lv}","mode":"asymmetric","fair":true}}"#, b.id), false);
+                            }
+                        }
+                    });
+                    ui.columns(3, |c| {
+                        for (i, (m, lbl)) in [("asymmetric", "Asym"), ("symmetric", "Symmetric"), ("collinear", "Collinear")].into_iter().enumerate() {
+                            if c[i].button(lbl).clicked() {
+                                self.exec_cmd(&format!(r#"{{"op":"align_class_a","id":{},"continuity":"{continuity}","mode":"{m}","fair":true}}"#, b.id), false);
+                            }
+                        }
+                    });
+                    ui.columns(2, |c| {
+                        if accent_button(&mut c[0], "Thicken Sheet", ORANGE, DARK_INK).clicked() { self.open_tool(CreateTool::Thicken); }
+                        if soft_button(&mut c[1], "Combs", TEAL).clicked() { self.show_combs = !self.show_combs; }
+                    });
+                }
+                BodyKind::MultiSided { .. } => {
+                    section_header(ui, "Live Multi-Sided xNURBS Sculpt", None);
+                    let mut ch = ui.add(egui::Slider::new(&mut self.params.ms_bubble, -1.5..=1.8).text("Bubble Dome")).changed();
+                    ch |= ui.add(egui::Slider::new(&mut self.params.ms_fullness, 0.15..=1.2).text("Tension")).changed();
+                    if ch || accent_button(ui, "Apply xNURBS Update", ACCENT, DARK_INK).clicked() {
+                        self.exec_cmd(
+                            &format!(r#"{{"op":"update_multisided","id":{},"bubble":{:.3},"fullness":{:.3}}}"#, b.id, self.params.ms_bubble, self.params.ms_fullness),
+                            false,
+                        );
+                    }
+                }
+                BodyKind::NurbsGroup { .. } => {
+                    ui.columns(2, |c| {
+                        if accent_button(&mut c[0], "Drag CVs (1+G)", ACCENT, DARK_INK).clicked() { self.set_select_mode(SelectMode::Cv); }
+                        if accent_button(&mut c[1], "Thicken Sheet", ORANGE, DARK_INK).clicked() { self.open_tool(CreateTool::Thicken); }
+                    });
+                    ui.columns(2, |c| {
+                        if c[0].button("Unjoin Sheets").clicked() { self.run_action("unjoin"); }
+                        if soft_button(&mut c[1], "Combs", TEAL).clicked() { self.show_combs = !self.show_combs; }
+                    });
+                }
+                BodyKind::SubdCage { levels, polynomial, .. } => {
+                    section_header(ui, "SubD Conversion", None);
+                    ui.columns(2, |c| {
+                        if accent_button(&mut c[0], "G1 Gregory", if !*polynomial { ACCENT } else { Color32::from_white_alpha(14) }, if !*polynomial { DARK_INK } else { TEXT }).clicked() {
+                            self.exec_cmd(&format!(r#"{{"op":"subd_update","id":{},"levels":{levels},"polynomial":false}}"#, b.id), false);
+                        }
+                        if accent_button(&mut c[1], "Deg-5×5 STEP", if *polynomial { ACCENT } else { Color32::from_white_alpha(14) }, if *polynomial { DARK_INK } else { TEXT }).clicked() {
+                            self.exec_cmd(&format!(r#"{{"op":"subd_update","id":{},"levels":{levels},"polynomial":true}}"#, b.id), false);
+                        }
+                    });
+                    ui.columns(3, |c| {
+                        for (l, col) in c.iter_mut().enumerate() {
+                            if accent_button(col, &format!("L{l}"), if *levels == l { ORANGE } else { Color32::from_white_alpha(14) }, if *levels == l { DARK_INK } else { TEXT }).clicked() {
+                                self.exec_cmd(&format!(r#"{{"op":"subd_update","id":{},"levels":{l},"polynomial":{polynomial}}}"#, b.id), false);
+                            }
+                        }
+                    });
+                }
+                BodyKind::SolidBRep { .. } => {
+                    ui.columns(3, |c| {
+                        if accent_button(&mut c[0], "Edges (2)", GOLD, DARK_INK).clicked() { self.set_select_mode(SelectMode::Edge); }
+                        if accent_button(&mut c[1], "Faces (3)", ORANGE, DARK_INK).clicked() { self.set_select_mode(SelectMode::Face); }
+                        if c[2].button("Cut (C)").clicked() { self.open_tool(CreateTool::PlaneCut); }
+                    });
+                }
+                _ => {}
+            }
+
+            section_header(ui, "Direct Transform & Pattern", None);
+            ui.columns(3, |c| {
+                if accent_button(&mut c[0], "Move (G)", ACCENT, DARK_INK).clicked() { self.start_modal_move(); }
+                if c[1].button("Rotate (R)").clicked() { self.start_modal_rotate(); }
+                if c[2].button("Scale (S)").clicked() { self.start_modal_scale(); }
+            });
+            ui.columns(3, |c| {
+                if soft_button(&mut c[0], "Mirror", TEAL).clicked() { self.open_tool(CreateTool::Mirror); }
+                if c[1].button("Array").clicked() { self.open_tool(CreateTool::Array); }
+                if c[2].button("★ Asset").clicked() { self.save_selected_asset(); }
+            });
+            ui.columns(2, |c| {
+                if c[0].button("Duplicate (⇧D)").clicked() { self.run_action("duplicate"); }
+                if accent_button(&mut c[1], "Delete (X)", Color32::from_rgba_unmultiplied(248, 113, 113, 42), RED).clicked() {
+                    self.run_action("delete");
+                }
+            });
+            return;
+        }
+
+        // 7. Multi-Body Selection (>2)
+        if self.selected_ids.len() > 2 {
+            section_header(ui, "Multi-Body Selection", Some((&format!("{} items", self.selected_ids.len()), ACCENT)));
+            ui.columns(3, |c| {
+                if accent_button(&mut c[0], "Move (G)", ACCENT, DARK_INK).clicked() { self.start_modal_move(); }
+                if c[1].button("Rotate (R)").clicked() { self.start_modal_rotate(); }
+                if c[2].button("Scale (S)").clicked() { self.start_modal_scale(); }
+            });
+            ui.columns(2, |c| {
+                if soft_button(&mut c[0], "Join Bodies", TEAL).clicked() { self.run_action("join"); }
+                if c[1].button("Mirror (Alt+X)").clicked() { self.open_tool(CreateTool::Mirror); }
+            });
+            ui.columns(2, |c| {
+                if c[0].button("Group (^G)").clicked() { self.run_action("group"); }
+                if c[1].button("Ungroup").clicked() { self.run_action("ungroup"); }
+            });
+            if accent_button(ui, "Delete Selected", Color32::from_rgba_unmultiplied(248, 113, 113, 42), RED).clicked() {
+                self.run_action("delete");
+            }
+            return;
+        }
+
+        // 8. Clean Minimalist Direct-Modeling Quick Guide
+        section_header(ui, "Aether Studio · wgpu + egui", Some(("4× MSAA", GREEN)));
+        ui.label(
+            RichText::new(
+                "• 1–5: CV / Edge / Face / Body / All · Space: CPlane\n\
+                 • 1 + G: Live 3D CV Drag on Curves, NURBS & SubD\n\
+                 • G / R / S: Modal Transform (X/Y/Z lock, Tab, RMB OK)\n\
+                 • B: Drag Fillet (+) / Chamfer (−) · E: Push/Pull / Extrude\n\
+                 • L: Loft · ⇧P: Sweep · P: Pipe · Alt+X: Mirror · C: Cut\n\
+                 • F: 70+ Commands · ⇧Q: Pie Menu · [ / ]: Hide Panels",
+            )
+            .size(10.5)
+            .color(MUTED),
+        );
+        ui.columns(2, |c| {
+            if accent_button(&mut c[0], "✎ 2D Sketch (K)", ACCENT, DARK_INK).clicked() {
+                self.open_sketch_context();
+            }
+            if soft_button(&mut c[1], "⬡ xNURBS Patch", TEAL).clicked() {
+                self.open_tool(CreateTool::Xnurbs);
+            }
+        });
+        ui.columns(2, |c| {
+            if c[0].button("Rep Colors (T)").clicked() { self.run_action("toggle_rep"); }
+            if c[1].button("⤓ 2D .SVG Drawing").clicked() { self.export_file_dialog("svg"); }
+        });
+    }
+
+    // ===================== 7. Sleek Contextual Bottom Bar, Toast & Rep Legend =====================
+
+    pub fn show_bottom_bar_and_toast(&mut self, ctx: &egui::Context) {
+        // Rep Type floating legend when shader_mode == 6
+        if self.shader_mode == 6 {
+            egui::Area::new(egui::Id::unique("aether_rep_legend"))
+                .anchor(Align2::LEFT_BOTTOM, Vec2::new(68.0, -64.0))
+                .show(ctx, |ui| {
+                    modal_frame(8).show(ui, |ui| {
+                        section_header(ui, "Viewport: Rep Type", None);
+                        let rows = [
+                            (ACCENT, "SOLID · BREP",   "Planar Solid"),
+                            (GREEN,  "SOLID · CURVED", "Analytic Solid"),
+                            (TEAL,   "CURVE · 3D",     "NURBS Curve"),
+                            (VIOLET, "NURBS / xNURBS", "Parametric Sheet"),
+                            (GOLD,   "SUBD · NURBS",   "SubD → Splines"),
+                            (RED,    "POLY MESH",      "Triangle Mesh"),
+                        ];
+                        for (col, k, v) in rows {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("■").color(col));
+                                ui.label(RichText::new(k).strong().size(10.0));
+                                ui.label(RichText::new(v).size(9.5).color(MUTED));
+                            });
+                        }
+                    });
+                });
+        }
+
+        // Subtle status toast above bottom bar
+        if !self.toast.is_empty() {
+            egui::Area::new(egui::Id::unique("aether_toast"))
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -54.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    let frame = if self.toast_err {
+                        glass_frame(5)
+                            .fill(Color32::from_rgba_unmultiplied(50, 16, 22, 236))
+                            .stroke(Stroke::new(1.0, RED))
+                    } else {
+                        glass_frame(5)
+                    };
+                    frame.show(ui, |ui| {
+                        ui.label(
+                            RichText::new(&self.toast)
+                                .size(10.8)
+                                .color(if self.toast_err { Color32::from_rgb(254, 202, 202) } else { TEXT }),
+                        );
+                    });
+                });
+        }
+
+        // Single sleek bottom bar (morphs into Live Modal Prompt Strip!)
+        egui::Area::new(egui::Id::unique("aether_bottom_bar"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
+            .show(ctx, |ui| {
+                let frame = if self.modal.is_some() { modal_frame(6) } else { glass_frame(5) };
+                frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(m) = &self.modal {
+                            let (tag, val, hint) = match &m.kind {
+                                ModalKind::Move { axis, vec, .. } => (
+                                    "MOVE (G)",
+                                    format!("{} · Δ ({:.2}, {:.2}, {:.2})", axis.label(), vec.x, vec.y, vec.z),
+                                    "X/Y/Z Axis · ⇧X/Y/Z Plane · Tab Type · RMB/Enter OK · Esc Cancel",
+                                ),
+                                ModalKind::MoveCv { cv_index, axis, vec, .. } => (
+                                    "DRAG CV (G)",
+                                    format!("#{cv_index} · {} · Δ ({:.2}, {:.2}, {:.2})", axis.label(), vec.x, vec.y, vec.z),
+                                    "X/Y/Z Axis · Tab Type · RMB/Enter OK · Esc Cancel",
+                                ),
+                                ModalKind::Rotate { axis, deg, .. } => (
+                                    "ROTATE (R)",
+                                    format!("{} · {:+.1}°", axis.label(), deg),
+                                    "X/Y/Z Axis · Shift 1° · Tab Type · RMB/Enter OK · Esc Cancel",
+                                ),
+                                ModalKind::Scale { axis, factor, .. } => (
+                                    "SCALE (S)",
+                                    format!("{} · {:.2}×", axis.label(), factor),
+                                    "X/Y/Z Axis · Tab Type · RMB/Enter OK · Esc Cancel",
+                                ),
+                                ModalKind::Bevel { value, segments, .. } => (
+                                    if *value >= 0.0 { "FILLET (B+)" } else { "CHAMFER (B−)" },
+                                    format!("{:.2} ({segments} segs)", value.abs()),
+                                    "Drag + Fillet / − Chamfer · D Segs · Tab Type · RMB/Enter OK",
+                                ),
+                                ModalKind::PushPull { face_index, value, .. } => (
+                                    "PUSH / PULL (E)",
+                                    format!("Face #{face_index} · {:+.2}", value),
+                                    "Drag Normal · Tab Type · RMB/Enter OK · Esc Cancel",
+                                ),
+                                ModalKind::Shell { face_index, thickness, .. } => (
+                                    "SHELL (O)",
+                                    format!("Face #{face_index} · t={thickness:.2}"),
+                                    "Drag Wall · Tab Type · RMB/Enter OK · Esc Cancel",
+                                ),
+                                ModalKind::ExtrudeCurve { depth, .. } => (
+                                    "EXTRUDE CURVE (E)",
+                                    format!("depth={depth:.2}"),
+                                    "Drag Depth · Tab Type · RMB/Enter OK · Esc Cancel",
+                                ),
+                                ModalKind::Pipe { radius, .. } => (
+                                    "PIPE (P)",
+                                    format!("R={radius:.2}"),
+                                    "Drag Radius · Tab Type · RMB/Enter OK · Esc Cancel",
+                                ),
+                                ModalKind::OffsetCurve { distance, .. } => (
+                                    "OFFSET CURVE (O)",
+                                    format!("{:+.2}", distance),
+                                    "Drag Offset · Tab Type · RMB/Enter OK · Esc Cancel",
+                                ),
+                            };
+                            ui.label(RichText::new(tag).strong().color(ACCENT));
+                            ui.label(RichText::new(val).monospace().strong().color(GOLD));
+                            ui.label(RichText::new(hint).size(10.2).color(MUTED));
+                            return;
+                        }
+
+                        // Undo / Redo
+                        if ui.button("↶").on_hover_text("Undo (Ctrl+Z)").clicked() { self.run_action("undo"); }
+                        if ui.button("↷").on_hover_text("Redo (Ctrl+Y)").clicked() { self.run_action("redo"); }
+                        ui.separator();
+
+                        let curve_ids = self.selected_curve_ids();
+                        if self.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty()) {
+                            if soft_button(ui, "Fillet / Chamfer [B]", GOLD).clicked() { self.start_modal_bevel(); }
+                            if ui.button("Tangent Chain").clicked() { self.expand_picked_tangent_chains(); }
+                            if ui.button("All Convex").clicked() { self.select_all_convex_edges(); }
+                            if ui.button("Parent Body [^4]").clicked() { self.convert_selection(SelectMode::Body); }
+                        } else if self.picked_face.is_some() {
+                            if soft_button(ui, "Push / Pull [E]", ORANGE).clicked() { self.start_modal_push_pull(); }
+                            if soft_button(ui, "Shell [O]", ORANGE).clicked() { self.start_modal_shell(); }
+                            if soft_button(ui, "Sketch [K]", GOLD).clicked() { self.open_sketch_context(); }
+                            if soft_button(ui, "CPlane [␣]", TEAL).clicked() { self.toggle_construction_plane(); }
+                            if ui.button("Edges [^2]").clicked() { self.convert_selection(SelectMode::Edge); }
+                        } else if self.picked_cv.is_some() {
+                            if soft_button(ui, "Drag CV Live [G]", ACCENT).clicked() { self.start_modal_move(); }
+                            if ui.button("Combs").clicked() { self.run_action("toggle_combs"); }
+                            if ui.button("Parent Body [^4]").clicked() { self.convert_selection(SelectMode::Body); }
+                        } else if curve_ids.len() >= 2 {
+                            if soft_button(ui, &format!("Loft ({}) [L]", curve_ids.len()), ACCENT).clicked() { self.run_action("loft"); }
+                            if soft_button(ui, "Sweep [⇧P]", TEAL).clicked() { self.run_action("sweep"); }
+                            if curve_ids.len() == 2 && ui.button("Bridge G1").clicked() { self.run_action("bridge_curves"); }
+                            if curve_ids.len() == 4 && soft_button(ui, "Square Patch", GOLD).clicked() { self.run_action("square"); }
+                        } else if curve_ids.len() == 1 && self.selected_ids.len() == 1 {
+                            let cid = curve_ids[0];
+                            let is_closed = self.doc.bodies.iter().find(|b| b.id == cid).is_some_and(|b| matches!(b.kind, BodyKind::Curve3D { closed: true, .. }));
+                            if is_closed && soft_button(ui, "Extrude Solid [E]", ORANGE).clicked() { self.start_modal_extrude_curve(cid); }
+                            if soft_button(ui, "Pipe [P]", TEAL).clicked() { self.start_modal_pipe(cid); }
+                            if ui.button("Offset [O]").clicked() { self.start_modal_offset_curve(cid); }
+                            if soft_button(ui, "Edit CVs [1]", ACCENT).clicked() { self.set_select_mode(SelectMode::Cv); }
+                            if ui.button("Combs").clicked() { self.run_action("toggle_combs"); }
+                        } else if self.selected_ids.len() == 2 {
+                            if soft_button(ui, "Cut A\\B [Q]", ORANGE).clicked() { self.do_boolean("difference"); }
+                            if soft_button(ui, "Union A∪B", ACCENT).clicked() { self.do_boolean("union"); }
+                            if ui.button("Intersect").clicked() { self.do_boolean("intersection"); }
+                            if ui.button("Join").clicked() { self.run_action("join"); }
+                        } else if !self.selected_ids.is_empty() {
+                            if soft_button(ui, "Move [G]", ACCENT).clicked() { self.start_modal_move(); }
+                            if ui.button("Rotate [R]").clicked() { self.start_modal_rotate(); }
+                            if ui.button("Scale [S]").clicked() { self.start_modal_scale(); }
+                            if soft_button(ui, "Mirror [Alt+X]", TEAL).clicked() { self.open_tool(CreateTool::Mirror); }
+                            if ui.button("Array").clicked() { self.open_tool(CreateTool::Array); }
+                            if ui.button("Cut [C]").clicked() { self.open_tool(CreateTool::PlaneCut); }
+                            if ui.button("Dup [⇧D]").clicked() { self.run_action("duplicate"); }
+                            if ui.button("Del [X]").clicked() { self.run_action("delete"); }
+                        } else {
+                            if soft_button(ui, "2D Sketch [K]", ACCENT).clicked() { self.open_sketch_context(); }
+                            if soft_button(ui, "3D Spline", TEAL).clicked() { self.open_tool(CreateTool::CurveSpline); }
+                            if ui.button("Box").clicked() { self.open_tool(CreateTool::Box); }
+                            if ui.button("xNURBS").clicked() { self.open_tool(CreateTool::Xnurbs); }
+                            if soft_button(ui, "Commands [F]", GOLD).clicked() { self.run_action("search"); }
+                        }
+                    });
+                });
+            });
+    }
+
+    // ===================== 8. Fuzzy Command Search Palette (`F`) =====================
+
+    pub fn show_command_palette(&mut self, ctx: &egui::Context) {
+        if !self.palette_open {
+            return;
+        }
+        let mut chosen: Option<&'static str> = None;
+        let mut close = false;
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+
+        let q = self.palette_query.trim().to_lowercase();
+        let matches: Vec<&PaletteCmd> = PALETTE_CMDS
+            .iter()
+            .filter(|c| {
+                q.is_empty()
+                    || c.name.to_lowercase().contains(&q)
+                    || c.cat.to_lowercase().contains(&q)
+                    || c.kbd.to_lowercase().contains(&q)
+            })
+            .collect();
+
+        if !matches.is_empty() {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                self.palette_sel = (self.palette_sel + 1) % matches.len();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                self.palette_sel = (self.palette_sel + matches.len() - 1) % matches.len();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                chosen = Some(matches[self.palette_sel.min(matches.len() - 1)].action);
+            }
+        }
+        self.palette_sel = self.palette_sel.min(matches.len().saturating_sub(1));
+
+        egui::Area::new(egui::Id::unique("aether_cmd_palette"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 74.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                modal_frame(10).show(ui, |ui| {
+                    ui.set_width(450.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.palette_query)
+                            .desired_width(446.0)
+                            .hint_text("Search 70+ CAD commands (loft, sweep, xnurbs, mirror, cut, svg, combs)..."),
+                    );
+                    resp.request_focus();
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                        for (i, c) in matches.iter().enumerate() {
+                            let is_sel = i == self.palette_sel;
+                            let row = egui::Frame::NONE
+                                .fill(if is_sel { Color32::from_rgba_unmultiplied(56, 189, 248, 44) } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::new(1.0, if is_sel { ACCENT } else { Color32::TRANSPARENT }))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(c.cat.to_uppercase()).size(9.0).color(MUTED));
+                                        ui.label(RichText::new(c.name).strong().size(11.5));
+                                        if !c.kbd.is_empty() {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(RichText::new(c.kbd).monospace().size(10.0).color(ACCENT));
+                                            });
+                                        }
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if row.hovered() {
+                                self.palette_sel = i;
+                            }
+                            if row.clicked() {
+                                chosen = Some(c.action);
+                            }
+                        }
+                    });
+                });
+            });
+
+        if close {
+            self.palette_open = false;
+        }
+        if let Some(act) = chosen {
+            self.palette_open = false;
+            self.run_action(act);
+        }
+    }
+
+    // ===================== 9. Context-Aware Radial Pie Menu (`Shift+Q`) =====================
+
+    pub fn show_pie_menu(&mut self, ctx: &egui::Context) {
+        if !self.pie_open {
+            return;
+        }
+        let curves = self.selected_curve_ids();
+        let items: Vec<PieItem> = if self.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty()) {
+            vec![
+                PieItem { label: "Fillet / Bevel", kbd: "B",  action: "bevel" },
+                PieItem { label: "Tangent Chain",  kbd: "",   action: "expand_tangent" },
+                PieItem { label: "All Convex",     kbd: "",   action: "all_convex" },
+                PieItem { label: "Parent Body",    kbd: "^4", action: "conv_body" },
+                PieItem { label: "Face Mode",      kbd: "3",  action: "mode_face" },
+                PieItem { label: "Rep Colors",     kbd: "T",  action: "toggle_rep" },
+                PieItem { label: "2D .SVG",        kbd: "",   action: "exp_svg" },
+                PieItem { label: "Search",         kbd: "F",  action: "search" },
+            ]
+        } else if self.picked_face.is_some() {
+            vec![
+                PieItem { label: "Push / Pull",  kbd: "E",  action: "push_pull" },
+                PieItem { label: "Shell Hollow", kbd: "O",  action: "shell" },
+                PieItem { label: "Sketch Face",  kbd: "K",  action: "sketch" },
+                PieItem { label: "Align CPlane", kbd: "␣",  action: "cplane" },
+                PieItem { label: "Edges",        kbd: "^2", action: "conv_edge" },
+                PieItem { label: "Parent Body",  kbd: "^4", action: "conv_body" },
+                PieItem { label: "Rep Colors",   kbd: "T",  action: "toggle_rep" },
+                PieItem { label: "Search",       kbd: "F",  action: "search" },
+            ]
+        } else if !curves.is_empty() {
+            vec![
+                PieItem { label: if curves.len() >= 2 { "Loft Curves" } else { "Extrude" }, kbd: if curves.len() >= 2 { "L" } else { "E" }, action: if curves.len() >= 2 { "loft" } else { "extrude_curve" } },
+                PieItem { label: if curves.len() >= 2 { "Sweep" } else { "Pipe Tube" }, kbd: if curves.len() >= 2 { "⇧P" } else { "P" }, action: if curves.len() >= 2 { "sweep" } else { "pipe" } },
+                PieItem { label: "Offset Curve", kbd: "O",     action: "offset_curve" },
+                PieItem { label: "Drag CVs",     kbd: "1",     action: "mode_cv" },
+                PieItem { label: "Curv Combs",   kbd: "",      action: "toggle_combs" },
+                PieItem { label: "Move",         kbd: "G",     action: "move" },
+                PieItem { label: "Mirror",       kbd: "Alt+X", action: "tool_mirror" },
+                PieItem { label: "Search",       kbd: "F",     action: "search" },
+            ]
+        } else if !self.selected_ids.is_empty() {
+            vec![
+                PieItem { label: "Move",        kbd: "G",     action: "move" },
+                PieItem { label: "Rotate",      kbd: "R",     action: "rotate" },
+                PieItem { label: "Scale",       kbd: "S",     action: "scale" },
+                PieItem { label: "Mirror",      kbd: "Alt+X", action: "tool_mirror" },
+                PieItem { label: "Plane Cut",   kbd: "C",     action: "tool_cut" },
+                PieItem { label: "Boolean Cut", kbd: "Q",     action: "bool_diff" },
+                PieItem { label: "Array",       kbd: "",      action: "tool_array" },
+                PieItem { label: "Delete",      kbd: "X",     action: "delete" },
+            ]
+        } else {
+            vec![
+                PieItem { label: "2D Sketch", kbd: "K", action: "sketch" },
+                PieItem { label: "3D Spline", kbd: "",  action: "tool_spline" },
+                PieItem { label: "Box Solid", kbd: "",  action: "tool_box" },
+                PieItem { label: "Cylinder",  kbd: "",  action: "tool_cyl" },
+                PieItem { label: "xNURBS",    kbd: "",  action: "tool_xnurbs" },
+                PieItem { label: "Loft Surf", kbd: "L", action: "loft" },
+                PieItem { label: "2D .SVG",   kbd: "",  action: "exp_svg" },
+                PieItem { label: "Search",    kbd: "F", action: "search" },
+            ]
+        };
+
+        if let Some(act) = show_radial_pie_menu(ctx, self.pie_center, &items) {
+            self.pie_open = false;
+            if act != "__close" {
+                self.run_action(act);
+            }
+        }
+    }
+}

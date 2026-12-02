@@ -1,0 +1,2117 @@
+use std::collections::HashSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Pos2, Rect, Sense, Vec2};
+use kernel_geom::ParametricCurve;
+use kernel_math::DVec3;
+
+use crate::camera::{
+    Camera, GizmoHandle, MAT4_IDENTITY, Mat4, build_arrow_segments, mat4_rotate_pivot,
+    mat4_scale_pivot, mat4_translate, pick_curve_body, pick_cv, pick_edge, pick_gizmo,
+    pick_surface, project_to_screen,
+};
+use crate::document::{BodyKind, StudioDoc};
+use crate::sketch_ui::{SketchModalState, SketchSubmitAction, show_sketch_modal};
+use crate::theme::apply_studio_theme;
+use crate::viewport::{
+    BodyDrawCmd, BodyUpload, DynamicLineBatch, DynamicPointBatch, ViewportFrame, build_doc_uploads,
+    init_viewport_renderer, viewport_paint_callback,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectMode {
+    Cv,
+    Edge,
+    Face,
+    Body,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutlinerTab {
+    Scene,
+    Assets,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepFilter {
+    All,
+    Solid,
+    Curve,
+    Nurbs,
+    Subd,
+    Polygon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopPopover {
+    Shade,
+    File,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateTool {
+    CurveSpline,
+    CurveCircle,
+    CurveSlot,
+    CurveLine,
+    Box,
+    Cylinder,
+    Sphere,
+    Loft,
+    Sweep,
+    Square,
+    Xnurbs,
+    G2Fillet,
+    Revolve,
+    ClassA,
+    Subd,
+    Sdf,
+    Mirror,
+    Array,
+    PlaneCut,
+    Thicken,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstructionPlane {
+    pub origin: DVec3,
+    pub u: DVec3,
+    pub v: DVec3,
+    pub n: DVec3,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PickedCv {
+    pub body_id: u64,
+    pub cv_index: usize,
+    pub pt: DVec3,
+}
+
+#[derive(Debug, Clone)]
+pub struct PickedFace {
+    pub body_id: u64,
+    pub face_index: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PickedEdges {
+    pub body_id: u64,
+    pub edge_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FailFlash {
+    pub body_id: u64,
+    pub edges: Vec<usize>,
+    pub face: Option<usize>,
+    pub until: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalAxis {
+    Free,
+    X,
+    Y,
+    Z,
+    Xy,
+    Xz,
+    Yz,
+    Xyz,
+}
+
+impl ModalAxis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => "FREE",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+            Self::Xy => "XY",
+            Self::Xz => "XZ",
+            Self::Yz => "YZ",
+            Self::Xyz => "XYZ",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ModalKind {
+    Move { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, vec: DVec3, value: f64 },
+    MoveCv { body_id: u64, cv_index: usize, pivot: DVec3, axis: ModalAxis, vec: DVec3, value: f64 },
+    Rotate { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, deg: f64 },
+    Scale { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, factor: f64 },
+    Bevel { body_id: u64, edges: Vec<usize>, value: f64, segments: usize },
+    PushPull { body_id: u64, face_index: usize, normal: DVec3, value: f64 },
+    Shell { body_id: u64, face_index: usize, thickness: f64 },
+    ExtrudeCurve { body_id: u64, depth: f64, draft_deg: f64 },
+    Pipe { body_id: u64, radius: f64 },
+    OffsetCurve { body_id: u64, distance: f64 },
+}
+
+#[derive(Debug, Clone)]
+pub struct ModalOp {
+    pub kind: ModalKind,
+    pub start_pos: Pos2,
+    pub focus_num: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GizmoDrag {
+    pub handle: GizmoHandle,
+    pub start_pos: Pos2,
+    pub screen_axis: Vec2,
+    pub value: f64,
+}
+
+/// Persistent parameter values for creation & operation tool forms in the Inspector.
+#[derive(Debug, Clone)]
+pub struct ToolParams {
+    pub box_w: f64,
+    pub box_d: f64,
+    pub box_h: f64,
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub pos_z: f64,
+    pub cyl_r: f64,
+    pub cyl_h: f64,
+    pub sph_r: f64,
+    pub curve_len: f64,
+    pub curve_amp: f64,
+    pub curve_r: f64,
+    pub curve_w: f64,
+    pub curve_subkind: String,
+    pub curve_turns: f64,
+    pub xnurbs_sides: usize,
+    pub xnurbs_cont: String,
+    pub xnurbs_bubble: f64,
+    pub xnurbs_tension: f64,
+    pub g2_mode: String,
+    pub g2_r0: f64,
+    pub g2_r1: f64,
+    pub rev_base_r: f64,
+    pub rev_neck_r: f64,
+    pub rev_h: f64,
+    pub rev_sweep: f64,
+    pub ca_crown_a: f64,
+    pub ca_crown_b: f64,
+    pub ca_cont: String,
+    pub subd_topo: String,
+    pub subd_valence: usize,
+    pub subd_levels: usize,
+    pub sdf_mode: String,
+    pub sdf_k: f64,
+    pub sdf_res: usize,
+    pub mirror_plane: String,
+    pub mirror_union: bool,
+    pub array_radial: bool,
+    pub array_count: usize,
+    pub array_step: f64,
+    pub plane_cut_axis: String,
+    pub plane_cut_keep: String,
+    pub thicken_val: f64,
+    pub keep_tool_bool: bool,
+    pub quick_fillet_r: f64,
+    pub quick_fillet_segs: usize,
+    pub quick_pp_dist: f64,
+    pub quick_shell_t: f64,
+    pub curve_array_count: usize,
+    pub ms_bubble: f64,
+    pub ms_fullness: f64,
+}
+
+impl Default for ToolParams {
+    fn default() -> Self {
+        Self {
+            box_w: 3.0,
+            box_d: 3.0,
+            box_h: 2.0,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            pos_z: 0.0,
+            cyl_r: 0.9,
+            cyl_h: 3.2,
+            sph_r: 1.8,
+            curve_len: 4.6,
+            curve_amp: 0.9,
+            curve_r: 1.8,
+            curve_w: 1.4,
+            curve_subkind: "rect".into(),
+            curve_turns: 2.0,
+            xnurbs_sides: 5,
+            xnurbs_cont: "G2".into(),
+            xnurbs_bubble: 0.60,
+            xnurbs_tension: 0.55,
+            g2_mode: "g2".into(),
+            g2_r0: 0.60,
+            g2_r1: 1.05,
+            rev_base_r: 1.8,
+            rev_neck_r: 0.9,
+            rev_h: 3.8,
+            rev_sweep: 300.0,
+            ca_crown_a: 0.4,
+            ca_crown_b: -0.8,
+            ca_cont: "G3".into(),
+            subd_topo: "bipyramid".into(),
+            subd_valence: 5,
+            subd_levels: 1,
+            sdf_mode: "sharp".into(),
+            sdf_k: 0.0,
+            sdf_res: 32,
+            mirror_plane: "yz".into(),
+            mirror_union: false,
+            array_radial: true,
+            array_count: 6,
+            array_step: 3.8,
+            plane_cut_axis: "x".into(),
+            plane_cut_keep: "both".into(),
+            thicken_val: 0.25,
+            keep_tool_bool: false,
+            quick_fillet_r: 0.20,
+            quick_fillet_segs: 10,
+            quick_pp_dist: 0.60,
+            quick_shell_t: 0.30,
+            curve_array_count: 5,
+            ms_bubble: 0.50,
+            ms_fullness: 0.50,
+        }
+    }
+}
+
+/// Complete native `wgpu` + `egui` Aether Studio CAD application.
+#[derive(Debug)]
+pub struct StudioApp {
+    pub doc: StudioDoc,
+    pub doc_rev: u64,
+    pub cached_uploads: Option<Arc<Vec<BodyUpload>>>,
+    pub cam: Camera,
+    pub last_vp: Mat4,
+    pub last_viewport_rect: Rect,
+    pub last_pointer: Pos2,
+    pub start_time: Instant,
+
+    // Selection & Modes
+    pub select_mode: SelectMode,
+    pub selected_ids: Vec<u64>,
+    pub picked_cv: Option<PickedCv>,
+    pub picked_face: Option<PickedFace>,
+    pub picked_edges: Option<PickedEdges>,
+    pub tangent_prop: bool,
+
+    // UI State
+    pub preset_name: String,
+    pub ol_tab: OutlinerTab,
+    pub rep_filter: RepFilter,
+    pub search_query: String,
+    pub collapsed_groups: HashSet<String>,
+    pub ol_collapsed: bool,
+    pub insp_collapsed: bool,
+    pub open_popover: Option<TopPopover>,
+    pub create_tool: Option<CreateTool>,
+    pub params: ToolParams,
+
+    // Viewport Rendering Settings
+    pub shader_mode: i32,
+    pub mat_tint: [f32; 3],
+    pub show_edges: bool,
+    pub show_wire: bool,
+    pub show_cage: bool,
+    pub show_combs: bool,
+    pub section_axis: i32, // 0=Off, 1=X, 2=Y, 3=Z
+    pub section_pos: f32,
+    pub section_sign: f32,
+    pub cplane: Option<ConstructionPlane>,
+
+    // Interactive Tools
+    pub modal: Option<ModalOp>,
+    pub gizmo_drag: Option<GizmoDrag>,
+    pub hovered_gizmo_axis: Option<&'static str>,
+    pub fail_flash: Option<FailFlash>,
+    pub toast: String,
+    pub toast_err: bool,
+
+    // Overlays
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_sel: usize,
+    pub pie_open: bool,
+    pub pie_center: Pos2,
+    pub sketch: SketchModalState,
+}
+
+impl StudioApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        apply_studio_theme(&cc.egui_ctx);
+        if let Some(rs) = &cc.wgpu_render_state {
+            init_viewport_renderer(rs);
+        }
+        Self::new_headless()
+    }
+
+    pub fn new_headless() -> Self {
+        let doc = StudioDoc::new();
+        let mut cam = Camera::default();
+        cam.frame_scene(&doc, &[]);
+        let uploads = build_doc_uploads(&doc);
+        let msg = doc.last_message.clone();
+        Self {
+            doc,
+            doc_rev: 1,
+            cached_uploads: Some(uploads),
+            cam,
+            last_vp: MAT4_IDENTITY,
+            last_viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)),
+            last_pointer: Pos2::new(640.0, 400.0),
+            start_time: Instant::now(),
+            select_mode: SelectMode::Body,
+            selected_ids: Vec::new(),
+            picked_cv: None,
+            picked_face: None,
+            picked_edges: None,
+            tangent_prop: true,
+            preset_name: "starter".into(),
+            ol_tab: OutlinerTab::Scene,
+            rep_filter: RepFilter::All,
+            search_query: String::new(),
+            collapsed_groups: HashSet::new(),
+            ol_collapsed: false,
+            insp_collapsed: false,
+            open_popover: None,
+            create_tool: None,
+            params: ToolParams::default(),
+            shader_mode: 0,
+            mat_tint: [1.0, 1.0, 1.0],
+            show_edges: true,
+            show_wire: false,
+            show_cage: true,
+            show_combs: false,
+            section_axis: 0,
+            section_pos: 0.0,
+            section_sign: 1.0,
+            cplane: None,
+            modal: None,
+            gizmo_drag: None,
+            hovered_gizmo_axis: None,
+            fail_flash: None,
+            toast: msg,
+            toast_err: false,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_sel: 0,
+            pie_open: false,
+            pie_center: Pos2::new(640.0, 400.0),
+            sketch: SketchModalState::default(),
+        }
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>, err: bool) {
+        self.toast = msg.into();
+        self.toast_err = err;
+    }
+
+    /// Executes any `StudioDoc` command inside a panic-safe snapshot so kernel edge cases never crash the UI.
+    pub fn exec_cmd(&mut self, json: &str, reframe: bool) -> bool {
+        let mut working = self.doc.clone();
+        let outcome = catch_unwind(AssertUnwindSafe(|| working.execute_command(json)));
+        match outcome {
+            Ok(Ok(msg)) => {
+                self.doc = working;
+                self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
+                self.cached_uploads = Some(build_doc_uploads(&self.doc));
+                self.fail_flash = None;
+                self.set_toast(msg, false);
+                self.reconcile_selection();
+                if reframe {
+                    self.cam.frame_scene(&self.doc, &self.selected_ids);
+                }
+                true
+            }
+            Ok(Err(e)) => {
+                self.set_toast(e, true);
+                self.trigger_fail_flash_from_selection();
+                false
+            }
+            Err(_) => {
+                self.set_toast(
+                    "Kernel operation aborted safely (geometry limit reached — try smaller radius)",
+                    true,
+                );
+                self.trigger_fail_flash_from_selection();
+                false
+            }
+        }
+    }
+
+    fn trigger_fail_flash_from_selection(&mut self) {
+        let until = Instant::now() + Duration::from_millis(1800);
+        if let Some(pe) = &self.picked_edges {
+            self.fail_flash = Some(FailFlash {
+                body_id: pe.body_id,
+                edges: pe.edge_indices.clone(),
+                face: None,
+                until,
+            });
+        } else if let Some(pf) = &self.picked_face {
+            self.fail_flash = Some(FailFlash {
+                body_id: pf.body_id,
+                edges: Vec::new(),
+                face: Some(pf.face_index),
+                until,
+            });
+        }
+    }
+
+    fn reconcile_selection(&mut self) {
+        let live: HashSet<u64> = self.doc.bodies.iter().map(|b| b.id).collect();
+        self.selected_ids.retain(|id| live.contains(id));
+        if self.picked_face.as_ref().is_some_and(|p| !live.contains(&p.body_id)) {
+            self.picked_face = None;
+        }
+        if self.picked_edges.as_ref().is_some_and(|p| !live.contains(&p.body_id)) {
+            self.picked_edges = None;
+        }
+        if let Some(cv) = &mut self.picked_cv {
+            if let Some(body) = self.doc.bodies.iter().find(|b| b.id == cv.body_id)
+                && let Some(&pt) = body.cache.cv_points.get(cv.cv_index)
+            {
+                cv.pt = pt;
+            } else {
+                self.picked_cv = None;
+            }
+        }
+    }
+
+    pub fn select_body(&mut self, id: u64, additive: bool) {
+        if additive && !self.selected_ids.is_empty() {
+            if self.selected_ids.contains(&id) {
+                self.selected_ids.retain(|&x| x != id);
+            } else {
+                self.selected_ids.push(id);
+            }
+        } else {
+            self.selected_ids = vec![id];
+        }
+        self.picked_face = None;
+        self.picked_edges = None;
+        self.picked_cv = None;
+        self.sync_multisided_sliders();
+    }
+
+    pub fn sync_multisided_sliders(&mut self) {
+        if self.selected_ids.len() == 1
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0])
+            && let BodyKind::MultiSided { patch, .. } = &b.kind
+        {
+            let mut bc = DVec3::ZERO;
+            for r in patch.ribbons() {
+                bc += r.position.evaluate(0.5).point;
+            }
+            bc = bc / (patch.sides() as f64);
+            self.params.ms_bubble = patch.center_point.z - bc.z;
+            self.params.ms_fullness = patch.fullness;
+        }
+    }
+
+    pub fn selected_curve_ids(&self) -> Vec<u64> {
+        self.selected_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.doc
+                    .bodies
+                    .iter()
+                    .any(|b| b.id == *id && matches!(b.kind, BodyKind::Curve3D { .. }))
+            })
+            .collect()
+    }
+
+    pub fn ids_json(ids: &[u64]) -> String {
+        let inner: Vec<String> = ids.iter().map(u64::to_string).collect();
+        format!("[{}]", inner.join(","))
+    }
+
+    pub fn usize_json(vals: &[usize]) -> String {
+        let inner: Vec<String> = vals.iter().map(usize::to_string).collect();
+        format!("[{}]", inner.join(","))
+    }
+
+    pub fn cplane_json_fields(&self) -> String {
+        if let Some(cp) = &self.cplane {
+            format!(
+                r#","ox":{:.5},"oy":{:.5},"oz":{:.5},"ux":{:.5},"uy":{:.5},"uz":{:.5},"vx":{:.5},"vy":{:.5},"vz":{:.5},"nx":{:.5},"ny":{:.5},"nz":{:.5}"#,
+                cp.origin.x, cp.origin.y, cp.origin.z,
+                cp.u.x, cp.u.y, cp.u.z,
+                cp.v.x, cp.v.y, cp.v.z,
+                cp.n.x, cp.n.y, cp.n.z,
+            )
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn set_select_mode(&mut self, mode: SelectMode) {
+        self.select_mode = mode;
+        if !matches!(mode, SelectMode::Cv | SelectMode::All) {
+            self.picked_cv = None;
+        }
+        if !matches!(mode, SelectMode::Face | SelectMode::All) {
+            self.picked_face = None;
+        }
+        if !matches!(mode, SelectMode::Edge | SelectMode::All) {
+            self.picked_edges = None;
+        }
+        let msg = match mode {
+            SelectMode::Cv => "CV Mode (1): Click any Curve/NURBS/Bézier/SubD control vertex → press G to drag live in 3D!",
+            SelectMode::Edge => "Edge Mode (2): Click sharp edge (Tangent Propagation ON) → press B to drag Fillet (+) or Chamfer (−)",
+            SelectMode::Face => "Face Mode (3): Click planar face → Push/Pull (E), Shell (O), Sketch (K), or CPlane (Space)",
+            SelectMode::Body => "Body Mode (4): Move (G), Rotate (R), Scale (S), Mirror (Alt+X), Boolean (Q), Loft (L), Pipe (P)",
+            SelectMode::All => "Smart All Mode (5): Auto-picks sharp Edges, 3D Curves, Faces & Bodies",
+        };
+        self.set_toast(msg, false);
+    }
+
+    pub fn convert_selection(&mut self, target: SelectMode) {
+        if target == SelectMode::Edge {
+            if let Some(pf) = &self.picked_face
+                && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
+                && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
+                && !fm.edge_indices.is_empty()
+            {
+                let edges = fm.edge_indices.clone();
+                let bid = b.id;
+                let fi = fm.face_index;
+                self.picked_face = None;
+                self.picked_edges = Some(PickedEdges { body_id: bid, edge_indices: edges.clone() });
+                self.set_select_mode(SelectMode::Edge);
+                self.set_toast(format!("Converted Face #{fi} → {} boundary edge(s)", edges.len()), false);
+                return;
+            }
+            if self.selected_ids.len() == 1
+                && let Some(b) = self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0])
+                && !b.cache.edges_meta.is_empty()
+            {
+                let edges: Vec<usize> = b.cache.edges_meta.iter().map(|e| e.edge_index).collect();
+                let bid = b.id;
+                self.picked_face = None;
+                self.picked_edges = Some(PickedEdges { body_id: bid, edge_indices: edges.clone() });
+                self.set_select_mode(SelectMode::Edge);
+                self.set_toast(format!("Converted Body → {} sharp edges", edges.len()), false);
+                return;
+            }
+        } else if target == SelectMode::Body {
+            let bid = self
+                .picked_edges
+                .as_ref()
+                .map(|p| p.body_id)
+                .or_else(|| self.picked_face.as_ref().map(|p| p.body_id))
+                .or_else(|| self.picked_cv.as_ref().map(|p| p.body_id))
+                .or_else(|| self.selected_ids.first().copied());
+            if let Some(id) = bid {
+                self.selected_ids = vec![id];
+                self.set_select_mode(SelectMode::Body);
+                return;
+            }
+        }
+        self.set_select_mode(target);
+    }
+
+    pub fn toggle_construction_plane(&mut self) {
+        if self.cplane.is_some() && self.picked_face.is_none() {
+            self.cplane = None;
+            self.set_toast("Construction Plane reset to World XY", false);
+            return;
+        }
+        if let Some(pf) = &self.picked_face
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
+            && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
+        {
+            let n = fm.normal.normalize();
+            let hint = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+            let u = hint.cross(n).normalize();
+            let v = n.cross(u).normalize();
+            self.cplane = Some(ConstructionPlane {
+                origin: fm.centroid,
+                u,
+                v,
+                n,
+                label: format!("Face #{}", fm.face_index),
+            });
+            self.set_toast(
+                format!("Construction Plane aligned to Face #{} (Space resets)", fm.face_index),
+                false,
+            );
+            return;
+        }
+        if self.selected_ids.len() == 1
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0])
+        {
+            let c = DVec3::new(
+                0.5 * (b.cache.aabb_min.x + b.cache.aabb_max.x),
+                0.5 * (b.cache.aabb_min.y + b.cache.aabb_max.y),
+                b.cache.aabb_max.z,
+            );
+            self.cplane = Some(ConstructionPlane {
+                origin: c,
+                u: DVec3::X,
+                v: DVec3::Y,
+                n: DVec3::Z,
+                label: format!("{} Top", b.name),
+            });
+            self.set_toast(format!("Construction Plane placed on top of {} (Z={:.2})", b.name, c.z), false);
+            return;
+        }
+        if self.cplane.is_some() {
+            self.cplane = None;
+            self.set_toast("Construction Plane reset to World XY", false);
+        } else {
+            self.cplane = Some(ConstructionPlane {
+                origin: DVec3::new(0.0, 0.0, 1.5),
+                u: DVec3::X,
+                v: DVec3::Z,
+                n: -DVec3::Y,
+                label: "Front XZ".into(),
+            });
+            self.set_toast("Construction Plane set to Front XZ (Space resets)", false);
+        }
+    }
+
+    pub fn open_tool(&mut self, tool: CreateTool) {
+        self.modal = None;
+        self.create_tool = Some(tool);
+        self.insp_collapsed = false;
+    }
+
+    // ===================== Modal Command Lifecycle =====================
+
+    pub fn compute_selection_pivot(&self, ids: &[u64]) -> DVec3 {
+        let mut mn = DVec3::splat(f64::INFINITY);
+        let mut mx = DVec3::splat(f64::NEG_INFINITY);
+        let mut any = false;
+        for &id in ids {
+            if let Some(b) = self.doc.bodies.iter().find(|x| x.id == id) {
+                any = true;
+                mn = DVec3::new(mn.x.min(b.cache.aabb_min.x), mn.y.min(b.cache.aabb_min.y), mn.z.min(b.cache.aabb_min.z));
+                mx = DVec3::new(mx.x.max(b.cache.aabb_max.x), mx.y.max(b.cache.aabb_max.y), mx.z.max(b.cache.aabb_max.z));
+            }
+        }
+        if any { (mn + mx) * 0.5 } else { DVec3::ZERO }
+    }
+
+    pub fn start_modal_move(&mut self) {
+        if let Some(cv) = self.picked_cv.clone() {
+            self.create_tool = None;
+            self.insp_collapsed = false;
+            self.modal = Some(ModalOp {
+                kind: ModalKind::MoveCv {
+                    body_id: cv.body_id,
+                    cv_index: cv.cv_index,
+                    pivot: cv.pt,
+                    axis: ModalAxis::Free,
+                    vec: DVec3::ZERO,
+                    value: 0.0,
+                },
+                start_pos: self.last_pointer,
+                focus_num: false,
+            });
+            return;
+        }
+        if self.selected_ids.is_empty() {
+            self.set_toast("Select a body or control vertex first", true);
+            return;
+        }
+        self.create_tool = None;
+        self.insp_collapsed = false;
+        let ids = self.selected_ids.clone();
+        let pivot = self.compute_selection_pivot(&ids);
+        self.modal = Some(ModalOp {
+            kind: ModalKind::Move { ids, pivot, axis: ModalAxis::Free, vec: DVec3::ZERO, value: 0.0 },
+            start_pos: self.last_pointer,
+            focus_num: false,
+        });
+    }
+
+    pub fn start_modal_rotate(&mut self) {
+        if self.selected_ids.is_empty() {
+            self.set_toast("Select a body first", true);
+            return;
+        }
+        self.create_tool = None;
+        self.insp_collapsed = false;
+        let ids = self.selected_ids.clone();
+        let pivot = self.compute_selection_pivot(&ids);
+        self.modal = Some(ModalOp {
+            kind: ModalKind::Rotate { ids, pivot, axis: ModalAxis::Z, deg: 0.0 },
+            start_pos: self.last_pointer,
+            focus_num: false,
+        });
+    }
+
+    pub fn start_modal_scale(&mut self) {
+        if self.selected_ids.is_empty() {
+            self.set_toast("Select a body first", true);
+            return;
+        }
+        self.create_tool = None;
+        self.insp_collapsed = false;
+        let ids = self.selected_ids.clone();
+        let pivot = self.compute_selection_pivot(&ids);
+        self.modal = Some(ModalOp {
+            kind: ModalKind::Scale { ids, pivot, axis: ModalAxis::Xyz, factor: 1.0 },
+            start_pos: self.last_pointer,
+            focus_num: false,
+        });
+    }
+
+    pub fn start_modal_bevel(&mut self) {
+        let Some(pe) = self.picked_edges.clone() else {
+            self.set_toast("Select sharp edges in Edge Mode (2) first", true);
+            return;
+        };
+        if pe.edge_indices.is_empty() {
+            return;
+        }
+        self.create_tool = None;
+        self.insp_collapsed = false;
+        self.modal = Some(ModalOp {
+            kind: ModalKind::Bevel {
+                body_id: pe.body_id,
+                edges: pe.edge_indices,
+                value: 0.25,
+                segments: 10,
+            },
+            start_pos: self.last_pointer,
+            focus_num: false,
+        });
+    }
+
+    pub fn start_modal_push_pull(&mut self) {
+        let Some(pf) = self.picked_face.clone() else {
+            self.set_toast("Click a planar face in Face Mode (3) first", true);
+            return;
+        };
+        let Some(normal) = self
+            .doc
+            .bodies
+            .iter()
+            .find(|b| b.id == pf.body_id)
+            .and_then(|b| b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index))
+            .map(|f| f.normal)
+        else {
+            return;
+        };
+        self.create_tool = None;
+        self.insp_collapsed = false;
+        self.modal = Some(ModalOp {
+            kind: ModalKind::PushPull {
+                body_id: pf.body_id,
+                face_index: pf.face_index,
+                normal,
+                value: 0.50,
+            },
+            start_pos: self.last_pointer,
+            focus_num: false,
+        });
+    }
+
+    pub fn start_modal_shell(&mut self) {
+        let Some(pf) = self.picked_face.clone() else {
+            self.set_toast("Click an opening face in Face Mode (3) first", true);
+            return;
+        };
+        self.create_tool = None;
+        self.insp_collapsed = false;
+        self.modal = Some(ModalOp {
+            kind: ModalKind::Shell {
+                body_id: pf.body_id,
+                face_index: pf.face_index,
+                thickness: 0.30,
+            },
+            start_pos: self.last_pointer,
+            focus_num: false,
+        });
+    }
+
+    pub fn start_modal_extrude_curve(&mut self, body_id: u64) {
+        self.create_tool = None;
+        self.insp_collapsed = false;
+        self.modal = Some(ModalOp {
+            kind: ModalKind::ExtrudeCurve { body_id, depth: 2.0, draft_deg: 0.0 },
+            start_pos: self.last_pointer,
+            focus_num: false,
+        });
+    }
+
+    pub fn start_modal_pipe(&mut self, body_id: u64) {
+        self.create_tool = None;
+        self.insp_collapsed = false;
+        self.modal = Some(ModalOp {
+            kind: ModalKind::Pipe { body_id, radius: 0.35 },
+            start_pos: self.last_pointer,
+            focus_num: false,
+        });
+    }
+
+    pub fn start_modal_offset_curve(&mut self, body_id: u64) {
+        self.create_tool = None;
+        self.insp_collapsed = false;
+        self.modal = Some(ModalOp {
+            kind: ModalKind::OffsetCurve { body_id, distance: 0.40 },
+            start_pos: self.last_pointer,
+            focus_num: false,
+        });
+    }
+
+    pub fn cancel_modal(&mut self, silent: bool) {
+        if self.modal.take().is_some() && !silent {
+            self.set_toast("Cancelled", false);
+        }
+    }
+
+    pub fn confirm_modal(&mut self) {
+        let Some(m) = self.modal.take() else {
+            return;
+        };
+        match m.kind {
+            ModalKind::Move { ids, vec, .. } => {
+                if vec.length() >= 1e-4 {
+                    self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"translate","ids":{},"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
+                            Self::ids_json(&ids),
+                            vec.x,
+                            vec.y,
+                            vec.z
+                        ),
+                        false,
+                    );
+                }
+            }
+            ModalKind::MoveCv { body_id, cv_index, vec, .. } => {
+                if vec.length() >= 1e-4 {
+                    self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"move_cv","id":{body_id},"cv_index":{cv_index},"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
+                            vec.x, vec.y, vec.z
+                        ),
+                        false,
+                    );
+                }
+            }
+            ModalKind::Rotate { ids, axis, deg, .. } => {
+                if deg.abs() >= 0.05 {
+                    let ax = match axis {
+                        ModalAxis::X => "x",
+                        ModalAxis::Y => "y",
+                        _ => "z",
+                    };
+                    self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"rotate","ids":{},"axis":"{ax}","deg":{:.3}}}"#,
+                            Self::ids_json(&ids),
+                            deg
+                        ),
+                        false,
+                    );
+                }
+            }
+            ModalKind::Scale { ids, axis, factor, .. } => {
+                let s = factor.clamp(0.05, 20.0);
+                if (s - 1.0).abs() >= 1e-3 {
+                    let sx = if matches!(axis, ModalAxis::Xyz | ModalAxis::X) { s } else { 1.0 };
+                    let sy = if matches!(axis, ModalAxis::Xyz | ModalAxis::Y) { s } else { 1.0 };
+                    let sz = if matches!(axis, ModalAxis::Xyz | ModalAxis::Z) { s } else { 1.0 };
+                    self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"scale","ids":{},"sx":{sx:.4},"sy":{sy:.4},"sz":{sz:.4}}}"#,
+                            Self::ids_json(&ids)
+                        ),
+                        false,
+                    );
+                }
+            }
+            ModalKind::Bevel { body_id, edges, value, segments } => {
+                let mag = value.abs();
+                if mag >= 0.02 {
+                    let ok = if value >= 0.0 {
+                        self.exec_cmd(
+                            &format!(
+                                r#"{{"op":"fillet_edges","id":{body_id},"edges":{},"radius":{mag:.4},"segments":{segments}}}"#,
+                                Self::usize_json(&edges)
+                            ),
+                            false,
+                        )
+                    } else {
+                        self.exec_cmd(
+                            &format!(
+                                r#"{{"op":"chamfer_edges","id":{body_id},"edges":{},"distance":{mag:.4}}}"#,
+                                Self::usize_json(&edges)
+                            ),
+                            false,
+                        )
+                    };
+                    if ok {
+                        self.picked_edges = None;
+                    }
+                }
+            }
+            ModalKind::PushPull { body_id, face_index, value, .. } => {
+                if value.abs() >= 0.01
+                    && self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"push_pull","id":{body_id},"face_index":{face_index},"distance":{value:.4}}}"#
+                        ),
+                        false,
+                    )
+                {
+                    self.picked_face = None;
+                }
+            }
+            ModalKind::Shell { body_id, face_index, thickness } => {
+                if thickness >= 0.05
+                    && self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"shell","id":{body_id},"face_index":{face_index},"thickness":{thickness:.4}}}"#
+                        ),
+                        false,
+                    )
+                {
+                    self.picked_face = None;
+                }
+            }
+            ModalKind::ExtrudeCurve { body_id, depth, draft_deg } => {
+                if self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"extrude_curve","id":{body_id},"depth":{depth:.4},"draft_deg":{draft_deg:.2}}}"#
+                    ),
+                    false,
+                ) && let Some(last) = self.doc.bodies.last()
+                {
+                    self.select_body(last.id, false);
+                }
+            }
+            ModalKind::Pipe { body_id, radius } => {
+                if self.exec_cmd(
+                    &format!(r#"{{"op":"pipe","id":{body_id},"radius":{radius:.4}}}"#),
+                    false,
+                ) && let Some(last) = self.doc.bodies.last()
+                {
+                    self.select_body(last.id, false);
+                }
+            }
+            ModalKind::OffsetCurve { body_id, distance } => {
+                if distance.abs() >= 0.01
+                    && self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"offset_curve","id":{body_id},"distance":{distance:.4}}}"#
+                        ),
+                        false,
+                    )
+                    && let Some(last) = self.doc.bodies.last()
+                {
+                    self.select_body(last.id, false);
+                }
+            }
+        }
+    }
+
+    // ===================== Native OS File Dialogs (`rfd`) =====================
+
+    pub fn import_step_dialog(&mut self) {
+        self.open_popover = None;
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("ISO STEP AP242", &["step", "stp"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("imported.step");
+                    let mut working = self.doc.clone();
+                    match working.import_step(fname, &text) {
+                        Ok(msg) => {
+                            self.doc = working;
+                            self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
+                            self.cached_uploads = Some(build_doc_uploads(&self.doc));
+                            self.reconcile_selection();
+                            self.cam.frame_scene(&self.doc, &[]);
+                            self.set_toast(msg, false);
+                        }
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                Err(e) => self.set_toast(format!("Failed reading STEP file: {e}"), true),
+            }
+        }
+    }
+
+    pub fn export_file_dialog(&mut self, fmt: &str) {
+        self.open_popover = None;
+        let sel_id = if self.selected_ids.len() == 1 {
+            Some(self.selected_ids[0])
+        } else {
+            None
+        };
+        let prepared: Result<(String, Vec<u8>, &str), String> = match fmt {
+            "step" => self.doc.export_step(sel_id).map(|(s, t)| (s, t.into_bytes(), "step")),
+            "svg" => self
+                .doc
+                .export_svg(sel_id, self.cam.yaw, self.cam.pitch, true)
+                .map(|(s, t)| (s, t.into_bytes(), "svg")),
+            "glb" => self.doc.export_glb(sel_id).map(|(s, b)| (s, b, "glb")),
+            "stl" => self.doc.export_stl(sel_id).map(|(s, b)| (s, b, "stl")),
+            "obj" => self.doc.export_obj(sel_id).map(|(s, t)| (s, t.into_bytes(), "obj")),
+            _ => Err("Unknown export format".into()),
+        };
+        match prepared {
+            Ok((stem, bytes, ext)) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(format!("{stem}.{ext}"))
+                    .add_filter(ext.to_uppercase(), &[ext])
+                    .save_file()
+                {
+                    match std::fs::write(&path, bytes) {
+                        Ok(()) => self.set_toast(format!("Exported {}", path.display()), false),
+                        Err(e) => self.set_toast(format!("Save failed: {e}"), true),
+                    }
+                }
+            }
+            Err(e) => self.set_toast(e, true),
+        }
+    }
+
+    // ===================== Active 3D Gizmos & Live Preview Matrix =====================
+
+    pub fn active_gizmo_handles(&self) -> Vec<GizmoHandle> {
+        if self.modal.is_some() {
+            return Vec::new();
+        }
+        let len = (self.cam.dist * 0.14).max(1.15);
+        if let Some(pf) = &self.picked_face
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
+            && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
+        {
+            return vec![GizmoHandle {
+                is_push_pull: true,
+                body_id: b.id,
+                face_index: fm.face_index,
+                axis_name: "Normal",
+                origin: fm.centroid,
+                axis: fm.normal,
+                tip: fm.centroid + fm.normal * len,
+                color: [1.0, 0.58, 0.14, 1.0],
+            }];
+        }
+        if matches!(self.select_mode, SelectMode::Body | SelectMode::All)
+            && self.selected_ids.len() == 1
+            && self.picked_edges.is_none()
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0])
+            && b.visible
+            && !b.locked
+        {
+            let c = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
+            return vec![
+                GizmoHandle {
+                    is_push_pull: false,
+                    body_id: b.id,
+                    face_index: 0,
+                    axis_name: "X",
+                    origin: c,
+                    axis: DVec3::X,
+                    tip: c + DVec3::X * len,
+                    color: [0.96, 0.28, 0.32, 1.0],
+                },
+                GizmoHandle {
+                    is_push_pull: false,
+                    body_id: b.id,
+                    face_index: 0,
+                    axis_name: "Y",
+                    origin: c,
+                    axis: DVec3::Y,
+                    tip: c + DVec3::Y * len,
+                    color: [0.22, 0.88, 0.48, 1.0],
+                },
+                GizmoHandle {
+                    is_push_pull: false,
+                    body_id: b.id,
+                    face_index: 0,
+                    axis_name: "Z",
+                    origin: c,
+                    axis: DVec3::Z,
+                    tip: c + DVec3::Z * len,
+                    color: [0.26, 0.62, 1.00, 1.0],
+                },
+            ];
+        }
+        Vec::new()
+    }
+
+    fn body_model_matrix(&self, id: u64) -> Mat4 {
+        if let Some(gd) = &self.gizmo_drag
+            && !gd.handle.is_push_pull
+            && gd.handle.body_id == id
+        {
+            return mat4_translate(gd.handle.axis * gd.value);
+        }
+        if let Some(m) = &self.modal {
+            match &m.kind {
+                ModalKind::Move { ids, vec, .. } if ids.contains(&id) => {
+                    return mat4_translate(*vec);
+                }
+                ModalKind::Rotate { ids, pivot, axis, deg } if ids.contains(&id) => {
+                    let ax = match axis {
+                        ModalAxis::X => DVec3::X,
+                        ModalAxis::Y => DVec3::Y,
+                        _ => DVec3::Z,
+                    };
+                    return mat4_rotate_pivot(*pivot, ax, deg.to_radians());
+                }
+                ModalKind::Scale { ids, pivot, axis, factor } if ids.contains(&id) => {
+                    let s = factor.clamp(0.05, 20.0);
+                    let f = DVec3::new(
+                        if matches!(axis, ModalAxis::Xyz | ModalAxis::X) { s } else { 1.0 },
+                        if matches!(axis, ModalAxis::Xyz | ModalAxis::Y) { s } else { 1.0 },
+                        if matches!(axis, ModalAxis::Xyz | ModalAxis::Z) { s } else { 1.0 },
+                    );
+                    return mat4_scale_pivot(*pivot, f);
+                }
+                _ => {}
+            }
+        }
+        MAT4_IDENTITY
+    }
+
+    /// Assembles the complete immutable `ViewportFrame` for `wgpu` rendering!
+    fn build_viewport_frame(&mut self, rect: Rect) -> ViewportFrame {
+        let aspect = rect.width() / rect.height().max(1.0);
+        let vp = self.cam.view_proj(aspect);
+        self.last_vp = vp;
+        self.last_viewport_rect = rect;
+        let basis = self.cam.basis();
+
+        let now = Instant::now();
+        if self.fail_flash.as_ref().is_some_and(|ff| now > ff.until) {
+            self.fail_flash = None;
+        }
+        let elapsed = self.start_time.elapsed().as_secs_f32();
+        let rep_mode = self.shader_mode == 6;
+        let xray = self.shader_mode == 5;
+        let sel_curves = self.selected_curve_ids();
+
+        let mut bodies = Vec::with_capacity(self.doc.bodies.len());
+        let mut dyn_lines = Vec::new();
+        let mut dyn_points = Vec::new();
+
+        // Active Construction Plane grid
+        if let Some(cp) = &self.cplane {
+            let mut segs = Vec::with_capacity(18);
+            for i in -4..=4 {
+                let fi = f64::from(i);
+                segs.push([
+                    cp.origin + cp.u * fi - cp.v * 4.0,
+                    cp.origin + cp.u * fi + cp.v * 4.0,
+                ]);
+                segs.push([
+                    cp.origin - cp.u * 4.0 + cp.v * fi,
+                    cp.origin + cp.u * 4.0 + cp.v * fi,
+                ]);
+            }
+            dyn_lines.push(DynamicLineBatch {
+                segments: segs,
+                model: MAT4_IDENTITY,
+                color: [0.18, 0.88, 0.82, 0.45],
+                width_px: 1.3,
+                depth_test: true,
+            });
+        }
+
+        for b in &self.doc.bodies {
+            if !b.visible {
+                continue;
+            }
+            let s_idx = self.selected_ids.iter().position(|&id| id == b.id);
+            let is_curve = matches!(b.kind, BodyKind::Curve3D { .. });
+            let is_poly = matches!(b.kind, BodyKind::SdfField(_));
+            let rep = b.kind.rep_info();
+            let model = self.body_model_matrix(b.id);
+            let sel_state = if rep_mode {
+                0
+            } else if s_idx == Some(0) {
+                1
+            } else if s_idx.is_some() {
+                2
+            } else {
+                0
+            };
+            let color = if is_curve {
+                [0.16, 0.86, 0.90]
+            } else if rep_mode {
+                rep.rgb
+            } else {
+                b.color
+            };
+            let alpha = if is_curve {
+                if s_idx.is_some() { 0.30 } else { 0.16 }
+            } else {
+                1.0
+            };
+            let edge_color = if is_curve {
+                if s_idx.is_some() {
+                    [1.0, 0.85, 0.24, 1.0]
+                } else {
+                    [0.18, 0.90, 0.96, 0.96]
+                }
+            } else if matches!(self.select_mode, SelectMode::Edge | SelectMode::All) {
+                [0.44, 0.74, 0.94, 0.88]
+            } else if s_idx == Some(0) {
+                [0.22, 0.80, 0.99, 0.96]
+            } else if s_idx.is_some() {
+                [0.99, 0.58, 0.22, 0.96]
+            } else {
+                [0.05, 0.07, 0.11, 0.78]
+            };
+            let edge_width = if is_curve { 2.4 } else { 1.45 };
+            let draw_cvs = self.select_mode == SelectMode::Cv
+                || (is_curve && sel_curves.contains(&b.id));
+
+            bodies.push(BodyDrawCmd {
+                id: b.id,
+                model,
+                color,
+                alpha,
+                sel_state,
+                is_curve,
+                is_polygon: is_poly,
+                edge_color,
+                edge_width,
+                draw_edges: self.show_edges || is_curve,
+                draw_wire: self.show_wire,
+                draw_cage: self.show_cage,
+                draw_combs: self.show_combs,
+                draw_cvs,
+                cv_size: if self.select_mode == SelectMode::Cv { 9.0 } else { 6.5 },
+            });
+
+            // Picked face boundary + live Push/Pull ghost loop
+            if let Some(pf) = &self.picked_face
+                && pf.body_id == b.id
+                && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
+            {
+                dyn_lines.push(DynamicLineBatch {
+                    segments: fm.boundary_segments.clone(),
+                    model,
+                    color: [1.0, 0.56, 0.16, 1.0],
+                    width_px: 2.6,
+                    depth_test: false,
+                });
+                let ghost = if let Some(gd) = &self.gizmo_drag
+                    && gd.handle.is_push_pull
+                    && gd.handle.body_id == b.id
+                {
+                    Some(gd.handle.axis * gd.value)
+                } else if let Some(m) = &self.modal
+                    && let ModalKind::PushPull { body_id, normal, value, .. } = &m.kind
+                    && *body_id == b.id
+                {
+                    Some(*normal * *value)
+                } else {
+                    None
+                };
+                if let Some(shift) = ghost {
+                    dyn_lines.push(DynamicLineBatch {
+                        segments: fm.boundary_segments.clone(),
+                        model: mat4_translate(shift),
+                        color: [0.22, 0.92, 0.99, 1.0],
+                        width_px: 2.4,
+                        depth_test: false,
+                    });
+                }
+            }
+
+            // Picked edge chain highlight
+            if let Some(pe) = &self.picked_edges
+                && pe.body_id == b.id
+                && !pe.edge_indices.is_empty()
+            {
+                let mut segs = Vec::with_capacity(pe.edge_indices.len());
+                for &ei in &pe.edge_indices {
+                    if let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == ei) {
+                        segs.push([em.start, em.end]);
+                    }
+                }
+                let col = if let Some(m) = &self.modal
+                    && let ModalKind::Bevel { value, .. } = &m.kind
+                {
+                    if *value >= 0.0 { [0.22, 0.90, 1.0, 1.0] } else { [1.0, 0.62, 0.16, 1.0] }
+                } else {
+                    [1.0, 0.82, 0.20, 1.0]
+                };
+                dyn_lines.push(DynamicLineBatch {
+                    segments: segs,
+                    model,
+                    color: col,
+                    width_px: 3.0,
+                    depth_test: false,
+                });
+            }
+
+            // Pulsing red visual failure highlight
+            if let Some(ff) = &self.fail_flash
+                && ff.body_id == b.id
+            {
+                let pulse = 0.55 + 0.45 * (elapsed * 18.0).sin();
+                if !ff.edges.is_empty() {
+                    let segs: Vec<[DVec3; 2]> = ff
+                        .edges
+                        .iter()
+                        .filter_map(|&ei| b.cache.edges_meta.iter().find(|e| e.edge_index == ei))
+                        .map(|e| [e.start, e.end])
+                        .collect();
+                    dyn_lines.push(DynamicLineBatch {
+                        segments: segs,
+                        model,
+                        color: [1.0, 0.18, 0.24, pulse],
+                        width_px: 3.5,
+                        depth_test: false,
+                    });
+                }
+                if let Some(fi) = ff.face
+                    && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == fi)
+                {
+                    dyn_lines.push(DynamicLineBatch {
+                        segments: fm.boundary_segments.clone(),
+                        model,
+                        color: [1.0, 0.18, 0.24, pulse],
+                        width_px: 3.5,
+                        depth_test: false,
+                    });
+                }
+            }
+        }
+
+        // Live Modal Axis Guideline & CV Displacement Vector
+        if let Some(m) = &self.modal {
+            let (pivot_opt, axis_opt) = match &m.kind {
+                ModalKind::Move { pivot, axis, .. }
+                | ModalKind::MoveCv { pivot, axis, .. }
+                | ModalKind::Rotate { pivot, axis, .. }
+                | ModalKind::Scale { pivot, axis, .. } => (Some(*pivot), Some(*axis)),
+                _ => (None, None),
+            };
+            if let (Some(p), Some(ax)) = (pivot_opt, axis_opt) {
+                let axis_vec = match ax {
+                    ModalAxis::X => Some((DVec3::X, [0.98, 0.34, 0.38, 0.85])),
+                    ModalAxis::Y => Some((DVec3::Y, [0.24, 0.92, 0.52, 0.85])),
+                    ModalAxis::Z => Some((DVec3::Z, [0.28, 0.68, 1.00, 0.88])),
+                    _ => None,
+                };
+                if let Some((av, col)) = axis_vec {
+                    dyn_lines.push(DynamicLineBatch {
+                        segments: vec![[p - av * 25.0, p + av * 25.0]],
+                        model: MAT4_IDENTITY,
+                        color: col,
+                        width_px: 1.8,
+                        depth_test: false,
+                    });
+                }
+            }
+            if let ModalKind::MoveCv { pivot, vec, .. } = &m.kind {
+                dyn_lines.push(DynamicLineBatch {
+                    segments: vec![[*pivot, *pivot + *vec]],
+                    model: MAT4_IDENTITY,
+                    color: [0.22, 0.94, 0.98, 1.0],
+                    width_px: 2.5,
+                    depth_test: false,
+                });
+            }
+        }
+
+        // Picked CV glowing golden dot
+        if let Some(cv) = &self.picked_cv {
+            let pt = if let Some(m) = &self.modal
+                && let ModalKind::MoveCv { vec, .. } = &m.kind
+            {
+                cv.pt + *vec
+            } else {
+                cv.pt
+            };
+            dyn_points.push(DynamicPointBatch {
+                points: vec![pt],
+                color: [1.0, 0.85, 0.22, 1.0],
+                size_px: 13.5,
+            });
+        }
+
+        // Interactive 3D Transform / Face Push-Pull Gizmos
+        for h in self.active_gizmo_handles() {
+            let shift = if let Some(gd) = &self.gizmo_drag
+                && gd.handle.body_id == h.body_id
+            {
+                mat4_translate(gd.handle.axis * gd.value)
+            } else {
+                MAT4_IDENTITY
+            };
+            let is_hot = self
+                .gizmo_drag
+                .as_ref()
+                .is_some_and(|gd| gd.handle.axis_name == h.axis_name)
+                || (self.gizmo_drag.is_none() && self.hovered_gizmo_axis == Some(h.axis_name));
+            dyn_lines.push(DynamicLineBatch {
+                segments: build_arrow_segments(h.origin, h.tip, h.axis),
+                model: shift,
+                color: if is_hot { [1.0, 0.96, 0.55, 1.0] } else { h.color },
+                width_px: if is_hot { 3.2 } else { 2.4 },
+                depth_test: false,
+            });
+        }
+
+        ViewportFrame {
+            doc_rev: self.doc_rev,
+            uploads: self.cached_uploads.clone(),
+            vp,
+            eye: [basis.eye.x as f32, basis.eye.y as f32, basis.eye.z as f32],
+            shader_mode: self.shader_mode,
+            rep_mode,
+            xray,
+            mat_tint: self.mat_tint,
+            clip_axis: self.section_axis,
+            clip_pos: self.section_pos,
+            clip_sign: self.section_sign,
+            bodies,
+            dyn_lines,
+            dyn_points,
+        }
+    }
+
+    // ===================== Viewport Pointer Interaction & Modal Mouse Driving =====================
+
+    fn handle_viewport_input(&mut self, ctx: &egui::Context, rect: Rect, resp: &egui::Response) {
+        if let Some(pos) = ctx.pointer_hover_pos() {
+            self.last_pointer = pos;
+        }
+        let mods = ctx.input(|i| i.modifiers);
+        let ptr_pos = ctx.pointer_interact_pos().or_else(|| ctx.pointer_hover_pos());
+
+        // Scroll wheel zooms smoothly when hovering viewport
+        if resp.hovered() {
+            let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+            if scroll_y.abs() > 0.01 {
+                self.cam.zoom(scroll_y);
+            }
+        }
+
+        // Active Modal Command: live mouse driving + LMB/RMB tap confirms!
+        if self.modal.is_some() {
+            let dragging_cam = resp.dragged_by(egui::PointerButton::Secondary)
+                || resp.dragged_by(egui::PointerButton::Middle);
+            if dragging_cam {
+                let d = resp.drag_delta();
+                if resp.dragged_by(egui::PointerButton::Secondary) || mods.shift {
+                    self.cam.pan(d.x, d.y);
+                } else {
+                    self.cam.orbit(d.x, d.y);
+                }
+            } else if resp.hovered()
+                && !ctx.egui_wants_keyboard_input()
+                && ctx.input(|i| i.pointer.delta() != Vec2::ZERO)
+                && let Some(pos) = ptr_pos
+            {
+                self.drive_modal_with_pointer(pos, mods.shift);
+            }
+            if resp.clicked_by(egui::PointerButton::Primary)
+                || resp.clicked_by(egui::PointerButton::Secondary)
+            {
+                self.confirm_modal();
+            }
+            return;
+        }
+
+        // Gizmo Drag Start / Update / Commit
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && !mods.alt
+            && let Some(pos) = ptr_pos
+        {
+            let handles = self.active_gizmo_handles();
+            if let Some(gh) = pick_gizmo(&handles, &self.last_vp, rect, pos)
+                && let (Some((p0, _)), Some((p1, _))) = (
+                    project_to_screen(gh.origin, &self.last_vp, rect),
+                    project_to_screen(gh.origin + gh.axis, &self.last_vp, rect),
+                )
+            {
+                let v = p1 - p0;
+                let l2 = v.length_sq().max(1.0);
+                self.gizmo_drag = Some(GizmoDrag {
+                    handle: gh,
+                    start_pos: pos,
+                    screen_axis: v / l2,
+                    value: 0.0,
+                });
+            }
+        }
+        if let Some(gd) = &mut self.gizmo_drag {
+            if let Some(pos) = ptr_pos {
+                let d = pos - gd.start_pos;
+                let raw = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
+                let snap = if mods.shift { 0.02 } else { 0.1 };
+                gd.value = (raw / snap).round() * snap;
+                let msg = if gd.handle.is_push_pull {
+                    format!("Drag Push/Pull Face #{}: {:+.2}", gd.handle.face_index, gd.value)
+                } else {
+                    format!("Drag Move {}: {:+.2}", gd.handle.axis_name, gd.value)
+                };
+                self.toast = msg;
+                self.toast_err = false;
+            }
+            if resp.drag_stopped() {
+                let gd = self.gizmo_drag.take().unwrap();
+                if gd.value.abs() >= 0.01 {
+                    if gd.handle.is_push_pull {
+                        if self.exec_cmd(
+                            &format!(
+                                r#"{{"op":"push_pull","id":{},"face_index":{},"distance":{:.4}}}"#,
+                                gd.handle.body_id, gd.handle.face_index, gd.value
+                            ),
+                            false,
+                        ) {
+                            self.picked_face = None;
+                        }
+                    } else {
+                        let d = gd.handle.axis * gd.value;
+                        self.exec_cmd(
+                            &format!(
+                                r#"{{"op":"translate","ids":[{}],"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
+                                gd.handle.body_id, d.x, d.y, d.z
+                            ),
+                            false,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
+        // Hover gizmo feedback
+        if resp.hovered()
+            && let Some(pos) = ptr_pos
+        {
+            let handles = self.active_gizmo_handles();
+            self.hovered_gizmo_axis = pick_gizmo(&handles, &self.last_vp, rect, pos).map(|h| h.axis_name);
+            if self.hovered_gizmo_axis.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        } else {
+            self.hovered_gizmo_axis = None;
+        }
+
+        // Camera Orbit (LMB drag / MMB drag) & Pan (RMB drag / Alt+LMB / Shift+MMB)
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            if resp.dragged_by(egui::PointerButton::Secondary)
+                || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt)
+                || (resp.dragged_by(egui::PointerButton::Middle) && mods.shift)
+            {
+                self.cam.pan(d.x, d.y);
+            } else {
+                self.cam.orbit(d.x, d.y);
+            }
+        }
+
+        // Primary Click Selection (`1` CV, `2` Edge, `3` Face, `4` Body, `5` Smart All)
+        if resp.clicked_by(egui::PointerButton::Primary)
+            && !mods.alt
+            && let Some(pos) = ptr_pos
+        {
+            self.open_popover = None;
+            self.create_tool = None;
+            self.handle_viewport_click(rect, pos, mods.shift);
+        }
+    }
+
+    fn drive_modal_with_pointer(&mut self, pos: Pos2, fine: bool) {
+        let basis = self.cam.basis();
+        let dist = self.cam.dist;
+        let Some(m) = &mut self.modal else {
+            return;
+        };
+        let dx = f64::from(pos.x - m.start_pos.x);
+        let dy = f64::from(pos.y - m.start_pos.y);
+        match &mut m.kind {
+            ModalKind::Move { axis, vec, value, .. }
+            | ModalKind::MoveCv { axis, vec, value, .. } => {
+                let scale = dist * 0.0022;
+                let w = (basis.right * dx - basis.up * dy) * scale;
+                let snap = if fine { 0.02 } else { 0.08 };
+                let q = |v: f64| (v / snap).round() * snap;
+                match *axis {
+                    ModalAxis::X => { *value = q(w.x); *vec = DVec3::new(*value, 0.0, 0.0); }
+                    ModalAxis::Y => { *value = q(w.y); *vec = DVec3::new(0.0, *value, 0.0); }
+                    ModalAxis::Z => { *value = q(w.z); *vec = DVec3::new(0.0, 0.0, *value); }
+                    ModalAxis::Yz => { *vec = DVec3::new(0.0, q(w.y), q(w.z)); *value = vec.length(); }
+                    ModalAxis::Xz => { *vec = DVec3::new(q(w.x), 0.0, q(w.z)); *value = vec.length(); }
+                    ModalAxis::Xy => { *vec = DVec3::new(q(w.x), q(w.y), 0.0); *value = vec.length(); }
+                    _ => { *vec = DVec3::new(q(w.x), q(w.y), q(w.z)); *value = vec.length(); }
+                }
+            }
+            ModalKind::Rotate { deg, .. } => {
+                let step = if fine { 1.0 } else { 5.0 };
+                *deg = ((dx * 0.65 / step).round() * step).clamp(-360.0, 360.0);
+            }
+            ModalKind::Scale { factor, .. } => {
+                let step = if fine { 0.01 } else { 0.05 };
+                *factor = (((1.0 + dx * 0.006) / step).round() * step).clamp(0.1, 8.0);
+            }
+            ModalKind::Bevel { value, .. } => {
+                let step = if fine { 0.01 } else { 0.02 };
+                *value = (((0.25 + dx * 0.004) / step).round() * step).clamp(-1.2, 1.2);
+            }
+            ModalKind::PushPull { value, .. } => {
+                let step = if fine { 0.02 } else { 0.05 };
+                *value = (((0.50 - dy * 0.008 + dx * 0.004) / step).round() * step).clamp(-3.0, 3.5);
+            }
+            ModalKind::Shell { thickness, .. } => {
+                let step = if fine { 0.01 } else { 0.02 };
+                *thickness = (((0.30 + dx * 0.003) / step).round() * step).clamp(0.06, 1.2);
+            }
+            ModalKind::ExtrudeCurve { depth, .. } => {
+                let step = if fine { 0.05 } else { 0.1 };
+                *depth = (((2.0 - dy * 0.012 + dx * 0.006) / step).round() * step).clamp(0.15, 12.0);
+            }
+            ModalKind::Pipe { radius, .. } => {
+                let step = if fine { 0.01 } else { 0.02 };
+                *radius = (((0.35 + dx * 0.003) / step).round() * step).clamp(0.05, 2.5);
+            }
+            ModalKind::OffsetCurve { distance, .. } => {
+                let step = if fine { 0.02 } else { 0.05 };
+                *distance = (((0.40 + dx * 0.005) / step).round() * step).clamp(-4.0, 4.0);
+            }
+        }
+    }
+
+    fn handle_viewport_click(&mut self, rect: Rect, pos: Pos2, shift: bool) {
+        if self.select_mode == SelectMode::Cv {
+            if let Some((bid, idx, pt)) = pick_cv(&self.doc, &self.last_vp, rect, pos) {
+                self.picked_cv = Some(PickedCv { body_id: bid, cv_index: idx, pt });
+                self.selected_ids = vec![bid];
+            } else {
+                self.picked_cv = None;
+            }
+            return;
+        }
+        if matches!(self.select_mode, SelectMode::Edge | SelectMode::All) {
+            if let Some((bid, ei)) = pick_edge(&self.doc, &self.last_vp, rect, pos) {
+                let group = self.edge_chain_for(bid, ei);
+                if shift
+                    && let Some(pe) = &mut self.picked_edges
+                    && pe.body_id == bid
+                {
+                    if group.iter().all(|g| pe.edge_indices.contains(g)) {
+                        pe.edge_indices.retain(|x| !group.contains(x));
+                    } else {
+                        for g in group {
+                            if !pe.edge_indices.contains(&g) {
+                                pe.edge_indices.push(g);
+                            }
+                        }
+                    }
+                    self.selected_ids = vec![bid];
+                } else {
+                    self.selected_ids = vec![bid];
+                    self.picked_face = None;
+                    self.picked_cv = None;
+                    if group.len() > 1 {
+                        self.set_toast(format!("Tangent Propagation selected {}-edge smooth chain", group.len()), false);
+                    }
+                    self.picked_edges = Some(PickedEdges { body_id: bid, edge_indices: group });
+                }
+                return;
+            } else if self.select_mode == SelectMode::Edge {
+                self.picked_edges = None;
+                return;
+            }
+        }
+
+        if matches!(self.select_mode, SelectMode::Body | SelectMode::All)
+            && let Some(cid) = pick_curve_body(&self.doc, &self.last_vp, rect, pos)
+        {
+            self.select_body(cid, shift);
+            return;
+        }
+
+        if let Some((bid, fidx)) = pick_surface(&self.doc, &self.cam, rect, pos) {
+            if (self.select_mode == SelectMode::Face || (self.select_mode == SelectMode::All && fidx >= 0))
+                && fidx >= 0
+            {
+                self.selected_ids = vec![bid];
+                self.picked_edges = None;
+                self.picked_cv = None;
+                self.picked_face = Some(PickedFace { body_id: bid, face_index: fidx as usize });
+            } else {
+                self.select_body(bid, shift);
+            }
+        } else {
+            self.selected_ids.clear();
+            self.picked_face = None;
+            self.picked_edges = None;
+            self.picked_cv = None;
+        }
+    }
+
+    pub fn edge_chain_for(&self, body_id: u64, edge_index: usize) -> Vec<usize> {
+        if self.tangent_prop
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == body_id)
+            && let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == edge_index)
+            && em.tangent_chain.len() > 1
+        {
+            return em.tangent_chain.clone();
+        }
+        vec![edge_index]
+    }
+
+    // ===================== Global Keyboard Shortcuts =====================
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.palette_open || self.sketch.open || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (mods, keys): (egui::Modifiers, Vec<egui::Key>) = ctx.input(|i| {
+            let pressed = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, .. } => Some(*key),
+                    _ => None,
+                })
+                .collect();
+            (i.modifiers, pressed)
+        });
+
+        for key in keys {
+            // Active Modal Hotkeys
+            if let Some(m) = &mut self.modal {
+                match key {
+                    egui::Key::Escape => { self.cancel_modal(false); return; }
+                    egui::Key::Enter => { self.confirm_modal(); return; }
+                    egui::Key::Tab => { m.focus_num = true; return; }
+                    egui::Key::X | egui::Key::Y | egui::Key::Z => {
+                        let new_ax = match (key, mods.shift) {
+                            (egui::Key::X, true) => ModalAxis::Yz,
+                            (egui::Key::Y, true) => ModalAxis::Xz,
+                            (egui::Key::Z, true) => ModalAxis::Xy,
+                            (egui::Key::X, false) => ModalAxis::X,
+                            (egui::Key::Y, false) => ModalAxis::Y,
+                            _ => ModalAxis::Z,
+                        };
+                        match &mut m.kind {
+                            ModalKind::Move { axis, .. } | ModalKind::MoveCv { axis, .. } => *axis = new_ax,
+                            ModalKind::Rotate { axis, .. } | ModalKind::Scale { axis, .. } if !mods.shift => *axis = new_ax,
+                            _ => {}
+                        }
+                        return;
+                    }
+                    egui::Key::D => {
+                        if let ModalKind::Bevel { segments, .. } = &mut m.kind {
+                            let choices = [6, 8, 10, 12, 16];
+                            let pos = choices.iter().position(|&s| s == *segments).unwrap_or(2);
+                            *segments = choices[(pos + 1) % choices.len()];
+                        }
+                        return;
+                    }
+                    _ => continue,
+                }
+            }
+
+            // Modifier combos
+            if mods.ctrl && key == egui::Key::Z { self.exec_cmd(r#"{"op":"undo"}"#, false); continue; }
+            if mods.ctrl && key == egui::Key::Y { self.exec_cmd(r#"{"op":"redo"}"#, false); continue; }
+            if mods.ctrl && key == egui::Key::G && !self.selected_ids.is_empty() {
+                self.exec_cmd(&format!(r#"{{"op":"group","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                continue;
+            }
+            if mods.alt && key == egui::Key::G && !self.selected_ids.is_empty() {
+                self.exec_cmd(&format!(r#"{{"op":"ungroup","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                continue;
+            }
+            if mods.alt && key == egui::Key::H { self.exec_cmd(r#"{"op":"show_all"}"#, false); continue; }
+            if mods.alt && key == egui::Key::X {
+                if !self.selected_ids.is_empty() { self.open_tool(CreateTool::Mirror); }
+                else { self.set_toast("Select a body to mirror (Alt+X)", true); }
+                continue;
+            }
+            if mods.ctrl && key == egui::Key::Num1 { self.convert_selection(SelectMode::Cv); continue; }
+            if mods.ctrl && key == egui::Key::Num2 { self.convert_selection(SelectMode::Edge); continue; }
+            if mods.ctrl && key == egui::Key::Num3 { self.convert_selection(SelectMode::Face); continue; }
+            if mods.ctrl && key == egui::Key::Num4 { self.convert_selection(SelectMode::Body); continue; }
+            if mods.shift && key == egui::Key::Q {
+                self.pie_open = !self.pie_open;
+                self.pie_center = self.last_pointer;
+                continue;
+            }
+            if mods.shift && key == egui::Key::D && !self.selected_ids.is_empty() {
+                self.exec_cmd(&format!(r#"{{"op":"duplicate","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                continue;
+            }
+            if mods.shift && key == egui::Key::P {
+                if self.selected_curve_ids().len() >= 2 {
+                    self.exec_cmd(&format!(r#"{{"op":"sweep","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                } else {
+                    self.open_tool(CreateTool::Sweep);
+                }
+                continue;
+            }
+
+            // Single-key CAD direct-modeling hotkeys
+            match key {
+                egui::Key::Escape => {
+                    self.pie_open = false;
+                    self.open_popover = None;
+                    self.create_tool = None;
+                    self.selected_ids.clear();
+                    self.picked_face = None;
+                    self.picked_edges = None;
+                    self.picked_cv = None;
+                }
+                egui::Key::Num1 => self.set_select_mode(SelectMode::Cv),
+                egui::Key::Num2 => self.set_select_mode(SelectMode::Edge),
+                egui::Key::Num3 => self.set_select_mode(SelectMode::Face),
+                egui::Key::Num4 => self.set_select_mode(SelectMode::Body),
+                egui::Key::Num5 => self.set_select_mode(SelectMode::All),
+                egui::Key::Space => self.toggle_construction_plane(),
+                egui::Key::OpenBracket => self.ol_collapsed = !self.ol_collapsed,
+                egui::Key::CloseBracket => self.insp_collapsed = !self.insp_collapsed,
+                egui::Key::F => {
+                    self.pie_open = false;
+                    self.open_popover = None;
+                    self.palette_open = true;
+                    self.palette_query.clear();
+                    self.palette_sel = 0;
+                }
+                egui::Key::G => self.start_modal_move(),
+                egui::Key::R => {
+                    if !self.selected_ids.is_empty() { self.start_modal_rotate(); }
+                    else { self.cam.frame_scene(&self.doc, &self.selected_ids); }
+                }
+                egui::Key::S if !self.selected_ids.is_empty() => self.start_modal_scale(),
+                egui::Key::B if self.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty()) => {
+                    self.start_modal_bevel();
+                }
+                egui::Key::E => {
+                    if self.picked_face.is_some() {
+                        self.start_modal_push_pull();
+                    } else if let Some(&cid) = self.selected_curve_ids().first() {
+                        self.start_modal_extrude_curve(cid);
+                    }
+                }
+                egui::Key::O => {
+                    if self.picked_face.is_some() {
+                        self.start_modal_shell();
+                    } else if let Some(&cid) = self.selected_curve_ids().first() {
+                        self.start_modal_offset_curve(cid);
+                    }
+                }
+                egui::Key::P => {
+                    if let Some(&cid) = self.selected_curve_ids().first() {
+                        self.start_modal_pipe(cid);
+                    } else {
+                        self.set_toast("Select a 3D Curve for Pipe (P)", true);
+                    }
+                }
+                egui::Key::L => {
+                    if self.selected_curve_ids().len() >= 2 {
+                        self.exec_cmd(&format!(r#"{{"op":"loft","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                    } else {
+                        self.open_tool(CreateTool::Loft);
+                    }
+                }
+                egui::Key::C if self.selected_ids.len() == 1 => self.open_tool(CreateTool::PlaneCut),
+                egui::Key::K => self.open_sketch_context(),
+                egui::Key::Q if self.selected_ids.len() == 2 => self.do_boolean("difference"),
+                egui::Key::H if !self.selected_ids.is_empty() => {
+                    self.exec_cmd(&format!(r#"{{"op":"hide_selected","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                }
+                egui::Key::Period => {
+                    if self.selected_ids.is_empty() {
+                        self.exec_cmd(r#"{"op":"show_all"}"#, false);
+                    } else {
+                        self.exec_cmd(&format!(r#"{{"op":"isolate","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                    }
+                }
+                egui::Key::Slash => self.cam.frame_scene(&self.doc, &self.selected_ids),
+                egui::Key::T => self.shader_mode = if self.shader_mode == 6 { 0 } else { 6 },
+                egui::Key::W => self.show_wire = !self.show_wire,
+                egui::Key::X | egui::Key::Delete if !self.selected_ids.is_empty() => {
+                    self.exec_cmd(&format!(r#"{{"op":"delete","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn open_sketch_context(&mut self) {
+        if let Some(pf) = &self.picked_face
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
+            && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
+        {
+            self.sketch.open_on_face(b.id, fm.face_index, b.name.clone(), fm.poly_2d.clone());
+            return;
+        }
+        self.sketch.open_world();
+    }
+
+    pub fn do_boolean(&mut self, bool_op: &str) {
+        if self.selected_ids.len() != 2 {
+            return;
+        }
+        let target_id = self.selected_ids[0];
+        let tool_id = self.selected_ids[1];
+        let keep = self.params.keep_tool_bool;
+        if self.exec_cmd(
+            &format!(
+                r#"{{"op":"boolean","target_id":{target_id},"tool_id":{tool_id},"bool_op":"{bool_op}","keep_tool":{keep}}}"#
+            ),
+            false,
+        ) {
+            self.selected_ids = vec![target_id];
+        }
+    }
+
+    fn apply_sketch_submit(&mut self, act: SketchSubmitAction) {
+        match act {
+            SketchSubmitAction::WorldExtrude { points, depth, draft_deg, z } => {
+                let flat: Vec<String> = points
+                    .iter()
+                    .flat_map(|[x, y]| [format!("{x:.4}"), format!("{y:.4}")])
+                    .collect();
+                if self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"create_sketch_extrude","preset":"custom","points":[{}],"depth":{depth:.4},"draft_deg":{draft_deg:.2},"z":{z:.4}}}"#,
+                        flat.join(",")
+                    ),
+                    false,
+                ) && let Some(last) = self.doc.bodies.last()
+                {
+                    self.select_body(last.id, false);
+                }
+            }
+            SketchSubmitAction::GcsBracket { depth, draft_deg, z } => {
+                if self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"create_sketch_extrude","preset":"bracket","w":5.4,"h":3.8,"chamfer":1.15,"depth":{depth:.4},"draft_deg":{draft_deg:.2},"z":{z:.4}}}"#
+                    ),
+                    false,
+                ) && let Some(last) = self.doc.bodies.last()
+                {
+                    self.select_body(last.id, false);
+                }
+            }
+            SketchSubmitAction::SketchOnFace { body_id, face_index, points, depth, draft_deg, boss } => {
+                let flat: Vec<String> = points
+                    .iter()
+                    .flat_map(|[x, y]| [format!("{x:.4}"), format!("{y:.4}")])
+                    .collect();
+                let mode = if boss { "boss" } else { "cut" };
+                if self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"sketch_on_face","id":{body_id},"face_index":{face_index},"points":[{}],"depth":{depth:.4},"draft_deg":{draft_deg:.2},"mode":"{mode}"}}"#,
+                        flat.join(",")
+                    ),
+                    false,
+                ) {
+                    self.picked_face = None;
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for StudioApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_shortcuts(&ctx);
+
+        // Full-bleed wgpu 3D CAD Viewport Canvas
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let rect = ui.max_rect();
+            let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+            self.handle_viewport_input(&ctx, rect, &resp);
+
+            let vp_frame = self.build_viewport_frame(rect);
+            ui.painter().add(viewport_paint_callback(rect, vp_frame));
+        });
+
+        // Floating HUD Panels (all rendered cleanly above the wgpu 3D canvas!)
+        self.show_top_selection_bar(&ctx);
+        self.show_left_tool_rail(&ctx);
+        self.show_outliner(&ctx);
+        self.show_top_right_rig(&ctx);
+        self.show_top_popovers(&ctx);
+        self.show_inspector(&ctx);
+        self.show_bottom_bar_and_toast(&ctx);
+
+        // Overlays: 2D Sketch/GCS Modal, Fuzzy Command Palette (F), Radial Pie Menu (Shift+Q)
+        if let Some(act) = show_sketch_modal(&ctx, &mut self.sketch) {
+            self.apply_sketch_submit(act);
+        }
+        self.show_command_palette(&ctx);
+        self.show_pie_menu(&ctx);
+
+        // Keep pulsing red failure highlight animating smoothly while active
+        if self.fail_flash.is_some() || self.modal.is_some() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn studio_app_direct_modeling_modals_cplane_and_frame_generation() {
+        let mut app = StudioApp::new_headless();
+        assert!(!app.doc.bodies.is_empty());
+
+        // Select starter B-Rep solid, convert selection to edges, launch Bevel modal & confirm
+        let brep_id = app
+            .doc
+            .bodies
+            .iter()
+            .find(|b| !b.cache.edges_meta.is_empty())
+            .expect("starter B-Rep")
+            .id;
+        app.select_body(brep_id, false);
+        app.convert_selection(SelectMode::Edge);
+        assert_eq!(app.select_mode, SelectMode::Edge);
+        assert!(app.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty()));
+
+        // Toggle construction plane & build full GPU viewport frame
+        app.toggle_construction_plane();
+        assert!(app.cplane.is_some());
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let frame = app.build_viewport_frame(vp_rect);
+        assert!(!frame.bodies.is_empty());
+        assert!(!frame.dyn_lines.is_empty(), "CPlane + picked edges should emit overlay line batches");
+
+        // Exercise modal Move commit via panic-safe exec_cmd
+        app.convert_selection(SelectMode::Body);
+        app.start_modal_move();
+        if let Some(m) = &mut app.modal
+            && let ModalKind::Move { vec, value, .. } = &mut m.kind
+        {
+            *vec = DVec3::new(1.5, 0.0, 0.0);
+            *value = 1.5;
+        }
+        app.confirm_modal();
+        assert!(app.modal.is_none());
+        assert!(!app.toast_err, "modal move should succeed: {}", app.toast);
+
+        // Exercise command palette action (creates curve & switches shader mode)
+        app.run_action("sh_10");
+        assert_eq!(app.shader_mode, 10);
+        app.run_action("toggle_combs");
+        assert!(app.show_combs);
+    }
+}

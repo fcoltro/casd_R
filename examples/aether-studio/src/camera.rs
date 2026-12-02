@@ -1,0 +1,561 @@
+use eframe::egui::{Pos2, Rect};
+use kernel_math::DVec3;
+
+use crate::document::{BodyKind, StudioDoc};
+
+/// Column-major 4×4 matrix matching WGSL `mat4x4<f32>` layout (`m[col][row]`).
+pub type Mat4 = [[f32; 4]; 4];
+
+pub const MAT4_IDENTITY: Mat4 = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// Orbiting 3D CAD viewport camera supporting Perspective & Orthographic projection.
+#[derive(Debug, Clone)]
+pub struct Camera {
+    pub yaw: f64,
+    pub pitch: f64,
+    pub dist: f64,
+    pub target: DVec3,
+    pub ortho: bool,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            yaw: 0.72,
+            pitch: 0.48,
+            dist: 14.5,
+            target: DVec3::new(0.0, 0.0, 1.1),
+            ortho: false,
+        }
+    }
+}
+
+/// Orthonormal camera basis vectors in world space.
+#[derive(Debug, Clone, Copy)]
+pub struct CameraBasis {
+    pub eye: DVec3,
+    pub fwd: DVec3,
+    pub right: DVec3,
+    pub up: DVec3,
+}
+
+impl Camera {
+    pub fn basis(&self) -> CameraBasis {
+        let cp = self.pitch.cos();
+        let eye = DVec3::new(
+            self.target.x + self.dist * cp * self.yaw.cos(),
+            self.target.y + self.dist * cp * self.yaw.sin(),
+            self.target.z + self.dist * self.pitch.sin(),
+        );
+        let fwd = (self.target - eye).normalize();
+        let right_raw = DVec3::new(fwd.y, -fwd.x, 0.0);
+        let right = if right_raw.length_squared() > 1e-12 {
+            right_raw.normalize()
+        } else {
+            DVec3::X
+        };
+        let up = right.cross(fwd).normalize();
+        CameraBasis {
+            eye,
+            fwd,
+            right,
+            up,
+        }
+    }
+
+    /// Computes the WebGPU (`z ∈ [0, 1]`) View-Projection matrix for a viewport aspect ratio.
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        let b = self.basis();
+        let view = mat4_look_at(b.eye, self.target, DVec3::Z);
+        let fovy = 0.75_f32;
+        let proj = if self.ortho {
+            let half_h = (self.dist as f32) * (fovy * 0.5).tan();
+            mat4_ortho_wgpu(half_h, aspect.max(0.05), -180.0, 250.0)
+        } else {
+            mat4_persp_wgpu(fovy, aspect.max(0.05), 0.1, 250.0)
+        };
+        mat4_mul(proj, view)
+    }
+
+    pub fn snap_view(&mut self, view: &str) {
+        use std::f64::consts::FRAC_PI_2;
+        match view {
+            "iso" => {
+                self.yaw = 0.72;
+                self.pitch = 0.48;
+            }
+            "top" => {
+                self.yaw = -FRAC_PI_2;
+                self.pitch = 1.52;
+            }
+            "bot" => {
+                self.yaw = -FRAC_PI_2;
+                self.pitch = -1.52;
+            }
+            "front" => {
+                self.yaw = -FRAC_PI_2;
+                self.pitch = 0.01;
+            }
+            "back" => {
+                self.yaw = FRAC_PI_2;
+                self.pitch = 0.01;
+            }
+            "right" => {
+                self.yaw = 0.0;
+                self.pitch = 0.01;
+            }
+            "left" => {
+                self.yaw = std::f64::consts::PI;
+                self.pitch = 0.01;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn frame_scene(&mut self, doc: &StudioDoc, selected_ids: &[u64]) {
+        let mut mn = DVec3::splat(f64::INFINITY);
+        let mut mx = DVec3::splat(f64::NEG_INFINITY);
+        let mut any = false;
+        let use_sel = !selected_ids.is_empty();
+        for b in &doc.bodies {
+            if !b.visible {
+                continue;
+            }
+            if use_sel && !selected_ids.contains(&b.id) {
+                continue;
+            }
+            if b.cache.positions.is_empty() && b.cache.edge_lines.is_empty() {
+                continue;
+            }
+            any = true;
+            mn = DVec3::new(
+                mn.x.min(b.cache.aabb_min.x),
+                mn.y.min(b.cache.aabb_min.y),
+                mn.z.min(b.cache.aabb_min.z),
+            );
+            mx = DVec3::new(
+                mx.x.max(b.cache.aabb_max.x),
+                mx.y.max(b.cache.aabb_max.y),
+                mx.z.max(b.cache.aabb_max.z),
+            );
+        }
+        if !any {
+            self.target = DVec3::new(0.0, 0.0, 1.0);
+            self.dist = 12.0;
+            return;
+        }
+        self.target = (mn + mx) * 0.5;
+        let rad = ((mx - mn).length() * 0.5).max(1.5);
+        self.dist = rad * 2.55;
+    }
+
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw -= f64::from(dx) * 0.0068;
+        self.pitch = (self.pitch + f64::from(dy) * 0.0068).clamp(-1.53, 1.53);
+    }
+
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        let s = self.dist * 0.0017;
+        let sy = self.yaw.sin();
+        let cy = self.yaw.cos();
+        self.target.x -= f64::from(dx) * (-sy) * s;
+        self.target.y -= f64::from(dx) * cy * s;
+        self.target.z += f64::from(dy) * s;
+    }
+
+    pub fn zoom(&mut self, scroll_y: f32) {
+        self.dist = (self.dist * (-f64::from(scroll_y) * 0.0015).exp()).clamp(1.2, 90.0);
+    }
+}
+
+pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let mut o = [[0.0; 4]; 4];
+    for c in 0..4 {
+        for r in 0..4 {
+            o[c][r] = a[0][r] * b[c][0]
+                + a[1][r] * b[c][1]
+                + a[2][r] * b[c][2]
+                + a[3][r] * b[c][3];
+        }
+    }
+    o
+}
+
+/// Right-handed perspective matrix mapped to WebGPU clip space `z ∈ [0, 1]`.
+pub fn mat4_persp_wgpu(fovy: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = 1.0 / (fovy * 0.5).tan();
+    let nf = 1.0 / (near - far);
+    [
+        [f / aspect, 0.0, 0.0, 0.0],
+        [0.0, f, 0.0, 0.0],
+        [0.0, 0.0, far * nf, -1.0],
+        [0.0, 0.0, far * near * nf, 0.0],
+    ]
+}
+
+/// Right-handed orthographic matrix mapped to WebGPU clip space `z ∈ [0, 1]`.
+pub fn mat4_ortho_wgpu(half_h: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let half_w = half_h * aspect;
+    let nf = 1.0 / (near - far);
+    [
+        [1.0 / half_w, 0.0, 0.0, 0.0],
+        [0.0, 1.0 / half_h, 0.0, 0.0],
+        [0.0, 0.0, nf, 0.0],
+        [0.0, 0.0, near * nf, 1.0],
+    ]
+}
+
+pub fn mat4_look_at(eye: DVec3, center: DVec3, up: DVec3) -> Mat4 {
+    let z = (eye - center).normalize();
+    let x = up.cross(z).normalize();
+    let y = z.cross(x);
+    [
+        [x.x as f32, y.x as f32, z.x as f32, 0.0],
+        [x.y as f32, y.y as f32, z.y as f32, 0.0],
+        [x.z as f32, y.z as f32, z.z as f32, 0.0],
+        [
+            -x.dot(eye) as f32,
+            -y.dot(eye) as f32,
+            -z.dot(eye) as f32,
+            1.0,
+        ],
+    ]
+}
+
+pub fn mat4_translate(d: DVec3) -> Mat4 {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [d.x as f32, d.y as f32, d.z as f32, 1.0],
+    ]
+}
+
+pub fn mat4_rotate_pivot(pivot: DVec3, axis: DVec3, rad: f64) -> Mat4 {
+    let (s, c) = rad.sin_cos();
+    let t = 1.0 - c;
+    let a = axis.normalize();
+    let (x, y, z) = (a.x, a.y, a.z);
+    let r00 = t * x * x + c;
+    let r01 = t * x * y - s * z;
+    let r02 = t * x * z + s * y;
+    let r10 = t * x * y + s * z;
+    let r11 = t * y * y + c;
+    let r12 = t * y * z - s * x;
+    let r20 = t * x * z - s * y;
+    let r21 = t * y * z + s * x;
+    let r22 = t * z * z + c;
+    let (px, py, pz) = (pivot.x, pivot.y, pivot.z);
+    let tx = px - (r00 * px + r01 * py + r02 * pz);
+    let ty = py - (r10 * px + r11 * py + r12 * pz);
+    let tz = pz - (r20 * px + r21 * py + r22 * pz);
+    [
+        [r00 as f32, r10 as f32, r20 as f32, 0.0],
+        [r01 as f32, r11 as f32, r21 as f32, 0.0],
+        [r02 as f32, r12 as f32, r22 as f32, 0.0],
+        [tx as f32, ty as f32, tz as f32, 1.0],
+    ]
+}
+
+pub fn mat4_scale_pivot(pivot: DVec3, s: DVec3) -> Mat4 {
+    [
+        [s.x as f32, 0.0, 0.0, 0.0],
+        [0.0, s.y as f32, 0.0, 0.0],
+        [0.0, 0.0, s.z as f32, 0.0],
+        [
+            (pivot.x * (1.0 - s.x)) as f32,
+            (pivot.y * (1.0 - s.y)) as f32,
+            (pivot.z * (1.0 - s.z)) as f32,
+            1.0,
+        ],
+    ]
+}
+
+/// Projects a 3D world point to egui logical screen coordinates `(Pos2, clip_depth)`.
+pub fn project_to_screen(pt: DVec3, vp: &Mat4, rect: Rect) -> Option<(Pos2, f32)> {
+    let (x, y, z) = (pt.x as f32, pt.y as f32, pt.z as f32);
+    let cx = vp[0][0] * x + vp[1][0] * y + vp[2][0] * z + vp[3][0];
+    let cy = vp[0][1] * x + vp[1][1] * y + vp[2][1] * z + vp[3][1];
+    let cz = vp[0][2] * x + vp[1][2] * y + vp[2][2] * z + vp[3][2];
+    let cw = vp[0][3] * x + vp[1][3] * y + vp[2][3] * z + vp[3][3];
+    if cw <= 1e-4 {
+        return None;
+    }
+    let sx = rect.left() + (cx / cw * 0.5 + 0.5) * rect.width();
+    let sy = rect.top() + (1.0 - (cy / cw * 0.5 + 0.5)) * rect.height();
+    Some((Pos2::new(sx, sy), cz / cw))
+}
+
+/// Interactive 3D gizmo arrow handle in world space.
+#[derive(Debug, Clone)]
+pub struct GizmoHandle {
+    pub is_push_pull: bool,
+    pub body_id: u64,
+    pub face_index: usize,
+    pub axis_name: &'static str,
+    pub origin: DVec3,
+    pub axis: DVec3,
+    pub tip: DVec3,
+    pub color: [f32; 4],
+}
+
+pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> Option<GizmoHandle> {
+    let mut best: Option<(f32, GizmoHandle)> = None;
+    for h in handles {
+        let (Some((pa, _)), Some((pb, _))) = (
+            project_to_screen(h.origin, vp, rect),
+            project_to_screen(h.tip, vp, rect),
+        ) else {
+            continue;
+        };
+        let v = pb - pa;
+        let l2 = v.length_sq();
+        let t = if l2 > 1e-6 {
+            ((pos - pa).dot(v) / l2).clamp(0.08, 1.12)
+        } else {
+            0.0
+        };
+        let d = (pos - (pa + v * t)).length();
+        if d <= 16.0 && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+            best = Some((d, h.clone()));
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
+pub fn pick_cv(doc: &StudioDoc, vp: &Mat4, rect: Rect, pos: Pos2) -> Option<(u64, usize, DVec3)> {
+    let mut best: Option<(f32, u64, usize, DVec3)> = None;
+    for b in &doc.bodies {
+        if !b.visible || b.locked {
+            continue;
+        }
+        for (i, &pt) in b.cache.cv_points.iter().enumerate() {
+            let Some((sp, depth)) = project_to_screen(pt, vp, rect) else {
+                continue;
+            };
+            let d = (pos - sp).length();
+            if d <= 15.0 {
+                let score = d + depth * 5.0;
+                if best.as_ref().is_none_or(|(bs, _, _, _)| score < *bs) {
+                    best = Some((score, b.id, i, pt));
+                }
+            }
+        }
+    }
+    best.map(|(_, bid, idx, pt)| (bid, idx, pt))
+}
+
+pub fn pick_edge(doc: &StudioDoc, vp: &Mat4, rect: Rect, pos: Pos2) -> Option<(u64, usize)> {
+    let mut best: Option<(f32, u64, usize)> = None;
+    for b in &doc.bodies {
+        if !b.visible || b.locked || b.cache.edges_meta.is_empty() {
+            continue;
+        }
+        for em in &b.cache.edges_meta {
+            let (Some((pa, da)), Some((pb, db))) = (
+                project_to_screen(em.start, vp, rect),
+                project_to_screen(em.end, vp, rect),
+            ) else {
+                continue;
+            };
+            let v = pb - pa;
+            let l2 = v.length_sq();
+            let t = if l2 > 1e-6 {
+                ((pos - pa).dot(v) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let d = (pos - (pa + v * t)).length();
+            if d <= 13.0 {
+                let depth = da + t * (db - da);
+                let score = d + depth * 6.0;
+                if best.as_ref().is_none_or(|(bs, _, _)| score < *bs) {
+                    best = Some((score, b.id, em.edge_index));
+                }
+            }
+        }
+    }
+    best.map(|(_, bid, ei)| (bid, ei))
+}
+
+pub fn pick_curve_body(doc: &StudioDoc, vp: &Mat4, rect: Rect, pos: Pos2) -> Option<u64> {
+    let mut best: Option<(f32, u64)> = None;
+    for b in &doc.bodies {
+        if !b.visible || b.locked || !matches!(b.kind, BodyKind::Curve3D { .. }) {
+            continue;
+        }
+        for &[a, bb] in &b.cache.edge_lines {
+            let (Some((pa, da)), Some((pb, db))) = (
+                project_to_screen(a, vp, rect),
+                project_to_screen(bb, vp, rect),
+            ) else {
+                continue;
+            };
+            let v = pb - pa;
+            let l2 = v.length_sq();
+            let t = if l2 > 1e-6 {
+                ((pos - pa).dot(v) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let d = (pos - (pa + v * t)).length();
+            if d <= 13.0 {
+                let score = d + (da + t * (db - da)) * 4.0;
+                if best.as_ref().is_none_or(|(bs, _)| score < *bs) {
+                    best = Some((score, b.id));
+                }
+            }
+        }
+    }
+    best.map(|(_, bid)| bid)
+}
+
+/// Exact Möller–Trumbore ray pick returning `(body_id, tri_face_index)`.
+pub fn pick_surface(doc: &StudioDoc, cam: &Camera, rect: Rect, pos: Pos2) -> Option<(u64, i32)> {
+    let ndc_x = f64::from(((pos.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0);
+    let ndc_y = f64::from(1.0 - ((pos.y - rect.top()) / rect.height().max(1.0)) * 2.0);
+    let aspect = f64::from(rect.width() / rect.height().max(1.0));
+    let tan_half = (0.75_f64 * 0.5).tan();
+    let b = cam.basis();
+
+    let (orig, dir) = if cam.ortho {
+        let half_h = cam.dist * tan_half;
+        (
+            b.eye + b.right * (ndc_x * aspect * half_h) + b.up * (ndc_y * half_h),
+            b.fwd,
+        )
+    } else {
+        (
+            b.eye,
+            (b.fwd + b.right * (ndc_x * aspect * tan_half) + b.up * (ndc_y * tan_half)).normalize(),
+        )
+    };
+
+    let mut best: Option<(f64, u64, i32)> = None;
+    for body in &doc.bodies {
+        if !body.visible || body.locked || body.cache.triangles.is_empty() {
+            continue;
+        }
+        let positions = &body.cache.positions;
+        for (ti, &[i0, i1, i2]) in body.cache.triangles.iter().enumerate() {
+            let v0 = positions[i0 as usize];
+            let v1 = positions[i1 as usize];
+            let v2 = positions[i2 as usize];
+            if let Some(hit_t) = ray_tri(orig, dir, v0, v1, v2)
+                && (cam.ortho || hit_t > 1e-4)
+                && best.as_ref().is_none_or(|(bt, _, _)| hit_t < *bt)
+            {
+                let fidx = body.cache.tri_face_idx.get(ti).copied().unwrap_or(-1);
+                best = Some((hit_t, body.id, fidx));
+            }
+        }
+    }
+    best.map(|(_, bid, fidx)| (bid, fidx))
+}
+
+fn ray_tri(orig: DVec3, dir: DVec3, v0: DVec3, v1: DVec3, v2: DVec3) -> Option<f64> {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let h = dir.cross(e2);
+    let a = e1.dot(h);
+    if a.abs() < 1e-8 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = orig - v0;
+    let u = f * s.dot(h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = f * dir.dot(q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = f * e2.dot(q);
+    if t > -50.0 { Some(t) } else { None }
+}
+
+/// Builds 3D arrow wireframe segments for interactive axis/normal gizmo rendering.
+pub fn build_arrow_segments(origin: DVec3, tip: DVec3, axis: DVec3) -> Vec<[DVec3; 2]> {
+    let len = (tip - origin).length().max(0.5);
+    let hs = len * 0.22;
+    let hr = len * 0.088;
+    let base = tip - axis * hs;
+    let hint = if axis.x.abs() < 0.85 { DVec3::X } else { DVec3::Y };
+    let u = hint.cross(axis).normalize();
+    let v = axis.cross(u).normalize();
+    let c0 = base + u * hr;
+    let c1 = base + v * hr;
+    let c2 = base - u * hr;
+    let c3 = base - v * hr;
+    vec![
+        [origin, tip],
+        [tip, c0],
+        [tip, c1],
+        [tip, c2],
+        [tip, c3],
+        [c0, c1],
+        [c1, c2],
+        [c2, c3],
+        [c3, c0],
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_projection_and_surface_edge_cv_picking_work() {
+        let mut doc = StudioDoc::new();
+        let mut cam = Camera::default();
+        cam.frame_scene(&doc, &[]);
+        assert!(cam.dist > 1.0 && cam.dist.is_finite());
+
+        let rect = Rect::from_min_size(Pos2::ZERO, eframe::egui::Vec2::new(1280.0, 800.0));
+        let vp = cam.view_proj(rect.width() / rect.height());
+
+        // Pick a face of the starter B-Rep block by projecting its first face centroid
+        let block = doc
+            .bodies
+            .iter()
+            .find(|b| !b.cache.faces_meta.is_empty())
+            .expect("starter scene has B-Rep body");
+        let face = &block.cache.faces_meta[0];
+        let centroid = face.centroid;
+        let (pt, depth) = project_to_screen(centroid, &vp, rect).expect("face visible");
+        assert!((0.0..=1.0).contains(&depth));
+        let hit = pick_surface(&doc, &cam, rect, pt);
+        assert!(hit.is_some(), "surface raycast should hit starter body");
+
+        // Pick a sharp edge by projecting its midpoint
+        let edge = &block.cache.edges_meta[0];
+        let mid = (edge.start + edge.end) * 0.5;
+        let (ep, _) = project_to_screen(mid, &vp, rect).expect("edge visible");
+        let ehit = pick_edge(&doc, &vp, rect, ep);
+        assert!(ehit.is_some(), "edge picker should hit sharp edge");
+
+        // Create a 3D spline curve and verify both curve-body picking and CV picking
+        doc.execute_command(r#"{"op":"create_curve","kind":"spline","z":0.0}"#)
+            .expect("create spline");
+        let curve = doc.bodies.last().expect("curve body");
+        let cv0 = curve.cache.cv_points[0];
+        let (cvp, _) = project_to_screen(cv0, &vp, rect).expect("cv visible");
+        let cv_hit = pick_cv(&doc, &vp, rect, cvp);
+        assert_eq!(cv_hit.map(|(bid, _, _)| bid), Some(curve.id));
+        let curve_hit = pick_curve_body(&doc, &vp, rect, cvp);
+        assert_eq!(curve_hit, Some(curve.id));
+
+        // Verify Ortho matrix stays finite and valid
+        cam.ortho = true;
+        let ovp = cam.view_proj(rect.width() / rect.height());
+        let (_, od) = project_to_screen(centroid, &ovp, rect).expect("ortho visible");
+        assert!((0.0..=1.0).contains(&od));
+    }
+}

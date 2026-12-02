@@ -17,6 +17,10 @@ kernel-io.workspace = true
 kernel-sdf.workspace = true
 kernel-sketch.workspace = true
 kernel-variational.workspace = true
+eframe = "0.38"
+rfd = "0.18"
+
+[dev-dependencies]
 kernel-sdk.workspace = true
 
 [lints]

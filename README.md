@@ -4,24 +4,28 @@ An open-source, **pure-Rust**, **zero-dependency**, `#![forbid(unsafe_code)]` ne
 
 ---
 
-## Quick Start — Aether Studio (Direct-Modeling CAD Example App)
+## Quick Start — Aether Studio (Native `wgpu` + `egui` Desktop CAD App)
 
-Launch the interactive **Aether Studio** direct-modeling workbench (WebGL2 viewport + body/face/edge picking + direct Edge Chamfer & Rolling-Ball Fillet, Sketch-on-Face Boss/Pocket, Push/Pull, Shell, Curved Booleans, Class-A Zebra inspection, and native STEP import/export):
+Launch the native GPU-accelerated **Aether Studio** direct-modeling desktop workbench (`eframe`/`egui` HUD over a custom `wgpu` 4× MSAA WGSL 3D CAD viewport, with all 14 core `crates/kernel-*` libraries remaining 100% zero external dependencies):
 
 ```bash
 cargo run --release -p aether-studio
 ```
 
-It starts a local zero-dependency server on `http://127.0.0.1:8080` and opens in your default browser (pass `--port <PORT>` or `--no-open` to customize).
+It opens directly as a native desktop window (Vulkan / DX12 / Metal) with zero browser overhead, interactive 3D View Cube, floating CAD HUD, and native OS file dialogs.
 
 ### Aether Studio Controls & Workflows
-- **Left-Drag:** Orbit &nbsp;|&nbsp; **Right-Drag / Alt+Drag:** Pan &nbsp;|&nbsp; **Scroll:** Zoom &nbsp;|&nbsp; **`R`:** Frame scene
-- **Body Mode (`1`):** Click any body to drag its **in-viewport 3D RGB Move Gizmo** (`Shift` for fine `0.02` snap), **Rotate X/Y/Z (90°)** (including horizontal/arbitrary-axis rotated cylinders!), or scale; **`Shift+Click`** 2 bodies to trigger **Boolean (`Q`: Cut / Union / Intersect)** — automatically dispatching exact planar B-Rep Booleans or exact curved SSI + Conforming 2D CDT Booleans (`Box \ Cylinder`, `Box \ HorizontalCylinder`, `Sphere \ Cylinder`).
-- **Face Mode (`2` or `F`):** Click any planar B-Rep face to highlight its exact loop + TNP tag, **drag the 3D Orange Normal Arrow** directly in the viewport to **Push/Pull (`E`)**, open **Sketch on This Face (`K`)** (Boss `+` or Pocket Cut `−` with dashed face outline reference), or **Shell Hollow (`O`)**.
-- **Edge Mode (`3`):** Click or **`Shift+Click`** sharp convex/concave B-Rep edges (including multi-edge chains & 3-way meeting corners) → apply exact **Bevel Chamfer (`C`)** or **Rolling-Ball Edge Fillet (`B`)**.
+- **Camera & Navigation:** **Left-Drag / Middle-Drag:** Orbit &nbsp;|&nbsp; **Right-Drag / Alt+Drag / Shift+MMB:** Pan &nbsp;|&nbsp; **Scroll:** Zoom &nbsp;|&nbsp; **`/`:** Frame scene/selection &nbsp;|&nbsp; **3D View Cube** (top-right): Click faces/edges/corners or drag to orbit, plus Perspective / Orthographic toggle.
+- **Selection Hierarchy (`1–5` & `Ctrl+1..4`):**
+  - **`1` CV Mode:** Click any Curve, NURBS, Bézier, or SubD control vertex → press **`G`** to drag live in 3D with real-time curvature combs.
+  - **`2` Edge Mode:** Click or **`Shift+Click`** sharp B-Rep edges (with **Tangent Propagation** auto-chaining across smooth/premade filleted corners) → press **`B`** to drag **Fillet (`+`)** or **Chamfer (`−`)** interactively (`D` cycles arc smoothness).
+  - **`3` Face Mode:** Click any planar face (TNP tag highlighted) → drag the 3D normal gizmo or press **`E`** (Push/Pull), **`O`** (Shell Hollow), **`K`** (Sketch on Face Boss/Pocket), or **`Space`** (align Temporary Construction Plane).
+  - **`4` Body Mode & `5` Smart All:** Live modal **`G`** Move / **`R`** Rotate / **`S`** Scale (`X/Y/Z` axis & `Shift+X/Y/Z` plane locks, `Tab` numeric precision, LMB/RMB/Enter confirm), **`Alt+X`** Exact Mirror, Linear/Radial/Curve Arrays, **`C`** Plane Cut, and **`Q`** Boolean Difference/Union/Intersect (`Shift+Click` 2 bodies — automatic planar B-Rep or curved SSI + Conforming CDT Booleans).
+- **3D Curves, Surfacing & Class-A Studio:** 3D PolySpline, Exact Rational NURBS Circle, Rounded Slot, Line, Rect, Arc, Helix, **`E`** Extrude Closed Region, **`P`** Bishop-RMF Pipe, **`O`** Offset Curve, **`L`** Loft, **`Shift+P`** 1/2-Rail Sweep, Square Coons Patch, 3–6-Sided **xNURBS** (`G0`/`G1`/`G2` with live Bubble & Tension sculpt), Class-A Single-Span Deg-5 **G2 Fillets**, **Várady–Rockwood 6-Sided Setback Corner Blends**, **Thicken**, **Join / Unjoin**, and **Asymmetric / Symmetric / Collinear Class-A Edge Align**.
 - **2D Sketcher & Live 2D GCS (`K`):** Switch between **Free Draw** on the snapping grid and the live **Parametric 2D GCS Solver** (Chamfered Bracket, Symmetric T-Slot, Equal-Leg L-Angle solved in real time via Levenberg–Marquardt), then extrude with molded **Draft Angle**.
-- **Direct Creators:** Box, Exact Curved Cylinder, Exact Curved Sphere, Exact Rational NURBS Revolve, Choi & Ju Rolling-Ball Fillet Boss, Class-A `G0`–`G3` Fender Seam, Arbitrary-Valence Catmull-Clark SubD (`G1` Gregory & Polynomial Bi-Quintic STEP), and Hybrid SDF (Sparse Octree QEF / TPMS Gyroid).
-- **Native CAD I/O:** Import `.step` directly from the bottom dock and export `.step` (ISO 10303-21 AP242), `.glb` (glTF 2.0), `.stl` (binary), or `.obj`.
+- **Diagnostics & Viewport Shading:** Studio Clay, tintable **Glossy Ceramic** & **Brushed Chrome** MatCaps, **Zebra Stripes**, **3-Mode Curvature Shader** (Gaussian $K$ / Mean $H$ / Max Principal $\kappa$), **Auto-Scale 3D Curvature Combs**, Rep-Type Geometry Colors (`T`), Wireframe (`W`), X-Ray, and **Section Cutaway Plane** (`X/Y/Z` + flip).
+- **Fast Discovery & Scene Management:** Fuzzy **Command Palette (`F`)**, 8-wedge **Radial Pie Menu (`Shift+Q`)**, collapsible Outliner (`[`) with Groups (`Ctrl+G` / `Alt+G`), Lock, Hide (`H`), Isolate (`.`), Rep-Type Filter Pills, and **Reusable Assets Library**, plus collapsible Inspector (`]`).
+- **Native CAD I/O (`rfd` OS Dialogs):** Import `.step` and export `.step` (ISO 10303-21 AP242), **`.svg` 2D Hidden-Line Technical Drawings**, `.glb` (glTF 2.0), `.stl` (binary), or `.obj`.
 
 ---
 
@@ -43,7 +47,7 @@ It starts a local zero-dependency server on `http://127.0.0.1:8080` and opens in
 
 ---
 
-## Workspace Architecture (15 Pure-Rust Crates, Zero External Dependencies)
+## Workspace Architecture (14 Zero-Dependency Core Crates + Native Desktop Studio)
 
 | Crate | Purpose |
 | :--- | :--- |
@@ -61,7 +65,7 @@ It starts a local zero-dependency server on `http://127.0.0.1:8080` and opens in
 | `crates/kernel-io` | ISO 10303-21 STEP AP242 exporter & lossless parser/importer, binary glTF 2.0 (`.glb`), binary `.stl` |
 | `crates/kernel-sdk` | `AetherSession` JSON-RPC bridge, C-ABI header (`include/aether_kernel.h`), offline WebGL2 inspector, 6-studio HTTP workbench |
 | `crates/kernel-cli` | 28-benchmark suite + 7-test adversarial torture suite (`tests/torture_suite.rs`) |
-| `examples/aether-studio` | Interactive direct-modeling CAD web application (Body/Face/Edge modes, Chamfer, Fillet, Sketch-on-Face, STEP I/O) |
+| `examples/aether-studio` | Native `wgpu` + `egui` + `rfd` direct-modeling desktop CAD app (4× MSAA WGSL shaders, 3D curves/surfacing, Class-A, GCS sketcher, STEP/SVG/GLB/STL/OBJ I/O) |
 
 ---
 
