@@ -4,7 +4,10 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Sense, Shape, Stroke, Vec2
 use kernel_math::DVec2;
 
 use crate::document::solve_gcs_preview;
-use crate::theme::{ACCENT, DARK_INK, GOLD, GREEN, MUTED, ORANGE, RED, TEXT, accent_button, section_header};
+use crate::theme::{
+    ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, ThemeMode, accent_button, section_header,
+    toggle_button,
+};
 
 /// Target plane for the interactive 2D Sketcher modal.
 #[derive(Debug, Clone)]
@@ -242,11 +245,12 @@ pub fn show_sketch_modal(
     if !st.open {
         return None;
     }
+    let theme = StudioTheme::from_ctx(ctx);
     let mut action: Option<SketchSubmitAction> = None;
     let title = if let Some(tf) = &st.target_face {
-        format!("✎ Sketch on Face #{} — {}", tf.face_index, tf.body_name)
+        format!("Sketch on Face #{} — {}", tf.face_index, tf.body_name)
     } else {
-        "✎ 2D World XY Sketch & Parametric GCS Solver".into()
+        "2D World XY Sketch & Parametric GCS Solver".into()
     };
 
     let mut still_open = st.open;
@@ -263,16 +267,20 @@ pub fn show_sketch_modal(
                     section_header(
                         ui,
                         "Click Grid to Add Points (0.25u Snap)",
-                        Some((&format!("{} pts", st.points.len()), ACCENT)),
+                        Some((&format!("{} pts", st.points.len()), theme.accent)),
                     );
                     let canvas_size = Vec2::new(430.0, 390.0);
                     let (rect, resp) = ui.allocate_exact_size(canvas_size, Sense::click());
                     let painter = ui.painter_at(rect);
-                    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(13, 16, 23));
+                    let canvas_bg = match theme.mode {
+                        ThemeMode::Dark => Color32::from_rgb(20, 24, 32),
+                        ThemeMode::Light => Color32::from_rgb(245, 247, 250),
+                    };
+                    painter.rect_filled(rect, CornerRadius::same(8), canvas_bg);
                     painter.rect_stroke(
                         rect,
                         CornerRadius::same(8),
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 120)),
+                        Stroke::new(1.0, theme.border),
                         egui::StrokeKind::Inside,
                     );
 
@@ -287,7 +295,10 @@ pub fn show_sketch_modal(
                     // Grid lines
                     let step = if sc > 60.0 { 0.25_f32 } else { 0.5_f32 };
                     let max_g = ((canvas_size.x.max(canvas_size.y) / (2.0 * sc)).ceil() as i32) + 1;
-                    let grid_col = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+                    let grid_col = match theme.mode {
+                        ThemeMode::Dark => Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                        ThemeMode::Light => Color32::from_rgba_unmultiplied(15, 23, 42, 22),
+                    };
                     let mut g = -(max_g as f32);
                     while g <= max_g as f32 {
                         let px = rect.center().x + g * sc;
@@ -338,7 +349,7 @@ pub fn show_sketch_modal(
                             painter.add(Shape::line(spts.clone(), Stroke::new(2.0, line_col)));
                         }
                         for (i, &sp) in spts.iter().enumerate() {
-                            painter.circle_filled(sp, 4.5, if i == 0 { GOLD } else { TEXT });
+                            painter.circle_filled(sp, 4.5, if i == 0 { GOLD } else { theme.text });
                         }
                     }
 
@@ -358,22 +369,10 @@ pub fn show_sketch_modal(
                 ui.vertical(|ui| {
                     ui.set_width(248.0);
                     ui.columns(2, |cols| {
-                        let r0 = accent_button(
-                            &mut cols[0],
-                            "Free Draw",
-                            if !st.gcs_tab { ACCENT } else { Color32::from_white_alpha(18) },
-                            if !st.gcs_tab { DARK_INK } else { TEXT },
-                        );
-                        if r0.clicked() {
+                        if toggle_button(&mut cols[0], &theme, "Free Draw", !st.gcs_tab, theme.accent).clicked() {
                             st.gcs_tab = false;
                         }
-                        let r1 = accent_button(
-                            &mut cols[1],
-                            "2D GCS Solver",
-                            if st.gcs_tab { GOLD } else { Color32::from_white_alpha(18) },
-                            if st.gcs_tab { DARK_INK } else { TEXT },
-                        );
-                        if r1.clicked() {
+                        if toggle_button(&mut cols[1], &theme, "2D GCS Solver", st.gcs_tab, GOLD).clicked() {
                             st.gcs_tab = true;
                             st.solve_gcs_live();
                         }
@@ -398,7 +397,7 @@ pub fn show_sketch_modal(
                             });
                             ui.columns(2, |c| {
                                 if c[0].button("Star Gear").clicked() { st.set_world_preset("star"); }
-                                if accent_button(&mut c[1], "GCS Bracket", GOLD, DARK_INK).clicked() {
+                                if accent_button(&mut c[1], "GCS Bracket", GOLD, StudioTheme::contrast_ink(GOLD)).clicked() {
                                     action = Some(SketchSubmitAction::GcsBracket {
                                         depth: st.depth,
                                         draft_deg: st.draft_deg,
@@ -463,20 +462,10 @@ pub fn show_sketch_modal(
                     if st.target_face.is_some() {
                         section_header(ui, "Face Operation", None);
                         ui.columns(2, |c| {
-                            if accent_button(
-                                &mut c[0],
-                                "Cut Pocket (−)",
-                                if !st.face_boss { ORANGE } else { Color32::from_white_alpha(18) },
-                                if !st.face_boss { DARK_INK } else { TEXT },
-                            ).clicked() {
+                            if toggle_button(&mut c[0], &theme, "Cut Pocket (−)", !st.face_boss, ORANGE).clicked() {
                                 st.face_boss = false;
                             }
-                            if accent_button(
-                                &mut c[1],
-                                "Extrude Boss (+)",
-                                if st.face_boss { ACCENT } else { Color32::from_white_alpha(18) },
-                                if st.face_boss { DARK_INK } else { TEXT },
-                            ).clicked() {
+                            if toggle_button(&mut c[1], &theme, "Extrude Boss (+)", st.face_boss, theme.accent).clicked() {
                                 st.face_boss = true;
                             }
                         });
@@ -487,7 +476,7 @@ pub fn show_sketch_modal(
                     ui.add(egui::Slider::new(&mut st.draft_deg, 0.0..=15.0).text("Draft°"));
                     if st.target_face.is_none() {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Base Z:").color(MUTED));
+                            ui.label(egui::RichText::new("Base Z:").color(theme.muted));
                             ui.add(egui::DragValue::new(&mut st.base_z).speed(0.1));
                         });
                     }
@@ -498,7 +487,7 @@ pub fn show_sketch_modal(
                     } else {
                         "Extrude Profile to 3D Solid"
                     };
-                    if accent_button(ui, submit_lbl, ACCENT, DARK_INK).clicked() && st.points.len() >= 3 {
+                    if accent_button(ui, submit_lbl, theme.accent, theme.accent_ink).clicked() && st.points.len() >= 3 {
                         action = if let Some(tf) = &st.target_face {
                             Some(SketchSubmitAction::SketchOnFace {
                                 body_id: tf.body_id,

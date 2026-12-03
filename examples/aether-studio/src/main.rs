@@ -1,6 +1,7 @@
 mod app;
 mod camera;
 mod document;
+mod icons;
 mod panels;
 mod sketch_ui;
 mod theme;

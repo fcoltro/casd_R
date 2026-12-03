@@ -2960,18 +2960,26 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
         )
     };
 
-    // Pass 1: accumulate incident face normals per quantized 3D vertex for smooth fillet shading
-    // (vertices across smooth creases <= 28° share smooth normals; sharp corners stay crisp!)
-    let mut vert_face_normals: HashMap<QuantPt, Vec<DVec3>> = HashMap::new();
+    // Pass 1: accumulate deduplicated incident face normals (and surface group tags) per quantized
+    // 3D vertex for true analytical-quality CAD shading:
+    // - Planar faces (`surface_group == 0`) ALWAYS keep their exact flat normal (zero wall pillowing).
+    // - Curved surfaces (`surface_group > 0`) snap tangent boundary vertices to the exact adjacent
+    //   planar wall normal (`G1` exact!) and average deduplicated unique strip normals elsewhere
+    //   (eliminating BSP coplanar-split normal bias and specular Mach bands!).
+    let mut vert_face_normals: HashMap<QuantPt, Vec<(DVec3, u64)>> = HashMap::new();
     if let Some(solid) = brep.solids.get(solid_id) {
         for &fid in &solid.faces {
             let Some(face) = brep.faces.get(fid) else {
                 continue;
             };
             let n = face.normal.normalize();
+            let sg = face.surface_group;
             for &vid in &face.vertices {
                 if let Some(v) = brep.vertices.get(vid) {
-                    vert_face_normals.entry(qpt(v.point)).or_default().push(n);
+                    let list = vert_face_normals.entry(qpt(v.point)).or_default();
+                    if !list.iter().any(|&(en, esg)| esg == sg && en.dot(n) > 0.9999) {
+                        list.push((n, sg));
+                    }
                 }
             }
         }
@@ -3025,19 +3033,33 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
                 .collect();
 
             let base = positions.len() as u32;
+            let face_sg = face.surface_group;
             for &p in &pts {
                 positions.push(p);
-                // Crease-angle smooth normal: average only adjacent normals within 28° of `n`
                 let mut smooth_n = n;
-                if let Some(adj) = vert_face_normals.get(&qpt(p)) {
-                    let mut sum = DVec3::ZERO;
-                    for &an in adj {
-                        if an.dot(n) >= SMOOTH_COS_THRESHOLD {
-                            sum += an;
+                if face_sg > 0
+                    && let Some(adj) = vert_face_normals.get(&qpt(p))
+                {
+                    // If this curved-surface vertex lies right on a G1 tangent boundary with a
+                    // flat planar wall (`esg == 0` within 28°), snap to the exact planar wall normal
+                    // for seamless analytical G1 shading!
+                    let tangent_plane = adj
+                        .iter()
+                        .filter(|&&(an, esg)| esg == 0 && an.dot(n) >= SMOOTH_COS_THRESHOLD)
+                        .max_by(|a, b| a.0.dot(n).total_cmp(&b.0.dot(n)))
+                        .map(|&(an, _)| an);
+                    if let Some(pn) = tangent_plane {
+                        smooth_n = pn;
+                    } else {
+                        let mut sum = DVec3::ZERO;
+                        for &(an, _) in adj {
+                            if an.dot(n) >= SMOOTH_COS_THRESHOLD {
+                                sum += an;
+                            }
                         }
-                    }
-                    if sum.length_squared() > 1e-12 {
-                        smooth_n = sum.normalize();
+                        if sum.length_squared() > 1e-12 {
+                            smooth_n = sum.normalize();
+                        }
                     }
                 }
                 normals.push(smooth_n);
@@ -6558,6 +6580,183 @@ mod tests {
             slot_vert_tan, 4,
             "extruded rounded slot must expose exactly 4 vertical planar <-> arc tangent seam edges (got {slot_vert_tan})"
         );
+    }
+
+    #[test]
+    fn screenshot_fillet_artifacts_45deg_blind_seam_and_g1_normals_regression() {
+        let mut doc = StudioDoc::new();
+        let bracket = doc.bodies.iter().find(|b| b.id == 1).expect("Starter Body #1");
+        let left_floor_edge = bracket
+            .cache
+            .edges_meta
+            .iter()
+            .find(|e| {
+                !e.is_convex
+                    && (e.start.z - e.end.z).abs() < 1e-4
+                    && (e.start.x - e.end.x).abs() < 1e-4
+                    && e.start.x < -4.0
+                    && e.length > 2.0
+            })
+            .expect("left floor concave edge")
+            .edge_index;
+
+        // 1) Wide premade concave fillet (R = 0.35, 12 segs) along left inner floor
+        let msg1 = doc
+            .execute_command(&format!(
+                r#"{{"op":"fillet_edges","id":1,"edges":[{left_floor_edge}],"radius":0.35,"segments":12}}"#
+            ))
+            .expect("wide fillet R=0.35 succeeds");
+        assert!(msg1.contains("closed=true") && msg1.contains("χ=2"), "msg1 = {msg1}");
+
+        // 2) Perpendicular back-wall chain (45° chamfered blind wall -> wide fillet -> vertical top rim)
+        let b1 = doc.bodies.iter().find(|b| b.id == 1).unwrap();
+        let chain = b1
+            .cache
+            .edges_meta
+            .iter()
+            .find(|e| !e.is_convex && e.tangent_chain.len() >= 14 && e.start.y > 1.0)
+            .expect("back wall tangent chain across 12-seg premade fillet")
+            .tangent_chain
+            .clone();
+        let csv = chain.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+        let msg2 = doc
+            .execute_command(&format!(
+                r#"{{"op":"fillet_edges","id":1,"edges":[{csv}],"radius":0.14,"segments":12}}"#
+            ))
+            .expect("perpendicular chain R=0.14 succeeds");
+        assert!(msg2.contains("closed=true") && msg2.contains("χ=2"), "msg2 = {msg2}");
+
+        let b2 = doc.bodies.iter().find(|b| b.id == 1).unwrap();
+
+        // Artifact A: 45°-chamfered blind end must terminate flush on the oblique chamfer wall
+        // all the way down to the floor (z = 0.35) with ZERO vertical end-cap step/notch!
+        let chamfer_arc_edges: Vec<_> = b2
+            .cache
+            .edges_meta
+            .iter()
+            .filter(|e| {
+                e.start.x > -0.90
+                    && e.start.x < -0.68
+                    && e.start.y > 1.35
+                    && e.start.y < 1.55
+                    && e.start.z >= 0.349
+                    && e.start.z <= 0.50
+                    && e.end.z >= 0.349
+                    && e.end.z <= 0.50
+            })
+            .collect();
+        assert!(
+            chamfer_arc_edges.len() >= 10,
+            "expected smooth elliptical intersection curve along 45° chamfer wall, got {} edges",
+            chamfer_arc_edges.len()
+        );
+        // Every vertex of that intersection curve must advance along the 45° plane down to z=0.35 (x≈-0.717, y≈1.386)
+        let reached_floor_flush = chamfer_arc_edges.iter().any(|e| {
+            (e.start.z - 0.35).abs() < 1e-3 && e.start.x > -0.73
+                || (e.end.z - 0.35).abs() < 1e-3 && e.end.x > -0.73
+        });
+        assert!(
+            reached_floor_flush,
+            "concave fillet stopped short of the 45° chamfered floor corner (step/notch gap)"
+        );
+        // Must have NO flat vertical end-cap edges (`|dx| < 1e-3 && |dy| < 1e-3 && |dz| > 0.02`) at x ≈ -0.85
+        let vertical_step_edges = chamfer_arc_edges
+            .iter()
+            .filter(|e| {
+                (e.start.x - e.end.x).abs() < 1e-3
+                    && (e.start.y - e.end.y).abs() < 1e-3
+                    && (e.start.z - e.end.z).abs() > 0.01
+            })
+            .count();
+        assert_eq!(
+            vertical_step_edges, 0,
+            "found {vertical_step_edges} leftover vertical end-cap step edges at 45° blind wall"
+        );
+
+        // Artifact B: Corner-blend tangent seam across the wide premade fillet (`y ∈ [1.36, 1.39]`, `x < -4.04`)
+        // must be strictly monotonic in `y` when oriented in `+z` — ZERO sawtooth reversals!
+        let mut seam_segs: Vec<(DVec3, DVec3)> = b2
+            .cache
+            .tangent_edge_lines
+            .iter()
+            .filter_map(|&[a, b]| {
+                if a.x < -4.045
+                    && b.x < -4.045
+                    && a.y > 1.365
+                    && a.y < 1.390
+                    && b.y > 1.365
+                    && b.y < 1.390
+                    && a.z < 0.725
+                    && b.z < 0.725
+                    && (b.z - a.z).abs() > 5e-4
+                {
+                    if b.z >= a.z { Some((a, b)) } else { Some((b, a)) }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        seam_segs.sort_by(|p, q| p.0.z.total_cmp(&q.0.z));
+        assert!(
+            seam_segs.len() >= 18,
+            "expected smooth multi-segment corner-blend tangent seam, got {}",
+            seam_segs.len()
+        );
+        let sawtooth_reversals = seam_segs
+            .iter()
+            .filter(|(a, b)| (b.y - a.y) > 2e-4)
+            .count();
+        assert_eq!(
+            sawtooth_reversals, 0,
+            "corner-blend tangent seam has {sawtooth_reversals} sawtooth reversals along Y"
+        );
+
+        // Stray planar tick check: zero isolated tiny vertical tangent ticks on the flat back wall
+        let stray_wall_ticks = b2
+            .cache
+            .tangent_edge_lines
+            .iter()
+            .filter(|[a, b]| {
+                a.x > -3.9
+                    && a.x < -1.0
+                    && b.x > -3.9
+                    && b.x < -1.0
+                    && a.y > 1.45
+                    && (b.z - a.z).abs() > 0.01
+                    && (*b - *a).length() < 0.15
+            })
+            .count();
+        assert_eq!(
+            stray_wall_ticks, 0,
+            "found {stray_wall_ticks} stray vertical planar tangent ticks on flat back wall"
+        );
+
+        // Artifact C: Smooth G1 shading normals — verify flat floor vertices keep exact +Z normal (0.9999+)
+        // and curved fillet seam vertices touching the floor (z ≈ 0.35, y ≈ 1.3858) snap to exact +Z (G1!)
+        let mut floor_verts = 0usize;
+        let mut g1_seam_verts = 0usize;
+        for (&p, &n) in b2.cache.positions.iter().zip(b2.cache.normals.iter()) {
+            if (p.z - 0.35).abs() < 1e-4 && p.x > -4.08 && p.x < 0.05 && p.y < 1.35 && n.z > 0.9 {
+                floor_verts += 1;
+                assert!(
+                    n.dot(DVec3::Z) > 0.9999,
+                    "flat floor vertex at {p:?} must keep exact +Z normal, got {n:?}"
+                );
+            }
+            if (p.z - 0.35).abs() < 1e-4
+                && p.x > -4.06
+                && p.x < -0.70
+                && (p.y - 1.3858).abs() < 0.015
+                && n.z > 0.9
+            {
+                g1_seam_verts += 1;
+                assert!(
+                    n.dot(DVec3::Z) > 0.9999,
+                    "fillet-to-floor G1 seam vertex at {p:?} must snap to exact +Z normal, got {n:?}"
+                );
+            }
+        }
+        assert!(floor_verts > 0 && g1_seam_verts > 0, "must sample floor ({floor_verts}) & seam ({g1_seam_verts}) vertices");
     }
 
     #[test]

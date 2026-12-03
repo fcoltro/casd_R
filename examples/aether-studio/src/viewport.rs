@@ -146,6 +146,9 @@ pub struct ViewportFrame {
     pub clip_axis: i32,
     pub clip_pos: f32,
     pub clip_sign: f32,
+    pub backdrop_center: [f32; 3],
+    pub backdrop_edge: [f32; 3],
+    pub grid_color: [f32; 4],
     pub bodies: Vec<BodyDrawCmd>,
     pub dyn_lines: Vec<DynamicLineBatch>,
     pub dyn_points: Vec<DynamicPointBatch>,
@@ -249,6 +252,8 @@ struct CadGpuRenderer {
     point_overlay_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
     // Shared dynamic uniform layouts & growing staging buffers
+    backdrop_ub: wgpu::Buffer,
+    backdrop_bg: wgpu::BindGroup,
     surf_bgl: wgpu::BindGroupLayout,
     line_bgl: wgpu::BindGroupLayout,
     point_bgl: wgpu::BindGroupLayout,
@@ -365,10 +370,37 @@ impl CadGpuRenderer {
             alpha_to_coverage_enabled: false,
         };
 
-        // 1. Backdrop radial vignette pipeline
+        // 1. Backdrop radial vignette pipeline (theme-aware center/edge gradient uniform)
+        let backdrop_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("backdrop_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(32),
+                },
+                count: None,
+            }],
+        });
+        let backdrop_ub = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("backdrop_ub"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let backdrop_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("backdrop_bg"),
+            layout: &backdrop_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: backdrop_ub.as_entire_binding(),
+            }],
+        });
         let backdrop_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("backdrop_pl"),
-            bind_group_layouts: &[],
+            bind_group_layouts: &[Some(&backdrop_bgl)],
             immediate_size: 0,
         });
         let backdrop_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -699,6 +731,8 @@ impl CadGpuRenderer {
             line_overlay_pipeline,
             point_overlay_pipeline,
             blit_pipeline,
+            backdrop_ub,
+            backdrop_bg,
             surf_bgl,
             line_bgl,
             point_bgl,
@@ -916,7 +950,7 @@ impl CadGpuRenderer {
         };
 
         // Floor grid + XYZ axes
-        let s_grid = push_line_u(&MAT4_IDENTITY, [1.0, 1.0, 1.0, 0.06], 1.1);
+        let s_grid = push_line_u(&MAT4_IDENTITY, frame.grid_color, 1.1);
         line_draws_depth.push((LineSource::Grid, s_grid));
         let s_ax = push_line_u(&MAT4_IDENTITY, [0.88, 0.30, 0.34, 0.58], 1.5);
         line_draws_depth.push((LineSource::AxisX, s_ax));
@@ -1029,6 +1063,18 @@ impl CadGpuRenderer {
             ));
         }
 
+        // Upload theme-aware studio radial backdrop colors (32 bytes)
+        let mut bd_bytes = Vec::with_capacity(32);
+        push_f32(&mut bd_bytes, frame.backdrop_center[0]);
+        push_f32(&mut bd_bytes, frame.backdrop_center[1]);
+        push_f32(&mut bd_bytes, frame.backdrop_center[2]);
+        push_f32(&mut bd_bytes, 1.0);
+        push_f32(&mut bd_bytes, frame.backdrop_edge[0]);
+        push_f32(&mut bd_bytes, frame.backdrop_edge[1]);
+        push_f32(&mut bd_bytes, frame.backdrop_edge[2]);
+        push_f32(&mut bd_bytes, 1.0);
+        queue.write_buffer(&self.backdrop_ub, 0, &bd_bytes);
+
         // Grow & upload uniform / dynamic buffers cleanly
         let surf_slots = (surf_u_bytes.len() / UNIFORM_STRIDE).max(1);
         if surf_slots > self.surf_cap_slots {
@@ -1124,6 +1170,7 @@ impl CadGpuRenderer {
 
         // Pass 0: Fullscreen studio radial gradient backdrop
         rpass.set_pipeline(&self.backdrop_pipeline);
+        rpass.set_bind_group(0, &self.backdrop_bg, &[]);
         rpass.draw(0..3, 0..1);
 
         // Pass 1: Opaque CAD Surfaces
@@ -1427,6 +1474,13 @@ fn pack_line_uniform(
 // ===================== WGSL Shaders =====================
 
 const WGSL_BACKDROP: &str = r#"
+struct BackdropUniform {
+    center: vec4<f32>,
+    edge: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> bd: BackdropUniform;
+
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -1449,10 +1503,8 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let d = length((in.uv - vec2<f32>(0.5, 0.42)) * vec2<f32>(1.15, 1.0));
-    let t = smoothstep(0.0, 0.92, d);
-    let center = vec3<f32>(0.106, 0.133, 0.192);
-    let edge   = vec3<f32>(0.036, 0.048, 0.074);
-    return vec4<f32>(mix(center, edge, t), 1.0);
+    let t = smoothstep(0.0, 0.95, d);
+    return vec4<f32>(mix(bd.center.rgb, bd.edge.rgb, t), 1.0);
 }
 "#;
 
@@ -1886,6 +1938,9 @@ mod tests {
             clip_axis: 3,
             clip_pos: 1.5,
             clip_sign: 1.0,
+            backdrop_center: [0.195, 0.222, 0.272],
+            backdrop_edge: [0.122, 0.140, 0.178],
+            grid_color: [0.30, 0.35, 0.44, 0.34],
             bodies,
             dyn_lines: vec![DynamicLineBatch {
                 segments: vec![[DVec3::ZERO, DVec3::new(1.0, 1.0, 1.0)]],
@@ -1905,6 +1960,12 @@ mod tests {
             label: Some("headless_test_enc"),
         });
         renderer.render_offscreen(&device, &queue, &mut enc, 320, 240, &frame);
+        // Also verify Daylight Light theme backdrop + grid uniform upload on the same GPU pipelines
+        let mut light_frame = frame.clone();
+        light_frame.backdrop_center = [0.945, 0.958, 0.976];
+        light_frame.backdrop_edge = [0.835, 0.862, 0.902];
+        light_frame.grid_color = [0.56, 0.62, 0.70, 0.36];
+        renderer.render_offscreen(&device, &queue, &mut enc, 320, 240, &light_frame);
         queue.submit(Some(enc.finish()));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 

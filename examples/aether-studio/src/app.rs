@@ -14,11 +14,12 @@ use crate::camera::{
 };
 use crate::document::{BodyKind, StudioDoc};
 use crate::sketch_ui::{SketchModalState, SketchSubmitAction, show_sketch_modal};
-use crate::theme::apply_studio_theme;
+use crate::theme::{StudioTheme, ThemeMode, apply_studio_theme};
 use crate::viewport::{
     BodyDrawCmd, BodyUpload, DynamicLineBatch, DynamicPointBatch, ViewportFrame, build_doc_uploads,
     init_viewport_renderer, viewport_paint_callback,
 };
+use crate::widgets::NavWidgetMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectMode {
@@ -271,7 +272,7 @@ impl Default for ToolParams {
             thicken_val: 0.25,
             keep_tool_bool: false,
             quick_fillet_r: 0.20,
-            quick_fillet_segs: 10,
+            quick_fillet_segs: 14,
             quick_pp_dist: 0.60,
             quick_shell_t: 0.30,
             curve_array_count: 5,
@@ -302,6 +303,9 @@ pub struct StudioApp {
     pub tangent_prop: bool,
 
     // UI State
+    pub theme_mode: ThemeMode,
+    pub theme_dirty: bool,
+    pub nav_mode: NavWidgetMode,
     pub preset_name: String,
     pub ol_tab: OutlinerTab,
     pub rep_filter: RepFilter,
@@ -345,7 +349,7 @@ pub struct StudioApp {
 
 impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_studio_theme(&cc.egui_ctx);
+        apply_studio_theme(&cc.egui_ctx, ThemeMode::Dark);
         if let Some(rs) = &cc.wgpu_render_state {
             init_viewport_renderer(rs);
         }
@@ -373,6 +377,9 @@ impl StudioApp {
             picked_face: None,
             picked_edges: None,
             tangent_prop: true,
+            theme_mode: ThemeMode::Dark,
+            theme_dirty: false,
+            nav_mode: NavWidgetMode::Cube,
             preset_name: "starter".into(),
             ol_tab: OutlinerTab::Scene,
             rep_filter: RepFilter::All,
@@ -407,6 +414,23 @@ impl StudioApp {
             pie_center: Pos2::new(640.0, 400.0),
             sketch: SketchModalState::default(),
         }
+    }
+
+    pub fn theme(&self) -> StudioTheme {
+        StudioTheme::for_mode(self.theme_mode)
+    }
+
+    pub fn toggle_theme_mode(&mut self) {
+        self.theme_mode = self.theme_mode.toggled();
+        self.theme_dirty = true;
+        self.set_toast(format!("Theme: {}", self.theme_mode.label()), false);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_ids.clear();
+        self.picked_cv = None;
+        self.picked_face = None;
+        self.picked_edges = None;
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, err: bool) {
@@ -782,7 +806,7 @@ impl StudioApp {
                 body_id: pe.body_id,
                 edges: pe.edge_indices,
                 value: 0.25,
-                segments: 10,
+                segments: self.params.quick_fillet_segs.clamp(8, 24),
             },
             start_pos: self.last_pointer,
             focus_num: false,
@@ -1200,6 +1224,7 @@ impl StudioApp {
             self.fail_flash = None;
         }
         let elapsed = self.start_time.elapsed().as_secs_f32();
+        let theme = self.theme();
         let rep_mode = self.shader_mode == 6;
         let xray = self.shader_mode == 5;
         let sel_curves = self.selected_curve_ids();
@@ -1265,26 +1290,27 @@ impl StudioApp {
                 if s_idx.is_some() {
                     [1.0, 0.85, 0.24, 1.0]
                 } else {
-                    [0.18, 0.90, 0.96, 0.96]
+                    [0.14, 0.78, 0.86, 0.96]
                 }
-            } else if matches!(self.select_mode, SelectMode::Edge | SelectMode::All) {
-                [0.44, 0.74, 0.94, 0.88]
+            } else if self.select_mode == SelectMode::Edge {
+                match self.theme_mode {
+                    ThemeMode::Dark => [0.26, 0.62, 0.96, 0.90],
+                    ThemeMode::Light => [0.16, 0.44, 0.88, 0.90],
+                }
             } else if s_idx == Some(0) {
-                [0.22, 0.80, 0.99, 0.96]
+                theme.edge_selected
             } else if s_idx.is_some() {
-                [0.99, 0.58, 0.22, 0.96]
+                theme.edge_secondary
             } else {
-                [0.05, 0.07, 0.11, 0.78]
+                theme.edge_unselected
             };
             let edge_width = if is_curve { 2.4 } else { 1.45 };
-            let tan_edge_color = if matches!(self.select_mode, SelectMode::Edge | SelectMode::All) {
-                [0.38, 0.66, 0.86, 0.56]
-            } else if s_idx == Some(0) {
-                [0.22, 0.74, 0.94, 0.62]
+            let tan_edge_color = if s_idx == Some(0) {
+                theme.tan_edge_selected
             } else if s_idx.is_some() {
-                [0.94, 0.56, 0.24, 0.60]
+                theme.tan_edge_secondary
             } else {
-                [0.09, 0.13, 0.20, 0.52]
+                theme.tan_edge_unselected
             };
             let draw_cvs = self.select_mode == SelectMode::Cv
                 || (is_curve && sel_curves.contains(&b.id));
@@ -1495,6 +1521,9 @@ impl StudioApp {
             clip_axis: self.section_axis,
             clip_pos: self.section_pos,
             clip_sign: self.section_sign,
+            backdrop_center: theme.viewport_center,
+            backdrop_edge: theme.viewport_edge,
+            grid_color: theme.grid_col,
             bodies,
             dyn_lines,
             dyn_points,
@@ -1828,7 +1857,7 @@ impl StudioApp {
                     }
                     egui::Key::D => {
                         if let ModalKind::Bevel { segments, .. } = &mut m.kind {
-                            let choices = [6, 8, 10, 12, 16];
+                            let choices = [8, 12, 14, 18, 24];
                             let pos = choices.iter().position(|&s| s == *segments).unwrap_or(2);
                             *segments = choices[(pos + 1) % choices.len()];
                         }
@@ -2044,6 +2073,10 @@ impl StudioApp {
 impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.theme_dirty {
+            apply_studio_theme(&ctx, self.theme_mode);
+            self.theme_dirty = false;
+        }
         self.handle_shortcuts(&ctx);
 
         // Full-bleed wgpu 3D CAD Viewport Canvas
@@ -2058,6 +2091,7 @@ impl eframe::App for StudioApp {
 
         // Floating HUD Panels (all rendered cleanly above the wgpu 3D canvas!)
         self.show_top_selection_bar(&ctx);
+        self.show_viewport_status_bar(&ctx);
         self.show_left_tool_rail(&ctx);
         self.show_outliner(&ctx);
         self.show_top_right_rig(&ctx);
@@ -2127,5 +2161,77 @@ mod tests {
         assert_eq!(app.shader_mode, 10);
         app.run_action("toggle_combs");
         assert!(app.show_combs);
+    }
+
+    #[test]
+    fn studio_ui_themes_view_navigator_status_pills_and_headless_egui_pass() {
+        let mut app = StudioApp::new_headless();
+        assert_eq!(app.theme_mode, ThemeMode::Dark);
+        assert_eq!(app.nav_mode, NavWidgetMode::Cube);
+        assert_eq!(app.params.quick_fillet_segs, 14);
+
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let dark_frame = app.build_viewport_frame(vp_rect);
+        assert!(
+            dark_frame.backdrop_center[0] < 0.35,
+            "dark slate backdrop should be dark ({:?})",
+            dark_frame.backdrop_center
+        );
+
+        // Toggle to Daylight Light theme & 6-Axis View Compass & Turn Around 180°
+        let yaw_before = app.cam.yaw;
+        app.run_action("toggle_theme");
+        app.run_action("toggle_nav_mode");
+        app.run_action("turn_around");
+        assert_eq!(app.theme_mode, ThemeMode::Light);
+        assert!(app.theme_dirty);
+        assert_eq!(app.nav_mode, NavWidgetMode::Compass);
+        assert!((app.cam.yaw - (yaw_before + std::f64::consts::PI)).abs() < 1e-9);
+
+        let light_frame = app.build_viewport_frame(vp_rect);
+        assert!(
+            light_frame.backdrop_center[0] > 0.85,
+            "daylight light theme backdrop should be bright ({:?})",
+            light_frame.backdrop_center
+        );
+
+        // Enable persistent status pill overrides & verify headless egui layout passes cleanly in BOTH themes
+        app.section_axis = 3;
+        app.section_pos = 1.25;
+        app.cam.ortho = true;
+        app.shader_mode = 1;
+        app.show_wire = true;
+        app.select_body(1, false);
+        app.toggle_construction_plane();
+        app.open_popover = Some(TopPopover::Shade);
+
+        let ctx = egui::Context::default();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            app.theme_mode = mode;
+            apply_studio_theme(&ctx, mode);
+            let input = egui::RawInput {
+                screen_rect: Some(vp_rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let c = ui.ctx().clone();
+                app.show_top_selection_bar(&c);
+                app.show_viewport_status_bar(&c);
+                app.show_left_tool_rail(&c);
+                app.show_outliner(&c);
+                app.show_top_right_rig(&c);
+                app.show_top_popovers(&c);
+                app.show_inspector(&c);
+                app.show_bottom_bar_and_toast(&c);
+            });
+            assert!(!out.shapes.is_empty(), "egui must emit UI shapes in {mode:?}");
+            out.textures_delta.clear();
+        }
+
+        app.clear_selection();
+        assert!(app.selected_ids.is_empty());
+        assert!(app.picked_edges.is_none());
+        assert!(app.picked_face.is_none());
+        assert!(app.picked_cv.is_none());
     }
 }

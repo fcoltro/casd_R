@@ -698,9 +698,12 @@ fn resolve_t_junctions(polys: &mut [Poly], tol: f64) {
 
             let mut splits: Vec<(f64, DVec3)> = Vec::new();
             for &p in &all_verts {
+                if (p - a).length_squared() <= 1e-16 || (p - b).length_squared() <= 1e-16 {
+                    continue;
+                }
                 let ap = p - a;
                 let t = ap.dot(dir);
-                if t > tol && t < len - tol {
+                if t > 1e-9 && t < len - 1e-9 {
                     let perp = ap - t * dir;
                     if perp.length_squared() < tol_sq {
                         splits.push((t, p));

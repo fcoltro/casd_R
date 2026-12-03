@@ -126,12 +126,22 @@ fn resolve_concave_end_cap_plane(
 
     if is_blind {
         let mut ext = (leg * 0.22).clamp(0.008, 0.055);
-        if let Some((abs_align, _, _)) = best
-            && abs_align >= 0.85
-        {
-            // Ensure drafted blind stops (e.g., 4°–15° walls meeting a flat floor) clear the stop plane cleanly
-            let draft_clear = leg * (1.0 - abs_align * abs_align).max(0.0).sqrt() / abs_align + 0.008;
-            ext = ext.max(draft_clear).min(0.09);
+        if let Some((abs_align, p0, fnrm)) = best {
+            if abs_align >= 0.85 {
+                // Standard 90° or shallow-drafted (4°–15°) blind wall: perpendicular cap extended
+                // past the draft overhang so BSP Union trims cleanly with zero oblique slivers.
+                let draft_clear =
+                    leg * (1.0 - abs_align * abs_align).max(0.0).sqrt() / abs_align + 0.008;
+                ext = ext.max(draft_clear).min(0.09);
+                return Some((endpoint + dir_out * ext, -dir_out));
+            } else if abs_align >= 0.35 {
+                // Oblique blind stop wall (e.g., 45° chamfered corner wall): project onto a plane
+                // PARALLEL to the oblique wall tucked strictly `tuck` units inside the solid so
+                // every cross-section arc point clears the 45° wall with ZERO wedge/step gap and
+                // back-side vertices never poke out of a thin outer shell wall.
+                let tuck = (leg * 0.18).clamp(0.012, 0.036);
+                return Some((p0 - fnrm * tuck, fnrm));
+            }
         }
         Some((endpoint + dir_out * ext, -dir_out))
     } else if let Some((_, p0, fnrm)) = best {
@@ -599,7 +609,7 @@ pub fn fillet_brep_edge(
     arc_segments: usize,
     feature: FeatureId,
 ) -> Result<EdgeFilletResult, FilletError> {
-    let n_seg = arc_segments.clamp(6, 20);
+    let n_seg = arc_segments.clamp(6, 24);
     let theta_est = edge
         .normal_a
         .normalize()
@@ -741,7 +751,7 @@ pub fn fillet_brep_edges(
     if radius <= 1e-7 {
         return Err(FilletError::InvalidParameter("fillet radius must be positive"));
     }
-    let n_seg = arc_segments.clamp(6, 20);
+    let n_seg = arc_segments.clamp(6, 24);
     let initial_edges = brep.extract_edges(solid_id);
     let targets: Vec<SolidEdge> = edge_indices
         .iter()
@@ -1100,10 +1110,12 @@ fn build_segment_profile(edge: &SolidEdge, spec: SweepProfileSpec) -> Result<Seg
     // Build strictly CCW cross-section loop in `(x_ax = u1, y_ax = n1)` with strictly transverse
     // wall crossings so shallow-drafted walls never suffer coplanar vertex grazing in BSP!
     let ext = (leg * 0.015).clamp(4e-4, 3e-3);
+    let ext_u = ext;
+    let ext_n = ext;
     let mut cross_pts = arc_pts;
     let poly_2d = if edge.is_convex {
-        let p_ext1 = q1 + u1 * ext + n1 * ext;
-        let p_ext2 = q2 + u2 * ext + n2 * ext;
+        let p_ext1 = q1 + u1 * ext_u + n1 * ext_n;
+        let p_ext2 = q2 + u2 * ext_u + n2 * ext_n;
         let last_i = cross_pts.len() - 1;
         cross_pts[0] = p_ext1;
         cross_pts[last_i] = p_ext2;
@@ -1111,7 +1123,7 @@ fn build_segment_profile(edge: &SolidEdge, spec: SweepProfileSpec) -> Result<Seg
         let delta = (leg * 0.25 + 0.02).clamp(0.02, 0.12);
         let p1_out = p_ext1 + n1 * delta;
         let p2_out = p_ext2 + n2 * delta;
-        let apex = intersect_lines_2d(n1, delta + ext, n2, delta + ext)
+        let apex = intersect_lines_2d(n1, delta + ext_n, n2, delta + ext_n)
             .ok_or(FilletError::InvalidParameter("degenerate chain convex apex"))?;
         let mut poly = Vec::with_capacity(cross_pts.len() + 3);
         poly.push(p1_out);
@@ -1122,8 +1134,8 @@ fn build_segment_profile(edge: &SolidEdge, spec: SweepProfileSpec) -> Result<Seg
         }
         poly
     } else {
-        let p_ext1 = q1 + u1 * ext - n1 * ext;
-        let p_ext2 = q2 + u2 * ext - n2 * ext;
+        let p_ext1 = q1 + u1 * ext_u - n1 * ext_n;
+        let p_ext2 = q2 + u2 * ext_u - n2 * ext_n;
         let last_i = cross_pts.len() - 1;
         cross_pts[0] = p_ext1;
         cross_pts[last_i] = p_ext2;
@@ -1131,7 +1143,7 @@ fn build_segment_profile(edge: &SolidEdge, spec: SweepProfileSpec) -> Result<Seg
         let tuck = (leg * 0.08).clamp(3e-3, 0.03);
         let p1_in = p_ext1 - n1 * tuck;
         let p2_in = p_ext2 - n2 * tuck;
-        let apex = intersect_lines_2d(n1, -(tuck + ext), n2, -(tuck + ext))
+        let apex = intersect_lines_2d(n1, -(tuck + ext_n), n2, -(tuck + ext_n))
             .ok_or(FilletError::InvalidParameter("degenerate chain concave apex"))?;
         let mut poly = Vec::with_capacity(cross_pts.len() + 3);
         for &pt in &cross_pts {
@@ -1230,7 +1242,36 @@ fn sweep_chain_op(
         if sum.length_squared() < 1e-10 {
             return Err(FilletError::InvalidParameter("180° reversal inside edge chain"));
         }
-        let n_miter = sum.normalize();
+        let mut n_miter = sum.normalize();
+        // When one host wall is continuous/flat across the joint while the other curves across
+        // facet strips of a premade fillet (e.g., drafted back wall meeting a horizontal concave
+        // fillet), align the miter plane with the exact crease bisector plane `(n_next - n_prev)`
+        // containing the shared crease line of those two strips! Otherwise draft tilt shifts the
+        // miter plane off the crease at distance `leg`, causing each new fillet strip to spill over
+        // onto the neighboring premade strip and carve a sawtooth seam!
+        let n1_p = chain.edges[s_prev].normal_a.normalize();
+        let n1_n = chain.edges[s_next].normal_a.normalize();
+        let n2_p = chain.edges[s_prev].normal_b.normalize();
+        let n2_n = chain.edges[s_next].normal_b.normalize();
+        let a_curves = n1_p.dot(n1_n) < 0.9999;
+        let b_curves = n2_p.dot(n2_n) < 0.9999;
+        let crease_bisector = if b_curves && !a_curves {
+            let diff = n2_n - n2_p;
+            (diff.length_squared() > 1e-12).then(|| diff.normalize())
+        } else if a_curves && !b_curves {
+            let diff = n1_n - n1_p;
+            (diff.length_squared() > 1e-12).then(|| diff.normalize())
+        } else {
+            None
+        };
+        if let Some(mut cb) = crease_bisector {
+            if cb.dot(n_miter) < 0.0 {
+                cb = -cb;
+            }
+            if t_prev.dot(cb).abs() > 0.25 && t_next.dot(cb).abs() > 0.25 {
+                n_miter = cb;
+            }
+        }
         let denom_prev = t_prev.dot(n_miter);
         let denom_next = t_next.dot(n_miter);
         if denom_prev.abs() < 1e-6 || denom_next.abs() < 1e-6 {

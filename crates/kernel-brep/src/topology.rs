@@ -423,11 +423,16 @@ impl BRep {
             if !(MIN_DIHEDRAL_RAD..MAX_DIHEDRAL_RAD).contains(&dihedral_rad) {
                 continue;
             }
-            // Hide internal tessellation creases between adjacent facets of the SAME smooth surface
-            if ha.surface_group > 0 && ha.surface_group == hb.surface_group {
+            // Only emit tangent seams involving at least one smooth curved surface (`surface_group > 0`)
+            // and strictly separating distinct logical surfaces (hiding internal facet creases AND any
+            // stray sub-degree planar triangulation splits).
+            if ha.surface_group == 0 && hb.surface_group == 0 {
                 continue;
             }
-            if (ha.pb - ha.pa).length_squared() < 1e-16 {
+            if ha.surface_group == hb.surface_group {
+                continue;
+            }
+            if (ha.pb - ha.pa).length_squared() < 1e-10 {
                 continue;
             }
             tangent_segs.push([ha.pa, ha.pb]);
