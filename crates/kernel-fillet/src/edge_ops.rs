@@ -1,8 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use kernel_brep::{
-    BRep, BooleanOp, Face, FeatureId, ManifoldReport, ProvenanceOp, Solid, SolidEdge, SolidId,
-    SurfaceGeom, VertexId, boolean_op,
+    BRep, BooleanOp, Face, FaceId, FeatureId, ManifoldReport, ProvenanceOp, Solid, SolidEdge,
+    SolidId, SurfaceGeom, VertexId, boolean_op,
 };
 use kernel_geom::{Axis3, NurbsSurface, Plane};
 use kernel_math::{DVec2, DVec3};
@@ -40,13 +40,122 @@ fn intersect_lines_2d(n1: DVec2, c1: f64, n2: DVec2, c2: f64) -> Option<DVec2> {
     ))
 }
 
-/// Extrudes a CCW 2D polygon in `frame` from `z = z_start` to `z = z_end` into a closed `BRep` solid.
+/// Projects `p_base` along unit `axis` onto plane `(plane_pt, plane_n)`, clamping shift to `max_shift`.
+fn project_to_cap_plane(
+    p_base: DVec3,
+    axis: DVec3,
+    plane_pt: DVec3,
+    plane_n: DVec3,
+    max_shift: f64,
+) -> DVec3 {
+    let denom = axis.dot(plane_n);
+    if denom.abs() < 0.20 {
+        return p_base;
+    }
+    let t = ((plane_pt - p_base).dot(plane_n) / denom).clamp(-max_shift, max_shift);
+    p_base + axis * t
+}
+
+/// Resolves the exact termination plane `(plane_pt, plane_n)` for an endpoint of a **concave**
+/// edge (single edge or open chain):
+/// - At an **open end** (e.g., horizontal top rim of a 4°-drafted pocket), returns the exact
+///   coplanar cap face plane so the concave fillet terminates 100% flush with zero overlap or step.
+/// - At a **blind end** (e.g., cavity floor or 45°-chamfered wall), returns a plane parallel to the
+///   stop face tucked slightly into the solid so Boolean Union trims cleanly without wedge gaps.
+#[allow(clippy::too_many_arguments)]
+fn resolve_concave_end_cap_plane(
+    brep: &BRep,
+    solid_id: SolidId,
+    endpoint: DVec3,
+    dir_out: DVec3,
+    n1_3: DVec3,
+    n2_3: DVec3,
+    u1_3: DVec3,
+    u2_3: DVec3,
+    edge_len: f64,
+    leg: f64,
+) -> Option<(DVec3, DVec3)> {
+    let probe_room = (u1_3 + u2_3).normalize() * 3e-3;
+    let probe_eps = (edge_len * 0.05).clamp(0.005, 0.03);
+    let is_blind = brep.contains_point(solid_id, endpoint + dir_out * probe_eps + probe_room);
+
+    let solid = brep.solids.get(solid_id)?;
+    let mut best: Option<(f64, DVec3, DVec3)> = None;
+
+    for &fid in &solid.faces {
+        let Some(face) = brep.faces.get(fid) else {
+            continue;
+        };
+        let fnrm = face.normal.normalize();
+        // Exclude the two host side walls of the edge
+        if fnrm.dot(n1_3).abs() > 0.96 || fnrm.dot(n2_3).abs() > 0.96 {
+            continue;
+        }
+        let align = fnrm.dot(dir_out);
+        if is_blind {
+            if align > -0.25 {
+                continue;
+            }
+        } else if align < 0.25 {
+            continue;
+        }
+        let Some(p0) = face
+            .vertices
+            .first()
+            .and_then(|&v| brep.vertices.get(v))
+            .map(|v| v.point)
+        else {
+            continue;
+        };
+        if (endpoint - p0).dot(fnrm).abs() > 2e-3 {
+            continue;
+        }
+        let near_vertex = face.vertices.iter().any(|&vid| {
+            brep.vertices
+                .get(vid)
+                .is_some_and(|v| (v.point - endpoint).length_squared() < 1e-4)
+        });
+        if !near_vertex {
+            continue;
+        }
+        let score = align.abs();
+        if best.is_none_or(|(bs, _, _)| score > bs) {
+            best = Some((score, p0, fnrm));
+        }
+    }
+
+    if is_blind {
+        let mut ext = (leg * 0.22).clamp(0.008, 0.055);
+        if let Some((abs_align, _, _)) = best
+            && abs_align >= 0.85
+        {
+            // Ensure drafted blind stops (e.g., 4°–15° walls meeting a flat floor) clear the stop plane cleanly
+            let draft_clear = leg * (1.0 - abs_align * abs_align).max(0.0).sqrt() / abs_align + 0.008;
+            ext = ext.max(draft_clear).min(0.09);
+        }
+        Some((endpoint + dir_out * ext, -dir_out))
+    } else if let Some((_, p0, fnrm)) = best {
+        // Open cap face (e.g., horizontal top rim of a drafted pocket): terminate 100% coplanar & flush!
+        Some((p0, fnrm))
+    } else {
+        None
+    }
+}
+
+/// Extrudes a CCW 2D polygon in `frame` from `z = z_start` to `z = z_end` into a closed `BRep` solid,
+/// optionally projecting its start/end caps onto exact incident cap planes (for drafted/slanted walls)
+/// and tagging each side face with its logical `surface_group`.
+#[allow(clippy::too_many_arguments)]
 fn build_prism_in_frame(
     brep: &mut BRep,
     frame: Axis3,
     poly_ccw: &[DVec2],
     z_start: f64,
     z_end: f64,
+    start_cap: Option<(DVec3, DVec3)>,
+    end_cap: Option<(DVec3, DVec3)>,
+    max_cap_shift: f64,
+    edge_groups: &[u64],
     feature: FeatureId,
     label: &'static str,
 ) -> Result<SolidId, FilletError> {
@@ -64,22 +173,81 @@ fn build_prism_in_frame(
         area2 += a.x * b.y - b.x * a.y;
     }
     let mut pts = poly_ccw.to_vec();
+    let mut side_groups = if edge_groups.len() == m {
+        edge_groups.to_vec()
+    } else {
+        vec![0u64; m]
+    };
     if area2 < 0.0 {
         pts.reverse();
+        let orig = side_groups.clone();
+        for k in 0..m {
+            side_groups[k] = orig[(2 * m - 2 - k) % m];
+        }
     }
 
-    let bot_v: Vec<_> = pts
+    let mut bot_pts: Vec<DVec3> = pts
         .iter()
-        .map(|p| brep.add_vertex(frame.to_world_point(DVec3::new(p.x, p.y, z_start))))
+        .map(|p| {
+            let base = frame.to_world_point(DVec3::new(p.x, p.y, z_start));
+            if let Some((cp, cn)) = start_cap {
+                project_to_cap_plane(base, frame.z_axis, cp, cn, max_cap_shift)
+            } else {
+                base
+            }
+        })
         .collect();
-    let top_v: Vec<_> = pts
+    let mut top_pts: Vec<DVec3> = pts
         .iter()
-        .map(|p| brep.add_vertex(frame.to_world_point(DVec3::new(p.x, p.y, z_end))))
+        .map(|p| {
+            let base = frame.to_world_point(DVec3::new(p.x, p.y, z_end));
+            if let Some((cp, cn)) = end_cap {
+                project_to_cap_plane(base, frame.z_axis, cp, cn, max_cap_shift)
+            } else {
+                base
+            }
+        })
         .collect();
+
+    // Guard against cap crossing on ultra-short edges
+    if (0..m).any(|i| (top_pts[i] - bot_pts[i]).dot(frame.z_axis) <= 1e-5) {
+        bot_pts = pts
+            .iter()
+            .map(|p| frame.to_world_point(DVec3::new(p.x, p.y, z_start)))
+            .collect();
+        top_pts = pts
+            .iter()
+            .map(|p| frame.to_world_point(DVec3::new(p.x, p.y, z_end)))
+            .collect();
+    }
+
+    let newell_of = |poly_pts: &[DVec3], fallback: DVec3| -> DVec3 {
+        let mut acc = DVec3::ZERO;
+        let n = poly_pts.len();
+        for i in 0..n {
+            let a = poly_pts[i];
+            let b = poly_pts[(i + 1) % n];
+            acc.x += (a.y - b.y) * (a.z + b.z);
+            acc.y += (a.z - b.z) * (a.x + b.x);
+            acc.z += (a.x - b.x) * (a.y + b.y);
+        }
+        if acc.length_squared() > 1e-16 {
+            acc.normalize()
+        } else {
+            fallback
+        }
+    };
+    let mut bot_pts_rev = bot_pts.clone();
+    bot_pts_rev.reverse();
+    let bot_n = newell_of(&bot_pts_rev, -frame.z_axis);
+    let top_n = newell_of(&top_pts, frame.z_axis);
+
+    let bot_v: Vec<_> = bot_pts.iter().map(|&p| brep.add_vertex(p)).collect();
+    let top_v: Vec<_> = top_pts.iter().map(|&p| brep.add_vertex(p)).collect();
 
     let mut face_ids = Vec::with_capacity(m + 2);
 
-    let mut add_face = |verts: Vec<_>, normal: DVec3, tag_label: &'static str| {
+    let mut add_face = |verts: Vec<_>, normal: DVec3, tag_label: &'static str, surface_group: u64| {
         if verts.len() < 3 || normal.length_squared() < 1e-20 {
             return;
         }
@@ -104,17 +272,18 @@ fn build_prism_in_frame(
             normal: n,
             surface: SurfaceGeom::Plane(pl),
             tag,
+            surface_group,
         });
         brep.provenance.bind_face(tag, fid);
         face_ids.push(fid);
     };
 
-    // Bottom cap (-Z in frame, reversed winding for outward -Z)
+    // Bottom cap (reversed winding -> exact outward cap normal)
     let mut bot_loop = bot_v.clone();
     bot_loop.reverse();
-    add_face(bot_loop, -frame.z_axis, "edge_op_cap_bot");
-    // Top cap (+Z in frame, CCW winding for outward +Z)
-    add_face(top_v.clone(), frame.z_axis, "edge_op_cap_top");
+    add_face(bot_loop, bot_n, "edge_op_cap_bot", 0);
+    // Top cap (CCW winding -> exact outward cap normal)
+    add_face(top_v.clone(), top_n, "edge_op_cap_top", 0);
 
     // Side walls
     for i in 0..m {
@@ -126,7 +295,12 @@ fn build_prism_in_frame(
         if side_n.length_squared() < 1e-20 {
             continue;
         }
-        add_face(vec![bot_v[i], bot_v[j], top_v[j], top_v[i]], side_n, label);
+        add_face(
+            vec![bot_v[i], bot_v[j], top_v[j], top_v[i]],
+            side_n,
+            label,
+            side_groups[i],
+        );
     }
 
     Ok(brep.solids.insert(Solid { faces: face_ids }))
@@ -255,7 +429,37 @@ pub fn chamfer_brep_edge(
         (vec![p1, apex, p2], BooleanOp::Union)
     };
 
-    let tool = build_prism_in_frame(brep, g.frame, &poly, g.z_start, g.z_end, feature, "chamfer_face")?;
+    let (start_cap, end_cap) = if edge.is_convex {
+        (None, None)
+    } else {
+        let e_axis = g.frame.z_axis;
+        let n1_3 = edge.normal_a.normalize();
+        let n2_3 = edge.normal_b.normalize();
+        let u1_3 = n1_3.cross(e_axis).normalize();
+        let u2_3 = e_axis.cross(n2_3).normalize();
+        (
+            resolve_concave_end_cap_plane(
+                brep, solid_id, edge.start, -e_axis, n1_3, n2_3, u1_3, u2_3, edge.length, distance,
+            ),
+            resolve_concave_end_cap_plane(
+                brep, solid_id, edge.end, e_axis, n1_3, n2_3, u1_3, u2_3, edge.length, distance,
+            ),
+        )
+    };
+    let groups = vec![0u64; poly.len()];
+    let tool = build_prism_in_frame(
+        brep,
+        g.frame,
+        &poly,
+        g.z_start,
+        g.z_end,
+        start_cap,
+        end_cap,
+        distance * 2.5 + 0.05,
+        &groups,
+        feature,
+        "chamfer_face",
+    )?;
     let new_solid = boolean_op(brep, solid_id, tool, bool_op, feature)
         .ok_or(FilletError::InvalidParameter("chamfer Boolean produced empty solid"))?;
     let manifold = brep.validate_solid(new_solid);
@@ -469,7 +673,46 @@ pub fn fillet_brep_edge(
         (poly, BooleanOp::Union)
     };
 
-    let tool = build_prism_in_frame(brep, g.frame, &poly, g.z_start, g.z_end, feature, "fillet_face")?;
+    // Tag ONLY the `n_seg` rolling-ball circular arc strips (edges `3 .. 3 + n_seg`) with one
+    // shared logical `surface_group` so internal strip facets stay hidden while planar ↔ fillet
+    // tangent seam edges remain crisp!
+    let fillet_group = brep.alloc_surface_group();
+    let mut edge_groups = vec![0u64; poly.len()];
+    for grp in edge_groups.iter_mut().skip(3).take(n_seg) {
+        *grp = fillet_group;
+    }
+
+    let (start_cap, end_cap) = if edge.is_convex {
+        (None, None)
+    } else {
+        let e_axis = g.frame.z_axis;
+        let n1_3 = edge.normal_a.normalize();
+        let n2_3 = edge.normal_b.normalize();
+        let u1_3 = n1_3.cross(e_axis).normalize();
+        let u2_3 = e_axis.cross(n2_3).normalize();
+        (
+            resolve_concave_end_cap_plane(
+                brep, solid_id, edge.start, -e_axis, n1_3, n2_3, u1_3, u2_3, edge.length, leg,
+            ),
+            resolve_concave_end_cap_plane(
+                brep, solid_id, edge.end, e_axis, n1_3, n2_3, u1_3, u2_3, edge.length, leg,
+            ),
+        )
+    };
+
+    let tool = build_prism_in_frame(
+        brep,
+        g.frame,
+        &poly,
+        g.z_start,
+        g.z_end,
+        start_cap,
+        end_cap,
+        leg * 2.5 + 0.05,
+        &edge_groups,
+        feature,
+        "fillet_face",
+    )?;
     let new_solid = boolean_op(brep, solid_id, tool, bool_op, feature)
         .ok_or(FilletError::InvalidParameter("fillet Boolean produced empty solid"))?;
     let manifold = brep.validate_solid(new_solid);
@@ -769,6 +1012,9 @@ struct SegmentProfile {
     leg: f64,
     /// Strictly CCW 3D offset vectors relative to the edge spine (perpendicular to `tangent`).
     offsets_3d: Vec<DVec3>,
+    /// Marks which profile edges `m -> (m + 1) % m_pts` belong to the rolling-ball fillet arc
+    /// (as opposed to buried back/tuck walls or flat chamfers).
+    is_fillet_strip: Vec<bool>,
     exact_nurbs: Option<NurbsSurface>,
 }
 
@@ -902,12 +1148,26 @@ fn build_segment_profile(edge: &SolidEdge, spec: SweepProfileSpec) -> Result<Seg
         .map(|p| x_ax * p.x + y_ax * p.y)
         .collect();
 
+    let mut is_fillet_strip = vec![false; poly_2d.len()];
+    if let SweepProfileSpec::Fillet { n_seg, .. } = spec {
+        if edge.is_convex {
+            for flag in is_fillet_strip.iter_mut().skip(3).take(n_seg) {
+                *flag = true;
+            }
+        } else {
+            for flag in is_fillet_strip.iter_mut().take(n_seg) {
+                *flag = true;
+            }
+        }
+    }
+
     Ok(SegmentProfile {
         tangent: e_axis,
         u1_3,
         u2_3,
         leg,
         offsets_3d,
+        is_fillet_strip,
         exact_nurbs,
     })
 }
@@ -999,37 +1259,83 @@ fn sweep_chain_op(
         // Start endpoint station 0
         let e0 = &chain.edges[0];
         let s0 = &segs[0];
-        let z0_shift = if is_convex {
+        if is_convex {
             let probe_in = (s0.u1_3 + s0.u2_3).normalize() * 2e-3;
             let probe_eps = (e0.length * 0.08).clamp(0.01, 0.08);
             let start_open = !brep.contains_point(solid_id, e0.start - s0.tangent * probe_eps + probe_in);
-            if start_open { -(s0.leg * 1.20 + 0.05) } else { 0.0 }
+            let z0_shift = if start_open { -(s0.leg * 1.20 + 0.05) } else { 0.0 };
+            for m in 0..m_pts {
+                stations[0][m] = e0.start + s0.tangent * z0_shift + s0.offsets_3d[m];
+            }
         } else {
-            let probe_room = (s0.u1_3 + s0.u2_3).normalize() * 3e-3;
-            let probe_eps = (e0.length * 0.05).clamp(0.005, 0.03);
-            let start_blind = brep.contains_point(solid_id, e0.start - s0.tangent * probe_eps + probe_room);
-            if start_blind { -(s0.leg * 0.22).clamp(0.008, 0.045) } else { 0.0 }
-        };
-        for m in 0..m_pts {
-            stations[0][m] = e0.start + s0.tangent * z0_shift + s0.offsets_3d[m];
+            let start_cap = resolve_concave_end_cap_plane(
+                brep,
+                solid_id,
+                e0.start,
+                -s0.tangent,
+                e0.normal_a.normalize(),
+                e0.normal_b.normalize(),
+                s0.u1_3,
+                s0.u2_3,
+                e0.length,
+                s0.leg,
+            );
+            let max_shift = s0.leg * 2.5 + 0.05;
+            let projected: Vec<DVec3> = (0..m_pts)
+                .map(|m| {
+                    let base = e0.start + s0.offsets_3d[m];
+                    if let Some((cp, cn)) = start_cap {
+                        project_to_cap_plane(base, s0.tangent, cp, cn, max_shift)
+                    } else {
+                        base
+                    }
+                })
+                .collect();
+            let valid = (0..m_pts).all(|m| (stations[1][m] - projected[m]).dot(s0.tangent) > 1e-5);
+            for m in 0..m_pts {
+                stations[0][m] = if valid { projected[m] } else { e0.start + s0.offsets_3d[m] };
+            }
         }
 
         // End endpoint station K
         let ek = &chain.edges[k - 1];
         let sk = &segs[k - 1];
-        let zk_shift = if is_convex {
+        if is_convex {
             let probe_in = (sk.u1_3 + sk.u2_3).normalize() * 2e-3;
             let probe_eps = (ek.length * 0.08).clamp(0.01, 0.08);
             let end_open = !brep.contains_point(solid_id, ek.end + sk.tangent * probe_eps + probe_in);
-            if end_open { sk.leg * 1.20 + 0.05 } else { 0.0 }
+            let zk_shift = if end_open { sk.leg * 1.20 + 0.05 } else { 0.0 };
+            for m in 0..m_pts {
+                stations[k][m] = ek.end + sk.tangent * zk_shift + sk.offsets_3d[m];
+            }
         } else {
-            let probe_room = (sk.u1_3 + sk.u2_3).normalize() * 3e-3;
-            let probe_eps = (ek.length * 0.05).clamp(0.005, 0.03);
-            let end_blind = brep.contains_point(solid_id, ek.end + sk.tangent * probe_eps + probe_room);
-            if end_blind { (sk.leg * 0.22).clamp(0.008, 0.045) } else { 0.0 }
-        };
-        for m in 0..m_pts {
-            stations[k][m] = ek.end + sk.tangent * zk_shift + sk.offsets_3d[m];
+            let end_cap = resolve_concave_end_cap_plane(
+                brep,
+                solid_id,
+                ek.end,
+                sk.tangent,
+                ek.normal_a.normalize(),
+                ek.normal_b.normalize(),
+                sk.u1_3,
+                sk.u2_3,
+                ek.length,
+                sk.leg,
+            );
+            let max_shift = sk.leg * 2.5 + 0.05;
+            let projected: Vec<DVec3> = (0..m_pts)
+                .map(|m| {
+                    let base = ek.end + sk.offsets_3d[m];
+                    if let Some((cp, cn)) = end_cap {
+                        project_to_cap_plane(base, sk.tangent, cp, cn, max_shift)
+                    } else {
+                        base
+                    }
+                })
+                .collect();
+            let valid = (0..m_pts).all(|m| (projected[m] - stations[k - 1][m]).dot(sk.tangent) > 1e-5);
+            for m in 0..m_pts {
+                stations[k][m] = if valid { projected[m] } else { ek.end + sk.offsets_3d[m] };
+            }
         }
     }
 
@@ -1131,6 +1437,66 @@ fn sweep_chain_op(
         }
     }
 
+    // Partition chain segments into logical CAD surface runs by their unordered host surface pair
+    // (so straight wall fillets get distinct surface groups from toroidal/spherical corner blends,
+    // exposing crisp tangent transition seams while hiding internal tessellation lines!).
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum HostSurfaceKey {
+        Group(u64),
+        Plane((i64, i64, i64, i64)),
+    }
+    let host_key = |brep: &BRep, fid: FaceId| -> HostSurfaceKey {
+        let Some(f) = brep.faces.get(fid) else {
+            return HostSurfaceKey::Group(0);
+        };
+        if f.surface_group > 0 {
+            return HostSurfaceKey::Group(f.surface_group);
+        }
+        let n = f.normal.normalize();
+        let d = f
+            .vertices
+            .first()
+            .and_then(|&v| brep.vertices.get(v))
+            .map(|v| n.dot(v.point))
+            .unwrap_or(0.0);
+        HostSurfaceKey::Plane((
+            (n.x * 1e3).round() as i64,
+            (n.y * 1e3).round() as i64,
+            (n.z * 1e3).round() as i64,
+            (d * 1e3).round() as i64,
+        ))
+    };
+
+    let mut seg_surface_groups = vec![0u64; k];
+    if matches!(spec, SweepProfileSpec::Fillet { .. }) {
+        let host_pairs: Vec<(HostSurfaceKey, HostSurfaceKey)> = chain
+            .edges
+            .iter()
+            .map(|e| {
+                let ka = host_key(brep, e.face_a_id);
+                let kb = host_key(brep, e.face_b_id);
+                if ka <= kb { (ka, kb) } else { (kb, ka) }
+            })
+            .collect();
+        let mut cur_group = brep.alloc_surface_group();
+        seg_surface_groups[0] = cur_group;
+        for s in 1..k {
+            if host_pairs[s] != host_pairs[s - 1] {
+                cur_group = brep.alloc_surface_group();
+            }
+            seg_surface_groups[s] = cur_group;
+        }
+        if is_closed && k >= 2 && host_pairs[k - 1] == host_pairs[0] {
+            let first_g = seg_surface_groups[0];
+            let last_g = seg_surface_groups[k - 1];
+            for g in &mut seg_surface_groups {
+                if *g == last_g {
+                    *g = first_g;
+                }
+            }
+        }
+    }
+
     // Step 3: Allocate deduplicated B-Rep vertices and emit watertight planar faces
     let mut vert_cache: HashMap<QuantPt, VertexId> = HashMap::new();
     let mut get_vid = |brep: &mut BRep, p: DVec3| -> VertexId {
@@ -1151,7 +1517,11 @@ fn sweep_chain_op(
     };
 
     let mut face_ids = Vec::with_capacity(k * m_pts + 2);
-    let mut emit_face = |brep: &mut BRep, raw_verts: Vec<VertexId>, forced_n: Option<DVec3>, tag_label: &'static str| {
+    let mut emit_face = |brep: &mut BRep,
+                         raw_verts: Vec<VertexId>,
+                         forced_n: Option<DVec3>,
+                         tag_label: &'static str,
+                         surface_group: u64| {
         let mut verts: Vec<VertexId> = Vec::with_capacity(raw_verts.len());
         for vid in raw_verts {
             if verts.last() != Some(&vid) {
@@ -1202,6 +1572,7 @@ fn sweep_chain_op(
             normal: n,
             surface: SurfaceGeom::Plane(pl),
             tag,
+            surface_group,
         });
         brep.provenance.bind_face(tag, fid);
         face_ids.push(fid);
@@ -1212,6 +1583,11 @@ fn sweep_chain_op(
         let s_next = (s + 1) % num_stations;
         for m in 0..m_pts {
             let m_next = (m + 1) % m_pts;
+            let sgroup = if segs[s].is_fillet_strip[m] {
+                seg_surface_groups[s]
+            } else {
+                0
+            };
             let raw = vec![
                 grid[s][m],
                 grid[s][m_next],
@@ -1244,24 +1620,24 @@ fn sweep_chain_op(
                     false
                 };
                 if planar {
-                    emit_face(brep, dedup, None, label);
+                    emit_face(brep, dedup, None, label, sgroup);
                 } else {
-                    emit_face(brep, vec![dedup[0], dedup[1], dedup[2]], None, label);
-                    emit_face(brep, vec![dedup[0], dedup[2], dedup[3]], None, label);
+                    emit_face(brep, vec![dedup[0], dedup[1], dedup[2]], None, label, sgroup);
+                    emit_face(brep, vec![dedup[0], dedup[2], dedup[3]], None, label, sgroup);
                 }
             } else {
-                emit_face(brep, dedup, None, label);
+                emit_face(brep, dedup, None, label, sgroup);
             }
         }
     }
 
-    // Open chain end-caps
+    // Open chain end-caps (use exact Newell normal so cap-plane projected ends lie 100% coplanar!)
     if !is_closed {
         let mut start_cap = grid[0].clone();
         start_cap.reverse();
-        emit_face(brep, start_cap, Some(-segs[0].tangent), "edge_op_cap_bot");
+        emit_face(brep, start_cap, None, "edge_op_cap_bot", 0);
         let end_cap = grid[k].clone();
-        emit_face(brep, end_cap, Some(segs[k - 1].tangent), "edge_op_cap_top");
+        emit_face(brep, end_cap, None, "edge_op_cap_top", 0);
     }
 
     let tool = brep.solids.insert(Solid { faces: face_ids });

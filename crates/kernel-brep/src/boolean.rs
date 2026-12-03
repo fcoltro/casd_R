@@ -21,6 +21,7 @@ struct Poly {
     normal: DVec3,
     d: f64,
     origin_tags: Vec<PersistentTag>,
+    surface_group: u64,
     was_split: bool,
     inverted: bool,
 }
@@ -30,6 +31,7 @@ impl Poly {
         raw_verts: Vec<DVec3>,
         normal: DVec3,
         origin_tags: Vec<PersistentTag>,
+        surface_group: u64,
         was_split: bool,
         inverted: bool,
     ) -> Option<Self> {
@@ -67,6 +69,7 @@ impl Poly {
             normal: n,
             d,
             origin_tags,
+            surface_group,
             was_split,
             inverted,
         })
@@ -82,6 +85,7 @@ impl Poly {
             normal,
             d,
             origin_tags: self.origin_tags.clone(),
+            surface_group: self.surface_group,
             was_split: self.was_split,
             inverted: !self.inverted,
         }
@@ -157,8 +161,8 @@ fn split_polygon(poly: &Poly, plane_n: DVec3, plane_d: f64) -> SplitResult {
     }
 
     SplitResult::Spanning(
-        Poly::from_verts(f_verts, poly.normal, poly.origin_tags.clone(), true, poly.inverted),
-        Poly::from_verts(b_verts, poly.normal, poly.origin_tags.clone(), true, poly.inverted),
+        Poly::from_verts(f_verts, poly.normal, poly.origin_tags.clone(), poly.surface_group, true, poly.inverted),
+        Poly::from_verts(b_verts, poly.normal, poly.origin_tags.clone(), poly.surface_group, true, poly.inverted),
     )
 }
 
@@ -520,7 +524,7 @@ fn extract_solid_polys(brep: &BRep, solid_id: SolidId) -> Vec<Poly> {
             }
             let n = face.normal.normalize();
             if is_convex_and_planar_3d(&verts, n) {
-                if let Some(p) = Poly::from_verts(verts, n, vec![face.tag], false, false) {
+                if let Some(p) = Poly::from_verts(verts, n, vec![face.tag], face.surface_group, false, false) {
                     polys.push(p);
                 }
             } else {
@@ -542,7 +546,7 @@ fn extract_solid_polys(brep: &BRep, solid_id: SolidId) -> Vec<Poly> {
                     } else {
                         n
                     };
-                    if let Some(p) = Poly::from_verts(tri, tri_n, vec![face.tag], false, false) {
+                    if let Some(p) = Poly::from_verts(tri, tri_n, vec![face.tag], face.surface_group, false, false) {
                         polys.push(p);
                     }
                 }
@@ -809,7 +813,7 @@ fn signed_area_3d(verts: &[DVec3], normal: DVec3) -> f64 {
 /// safely keeping hole-bordered faces simple (hole-free) for downstream B-Rep operations.
 fn merge_coplanar_polys(polys: Vec<Poly>) -> Vec<Poly> {
     type QuantPt = (i64, i64, i64);
-    type PlaneKey = (i64, i64, i64, i64);
+    type PlaneKey = (i64, i64, i64, i64, u64);
 
     let quant_pt = |p: DVec3| -> QuantPt {
         (
@@ -824,6 +828,7 @@ fn merge_coplanar_polys(polys: Vec<Poly>) -> Vec<Poly> {
             (p.normal.y * 1e4).round() as i64,
             (p.normal.z * 1e4).round() as i64,
             (p.d * 1e4).round() as i64,
+            p.surface_group,
         )
     };
 
@@ -847,6 +852,7 @@ fn merge_coplanar_polys(polys: Vec<Poly>) -> Vec<Poly> {
         }
 
         let normal = group[0].normal;
+        let surface_group = group[0].surface_group;
         let mut merged_tags: Vec<PersistentTag> = Vec::new();
         for p in &group {
             for &t in &p.origin_tags {
@@ -944,7 +950,7 @@ fn merge_coplanar_polys(polys: Vec<Poly>) -> Vec<Poly> {
                     for lp in loops {
                         let cleaned = remove_collinear_verts(&lp, normal);
                         if let Some(p) =
-                            Poly::from_verts(cleaned, normal, merged_tags.clone(), was_split, inverted)
+                            Poly::from_verts(cleaned, normal, merged_tags.clone(), surface_group, was_split, inverted)
                         {
                             merged_out.push(p);
                         }
@@ -1115,6 +1121,7 @@ pub fn boolean_op(
             normal: poly.normal,
             surface: SurfaceGeom::Plane(plane),
             tag: new_tag,
+            surface_group: poly.surface_group,
         });
         brep.provenance.bind_face(new_tag, fid);
         face_ids.push(fid);

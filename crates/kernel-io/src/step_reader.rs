@@ -716,6 +716,7 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
                 normal,
                 surface: SurfaceGeom::Plane(plane),
                 tag,
+                surface_group: 0,
             });
             brep.provenance.bind_face(tag, fid);
             solid_faces.push(fid);

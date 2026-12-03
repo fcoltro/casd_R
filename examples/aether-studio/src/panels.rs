@@ -81,6 +81,7 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Analysis", name: "Shader: Brushed Chrome MatCap", kbd: "", action: "sh_8" },
     PaletteCmd { cat: "Analysis", name: "Toggle Rep Type Geometry Colors", kbd: "T", action: "toggle_rep" },
     PaletteCmd { cat: "Analysis", name: "Toggle Triangle Wireframe Overlay", kbd: "W", action: "toggle_wire" },
+    PaletteCmd { cat: "Analysis", name: "Toggle Smooth Tangent Seam Edges", kbd: "", action: "toggle_tan_edges" },
     PaletteCmd { cat: "View", name: "Toggle Perspective / Orthographic", kbd: "", action: "toggle_ortho" },
     PaletteCmd { cat: "View", name: "Frame Scene / Selection", kbd: "/", action: "frame" },
     PaletteCmd { cat: "File", name: "Import ISO STEP AP242 (.step)", kbd: "", action: "import_step" },
@@ -244,6 +245,13 @@ impl StudioApp {
             "sh_10" => self.shader_mode = 10,
             "toggle_rep" => self.shader_mode = if self.shader_mode == 6 { 0 } else { 6 },
             "toggle_wire" => self.show_wire = !self.show_wire,
+            "toggle_tan_edges" => {
+                self.show_tangent_edges = !self.show_tangent_edges;
+                self.set_toast(
+                    if self.show_tangent_edges { "CAD Tangent Seam Edges ON" } else { "CAD Tangent Seam Edges OFF" },
+                    false,
+                );
+            }
             "toggle_ortho" => {
                 self.cam.ortho = !self.cam.ortho;
                 self.set_toast(if self.cam.ortho { "Orthographic Camera" } else { "Perspective Camera" }, false);
@@ -962,17 +970,20 @@ impl StudioApp {
                         });
 
                         section_header(ui, "Overlays & Analysis", None);
-                        ui.columns(4, |c| {
+                        ui.columns(5, |c| {
                             if accent_button(&mut c[0], "Edges", if self.show_edges { ACCENT } else { Color32::from_white_alpha(14) }, if self.show_edges { DARK_INK } else { TEXT }).clicked() {
                                 self.show_edges = !self.show_edges;
                             }
-                            if accent_button(&mut c[1], "Wire", if self.show_wire { ACCENT } else { Color32::from_white_alpha(14) }, if self.show_wire { DARK_INK } else { TEXT }).clicked() {
+                            if accent_button(&mut c[1], "Tan", if self.show_tangent_edges { ACCENT } else { Color32::from_white_alpha(14) }, if self.show_tangent_edges { DARK_INK } else { TEXT }).on_hover_text("Toggle Smooth Tangent Seam Edges (Fillet & Curved Surface Boundaries)").clicked() {
+                                self.show_tangent_edges = !self.show_tangent_edges;
+                            }
+                            if accent_button(&mut c[2], "Wire", if self.show_wire { ACCENT } else { Color32::from_white_alpha(14) }, if self.show_wire { DARK_INK } else { TEXT }).clicked() {
                                 self.show_wire = !self.show_wire;
                             }
-                            if accent_button(&mut c[2], "CVs", if self.show_cage { ACCENT } else { Color32::from_white_alpha(14) }, if self.show_cage { DARK_INK } else { TEXT }).clicked() {
+                            if accent_button(&mut c[3], "CVs", if self.show_cage { ACCENT } else { Color32::from_white_alpha(14) }, if self.show_cage { DARK_INK } else { TEXT }).clicked() {
                                 self.show_cage = !self.show_cage;
                             }
-                            if accent_button(&mut c[3], "Combs", if self.show_combs { TEAL } else { Color32::from_white_alpha(14) }, if self.show_combs { DARK_INK } else { TEXT }).clicked() {
+                            if accent_button(&mut c[4], "Combs", if self.show_combs { TEAL } else { Color32::from_white_alpha(14) }, if self.show_combs { DARK_INK } else { TEXT }).clicked() {
                                 self.show_combs = !self.show_combs;
                             }
                         });

@@ -111,7 +111,11 @@ pub fn extrude_profile_brep(
     }
 
     let mut faces = Vec::with_capacity(m + 2);
-    let mut add_face = |brep: &mut BRep, vids: Vec<kernel_brep::VertexId>, normal: DVec3, label: &'static str| {
+    let mut add_face = |brep: &mut BRep,
+                        vids: Vec<kernel_brep::VertexId>,
+                        normal: DVec3,
+                        label: &'static str,
+                        surface_group: u64| {
         let pts: Vec<DVec3> = vids.iter().map(|&v| brep.vertices.get(v).unwrap().point).collect();
         let centroid = pts.iter().copied().fold(DVec3::ZERO, |a, b| a + b) / (pts.len() as f64);
         let plane = Plane::from_origin_normal(centroid, normal).expect("valid planar face");
@@ -129,19 +133,128 @@ pub fn extrude_profile_brep(
             normal,
             surface: SurfaceGeom::Plane(plane),
             tag,
+            surface_group,
         });
         brep.provenance.bind_face(tag, fid);
         faces.push(fid);
         tag
     };
 
+    // Detect smooth curved arc runs along the 2D profile (e.g., circles, rounded slots, curved arcs)
+    // so curved extrusion walls share a logical `surface_group` while transitions between flat walls
+    // and curved arcs (or abrupt curvature changes) expose crisp CAD tangent seam edges!
+    let mut wall_groups = vec![0u64; m];
+    if m >= 4 {
+        let mut edge_dir = Vec::with_capacity(m);
+        let mut edge_len = Vec::with_capacity(m);
+        for i in 0..m {
+            let e = ccw_profile[(i + 1) % m] - ccw_profile[i];
+            let l = e.length();
+            edge_len.push(l);
+            edge_dir.push(if l > 1e-12 { e / l } else { DVec2::new(1.0, 0.0) });
+        }
+
+        // Compute unsigned turn angle and bending sign at every vertex `i`
+        let mut turn = vec![0.0_f64; m];
+        let mut sign = vec![0.0_f64; m];
+        for i in 0..m {
+            let prev = (i + m - 1) % m;
+            let dot = edge_dir[prev].dot(edge_dir[i]).clamp(-1.0, 1.0);
+            let ang = dot.acos();
+            let cross = edge_dir[prev].x * edge_dir[i].y - edge_dir[prev].y * edge_dir[i].x;
+            turn[i] = ang;
+            sign[i] = if cross.abs() > 1e-12 { cross.signum() } else { 0.0 };
+        }
+
+        // Identify straight/flat wall segments vs genuinely curved arc chords
+        const FLAT_TURN_RAD: f64 = 1.0 * std::f64::consts::PI / 180.0;
+        const MAX_SMOOTH_TURN_RAD: f64 = 28.0 * std::f64::consts::PI / 180.0;
+        let mut is_flat = vec![false; m];
+        for i in 0..m {
+            let prev = (i + m - 1) % m;
+            let next = (i + 1) % m;
+            let t0 = turn[i];
+            let t1 = turn[next];
+            // Straight if either endpoint is collinear/flat, if both turns are sharp (>= 28°),
+            // or if much longer than an adjacent curved chord (single straight wall next to an arc)
+            let collinear_end = t0 < FLAT_TURN_RAD || t1 < FLAT_TURN_RAD;
+            let sharp_both = t0 >= MAX_SMOOTH_TURN_RAD && t1 >= MAX_SMOOTH_TURN_RAD;
+            let long_straight = (edge_len[prev] > 1e-9 && edge_len[i] > 2.2 * edge_len[prev])
+                || (edge_len[next] > 1e-9 && edge_len[i] > 2.2 * edge_len[next]);
+            is_flat[i] = collinear_end || sharp_both || long_straight;
+        }
+
+        // Two consecutive non-flat walls `(prev, i)` share a smooth group when they curve smoothly
+        // in the same direction with comparable chord lengths.
+        let mut same_as_prev = vec![false; m];
+        for i in 0..m {
+            let prev = (i + m - 1) % m;
+            if is_flat[prev] || is_flat[i] {
+                continue;
+            }
+            let l0 = edge_len[prev];
+            let l1 = edge_len[i];
+            if l0 < 1e-9 || l1 < 1e-9 {
+                continue;
+            }
+            let ratio = l0.min(l1) / l0.max(l1);
+            let next = (i + 1) % m;
+            let sign_ok_prev = is_flat[prev] || sign[prev] == 0.0 || sign[prev] == sign[i];
+            let sign_ok_next = is_flat[next] || sign[next] == 0.0 || sign[next] == sign[i];
+            if ratio > 0.45
+                && (0.5_f64.to_radians()..MAX_SMOOTH_TURN_RAD).contains(&turn[i])
+                && sign_ok_prev
+                && sign_ok_next
+            {
+                same_as_prev[i] = true;
+            }
+        }
+        if same_as_prev.iter().all(|&s| s) {
+            // Closed smooth curve (e.g., circle/ellipse): single cylindrical surface group
+            let g = brep.alloc_surface_group();
+            wall_groups.fill(g);
+        } else {
+            let mut visited = vec![false; m];
+            for i in 0..m {
+                if visited[i] {
+                    continue;
+                }
+                let next = (i + 1) % m;
+                if is_flat[i] || (!same_as_prev[i] && !same_as_prev[next]) {
+                    visited[i] = true;
+                    continue;
+                }
+                // Walk backward to the start of this smooth arc run
+                let mut start = i;
+                while same_as_prev[start] {
+                    let p = (start + m - 1) % m;
+                    if p == i {
+                        break;
+                    }
+                    start = p;
+                }
+                let g = brep.alloc_surface_group();
+                let mut cur = start;
+                loop {
+                    wall_groups[cur] = g;
+                    visited[cur] = true;
+                    let nxt = (cur + 1) % m;
+                    if !same_as_prev[nxt] || visited[nxt] {
+                        break;
+                    }
+                    cur = nxt;
+                }
+            }
+        }
+    }
+
     // Bottom face (CW when looking down +Z -> outward normal -Z)
     let mut bot_cw = bot_vids.clone();
     bot_cw.reverse();
-    let bottom_tag = add_face(brep, bot_cw, -sketch_frame.z_axis, "sketch_bottom");
+    let bottom_tag = add_face(brep, bot_cw, -sketch_frame.z_axis, "sketch_bottom", 0);
 
     // Top face (CCW -> outward normal +Z)
-    let top_tag = add_face(brep, top_vids.clone(), sketch_frame.z_axis, "sketch_top");
+    let top_tag = add_face(brep, top_vids.clone(), sketch_frame.z_axis, "sketch_top", 0);
 
     // `m` planar drafted side walls: [bot[i], bot[i+1], top[i+1], top[i]]
     let mut wall_tags = Vec::with_capacity(m);
@@ -156,6 +269,7 @@ pub fn extrude_profile_brep(
             vec![bot_vids[i], bot_vids[j], top_vids[j], top_vids[i]],
             n,
             "sketch_wall",
+            wall_groups[i],
         );
         wall_tags.push(wtag);
     }
@@ -408,17 +522,18 @@ fn clip_poly_halfspace(poly: &[DVec3], n: DVec3, d: f64) -> Vec<DVec3> {
     if clean.len() < 3 { Vec::new() } else { clean }
 }
 
-/// Builds a closed convex polyhedral `BRep` solid from a set of outward half-spaces `p · n_i <= d_i`.
+/// Builds a closed convex polyhedral `BRep` solid from a set of outward half-spaces `p · n_i <= d_i`,
+/// attaching each plane's logical `surface_group` so curved inner shell walls retain smooth grouping.
 fn build_halfspace_solid(
     brep: &mut BRep,
-    planes: &[(DVec3, f64)],
+    planes: &[(DVec3, f64, u64)],
     bound_scale: f64,
     feature: FeatureId,
 ) -> Option<SolidId> {
     let mut vert_cache: HashMap<(i64, i64, i64), kernel_brep::VertexId> = HashMap::new();
     let mut faces = Vec::new();
 
-    for (idx, &(ni, di)) in planes.iter().enumerate() {
+    for (idx, &(ni, di, sgroup)) in planes.iter().enumerate() {
         let n = ni.normalize();
         let origin = n * di;
         let hint = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
@@ -432,7 +547,7 @@ fn build_halfspace_solid(
             origin - r * u + r * v,
         ];
 
-        for (j, &(nj, dj)) in planes.iter().enumerate() {
+        for (j, &(nj, dj, _)) in planes.iter().enumerate() {
             if j == idx {
                 continue;
             }
@@ -492,6 +607,7 @@ fn build_halfspace_solid(
             normal: n,
             surface: SurfaceGeom::Plane(pl),
             tag,
+            surface_group: sgroup,
         });
         brep.provenance.bind_face(tag, fid);
         faces.push(fid);
@@ -532,7 +648,8 @@ pub fn shell_brep_solid(
 
     // Collect deduplicated unique face planes; inset kept faces by `-wall_thickness`,
     // push open faces outward by `+0.5` so the cavity cuts cleanly through the opening!
-    let mut cavity_planes: Vec<(DVec3, f64)> = Vec::new();
+    let mut cavity_planes: Vec<(DVec3, f64, u64)> = Vec::new();
+    let mut inner_group_map: HashMap<u64, u64> = HashMap::new();
     let mut max_coord = 1.0_f64;
 
     for &fid in &solid.faces {
@@ -543,17 +660,26 @@ pub fn shell_brep_solid(
         max_coord = max_coord.max(p0.length());
         let n = face.normal.normalize();
         let d_orig = p0.dot(n);
-        let d_cavity = if open_faces.contains(&fid) {
+        let is_open = open_faces.contains(&fid);
+        let d_cavity = if is_open {
             d_orig + 0.5
         } else {
             d_orig - wall_thickness
         };
+        let src_g = face.surface_group;
+        let inner_g = if !is_open && src_g > 0 {
+            *inner_group_map
+                .entry(src_g)
+                .or_insert_with(|| brep.alloc_surface_group())
+        } else {
+            0
+        };
 
         let is_dup = cavity_planes
             .iter()
-            .any(|&(en, ed)| en.dot(n) > 1.0 - 1e-6 && (ed - d_cavity).abs() < 1e-5);
+            .any(|&(en, ed, _)| en.dot(n) > 1.0 - 1e-6 && (ed - d_cavity).abs() < 1e-5);
         if !is_dup {
-            cavity_planes.push((n, d_cavity));
+            cavity_planes.push((n, d_cavity, inner_g));
         }
     }
 

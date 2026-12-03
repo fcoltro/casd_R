@@ -87,6 +87,8 @@ pub struct DisplayCache {
     pub tri_face_idx: Vec<i32>,
     /// Crisp topological B-Rep/patch boundary edges.
     pub edge_lines: Vec<[DVec3; 2]>,
+    /// Smooth `G1` CAD tangent seam edges (planar wall ↔ fillet, fillet ↔ corner blend, planar ↔ arc).
+    pub tangent_edge_lines: Vec<[DVec3; 2]>,
     /// Optional Class-A CV control-cage overlay segments.
     pub cage_lines: Vec<[DVec3; 2]>,
     /// Auto-scaled 3D analytical curvature comb spikes & envelope polylines.
@@ -2416,7 +2418,7 @@ impl StudioDoc {
 
         // Collect all scene triangles for occlusion testing & all edge segments to draw
         let mut occ_tris: Vec<[DVec3; 3]> = Vec::new();
-        let mut segs: Vec<[DVec3; 2]> = Vec::new();
+        let mut segs: Vec<([DVec3; 2], bool)> = Vec::new();
         let mut all_pts: Vec<DVec3> = Vec::new();
         for b in &list {
             for &[ia, ib, ic] in &b.cache.triangles {
@@ -2430,7 +2432,12 @@ impl StudioDoc {
             }
             if !b.cache.edge_lines.is_empty() {
                 for &[a, bb] in &b.cache.edge_lines {
-                    segs.push([a, bb]);
+                    segs.push(([a, bb], false));
+                    all_pts.push(a);
+                    all_pts.push(bb);
+                }
+                for &[a, bb] in &b.cache.tangent_edge_lines {
+                    segs.push(([a, bb], true));
                     all_pts.push(a);
                     all_pts.push(bb);
                 }
@@ -2508,8 +2515,9 @@ impl StudioDoc {
         };
 
         let mut visible_lines = Vec::new();
+        let mut tangent_lines = Vec::new();
         let mut hidden_lines = Vec::new();
-        for [a, b] in segs {
+        for ([a, b], is_tangent) in segs {
             let len = (b - a).length();
             let subs = ((len * 2.5).ceil() as usize).clamp(1, 6);
             for k in 0..subs {
@@ -2524,9 +2532,11 @@ impl StudioDoc {
                     continue;
                 }
                 if is_occluded(mid) {
-                    if include_hidden {
+                    if include_hidden && !is_tangent {
                         hidden_lines.push((x0, y0, x1, y1));
                     }
+                } else if is_tangent {
+                    tangent_lines.push((x0, y0, x1, y1));
                 } else {
                     visible_lines.push((x0, y0, x1, y1));
                 }
@@ -2556,6 +2566,16 @@ impl StudioDoc {
                 r##"  <g id="hidden-lines" fill="none" stroke="#94a3b8" stroke-width="0.9" stroke-dasharray="5,4" stroke-linecap="round">"##
             );
             for (x0, y0, x1, y1) in &hidden_lines {
+                let _ = writeln!(svg, r#"    <line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#);
+            }
+            let _ = writeln!(svg, "  </g>");
+        }
+        if !tangent_lines.is_empty() {
+            let _ = writeln!(
+                svg,
+                r##"  <g id="tangent-lines" fill="none" stroke="#64748b" stroke-width="0.65" stroke-linecap="round">"##
+            );
+            for (x0, y0, x1, y1) in &tangent_lines {
                 let _ = writeln!(svg, r#"    <line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#);
             }
             let _ = writeln!(svg, "  </g>");
@@ -3057,6 +3077,7 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
         })
         .collect();
     let edge_lines: Vec<[DVec3; 2]> = edges_meta.iter().map(|e| [e.start, e.end]).collect();
+    let tangent_edge_lines: Vec<[DVec3; 2]> = brep.extract_tangent_edges(solid_id);
     // Collect unique sharp B-Rep vertices for `1` Vertex/CV selection mode
     let mut cv_seen: std::collections::HashSet<QuantPt> = std::collections::HashSet::new();
     let mut cv_points: Vec<DVec3> = Vec::new();
@@ -3086,6 +3107,7 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
         triangles,
         tri_face_idx,
         edge_lines,
+        tangent_edge_lines,
         cage_lines: Vec::new(),
         comb_lines: Vec::new(),
         cv_points,
@@ -3142,6 +3164,7 @@ fn build_trimmed_cache(tbrep: &TrimmedBRep, solid: &TrimmedSolid) -> DisplayCach
         triangles: mesh.triangles,
         tri_face_idx,
         edge_lines,
+        tangent_edge_lines: Vec::new(),
         cage_lines: Vec::new(),
         comb_lines: Vec::new(),
         cv_points: Vec::new(),
@@ -3232,6 +3255,7 @@ fn build_nurbs_cache(
         triangles,
         tri_face_idx,
         edge_lines,
+        tangent_edge_lines: Vec::new(),
         cage_lines,
         comb_lines,
         cv_points,
@@ -3301,6 +3325,7 @@ fn build_bezier_cache(patches: &[BezierSurface], continuity: &str) -> DisplayCac
         triangles,
         tri_face_idx,
         edge_lines,
+        tangent_edge_lines: Vec::new(),
         cage_lines,
         comb_lines,
         cv_points,
@@ -3383,6 +3408,7 @@ fn build_subd_cache(net: &SubdControlNet, levels: usize, polynomial: bool) -> Di
         triangles,
         tri_face_idx,
         edge_lines,
+        tangent_edge_lines: Vec::new(),
         cage_lines,
         comb_lines: Vec::new(),
         cv_points: net.vertices.clone(),
@@ -3468,6 +3494,7 @@ fn build_sdf_cache(spec: &SdfBodySpec) -> DisplayCache {
         triangles,
         tri_face_idx,
         edge_lines: Vec::new(),
+        tangent_edge_lines: Vec::new(),
         cage_lines: Vec::new(),
         comb_lines: Vec::new(),
         cv_points: Vec::new(),
@@ -3836,6 +3863,7 @@ fn detect_axis_aligned_box(brep: &BRep, solid_id: SolidId) -> Option<(DVec3, DVe
 
 fn copy_solid_into_brep(src: &BRep, src_solid: SolidId, dst: &mut BRep, feat: FeatureId) -> SolidId {
     let mut new_faces = Vec::new();
+    let mut group_map: HashMap<u64, u64> = HashMap::new();
     if let Some(solid) = src.solids.get(src_solid) {
         for &fid in &solid.faces {
             let Some(face) = src.faces.get(fid) else {
@@ -3856,11 +3884,19 @@ fn copy_solid_into_brep(src: &BRep, src_solid: SolidId, dst: &mut BRep, feat: Fe
                 centroid,
                 face.normal,
             );
+            let mapped_group = if face.surface_group > 0 {
+                *group_map
+                    .entry(face.surface_group)
+                    .or_insert_with(|| dst.alloc_surface_group())
+            } else {
+                0
+            };
             let nfid = dst.faces.insert(kernel_brep::Face {
                 vertices: verts,
                 normal: face.normal,
                 surface: face.surface.clone(),
                 tag,
+                surface_group: mapped_group,
             });
             dst.provenance.bind_face(tag, nfid);
             new_faces.push(nfid);
@@ -4668,6 +4704,7 @@ fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
         triangles,
         tri_face_idx,
         edge_lines,
+        tangent_edge_lines: Vec::new(),
         cage_lines,
         comb_lines,
         cv_points,
@@ -4794,6 +4831,7 @@ fn build_multisided_cache(
         triangles,
         tri_face_idx,
         edge_lines,
+        tangent_edge_lines: Vec::new(),
         cage_lines,
         comb_lines,
         cv_points,
@@ -4970,26 +5008,33 @@ fn make_rect_curve(frame: Axis3, w: f64, h: f64) -> NurbsCurve {
 }
 
 fn make_slot_curve(frame: Axis3, total_len: f64, width: f64) -> NurbsCurve {
+    // Exact rational quadratic NURBS rounded slot (Piegl & Tiller):
+    // 4 exact 90° rational circular arcs (middle weight √2/2) + 2 exact straight lines,
+    // giving exact G1 tangency with zero Gibbs spline ringing along the flat sides!
     let r = 0.5 * width;
-    let half_straight = (0.5 * total_len - r).max(0.05);
-    let arc_segs = 10usize;
-    let mut pts = Vec::with_capacity(2 * arc_segs + 3);
-    // Right semicircle (+half_straight, from -PI/2 to +PI/2)
-    for k in 0..=arc_segs {
-        let a = -0.5 * PI + PI * (k as f64 / arc_segs as f64);
-        let px = half_straight + r * a.cos();
-        let py = r * a.sin();
-        pts.push(frame.origin + px * frame.x_axis + py * frame.y_axis);
-    }
-    // Left semicircle (-half_straight, from +PI/2 to +3PI/2)
-    for k in 0..=arc_segs {
-        let a = 0.5 * PI + PI * (k as f64 / arc_segs as f64);
-        let px = -half_straight + r * a.cos();
-        let py = r * a.sin();
-        pts.push(frame.origin + px * frame.x_axis + py * frame.y_axis);
-    }
-    pts.push(pts[0]);
-    interpolate_nurbs_curve(&pts, 2).unwrap_or_else(|_| make_polyline_curve(&pts).expect("slot valid"))
+    let h = (0.5 * total_len - r).max(0.05);
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let p = |x: f64, y: f64| frame.origin + x * frame.x_axis + y * frame.y_axis;
+    let pts = vec![
+        p(h, -r),      // 0: bottom-right tangent
+        p(h + r, -r),  // 1: arc1 corner
+        p(h + r, 0.0), // 2: right apex
+        p(h + r, r),   // 3: arc2 corner
+        p(h, r),       // 4: top-right tangent
+        p(0.0, r),     // 5: top straight mid
+        p(-h, r),      // 6: top-left tangent
+        p(-h - r, r),  // 7: arc3 corner
+        p(-h - r, 0.0),// 8: left apex
+        p(-h - r, -r), // 9: arc4 corner
+        p(-h, -r),     // 10: bottom-left tangent
+        p(0.0, -r),    // 11: bottom straight mid
+        p(h, -r),      // 12: close
+    ];
+    let wts = vec![1.0, w, 1.0, w, 1.0, 1.0, 1.0, w, 1.0, w, 1.0, 1.0, 1.0];
+    let knots = vec![
+        0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0, 6.0, 6.0, 6.0,
+    ];
+    NurbsCurve::new(2, knots, &pts, &wts).expect("valid exact rational NURBS slot")
 }
 
 fn make_polyline_curve(pts: &[DVec3]) -> Result<NurbsCurve, String> {
@@ -5163,7 +5208,7 @@ fn extract_planar_curve_profile(curve: &NurbsCurve) -> Result<(Axis3, Vec<DVec2>
         v
     } else {
         let (t0, t1) = curve.domain();
-        let m = 32usize;
+        let m = 36usize;
         (0..m)
             .map(|k| curve.evaluate(t0 + (t1 - t0) * (k as f64 / m as f64)).point)
             .collect()
@@ -6324,7 +6369,195 @@ mod tests {
                 .unwrap_or_else(|e| panic!("side={side_sign} failed: {e}"));
             assert!(msg2.contains("closed=true"), "side={side_sign} msg2 = {msg2}");
             assert!(msg2.contains("χ=2"), "side={side_sign} msg2 = {msg2}");
+            let b_after = trial.bodies.iter().find(|b| b.id == 1).unwrap();
+            let max_z = b_after
+                .cache
+                .positions
+                .iter()
+                .map(|p| p.z)
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                max_z <= 2.2002,
+                "side={side_sign} chain fillet must stay flush with top rim z=2.20 (max_z={max_z:.5})"
+            );
+            let old_corner = DVec3::new(-4.295, 1.395 * side_sign, 2.200);
+            let leftover = b_after
+                .cache
+                .edges_meta
+                .iter()
+                .filter(|e| (e.start - old_corner).length() < 0.015 || (e.end - old_corner).length() < 0.015)
+                .count();
+            assert_eq!(
+                leftover, 0,
+                "side={side_sign} chain fillet left old sharp 90° corner edges on top rim"
+            );
+            assert!(
+                b_after.cache.tangent_edge_lines.len() >= 10,
+                "side={side_sign} must emit CAD tangent edges along fillets & corner blend"
+            );
         }
+    }
+
+    #[test]
+    fn concave_fillet_on_drafted_top_rim_has_no_leftover_straight_corner_and_emits_tangent_edges() {
+        let mut doc = StudioDoc::new();
+        let bracket = doc.bodies.iter().find(|b| b.id == 1).expect("Starter Body #1");
+
+        // Locate the front-left vertical concave inner corner edge (running from floor z=0.35 to top rim z=2.20)
+        let vert_edge = bracket
+            .cache
+            .edges_meta
+            .iter()
+            .find(|e| {
+                !e.is_convex
+                    && (e.start.z - e.end.z).abs() > 1.5
+                    && e.start.x < -4.0
+                    && e.start.y < -1.0
+            })
+            .expect("Shelled GCS Bracket has front-left vertical inner corner edge");
+        let old_top_corner = if vert_edge.end.z > vert_edge.start.z {
+            vert_edge.end
+        } else {
+            vert_edge.start
+        };
+        let vert_idx = vert_edge.edge_index;
+
+        // 1) Fillet the vertical concave inner corner (R = 0.25, 10 segments)
+        let msg1 = doc
+            .execute_command(&format!(
+                r#"{{"op":"fillet_edges","id":1,"edges":[{vert_idx}],"radius":0.25,"segments":10}}"#
+            ))
+            .expect("vertical concave fillet succeeds");
+        assert!(msg1.contains("closed=true"), "msg1 = {msg1}");
+        assert!(msg1.contains("χ=2"), "msg1 = {msg1}");
+
+        let b1 = doc.bodies.iter().find(|b| b.id == 1).unwrap();
+        // Verify ZERO geometry pokes above the horizontal top rim plane z = 2.20
+        let max_z = b1
+            .cache
+            .positions
+            .iter()
+            .map(|p| p.z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_z <= 2.2002,
+            "fillet must stay strictly flush with top rim z=2.20 (found max_z={max_z:.5})"
+        );
+        // Verify the old sharp 90° corner vertex on the top rim is COMPLETELY replaced by the fillet arc
+        let leftover_corner_edges = b1
+            .cache
+            .edges_meta
+            .iter()
+            .filter(|e| {
+                (e.start - old_top_corner).length() < 0.02
+                    || (e.end - old_top_corner).length() < 0.02
+            })
+            .count();
+        assert_eq!(
+            leftover_corner_edges, 0,
+            "old sharp 90° corner straight lines must NOT remain on top rim alongside the fillet radius"
+        );
+        // Verify the curved fillet top arc lies flush on z = 2.20 (all 10 arc segments at z ≈ 2.20)
+        let top_arc_segs = b1
+            .cache
+            .edges_meta
+            .iter()
+            .filter(|e| {
+                (e.start.z - 2.2).abs() < 1e-3
+                    && (e.end.z - 2.2).abs() < 1e-3
+                    && e.start.x < -3.9
+                    && e.start.y < -1.0
+                    && e.length < 0.12
+            })
+            .count();
+        assert!(
+            top_arc_segs >= 8,
+            "top rim must contain the flush curved fillet arc (found {top_arc_segs} arc segments)"
+        );
+
+        // Verify crisp CAD tangent edges exist ONLY on the 2 vertical wall <-> fillet seams
+        // (and NOT on the 9 internal tessellation facet lines inside the fillet!)
+        let vert_tan_edges: Vec<_> = b1
+            .cache
+            .tangent_edge_lines
+            .iter()
+            .filter(|[a, b]| (a.z - b.z).abs() > 0.5 && a.x < -3.8 && a.y < -0.9)
+            .collect();
+        assert_eq!(
+            vert_tan_edges.len(),
+            2,
+            "expected exactly 2 vertical tangent seam edges (wall <-> fillet), got {}",
+            vert_tan_edges.len()
+        );
+
+        // 2) Now fillet the bottom floor concave chain wrapping across that premade vertical fillet!
+        let bot_chain = b1
+            .cache
+            .edges_meta
+            .iter()
+            .find(|e| {
+                !e.is_convex
+                    && (e.start.z - 0.35).abs() < 0.02
+                    && (e.end.z - 0.35).abs() < 0.02
+                    && e.tangent_chain.len() >= 12
+            })
+            .expect("bottom floor tangent chain across premade vertical fillet")
+            .tangent_chain
+            .clone();
+        let bot_csv = bot_chain
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let msg2 = doc
+            .execute_command(&format!(
+                r#"{{"op":"fillet_edges","id":1,"edges":[{bot_csv}],"radius":0.14,"segments":8}}"#
+            ))
+            .expect("bottom floor chain fillet across vertical fillet succeeds");
+        assert!(msg2.contains("closed=true"), "msg2 = {msg2}");
+        assert!(msg2.contains("χ=2"), "msg2 = {msg2}");
+
+        let b2 = doc.bodies.iter().find(|b| b.id == 1).unwrap();
+        // Verify tangent seams exist for vertical fillet, horizontal fillets, AND spherical corner blend
+        assert!(
+            b2.cache.tangent_edge_lines.len() >= 10,
+            "3-way filleted corner must expose wall/floor/corner-blend tangent seam edges (got {})",
+            b2.cache.tangent_edge_lines.len()
+        );
+        // Verify internal tessellation creases inside every fillet/corner surface group stay strictly hidden:
+        // total tangent segment length equals only the true topological boundary seams (~16 units total,
+        // NOT ~120 units if all 8-10 internal fillet strips were drawn!)
+        let tan_total_len: f64 = b2
+            .cache
+            .tangent_edge_lines
+            .iter()
+            .map(|[a, b]| (*b - *a).length())
+            .sum();
+        assert!(
+            (12.0..=28.0).contains(&tan_total_len),
+            "expected only true boundary tangent seams (~15–22u total length), got {tan_total_len:.2}u across {} segments",
+            b2.cache.tangent_edge_lines.len()
+        );
+
+        // 3) Modeled tangent surface: extrude a Rounded Slot curve -> B-Rep solid and verify 4 vertical tangent seams!
+        doc.execute_command(r#"{"op":"create_curve","kind":"slot","z":0.0}"#)
+            .expect("create slot curve");
+        let slot_cid = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(
+            r#"{{"op":"extrude_curve","id":{slot_cid},"depth":2.0,"draft_deg":0.0}}"#
+        ))
+        .expect("extrude slot into B-Rep solid");
+        let slot_solid = doc.bodies.last().unwrap();
+        let slot_vert_tan = slot_solid
+            .cache
+            .tangent_edge_lines
+            .iter()
+            .filter(|[a, b]| (a.z - b.z).abs() > 1.5)
+            .count();
+        assert_eq!(
+            slot_vert_tan, 4,
+            "extruded rounded slot must expose exactly 4 vertical planar <-> arc tangent seam edges (got {slot_vert_tan})"
+        );
     }
 
     #[test]

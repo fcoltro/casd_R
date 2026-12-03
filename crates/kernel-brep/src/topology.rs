@@ -24,13 +24,16 @@ pub struct Vertex {
 }
 
 /// B-Rep face with an exact surface, oriented outer polygon loop of `VertexId`s,
-/// outward unit normal (for planar faces), and persistent TNP tag.
+/// outward unit normal (for planar faces), persistent TNP tag, and logical smooth
+/// surface group ID (`0` = independent planar face, `> 0` = shared smooth curved surface
+/// such as a rolling-ball fillet cylinder, corner blend, or extruded circular arc).
 #[derive(Debug, Clone)]
 pub struct Face {
     pub vertices: Vec<VertexId>,
     pub normal: DVec3,
     pub surface: SurfaceGeom,
     pub tag: PersistentTag,
+    pub surface_group: u64,
 }
 
 /// Closed manifold B-Rep solid referencing its boundary faces.
@@ -76,11 +79,19 @@ pub struct BRep {
     pub faces: Arena<FaceId, Face>,
     pub solids: Arena<SolidId, Solid>,
     pub provenance: ProvenanceDag,
+    next_surface_group: u64,
 }
 
 impl BRep {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Allocates a new unique non-zero logical smooth surface group ID for grouping facets
+    /// of a single rolling-ball fillet, corner blend, or smooth curved extrusion wall.
+    pub fn alloc_surface_group(&mut self) -> u64 {
+        self.next_surface_group += 1;
+        self.next_surface_group
     }
 
     /// Inserts a vertex into the arena (or reuses an existing vertex within `tol` from a provided map).
@@ -147,6 +158,7 @@ impl BRep {
                 normal,
                 surface: SurfaceGeom::Plane(plane),
                 tag,
+                surface_group: 0,
             });
             self.provenance.bind_face(tag, fid);
             face_ids.push(fid);
@@ -334,6 +346,94 @@ impl BRep {
             });
         }
         edges
+    }
+
+    /// Extracts smooth `G1` topological **tangent seam edges** (`0.5° <= dihedral < 20°`)
+    /// separating distinct logical CAD surfaces (e.g., planar wall ↔ rolling-ball fillet,
+    /// straight fillet ↔ toroidal/spherical corner blend, planar wall ↔ extruded arc)
+    /// while hiding internal tessellation facet creases within the same smooth surface patch.
+    pub fn extract_tangent_edges(&self, solid_id: SolidId) -> Vec<[DVec3; 2]> {
+        let Some(solid) = self.solids.get(solid_id) else {
+            return Vec::new();
+        };
+        const MIN_DIHEDRAL_RAD: f64 = 0.5 * std::f64::consts::PI / 180.0;
+        const MAX_DIHEDRAL_RAD: f64 = 20.0 * std::f64::consts::PI / 180.0;
+
+        type QuantPt = (i64, i64, i64);
+        let quant = |p: DVec3| -> QuantPt {
+            (
+                (p.x * 1e5).round() as i64,
+                (p.y * 1e5).round() as i64,
+                (p.z * 1e5).round() as i64,
+            )
+        };
+
+        struct HalfEdgeInfo {
+            normal: DVec3,
+            surface_group: u64,
+            pa: DVec3,
+            pb: DVec3,
+        }
+
+        let mut half_edges: HashMap<(QuantPt, QuantPt), HalfEdgeInfo> = HashMap::new();
+        let mut order: Vec<(QuantPt, QuantPt)> = Vec::new();
+
+        for &fid in &solid.faces {
+            let Some(face) = self.faces.get(fid) else {
+                continue;
+            };
+            let m = face.vertices.len();
+            let n = face.normal.normalize();
+            for k in 0..m {
+                let pa = self.vertices.get(face.vertices[k]).unwrap().point;
+                let pb = self.vertices.get(face.vertices[(k + 1) % m]).unwrap().point;
+                let qa = quant(pa);
+                let qb = quant(pb);
+                if qa == qb || half_edges.contains_key(&(qa, qb)) {
+                    continue;
+                }
+                order.push((qa, qb));
+                half_edges.insert(
+                    (qa, qb),
+                    HalfEdgeInfo {
+                        normal: n,
+                        surface_group: face.surface_group,
+                        pa,
+                        pb,
+                    },
+                );
+            }
+        }
+
+        let mut visited: HashSet<(QuantPt, QuantPt)> = HashSet::new();
+        let mut tangent_segs = Vec::new();
+
+        for (qa, qb) in order {
+            let ukey = if qa < qb { (qa, qb) } else { (qb, qa) };
+            if !visited.insert(ukey) {
+                continue;
+            }
+            let Some(ha) = half_edges.get(&(qa, qb)) else {
+                continue;
+            };
+            let Some(hb) = half_edges.get(&(qb, qa)) else {
+                continue;
+            };
+            let dihedral_rad = ha.normal.dot(hb.normal).clamp(-1.0, 1.0).acos();
+            if !(MIN_DIHEDRAL_RAD..MAX_DIHEDRAL_RAD).contains(&dihedral_rad) {
+                continue;
+            }
+            // Hide internal tessellation creases between adjacent facets of the SAME smooth surface
+            if ha.surface_group > 0 && ha.surface_group == hb.surface_group {
+                continue;
+            }
+            if (ha.pb - ha.pa).length_squared() < 1e-16 {
+                continue;
+            }
+            tangent_segs.push([ha.pa, ha.pb]);
+        }
+
+        tangent_segs
     }
 
     /// Computes exact signed volume of a closed `BRep` solid using its ear-clipped triangles.

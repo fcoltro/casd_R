@@ -22,6 +22,8 @@ pub struct BodyUpload {
     pub tri_count: u32,
     pub edge_segs: Vec<u8>,
     pub edge_count: u32,
+    pub tan_edge_segs: Vec<u8>,
+    pub tan_edge_count: u32,
     pub wire_segs: Vec<u8>,
     pub wire_count: u32,
     pub cage_segs: Vec<u8>,
@@ -64,6 +66,7 @@ impl BodyUpload {
             }
         }
         let edge_segs = pack_segments(&c.edge_lines);
+        let tan_edge_segs = pack_segments(&c.tangent_edge_lines);
         let cage_segs = pack_segments(&c.cage_lines);
         let comb_segs = pack_segments(&c.comb_lines);
         let cv_pts = pack_points(&c.cv_points);
@@ -74,6 +77,8 @@ impl BodyUpload {
             tri_count: (c.triangles.len() * 3) as u32,
             edge_count: c.edge_lines.len() as u32,
             edge_segs,
+            tan_edge_count: c.tangent_edge_lines.len() as u32,
+            tan_edge_segs,
             wire_count: (c.triangles.len() * 3) as u32,
             wire_segs: wire,
             cage_count: c.cage_lines.len() as u32,
@@ -99,6 +104,9 @@ pub struct BodyDrawCmd {
     pub edge_color: [f32; 4],
     pub edge_width: f32,
     pub draw_edges: bool,
+    pub tan_edge_color: [f32; 4],
+    pub tan_edge_width: f32,
+    pub draw_tangent_edges: bool,
     pub draw_wire: bool,
     pub draw_cage: bool,
     pub draw_combs: bool,
@@ -210,6 +218,8 @@ struct GpuBodyBuffers {
     tri_count: u32,
     edge_vb: Option<wgpu::Buffer>,
     edge_count: u32,
+    tan_edge_vb: Option<wgpu::Buffer>,
+    tan_edge_count: u32,
     wire_vb: Option<wgpu::Buffer>,
     wire_count: u32,
     cage_vb: Option<wgpu::Buffer>,
@@ -812,6 +822,8 @@ impl CadGpuRenderer {
                     tri_count: u.tri_count,
                     edge_vb: opt_buf("b_evb", wgpu::BufferUsages::VERTEX, &u.edge_segs),
                     edge_count: u.edge_count,
+                    tan_edge_vb: opt_buf("b_tvb", wgpu::BufferUsages::VERTEX, &u.tan_edge_segs),
+                    tan_edge_count: u.tan_edge_count,
                     wire_vb: opt_buf("b_wvb", wgpu::BufferUsages::VERTEX, &u.wire_segs),
                     wire_count: u.wire_count,
                     cage_vb: opt_buf("b_cvb", wgpu::BufferUsages::VERTEX, &u.cage_segs),
@@ -888,6 +900,7 @@ impl CadGpuRenderer {
             AxisY,
             AxisZ,
             BodyEdges(u64),
+            BodyTanEdges(u64),
             BodyWire(u64),
             BodyCage(u64),
             BodyCombs(u64),
@@ -929,6 +942,10 @@ impl CadGpuRenderer {
             if b.draw_edges && gb.edge_count > 0 {
                 let slot = push_line_u(&b.model, b.edge_color, b.edge_width);
                 line_draws_depth.push((LineSource::BodyEdges(b.id), slot));
+            }
+            if b.draw_tangent_edges && gb.tan_edge_count > 0 {
+                let slot = push_line_u(&b.model, b.tan_edge_color, b.tan_edge_width);
+                line_draws_depth.push((LineSource::BodyTanEdges(b.id), slot));
             }
             if b.draw_cage && gb.cage_count > 0 {
                 let slot = push_line_u(&b.model, [0.96, 0.66, 0.16, 0.80], 1.4);
@@ -1168,6 +1185,14 @@ impl CadGpuRenderer {
                     {
                         rpass.set_vertex_buffer(0, vb.slice(..));
                         rpass.draw(0..6, 0..gb.edge_count);
+                    }
+                }
+                LineSource::BodyTanEdges(bid) => {
+                    if let Some(gb) = self.bodies.get(&bid)
+                        && let Some(vb) = &gb.tan_edge_vb
+                    {
+                        rpass.set_vertex_buffer(0, vb.slice(..));
+                        rpass.draw(0..6, 0..gb.tan_edge_count);
                     }
                 }
                 LineSource::BodyWire(bid) => {
@@ -1838,6 +1863,9 @@ mod tests {
                 draw_edges: true,
                 edge_color: [0.3, 0.7, 1.0, 0.9],
                 edge_width: 1.5,
+                draw_tangent_edges: true,
+                tan_edge_color: [0.5, 0.7, 0.9, 0.55],
+                tan_edge_width: 1.05,
                 draw_wire: true,
                 draw_cage: true,
                 draw_combs: true,

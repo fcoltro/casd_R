@@ -317,6 +317,7 @@ pub struct StudioApp {
     pub shader_mode: i32,
     pub mat_tint: [f32; 3],
     pub show_edges: bool,
+    pub show_tangent_edges: bool,
     pub show_wire: bool,
     pub show_cage: bool,
     pub show_combs: bool,
@@ -385,6 +386,7 @@ impl StudioApp {
             shader_mode: 0,
             mat_tint: [1.0, 1.0, 1.0],
             show_edges: true,
+            show_tangent_edges: true,
             show_wire: false,
             show_cage: true,
             show_combs: false,
@@ -1275,6 +1277,15 @@ impl StudioApp {
                 [0.05, 0.07, 0.11, 0.78]
             };
             let edge_width = if is_curve { 2.4 } else { 1.45 };
+            let tan_edge_color = if matches!(self.select_mode, SelectMode::Edge | SelectMode::All) {
+                [0.38, 0.66, 0.86, 0.56]
+            } else if s_idx == Some(0) {
+                [0.22, 0.74, 0.94, 0.62]
+            } else if s_idx.is_some() {
+                [0.94, 0.56, 0.24, 0.60]
+            } else {
+                [0.09, 0.13, 0.20, 0.52]
+            };
             let draw_cvs = self.select_mode == SelectMode::Cv
                 || (is_curve && sel_curves.contains(&b.id));
 
@@ -1289,6 +1300,9 @@ impl StudioApp {
                 edge_color,
                 edge_width,
                 draw_edges: self.show_edges || is_curve,
+                tan_edge_color,
+                tan_edge_width: 1.05,
+                draw_tangent_edges: self.show_edges && self.show_tangent_edges && !is_curve,
                 draw_wire: self.show_wire,
                 draw_cage: self.show_cage,
                 draw_combs: self.show_combs,
