@@ -14,9 +14,9 @@ pub mod traits;
 pub use analytic::{Axis3, Cone, Cylinder, Plane, Sphere, Torus};
 pub use bezier::{BezierCurve, BezierSurface, CurveEnd, EdgeSide};
 pub use construct::{
-    BishopFrame, CurveOnSurface, compute_bishop_frames, coons_patch, gordon_surface,
-    interpolate_surface_grid, loft_curves, project_curve_onto_surface, sweep_one_rail,
-    sweep_two_rails,
+    BishopFrame, CurveOnSurface, compute_bishop_frames, coons_patch, extrude_curve_to_nurbs,
+    gordon_surface, interpolate_surface_grid, join_nurbs_curves, loft_curves,
+    project_curve_onto_surface, sweep_one_rail, sweep_one_rail_positioned, sweep_two_rails,
 };
 pub use nurbs::{NurbsCurve, NurbsSurface};
 pub use traits::{CurveEval, GeomError, ParametricCurve, ParametricSurface, SurfaceEval};

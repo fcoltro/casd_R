@@ -10,8 +10,9 @@ pub mod setback;
 
 pub use curved_fillet::{CurvedFilletResult, OffsetSurface, create_curved_rolling_ball_fillet};
 pub use edge_ops::{
-    EdgeChamferResult, EdgeFilletResult, chamfer_brep_edge, chamfer_brep_edges,
-    expand_tangent_edge_chain, fillet_brep_edge, fillet_brep_edges,
+    EdgeChamferResult, EdgeFilletResult, chamfer_brep_edge, chamfer_brep_edge_asymmetric,
+    chamfer_brep_edges, chamfer_brep_edges_asymmetric, expand_tangent_edge_chain,
+    fillet_brep_edge, fillet_brep_edges,
 };
 pub use rolling_ball::{
     FilletError, FilletRadius, create_g1_rolling_ball_fillet, create_g2_class_a_fillet,

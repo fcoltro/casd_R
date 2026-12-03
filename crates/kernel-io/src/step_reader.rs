@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use kernel_brep::{BRep, Face, FeatureId, ProvenanceOp, Solid, SolidId, SurfaceGeom, Vertex};
+use kernel_brep::{
+    BRep, Face, FeatureId, ProvenanceOp, Solid, SolidId, SurfaceGeom, Vertex, VertexId,
+    constrained_delaunay_2d,
+};
 use kernel_geom::{Axis3, Cylinder, NurbsSurface, Plane, Sphere};
-use kernel_math::DVec3;
+use kernel_math::{DVec2, DVec3};
 
 /// Error returned while parsing or reconstructing an ISO 10303-21 STEP AP242 file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -591,7 +594,24 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
     // Reconstruct MANIFOLD_SOLID_BREP -> CLOSED_SHELL -> ADVANCED_FACE solids into `BRep`
     let mut brep = BRep::new();
     let mut solids = Vec::new();
-    let mut vp_to_vid = HashMap::new();
+    let mut vp_to_vid: HashMap<usize, VertexId> = HashMap::new();
+    let mut circle_edge_interior: HashMap<usize, Vec<VertexId>> = HashMap::new();
+
+    let newell_normal = |pts: &[DVec3]| -> DVec3 {
+        let mut n = DVec3::ZERO;
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+        }
+        if n.length_squared() > 1e-18 {
+            n.normalize()
+        } else {
+            DVec3::Z
+        }
+    };
 
     for &id in &sorted_ids {
         let Some(msb_args) = entities[&id].find_part("MANIFOLD_SOLID_BREP") else {
@@ -631,19 +651,29 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
                 .and_then(|ax| resolve_axis3(&entities, ax))
                 .map(|ax| ax.z_axis * if same_sense { 1.0 } else { -1.0 });
 
-            // Extract FACE_OUTER_BOUND -> EDGE_LOOP -> ORIENTED_EDGEs
-            let mut face_vids = Vec::new();
+            // Extract ALL bounds: FACE_OUTER_BOUND + FACE_BOUND (supporting inner holes and
+            // CAD exporters that emit FACE_BOUND for outer boundaries too!)
+            let mut explicit_outer: Option<Vec<VertexId>> = None;
+            let mut other_loops: Vec<Vec<VertexId>> = Vec::new();
+
             for b_ref in bounds {
                 let Some(bid) = b_ref.as_ref() else {
                     continue;
                 };
-                let Some(fob_args) = entities.get(&bid).and_then(|e| e.find_part("FACE_OUTER_BOUND")) else {
+                let Some(b_ent) = entities.get(&bid) else {
                     continue;
                 };
-                let Some(loop_id) = fob_args.get(1).and_then(StepVal::as_ref) else {
+                let (is_outer, b_args) = if let Some(a) = b_ent.find_part("FACE_OUTER_BOUND") {
+                    (true, a)
+                } else if let Some(a) = b_ent.find_part("FACE_BOUND") {
+                    (false, a)
+                } else {
                     continue;
                 };
-                let bound_sense = fob_args.get(2).and_then(StepVal::as_bool).unwrap_or(true);
+                let Some(loop_id) = b_args.get(1).and_then(StepVal::as_ref) else {
+                    continue;
+                };
+                let bound_sense = b_args.get(2).and_then(StepVal::as_bool).unwrap_or(true);
                 let Some(el_args) = entities.get(&loop_id).and_then(|e| e.find_part("EDGE_LOOP")) else {
                     continue;
                 };
@@ -651,6 +681,7 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
                     continue;
                 };
 
+                let mut loop_vids: Vec<VertexId> = Vec::new();
                 for oe_ref in oe_list {
                     let Some(oe_id) = oe_ref.as_ref() else {
                         continue;
@@ -667,34 +698,120 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
                     };
                     let start_vp = ec_args.get(1).and_then(StepVal::as_ref);
                     let end_vp = ec_args.get(2).and_then(StepVal::as_ref);
+                    let ec_geom_id = ec_args.get(3).and_then(StepVal::as_ref);
+                    let ec_same_sense = ec_args.get(4).and_then(StepVal::as_bool).unwrap_or(true);
+
                     let chosen_vp = if oe_sense { start_vp } else { end_vp };
                     if let Some(vp_id) = chosen_vp {
                         let vid = *vp_to_vid.entry(vp_id).or_insert_with(|| {
                             let pt = resolve_vertex_point(&entities, vp_id).unwrap_or(DVec3::ZERO);
                             brep.vertices.insert(Vertex { point: pt })
                         });
-                        face_vids.push(vid);
+                        loop_vids.push(vid);
+                    }
+
+                    // Sample CIRCLE edge curves into shared interior vertices (cached per ec_id)
+                    if let (Some(svp), Some(evp), Some(gid)) = (start_vp, end_vp, ec_geom_id)
+                        && let Some(circ_args) = entities.get(&gid).and_then(|e| e.find_part("CIRCLE"))
+                        && let Some(ax_id) = circ_args.get(1).and_then(StepVal::as_ref)
+                        && let Some(radius) = circ_args.get(2).and_then(StepVal::as_f64)
+                        && radius > 1e-7
+                        && let Some(ax) = resolve_axis3(&entities, ax_id)
+                    {
+                        let interior = circle_edge_interior.entry(ec_id).or_insert_with(|| {
+                            let p_start = resolve_vertex_point(&entities, svp).unwrap_or(ax.origin + ax.x_axis * radius);
+                            let p_end = resolve_vertex_point(&entities, evp).unwrap_or(p_start);
+                            let ds = p_start - ax.origin;
+                            let a0 = ds.dot(ax.y_axis).atan2(ds.dot(ax.x_axis));
+                            let mut sweep = if svp == evp || (p_start - p_end).length() < 1e-6 {
+                                if ec_same_sense {
+                                    std::f64::consts::TAU
+                                } else {
+                                    -std::f64::consts::TAU
+                                }
+                            } else {
+                                let de = p_end - ax.origin;
+                                let a1 = de.dot(ax.y_axis).atan2(de.dot(ax.x_axis));
+                                let mut d = a1 - a0;
+                                if ec_same_sense {
+                                    while d <= 1e-6 {
+                                        d += std::f64::consts::TAU;
+                                    }
+                                } else {
+                                    while d >= -1e-6 {
+                                        d -= std::f64::consts::TAU;
+                                    }
+                                }
+                                d
+                            };
+                            if !sweep.is_finite() {
+                                sweep = std::f64::consts::TAU;
+                            }
+                            let n_div = ((sweep.abs() / std::f64::consts::TAU * 24.0).round() as usize).clamp(4, 24);
+                            let mut mids = Vec::with_capacity(n_div.saturating_sub(1));
+                            for k in 1..n_div {
+                                let ang = a0 + sweep * (k as f64) / (n_div as f64);
+                                let pt = ax.origin + (ax.x_axis * ang.cos() + ax.y_axis * ang.sin()) * radius;
+                                mids.push(brep.vertices.insert(Vertex { point: pt }));
+                            }
+                            mids
+                        });
+                        if oe_sense {
+                            loop_vids.extend(interior.iter().copied());
+                        } else {
+                            loop_vids.extend(interior.iter().rev().copied());
+                        }
                     }
                 }
                 if !bound_sense {
-                    face_vids.reverse();
+                    loop_vids.reverse();
                 }
-                break;
+                if loop_vids.len() >= 3 {
+                    if is_outer && explicit_outer.is_none() {
+                        explicit_outer = Some(loop_vids);
+                    } else {
+                        other_loops.push(loop_vids);
+                    }
+                }
             }
 
-            if face_vids.len() < 3 {
+            // Pick outer loop (explicit FACE_OUTER_BOUND, or largest-perimeter FACE_BOUND fallback)
+            let (outer_vids, hole_loops) = if let Some(outer) = explicit_outer {
+                (outer, other_loops)
+            } else if !other_loops.is_empty() {
+                let mut best_i = 0usize;
+                let mut best_span = -1.0_f64;
+                for (i, lv) in other_loops.iter().enumerate() {
+                    let mut mn = DVec3::splat(f64::INFINITY);
+                    let mut mx = DVec3::splat(f64::NEG_INFINITY);
+                    for &v in lv {
+                        if let Some(vt) = brep.vertices.get(v) {
+                            mn = mn.min(vt.point);
+                            mx = mx.max(vt.point);
+                        }
+                    }
+                    let span = (mx - mn).length_squared();
+                    if span > best_span {
+                        best_span = span;
+                        best_i = i;
+                    }
+                }
+                let outer = other_loops.remove(best_i);
+                (outer, other_loops)
+            } else {
+                continue;
+            };
+
+            let outer_pts: Vec<DVec3> = outer_vids
+                .iter()
+                .filter_map(|&v| brep.vertices.get(v).map(|vt| vt.point))
+                .collect();
+            if outer_pts.len() < 3 {
                 continue;
             }
-            let p0 = brep.vertices.get(face_vids[0]).unwrap().point;
-            let p1 = brep.vertices.get(face_vids[1]).unwrap().point;
-            let p2 = brep.vertices.get(face_vids[2]).unwrap().point;
-            let poly_n = (p1 - p0).cross(p2 - p0).normalize();
+            let p0 = outer_pts[0];
+            let poly_n = newell_normal(&outer_pts);
             let normal = face_normal_opt.unwrap_or(poly_n);
-            let centroid = face_vids
-                .iter()
-                .map(|&v| brep.vertices.get(v).unwrap().point)
-                .fold(DVec3::ZERO, |a, b| a + b)
-                / (face_vids.len() as f64);
             let plane = Plane::from_origin_normal(p0, normal).unwrap_or(Plane {
                 origin: p0,
                 x_axis: DVec3::X,
@@ -702,24 +819,114 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
                 u_range: (-1.0, 1.0),
                 v_range: (-1.0, 1.0),
             });
-            let tag = brep.provenance.record(
-                FeatureId(0),
-                ProvenanceOp::Created,
-                Vec::new(),
-                None,
-                "step_imported_face",
-                centroid,
-                normal,
-            );
-            let fid = brep.faces.insert(Face {
-                vertices: face_vids,
-                normal,
-                surface: SurfaceGeom::Plane(plane),
-                tag,
-                surface_group: 0,
-            });
-            brep.provenance.bind_face(tag, fid);
-            solid_faces.push(fid);
+
+            if hole_loops.is_empty() {
+                let centroid = outer_pts.iter().copied().fold(DVec3::ZERO, |a, b| a + b)
+                    / (outer_pts.len() as f64);
+                let tag = brep.provenance.record(
+                    FeatureId(0),
+                    ProvenanceOp::Created,
+                    Vec::new(),
+                    None,
+                    "step_imported_face",
+                    centroid,
+                    normal,
+                );
+                let fid = brep.faces.insert(Face {
+                    vertices: outer_vids,
+                    normal,
+                    surface: SurfaceGeom::Plane(plane),
+                    tag,
+                    surface_group: 0,
+                });
+                brep.provenance.bind_face(tag, fid);
+                solid_faces.push(fid);
+            } else {
+                // Planar face with inner hole bounds -> conforming 2D CDT triangulation referencing
+                // the EXACT shared boundary `VertexId`s so adjacent walls stay 100% manifold!
+                let ref_v = if normal.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+                let u_ax = (ref_v - ref_v.dot(normal) * normal).normalize();
+                let v_ax = normal.cross(u_ax).normalize();
+                let to_2d = |p: DVec3| DVec2::new((p - p0).dot(u_ax), (p - p0).dot(v_ax));
+
+                let mut outer_2d: Vec<DVec2> = outer_pts.iter().map(|&p| to_2d(p)).collect();
+                let mut outer_area = 0.0;
+                for i in 0..outer_2d.len() {
+                    let a = outer_2d[i];
+                    let b = outer_2d[(i + 1) % outer_2d.len()];
+                    outer_area += a.x * b.y - b.x * a.y;
+                }
+                if outer_area < 0.0 {
+                    outer_2d.reverse();
+                }
+
+                let mut holes_2d: Vec<Vec<DVec2>> = Vec::with_capacity(hole_loops.len());
+                let mut all_boundary_vids: Vec<(DVec2, VertexId)> = outer_vids
+                    .iter()
+                    .filter_map(|&v| brep.vertices.get(v).map(|vt| (to_2d(vt.point), v)))
+                    .collect();
+
+                for hl in &hole_loops {
+                    let mut h2: Vec<DVec2> = Vec::with_capacity(hl.len());
+                    for &v in hl {
+                        if let Some(vt) = brep.vertices.get(v) {
+                            let p2 = to_2d(vt.point);
+                            h2.push(p2);
+                            all_boundary_vids.push((p2, v));
+                        }
+                    }
+                    if h2.len() >= 3 {
+                        holes_2d.push(h2);
+                    }
+                }
+
+                let cdt = constrained_delaunay_2d(&outer_2d, &holes_2d, &[], 1e-6);
+                let mut cdt_vids: Vec<VertexId> = Vec::with_capacity(cdt.vertices.len());
+                for &p2 in &cdt.vertices {
+                    if let Some(&(_, vid)) = all_boundary_vids
+                        .iter()
+                        .find(|(bp, _)| (*bp - p2).length() < 1e-5)
+                    {
+                        cdt_vids.push(vid);
+                    } else {
+                        let p3 = p0 + u_ax * p2.x + v_ax * p2.y;
+                        cdt_vids.push(brep.vertices.insert(Vertex { point: p3 }));
+                    }
+                }
+
+                for [ia, ib, ic] in cdt.triangles {
+                    let mut tri_vids = vec![cdt_vids[ia], cdt_vids[ib], cdt_vids[ic]];
+                    let pa = brep.vertices.get(tri_vids[0]).map(|v| v.point).unwrap_or(p0);
+                    let pb = brep.vertices.get(tri_vids[1]).map(|v| v.point).unwrap_or(p0);
+                    let pc = brep.vertices.get(tri_vids[2]).map(|v| v.point).unwrap_or(p0);
+                    let tn = (pb - pa).cross(pc - pa);
+                    if tn.length_squared() < 1e-18 {
+                        continue;
+                    }
+                    if tn.dot(normal) < 0.0 {
+                        tri_vids.swap(1, 2);
+                    }
+                    let centroid = (pa + pb + pc) / 3.0;
+                    let tag = brep.provenance.record(
+                        FeatureId(0),
+                        ProvenanceOp::Created,
+                        Vec::new(),
+                        None,
+                        "step_imported_holed_face",
+                        centroid,
+                        normal,
+                    );
+                    let fid = brep.faces.insert(Face {
+                        vertices: tri_vids,
+                        normal,
+                        surface: SurfaceGeom::Plane(plane),
+                        tag,
+                        surface_group: 0,
+                    });
+                    brep.provenance.bind_face(tag, fid);
+                    solid_faces.push(fid);
+                }
+            }
         }
 
         if !solid_faces.is_empty() {
@@ -831,5 +1038,65 @@ mod tests {
         assert_eq!(imp_rep.unmatched_half_edges, 0);
         assert_eq!(imp_rep.euler_characteristic, 2);
         assert_eq!(imp_rep.face_count, orig_rep.face_count);
+    }
+
+    #[test]
+    fn step_reader_handles_face_bound_inner_holes_and_circle_edges() {
+        // Synthetic ISO 10303-21 STEP AP242 face: 6x6 square outer bound + radius-1.5 CIRCLE inner FACE_BOUND hole!
+        let step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Hole plate test'),'2;1');
+FILE_NAME('plate.step','2026-12-03',(''),(''),'','','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1 = CARTESIAN_POINT('',(0.0,0.0,0.0));
+#2 = CARTESIAN_POINT('',(6.0,0.0,0.0));
+#3 = CARTESIAN_POINT('',(6.0,6.0,0.0));
+#4 = CARTESIAN_POINT('',(0.0,6.0,0.0));
+#5 = CARTESIAN_POINT('',(3.0,3.0,0.0));
+#6 = CARTESIAN_POINT('',(4.5,3.0,0.0));
+#7 = DIRECTION('',(0.0,0.0,1.0));
+#8 = DIRECTION('',(1.0,0.0,0.0));
+#9 = AXIS2_PLACEMENT_3D('',#1,#7,#8);
+#10 = AXIS2_PLACEMENT_3D('',#5,#7,#8);
+#11 = PLANE('',#9);
+#12 = CIRCLE('',#10,1.5);
+#13 = VERTEX_POINT('',#1);
+#14 = VERTEX_POINT('',#2);
+#15 = VERTEX_POINT('',#3);
+#16 = VERTEX_POINT('',#4);
+#17 = VERTEX_POINT('',#6);
+#18 = LINE('',#1,#8);
+#19 = EDGE_CURVE('',#13,#14,#18,.T.);
+#20 = EDGE_CURVE('',#14,#15,#18,.T.);
+#21 = EDGE_CURVE('',#15,#16,#18,.T.);
+#22 = EDGE_CURVE('',#16,#13,#18,.T.);
+#23 = EDGE_CURVE('',#17,#17,#12,.T.);
+#24 = ORIENTED_EDGE('',*,*,#19,.T.);
+#25 = ORIENTED_EDGE('',*,*,#20,.T.);
+#26 = ORIENTED_EDGE('',*,*,#21,.T.);
+#27 = ORIENTED_EDGE('',*,*,#22,.T.);
+#28 = ORIENTED_EDGE('',*,*,#23,.F.);
+#29 = EDGE_LOOP('',(#24,#25,#26,#27));
+#30 = EDGE_LOOP('',(#28));
+#31 = FACE_OUTER_BOUND('',#29,.T.);
+#32 = FACE_BOUND('',#30,.T.);
+#33 = ADVANCED_FACE('',(#31,#32),#11,.T.);
+#34 = CLOSED_SHELL('',(#33));
+#35 = MANIFOLD_SOLID_BREP('HoledPlate',#34);
+ENDSEC;
+END-ISO-10303-21;"#;
+
+        let imp = import_step_ap242(step).expect("STEP with FACE_BOUND circular hole imports cleanly");
+        assert_eq!(imp.solids.len(), 1);
+        let solid = imp.solids[0];
+        // CDT triangulation around the 24-gon circular hole yields ~28 triangles with exact area 36 - pi*1.5^2
+        let area = imp.brep.solid_surface_area(solid);
+        let expected_area = 36.0 - std::f64::consts::PI * 1.5 * 1.5;
+        assert!(
+            (area - expected_area).abs() < 0.35,
+            "STEP holed face area mismatch: got {area:.3}, expected {expected_area:.3}"
+        );
     }
 }

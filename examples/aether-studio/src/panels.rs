@@ -37,14 +37,21 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Curves", name: "Create Exact Rational NURBS Circle", kbd: "", action: "tool_circle" },
     PaletteCmd { cat: "Curves", name: "Create Rounded Slot Region", kbd: "", action: "tool_slot" },
     PaletteCmd { cat: "Curves", name: "Create Line / Rect / Arc / Helix", kbd: "", action: "tool_line" },
-    PaletteCmd { cat: "Curves", name: "Extrude Closed Curve -> B-Rep Solid", kbd: "E", action: "extrude_curve" },
-    PaletteCmd { cat: "Curves", name: "Pipe Tube Along 3D Curve (Bishop RMF)", kbd: "P", action: "pipe" },
+    PaletteCmd { cat: "Curves", name: "Extrude Curve -> Solid or Ruled Sheet", kbd: "E", action: "extrude_curve" },
+    PaletteCmd { cat: "Curves", name: "Revolve Selected Curve -> Watertight Solid", kbd: "", action: "revolve_curve" },
+    PaletteCmd { cat: "Curves", name: "Pipe Tube Along 3D Curve (NURBS)", kbd: "P", action: "pipe" },
+    PaletteCmd { cat: "Curves", name: "Pipe Solid Along 3D Curve (Watertight B-Rep)", kbd: "", action: "pipe_solid" },
     PaletteCmd { cat: "Curves", name: "Offset 3D Curve In-Plane", kbd: "O", action: "offset_curve" },
     PaletteCmd { cat: "Curves", name: "Bridge Two Curves (G1 Smooth)", kbd: "", action: "bridge_curves" },
+    PaletteCmd { cat: "Curves", name: "Split Selected Curve at Midpoint", kbd: "", action: "split_curve" },
+    PaletteCmd { cat: "Curves", name: "Join Touching Curves -> Single Curve", kbd: "", action: "join_curves" },
+    PaletteCmd { cat: "Curves", name: "Flip / Reverse Curve Direction", kbd: "", action: "flip_curve" },
+    PaletteCmd { cat: "Curves", name: "Extract Sharp Edge(s) -> Editable 3D Curve", kbd: "", action: "extract_edge_curve" },
     PaletteCmd { cat: "Surfacing", name: "Loft Curves -> NURBS Surface", kbd: "L", action: "loft" },
+    PaletteCmd { cat: "Surfacing", name: "Solid Loft Closed Curves -> Watertight B-Rep", kbd: "", action: "loft_solid" },
     PaletteCmd { cat: "Surfacing", name: "Sweep (1-Rail Bishop RMF / 2-Rail)", kbd: "⇧P", action: "sweep" },
     PaletteCmd { cat: "Surfacing", name: "Square 4-Sided Coons Patch", kbd: "", action: "square" },
-    PaletteCmd { cat: "Surfacing", name: "xNURBS Multi-Sided G0/G1/G2 Patch (3–6 Sides)", kbd: "", action: "tool_xnurbs" },
+    PaletteCmd { cat: "Surfacing", name: "xNURBS Multi-Sided G0/G1/G2 Patch (3–6 Curves)", kbd: "", action: "tool_xnurbs" },
     PaletteCmd { cat: "Surfacing", name: "Class-A Single-Span Deg-5 G2 Fillet", kbd: "", action: "tool_g2" },
     PaletteCmd { cat: "Surfacing", name: "Várady-Rockwood 6-Sided Setback Corner Blend", kbd: "", action: "setback" },
     PaletteCmd { cat: "Surfacing", name: "Thicken Open Surface -> Closed NURBS Shell", kbd: "", action: "tool_thicken" },
@@ -52,8 +59,10 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Surfacing", name: "Unjoin Multi-Surface Body", kbd: "", action: "unjoin" },
     PaletteCmd { cat: "Solid", name: "Fillet / Bevel Edges (Interactive Drag)", kbd: "B", action: "bevel" },
     PaletteCmd { cat: "Solid", name: "Push / Pull Face", kbd: "E", action: "push_pull" },
-    PaletteCmd { cat: "Solid", name: "Shell / Hollow Solid", kbd: "O", action: "shell" },
-    PaletteCmd { cat: "Solid", name: "Plane Cut / Split Solid", kbd: "C", action: "tool_cut" },
+    PaletteCmd { cat: "Solid", name: "Draft / Taper Selected Planar Face (+5°)", kbd: "", action: "draft_face" },
+    PaletteCmd { cat: "Solid", name: "Shell / Hollow Solid (Convex & Non-Convex)", kbd: "O", action: "shell" },
+    PaletteCmd { cat: "Solid", name: "Plane Cut / Split Solid (B-Rep, Cylinder, Sphere)", kbd: "C", action: "tool_cut" },
+    PaletteCmd { cat: "Solid", name: "Convert Curved / SDF Solid -> Editable B-Rep", kbd: "", action: "convert_to_brep" },
     PaletteCmd { cat: "Solid", name: "Boolean Difference (A \\ B)", kbd: "Q", action: "bool_diff" },
     PaletteCmd { cat: "Solid", name: "Boolean Union (A ∪ B)", kbd: "", action: "bool_union" },
     PaletteCmd { cat: "Solid", name: "Boolean Intersection (A ∩ B)", kbd: "", action: "bool_inter" },
@@ -117,12 +126,26 @@ impl StudioApp {
                 if let Some(&id) = self.selected_curve_ids().first() {
                     self.start_modal_extrude_curve(id);
                 } else {
-                    self.set_toast("Select a closed 3D curve first", true);
+                    self.set_toast("Select a 3D curve first", true);
+                }
+            }
+            "revolve_curve" => {
+                if let Some(&id) = self.selected_curve_ids().first() {
+                    self.exec_cmd(&format!(r#"{{"op":"revolve_curve","id":{id},"axis":"z","angle_deg":360,"solid":true}}"#), false);
+                } else {
+                    self.open_tool(CreateTool::Revolve);
                 }
             }
             "pipe" => {
                 if let Some(&id) = self.selected_curve_ids().first() {
                     self.start_modal_pipe(id);
+                } else {
+                    self.set_toast("Select a 3D curve first", true);
+                }
+            }
+            "pipe_solid" => {
+                if let Some(&id) = self.selected_curve_ids().first() {
+                    self.exec_cmd(&format!(r#"{{"op":"pipe_solid","curve_id":{id},"radius":0.35}}"#), false);
                 } else {
                     self.set_toast("Select a 3D curve first", true);
                 }
@@ -137,12 +160,53 @@ impl StudioApp {
             "bridge_curves" => {
                 self.exec_cmd(&format!(r#"{{"op":"bridge_curves","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
             }
+            "split_curve" => {
+                if let Some(&id) = self.selected_curve_ids().first() {
+                    self.exec_cmd(&format!(r#"{{"op":"split_curve","id":{id},"t":0.5}}"#), false);
+                } else {
+                    self.set_toast("Select a 3D curve to split", true);
+                }
+            }
+            "join_curves" => {
+                self.exec_cmd(&format!(r#"{{"op":"join_curves","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+            }
+            "flip_curve" => {
+                self.exec_cmd(&format!(r#"{{"op":"flip_curve","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+            }
+            "extract_edge_curve" => {
+                if let Some(pe) = self.picked_edges.clone() {
+                    self.exec_cmd(
+                        &format!(r#"{{"op":"extract_edge_curve","id":{},"edges":{}}}"#, pe.body_id, Self::usize_json(&pe.edge_indices)),
+                        false,
+                    );
+                } else {
+                    self.set_toast("Pick one or more sharp edges (Mode 2) first", true);
+                }
+            }
+            "draft_face" => {
+                if let Some(pf) = self.picked_face.clone() {
+                    if self.exec_cmd(
+                        &format!(r#"{{"op":"draft_face","id":{},"face_index":{},"angle_deg":5.0,"axis":"z"}}"#, pf.body_id, pf.face_index),
+                        false,
+                    ) {
+                        self.picked_face = None;
+                    }
+                } else {
+                    self.set_toast("Pick a side planar face (Mode 3) first", true);
+                }
+            }
+            "convert_to_brep" => {
+                self.exec_cmd(&format!(r#"{{"op":"convert_to_brep","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+            }
             "loft" => {
                 if self.selected_curve_ids().len() >= 2 {
                     self.exec_cmd(&format!(r#"{{"op":"loft","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
                 } else {
                     self.open_tool(CreateTool::Loft);
                 }
+            }
+            "loft_solid" => {
+                self.exec_cmd(&format!(r#"{{"op":"loft_solid","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
             }
             "sweep" => {
                 if self.selected_curve_ids().len() >= 2 {
@@ -1501,10 +1565,20 @@ impl StudioApp {
                 });
                 ui.add(egui::Slider::new(&mut self.params.xnurbs_bubble, -1.5..=1.8).text("Bubble Dome"));
                 ui.add(egui::Slider::new(&mut self.params.xnurbs_tension, 0.15..=1.2).text("Tension"));
-                if accent_button(ui, "Solve xNURBS Surface", theme.accent, theme.accent_ink).clicked() {
+                let sel_curves = self.selected_curve_ids();
+                let btn_lbl = if (3..=6).contains(&sel_curves.len()) {
+                    format!("Fit xNURBS Across {} Selected Curves", sel_curves.len())
+                } else {
+                    "Solve xNURBS Surface".into()
+                };
+                if accent_button(ui, &btn_lbl, theme.accent, theme.accent_ink).clicked() {
                     submit_json = Some((format!(
-                        r#"{{"op":"xnurbs_patch","sides":{},"continuity":"{}","bubble":{:.3},"tension":{:.3}}}"#,
-                        self.params.xnurbs_sides, self.params.xnurbs_cont, self.params.xnurbs_bubble, self.params.xnurbs_tension
+                        r#"{{"op":"xnurbs_patch","ids":{},"sides":{},"continuity":"{}","bubble":{:.3},"tension":{:.3}}}"#,
+                        Self::ids_json(&sel_curves),
+                        self.params.xnurbs_sides,
+                        self.params.xnurbs_cont,
+                        self.params.xnurbs_bubble,
+                        self.params.xnurbs_tension
                     ), true));
                 }
             }
@@ -1685,15 +1759,28 @@ impl StudioApp {
                 self.clear_selection();
                 return;
             }
-            section_header(ui, "Multi-Curve Surfacing", None);
-            if accent_button(ui, &format!("NURBS Loft ({}) (L)", curve_ids.len()), theme.accent, theme.accent_ink).clicked() {
-                self.run_action("loft");
-            }
+            section_header(ui, "Multi-Curve Surfacing & Solid", None);
+            ui.columns(2, |c| {
+                if accent_button(&mut c[0], "NURBS Loft (L)", theme.accent, theme.accent_ink).clicked() {
+                    self.run_action("loft");
+                }
+                if accent_button(&mut c[1], "Solid Loft", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
+                    self.run_action("loft_solid");
+                }
+            });
             if soft_button(ui, if curve_ids.len() >= 3 { "2-Rail Sweep (⇧P)" } else { "1-Rail Bishop-RMF Sweep (⇧P)" }, TEAL).clicked() {
                 self.run_action("sweep");
             }
-            if curve_ids.len() == 2 && ui.button("Bridge Endpoints (G1 Smooth)").clicked() {
-                self.run_action("bridge_curves");
+            ui.columns(2, |c| {
+                if c[0].button("Join Touching Curves").clicked() {
+                    self.run_action("join_curves");
+                }
+                if curve_ids.len() == 2 && c[1].button("G1 Bridge").clicked() {
+                    self.run_action("bridge_curves");
+                }
+            });
+            if (3..=6).contains(&curve_ids.len()) && accent_button(ui, &format!("Fit {}-Sided xNURBS Patch", curve_ids.len()), VIOLET, StudioTheme::contrast_ink(VIOLET)).clicked() {
+                self.exec_cmd(&format!(r#"{{"op":"xnurbs_patch","ids":{},"continuity":"G2","bubble":0.35,"tension":0.55}}"#, Self::ids_json(&curve_ids)), false);
             }
             if curve_ids.len() == 4 && accent_button(ui, "4-Sided Square Coons Patch", GOLD, StudioTheme::contrast_ink(GOLD)).clicked() {
                 self.run_action("square");
@@ -1726,6 +1813,22 @@ impl StudioApp {
                 theme.metric_frame().show(ui, |ui| {
                     ui.horizontal(|ui| { ui.label(RichText::new("[B]").color(ORANGE).strong()); ui.label(&b.name); rep_pill(ui, b.kind.rep_info()); });
                 });
+                let m = self.doc.measure_selection(&self.selected_ids, None);
+                if let (Some(cd), Some(gap)) = (m.pair_distance, m.pair_min_clearance) {
+                    theme.metric_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("Center Δ = {cd:.3}")).monospace().size(10.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(if gap <= 1e-4 { "Overlap".into() } else { format!("Gap = {gap:.3}") })
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(if gap <= 1e-4 { GREEN } else { TEAL }),
+                                );
+                            });
+                        });
+                    });
+                }
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.params.keep_tool_bool, "Keep Tool [B]");
                     if icon_label_button(ui, theme, CadIcon::Swap, "Swap", false, None).clicked() {
@@ -1842,6 +1945,22 @@ impl StudioApp {
                 if c[0].button("Expand Tangent").clicked() { self.expand_picked_tangent_chains(); }
                 if c[1].button("All Convex").clicked() { self.select_all_convex_edges(); }
             });
+            ui.columns(2, |c| {
+                if soft_button(&mut c[0], "Extract Curve", TEAL).clicked() {
+                    self.run_action("extract_edge_curve");
+                }
+                if c[1].button("Asym 0.35×0.15").clicked()
+                    && self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"chamfer_edges","id":{},"edges":{},"d1":0.35,"d2":0.15}}"#,
+                            b.id, Self::usize_json(&pe.edge_indices)
+                        ),
+                        false,
+                    )
+                {
+                    self.picked_edges = None;
+                }
+            });
             return;
         }
 
@@ -1883,6 +2002,25 @@ impl StudioApp {
             {
                 self.picked_face = None;
             }
+            section_header(ui, "Face Draft / Taper", None);
+            ui.columns(2, |c| {
+                if c[0].button("Taper +5°").clicked()
+                    && self.exec_cmd(
+                        &format!(r#"{{"op":"draft_face","id":{},"face_index":{},"angle_deg":5.0,"axis":"z"}}"#, b.id, fm.face_index),
+                        false,
+                    )
+                {
+                    self.picked_face = None;
+                }
+                if c[1].button("Flare −5°").clicked()
+                    && self.exec_cmd(
+                        &format!(r#"{{"op":"draft_face","id":{},"face_index":{},"angle_deg":-5.0,"axis":"z"}}"#, b.id, fm.face_index),
+                        false,
+                    )
+                {
+                    self.picked_face = None;
+                }
+            });
             return;
         }
 
@@ -1922,31 +2060,81 @@ impl StudioApp {
                 }
             });
 
+            // Live Exact Mass & Geometry Properties
+            let meas = self.doc.measure_selection(&[b.id], None);
+            if meas.volume.is_some() || meas.surface_area.is_some() || meas.curve_length.is_some() {
+                theme.metric_frame().show(ui, |ui| {
+                    if let Some(d) = meas.dims {
+                        ui.label(
+                            RichText::new(format!("Size: {:.2} × {:.2} × {:.2}", d.x, d.y, d.z))
+                                .monospace()
+                                .size(9.8)
+                                .color(theme.muted),
+                        );
+                    }
+                    if let (Some(vol), Some(area)) = (meas.volume, meas.surface_area) {
+                        ui.label(
+                            RichText::new(format!("Vol: {vol:.3}   Area: {area:.3}"))
+                                .monospace()
+                                .size(10.0)
+                                .color(TEAL),
+                        );
+                    } else if let Some(area) = meas.surface_area {
+                        ui.label(
+                            RichText::new(format!("Surface Area: {area:.3}"))
+                                .monospace()
+                                .size(10.0)
+                                .color(TEAL),
+                        );
+                    } else if let Some(len) = meas.curve_length {
+                        ui.label(
+                            RichText::new(format!("Exact Arc Length: {len:.4}"))
+                                .monospace()
+                                .size(10.0)
+                                .color(TEAL),
+                        );
+                    }
+                });
+            }
+
             // Representation-specific live controls
             match &b.kind {
                 BodyKind::Curve3D { closed, .. } => {
                     section_header(ui, "3D Curve Modeling", None);
                     ui.columns(2, |c| {
-                        if *closed {
-                            if accent_button(&mut c[0], "Extrude Solid (E)", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
-                                self.start_modal_extrude_curve(b.id);
-                            }
-                        } else if accent_button(&mut c[0], "Drag CVs (1+G)", theme.accent, theme.accent_ink).clicked() {
-                            self.set_select_mode(SelectMode::Cv);
+                        let ext_lbl = if *closed { "Extrude Solid (E)" } else { "Extrude Sheet (E)" };
+                        if accent_button(&mut c[0], ext_lbl, ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
+                            self.start_modal_extrude_curve(b.id);
                         }
-                        if soft_button(&mut c[1], "Pipe Tube (P)", TEAL).clicked() {
-                            self.start_modal_pipe(b.id);
+                        if soft_button(&mut c[1], "Revolve Solid", TEAL).clicked() {
+                            self.exec_cmd(&format!(r#"{{"op":"revolve_curve","id":{},"axis":"z","angle_deg":360,"solid":true}}"#, b.id), false);
                         }
                     });
                     ui.columns(2, |c| {
-                        if c[0].button("Offset (O)").clicked() { self.start_modal_offset_curve(b.id); }
-                        if c[1].button("Rebuild Deg-3").clicked() {
-                            self.exec_cmd(&format!(r#"{{"op":"rebuild_curve","id":{},"degree":3,"spans":6}}"#, b.id), false);
+                        if soft_button(&mut c[0], "Pipe Sheet (P)", TEAL).clicked() {
+                            self.start_modal_pipe(b.id);
+                        }
+                        if c[1].button("Pipe Solid").clicked() {
+                            self.exec_cmd(&format!(r#"{{"op":"pipe_solid","curve_id":{},"radius":0.35}}"#, b.id), false);
                         }
                     });
-                    if soft_button(ui, if self.show_combs { "Hide Curvature Comb" } else { "Show Curvature Comb" }, TEAL).clicked() {
-                        self.show_combs = !self.show_combs;
-                    }
+                    ui.columns(3, |c| {
+                        if c[0].button("Offset (O)").clicked() { self.start_modal_offset_curve(b.id); }
+                        if c[1].button("Split 50%").clicked() {
+                            self.exec_cmd(&format!(r#"{{"op":"split_curve","id":{},"t":0.5}}"#, b.id), false);
+                        }
+                        if c[2].button("Flip Dir").clicked() {
+                            self.exec_cmd(&format!(r#"{{"op":"flip_curve","ids":[{}]}}"#, b.id), false);
+                        }
+                    });
+                    ui.columns(2, |c| {
+                        if c[0].button("Rebuild Deg-3").clicked() {
+                            self.exec_cmd(&format!(r#"{{"op":"rebuild_curve","id":{},"degree":3,"spans":6}}"#, b.id), false);
+                        }
+                        if soft_button(&mut c[1], if self.show_combs { "Hide Combs" } else { "Show Combs" }, TEAL).clicked() {
+                            self.show_combs = !self.show_combs;
+                        }
+                    });
                 }
                 BodyKind::BezierGroup { continuity, .. } => {
                     section_header(ui, "Class-A Continuity & Edge Align", None);
@@ -2016,7 +2204,16 @@ impl StudioApp {
                         if c[2].button("Cut (C)").clicked() { self.open_tool(CreateTool::PlaneCut); }
                     });
                 }
-                _ => {}
+                BodyKind::CurvedTrimmed { .. } | BodyKind::SdfField(_) => {
+                    ui.columns(2, |c| {
+                        if accent_button(&mut c[0], "Convert -> B-Rep", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
+                            self.run_action("convert_to_brep");
+                        }
+                        if c[1].button("Plane Cut (C)").clicked() {
+                            self.open_tool(CreateTool::PlaneCut);
+                        }
+                    });
+                }
             }
 
             section_header(ui, "Direct Transform & Pattern", None);

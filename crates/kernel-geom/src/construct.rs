@@ -2,7 +2,7 @@ use kernel_math::{
     DVec2, DVec3, bspline_basis_derivs_stack, find_knot_span, solve_spd_multi_rhs,
 };
 
-use crate::nurbs::NurbsSurface;
+use crate::nurbs::{NurbsCurve, NurbsSurface};
 use crate::traits::{GeomError, ParametricCurve, ParametricSurface};
 
 /// Result of projecting a 3D curve orthogonally onto a `ParametricSurface` (Curve-on-Surface / CoS).
@@ -239,13 +239,73 @@ pub fn loft_curves<C: ParametricCurve>(
     let nu = u_samples.max(4);
     let params_u: Vec<f64> = (0..nu).map(|i| i as f64 / (nu - 1) as f64).collect();
 
-    // Sample all section curves along normalized u in [0, 1]
+    // Sample all section curves along normalized u in [0, 1], automatically aligning each
+    // consecutive section's orientation (and closed-loop seam shift) to prevent loft twists!
     let mut grid = vec![DVec3::ZERO; nu * nv];
     for (j, sec) in sections.iter().enumerate() {
         let (t0, t1) = sec.domain();
-        for (i, &u) in params_u.iter().enumerate() {
-            let t = t0 + u * (t1 - t0);
-            grid[i * nv + j] = sec.evaluate(t).point;
+        let mut row: Vec<DVec3> = params_u
+            .iter()
+            .map(|&u| sec.evaluate(t0 + u * (t1 - t0)).point)
+            .collect();
+        if j > 0 {
+            let prev_row: Vec<DVec3> = (0..nu).map(|i| grid[i * nv + (j - 1)]).collect();
+            let is_closed = (row[0] - row[nu - 1]).length() < 1e-4;
+            if is_closed {
+                // Find best cyclic seam shift & orientation (forward vs reversed) minimizing distance
+                let m = nu - 1;
+                let mut best_cost = f64::INFINITY;
+                let mut best_shift = 0usize;
+                let mut best_rev = false;
+                for rev in [false, true] {
+                    for shift in 0..m {
+                        let mut cost = 0.0;
+                        for (i, &pp) in prev_row.iter().enumerate().take(m) {
+                            let idx = if rev {
+                                (m + shift - (i % m)) % m
+                            } else {
+                                (shift + i) % m
+                            };
+                            cost += (row[idx] - pp).length_squared();
+                        }
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_shift = shift;
+                            best_rev = rev;
+                        }
+                    }
+                }
+                if best_rev || best_shift != 0 {
+                    let orig = row.clone();
+                    for (i, slot) in row.iter_mut().enumerate().take(m) {
+                        let idx = if best_rev {
+                            (m + best_shift - (i % m)) % m
+                        } else {
+                            (best_shift + i) % m
+                        };
+                        *slot = orig[idx];
+                    }
+                    row[m] = row[0];
+                }
+            } else {
+                let fwd_cost: f64 = row
+                    .iter()
+                    .zip(prev_row.iter())
+                    .map(|(&a, &b)| (a - b).length_squared())
+                    .sum();
+                let rev_cost: f64 = row
+                    .iter()
+                    .rev()
+                    .zip(prev_row.iter())
+                    .map(|(&a, &b)| (a - b).length_squared())
+                    .sum();
+                if rev_cost + 1e-9 < fwd_cost {
+                    row.reverse();
+                }
+            }
+        }
+        for (i, &pt) in row.iter().enumerate() {
+            grid[i * nv + j] = pt;
         }
     }
 
@@ -376,6 +436,220 @@ pub fn sweep_one_rail<R: ParametricCurve, P: ParametricCurve>(
     let rail_pts: Vec<DVec3> = frames.iter().map(|f| f.origin).collect();
     let params_v = chord_length_params(&rail_pts);
     interpolate_surface_grid(nu, nv, 3, 3, &params_u, &params_v, &grid)
+}
+
+/// **Positioned 1-Rail Sweep** along `rail` using Bishop RMF frames:
+/// automatically centers and projects an arbitrary 3D world-space `profile` curve (located anywhere
+/// in 3D space or on any construction plane) into its own local 2D cross-section frame before
+/// sweeping along `rail`. Prevents off-origin user profiles from flying away from the rail!
+pub fn sweep_one_rail_positioned<R: ParametricCurve, P: ParametricCurve>(
+    rail: &R,
+    profile: &P,
+    u_samples: usize,
+    v_stations: usize,
+) -> Result<NurbsSurface, GeomError> {
+    let nu = u_samples.max(5);
+    let nv = v_stations.max(5);
+    let frames = compute_bishop_frames(rail, nv)?;
+
+    let (pu0, pu1) = profile.domain();
+    let params_u: Vec<f64> = (0..nu).map(|i| i as f64 / (nu - 1) as f64).collect();
+    let prof_pts: Vec<DVec3> = params_u
+        .iter()
+        .map(|&u| profile.evaluate(pu0 + u * (pu1 - pu0)).point)
+        .collect();
+
+    // Compute profile centroid (excluding duplicated closing endpoint if closed)
+    let is_closed = (prof_pts[0] - prof_pts[nu - 1]).length() < 1e-4;
+    let count = if is_closed { nu - 1 } else { nu };
+    let centroid = prof_pts.iter().take(count).copied().fold(DVec3::ZERO, |a, b| a + b)
+        / (count.max(1) as f64);
+
+    // Estimate profile best-fit plane normal via Newell's method / largest non-collinear pair
+    let mut n_acc = DVec3::ZERO;
+    for i in 0..count {
+        let a = prof_pts[i] - centroid;
+        let b = prof_pts[(i + 1) % count] - centroid;
+        n_acc += a.cross(b);
+    }
+    let prof_n = if n_acc.length_squared() > 1e-12 {
+        n_acc.normalize()
+    } else {
+        // Straight line profile: pick normal perpendicular to chord
+        let chord = (prof_pts[nu - 1] - prof_pts[0]).normalize();
+        let hint = if chord.z.abs() < 0.9 { DVec3::Z } else { DVec3::Y };
+        let u = chord.cross(hint).normalize();
+        chord.cross(u).normalize()
+    };
+    let ref_v = if prof_n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+    let prof_u = (ref_v - ref_v.dot(prof_n) * prof_n).normalize();
+    let prof_v = prof_n.cross(prof_u).normalize();
+
+    let local_pts: Vec<DVec3> = prof_pts
+        .iter()
+        .map(|&p| {
+            let d = p - centroid;
+            DVec3::new(d.dot(prof_u), d.dot(prof_v), d.dot(prof_n))
+        })
+        .collect();
+
+    let mut grid = vec![DVec3::ZERO; nu * nv];
+    for (j, f) in frames.iter().enumerate() {
+        for (i, &lp) in local_pts.iter().enumerate() {
+            grid[i * nv + j] = f.origin + lp.x * f.r_axis + lp.y * f.s_axis + lp.z * f.tangent;
+        }
+    }
+
+    let rail_pts: Vec<DVec3> = frames.iter().map(|f| f.origin).collect();
+    let params_v = chord_length_params(&rail_pts);
+    interpolate_surface_grid(nu, nv, 3, 3, &params_u, &params_v, &grid)
+}
+
+/// **Exact Rational NURBS Linear Extrusion** of any open or closed 3D `NurbsCurve` along
+/// `direction` by `distance`, producing an exact degree-`(p, 1)` rational `NurbsSurface` sheet
+/// that preserves exact curve weights (e.g., exact circular arcs extrude to exact cylindrical sheets).
+pub fn extrude_curve_to_nurbs(
+    curve: &NurbsCurve,
+    direction: DVec3,
+    distance: f64,
+) -> Result<NurbsSurface, GeomError> {
+    if direction.length_squared() < 1e-14 || distance.abs() < 1e-12 {
+        return Err(GeomError::InvalidParameter(
+            "extrude direction must be non-zero and distance must be non-zero",
+        ));
+    }
+    let delta = direction.normalize() * distance;
+    let ctrl = curve.control_points_hom();
+    let nu = ctrl.len();
+    let mut points = Vec::with_capacity(nu * 2);
+    let mut weights = Vec::with_capacity(nu * 2);
+    for &h in ctrl {
+        let p = h.truncate() / h.w;
+        points.push(p);
+        weights.push(h.w);
+        points.push(p + delta);
+        weights.push(h.w);
+    }
+    NurbsSurface::new(
+        curve.degree(),
+        1,
+        curve.knots().to_vec(),
+        vec![0.0, 0.0, 1.0, 1.0],
+        nu,
+        2,
+        &points,
+        &weights,
+    )
+}
+
+/// Joins 2 or more touching 3D `NurbsCurve` segments into a single continuous 3D `NurbsCurve`,
+/// automatically ordering & flipping segments whose endpoints meet within `tol`.
+pub fn join_nurbs_curves(curves: &[&NurbsCurve], tol: f64) -> Result<NurbsCurve, GeomError> {
+    if curves.len() < 2 {
+        return Err(GeomError::InvalidParameter(
+            "join_nurbs_curves requires at least 2 curves",
+        ));
+    }
+    let mut remaining: Vec<NurbsCurve> = curves.iter().map(|c| (*c).clone()).collect();
+    let mut chain: Vec<NurbsCurve> = vec![remaining.remove(0)];
+
+    while !remaining.is_empty() {
+        let chain_start = {
+            let c = &chain[0];
+            c.evaluate(c.domain().0).point
+        };
+        let chain_end = {
+            let c = chain.last().unwrap();
+            c.evaluate(c.domain().1).point
+        };
+        let mut best: Option<(usize, bool, bool, f64)> = None; // (idx, append_end, flip, dist)
+        for (i, cand) in remaining.iter().enumerate() {
+            let (t0, t1) = cand.domain();
+            let s = cand.evaluate(t0).point;
+            let e = cand.evaluate(t1).point;
+            let opts = [
+                (true, false, (chain_end - s).length()),
+                (true, true, (chain_end - e).length()),
+                (false, true, (chain_start - s).length()),
+                (false, false, (chain_start - e).length()),
+            ];
+            for (append_end, flip, d) in opts {
+                if d <= tol && best.is_none_or(|b| d < b.3) {
+                    best = Some((i, append_end, flip, d));
+                }
+            }
+        }
+        let Some((idx, append_end, flip, _)) = best else {
+            return Err(GeomError::InvalidParameter(
+                "curves do not meet at endpoints within join tolerance",
+            ));
+        };
+        let mut seg = remaining.remove(idx);
+        if flip {
+            seg = seg.reverse();
+        }
+        if append_end {
+            chain.push(seg);
+        } else {
+            chain.insert(0, seg);
+        }
+    }
+
+    // If all segments share degree 1, build an exact degree-1 composite polyline NURBS
+    if chain.iter().all(|c| c.degree() == 1) {
+        let mut pts = Vec::new();
+        for (si, seg) in chain.iter().enumerate() {
+            for (ci, &h) in seg.control_points_hom().iter().enumerate() {
+                if si > 0 && ci == 0 {
+                    continue;
+                }
+                pts.push(h.truncate() / h.w);
+            }
+        }
+        let params = chord_length_params(&pts);
+        let mut knots = Vec::with_capacity(pts.len() + 2);
+        knots.push(0.0);
+        knots.extend_from_slice(&params);
+        knots.push(1.0);
+        let weights = vec![1.0; pts.len()];
+        return NurbsCurve::new(1, knots, &pts, &weights);
+    }
+
+    // General smooth/mixed curves: sample dense chord points preserving exact corner junctions
+    let mut sample_pts = Vec::new();
+    for (si, seg) in chain.iter().enumerate() {
+        let (t0, t1) = seg.domain();
+        let n_seg = (seg.control_points_hom().len() * 6).clamp(12, 48);
+        let start_k = usize::from(si > 0);
+        for k in start_k..=n_seg {
+            let t = t0 + (t1 - t0) * (k as f64) / (n_seg as f64);
+            sample_pts.push(seg.evaluate(t).point);
+        }
+    }
+    let m = sample_pts.len();
+    let deg = 3.min(m - 1).max(1);
+    let params = chord_length_params(&sample_pts);
+    let knots = averaging_knot_vector(deg, &params);
+    let mut mat = vec![0.0; m * m];
+    for (row, &u) in params.iter().enumerate() {
+        let span = find_knot_span(m, deg, u, &knots);
+        let basis = bspline_basis_derivs_stack(span, u, deg, &knots)[0];
+        for (k, &bk) in basis.iter().enumerate().take(deg + 1) {
+            mat[row * m + (span - deg + k)] = bk;
+        }
+    }
+    let mut rhs = vec![0.0; m * 3];
+    for (i, &p) in sample_pts.iter().enumerate() {
+        rhs[3 * i] = p.x;
+        rhs[3 * i + 1] = p.y;
+        rhs[3 * i + 2] = p.z;
+    }
+    let sol = solve_dense_multi_rhs(m, 3, &mat, &rhs)?;
+    let ctrl: Vec<DVec3> = (0..m)
+        .map(|i| DVec3::new(sol[3 * i], sol[3 * i + 1], sol[3 * i + 2]))
+        .collect();
+    let weights = vec![1.0; ctrl.len()];
+    NurbsCurve::new(deg, knots, &ctrl, &weights)
 }
 
 /// **2-Rail Sweep** smoothly scaling and orienting `profile` between `rail_a(v)` (`u = 0`)
@@ -886,5 +1160,96 @@ mod tests {
         let expected_mid = mid_c.normalize() * 2.0;
         assert!((cos.points_3d[12] - expected_mid).length() < 1e-8);
         let _ = PI;
+    }
+
+    #[test]
+    fn loft_auto_aligns_reversed_sections_and_extrude_join_positioned_sweep() {
+        // 1. Lofting two parallel curves where the second is REVERSED must NOT twist into a bowtie!
+        let c0 = BezierCurve::new(vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(2.0, 0.0, 0.0),
+            DVec3::new(4.0, 0.0, 0.0),
+        ])
+        .unwrap();
+        let c1_rev = BezierCurve::new(vec![
+            DVec3::new(4.0, 3.0, 0.0),
+            DVec3::new(2.0, 3.0, 0.0),
+            DVec3::new(0.0, 3.0, 0.0),
+        ])
+        .unwrap();
+        let lofted = loft_curves(&[&c0, &c1_rev], 9, 2, 1).unwrap();
+        // If twisted, u=0, v=0.5 would collapse to (2, 1.5, 0) instead of staying at x=0!
+        let p_left_mid = lofted.evaluate(0.0, 0.5).point;
+        assert!(
+            (p_left_mid - DVec3::new(0.0, 1.5, 0.0)).length() < 1e-8,
+            "Loft twisted! got {p_left_mid:?}"
+        );
+
+        // 2. Exact rational linear extrusion of quarter-circle produces exact cylinder radius everywhere
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &[
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(2.0, 2.0, 0.0),
+                DVec3::new(0.0, 2.0, 0.0),
+            ],
+            &[1.0, w, 1.0],
+        )
+        .unwrap();
+        let sheet = extrude_curve_to_nurbs(&arc, DVec3::Z, 3.0).unwrap();
+        for iu in 0..=6 {
+            for iv in 0..=4 {
+                let p = sheet.evaluate(iu as f64 / 6.0, iv as f64 / 4.0).point;
+                let r = (p.x * p.x + p.y * p.y).sqrt();
+                assert!((r - 2.0).abs() < 1e-11, "extruded arc radius mismatch: {r}");
+                assert!((p.z - 3.0 * (iv as f64 / 4.0)).abs() < 1e-11);
+            }
+        }
+
+        // 3. Positioned 1-Rail Sweep centers an off-origin user profile cleanly around the rail!
+        let rail = BezierCurve::new(vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.0, 0.0, 4.0),
+        ])
+        .unwrap();
+        let off_origin_prof = BezierCurve::new(vec![
+            DVec3::new(10.0, -5.0, 3.0),
+            DVec3::new(10.5, -4.5, 3.0),
+            DVec3::new(11.0, -5.0, 3.0),
+        ])
+        .unwrap();
+        let swept = sweep_one_rail_positioned(&rail, &off_origin_prof, 7, 7).unwrap();
+        let mid = swept.evaluate(0.5, 0.5).point;
+        assert!(
+            (mid.x.hypot(mid.y)) < 1.0 && (mid.z - 2.0).abs() < 0.5,
+            "Positioned sweep flew off rail! mid={mid:?}"
+        );
+
+        // 4. join_nurbs_curves auto-reverses touching middle segment and joins 3 segments cleanly
+        let s1 = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            &[DVec3::new(0.0, 0.0, 0.0), DVec3::new(2.0, 0.0, 0.0)],
+            &[1.0, 1.0],
+        )
+        .unwrap();
+        let s2_rev = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            &[DVec3::new(2.0, 3.0, 0.0), DVec3::new(2.0, 0.0, 0.0)],
+            &[1.0, 1.0],
+        )
+        .unwrap();
+        let s3 = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            &[DVec3::new(2.0, 3.0, 0.0), DVec3::new(0.0, 3.0, 0.0)],
+            &[1.0, 1.0],
+        )
+        .unwrap();
+        let joined = join_nurbs_curves(&[&s1, &s2_rev, &s3], 1e-4).unwrap();
+        assert!((joined.arc_length(16) - 7.0).abs() < 1e-4);
     }
 }

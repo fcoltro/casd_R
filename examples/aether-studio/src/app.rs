@@ -1745,7 +1745,7 @@ impl StudioApp {
             return;
         }
         if matches!(self.select_mode, SelectMode::Edge | SelectMode::All) {
-            if let Some((bid, ei)) = pick_edge(&self.doc, &self.last_vp, rect, pos) {
+            if let Some((bid, ei)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos) {
                 let group = self.edge_chain_for(bid, ei);
                 if shift
                     && let Some(pe) = &mut self.picked_edges

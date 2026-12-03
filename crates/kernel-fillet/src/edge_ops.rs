@@ -405,9 +405,28 @@ pub fn chamfer_brep_edge(
     distance: f64,
     feature: FeatureId,
 ) -> Result<EdgeChamferResult, FilletError> {
-    let g = compute_edge_local_geometry(brep, solid_id, edge, distance)?;
-    let q1 = g.u1 * distance;
-    let q2 = g.u2 * distance;
+    chamfer_brep_edge_asymmetric(brep, solid_id, edge, distance, distance, feature)
+}
+
+/// Applies an exact **2-Distance Asymmetric Chamfer** (`d1` along face A, `d2` along face B)
+/// along a single `SolidEdge` of a closed `BRep` solid (convex outer or concave inner edge).
+pub fn chamfer_brep_edge_asymmetric(
+    brep: &mut BRep,
+    solid_id: SolidId,
+    edge: &SolidEdge,
+    d1: f64,
+    d2: f64,
+    feature: FeatureId,
+) -> Result<EdgeChamferResult, FilletError> {
+    if d1 <= 1e-7 || d2 <= 1e-7 || !d1.is_finite() || !d2.is_finite() {
+        return Err(FilletError::InvalidParameter(
+            "asymmetric chamfer distances d1 and d2 must be positive",
+        ));
+    }
+    let max_d = d1.max(d2);
+    let g = compute_edge_local_geometry(brep, solid_id, edge, max_d)?;
+    let q1 = g.u1 * d1;
+    let q2 = g.u2 * d2;
 
     // Bevel line normal pointing outward from the solid (for convex) or outward into air (for concave)
     let bevel_dir = (q2 - q1).normalize();
@@ -419,7 +438,7 @@ pub fn chamfer_brep_edge(
     let bevel_c = bevel_n.dot(q1);
 
     let (poly, bool_op) = if edge.is_convex {
-        let delta = distance * 0.35 + 0.06;
+        let delta = max_d * 0.35 + 0.06;
         let p1 = intersect_lines_2d(bevel_n, bevel_c, g.n1, delta)
             .ok_or(FilletError::InvalidParameter("degenerate chamfer intersection"))?;
         let p2 = intersect_lines_2d(bevel_n, bevel_c, g.n2, delta)
@@ -429,7 +448,7 @@ pub fn chamfer_brep_edge(
         (vec![p1, apex, p2], BooleanOp::Difference)
     } else {
         // Concave rib tucked slightly into both adjacent faces so Boolean Union is strictly transverse
-        let tuck = (distance * 0.08).clamp(1e-3, 0.05);
+        let tuck = (max_d * 0.08).clamp(1e-3, 0.05);
         let p1 = intersect_lines_2d(bevel_n, bevel_c, g.n1, -tuck)
             .ok_or(FilletError::InvalidParameter("degenerate concave chamfer"))?;
         let p2 = intersect_lines_2d(bevel_n, bevel_c, g.n2, -tuck)
@@ -449,10 +468,10 @@ pub fn chamfer_brep_edge(
         let u2_3 = e_axis.cross(n2_3).normalize();
         (
             resolve_concave_end_cap_plane(
-                brep, solid_id, edge.start, -e_axis, n1_3, n2_3, u1_3, u2_3, edge.length, distance,
+                brep, solid_id, edge.start, -e_axis, n1_3, n2_3, u1_3, u2_3, edge.length, max_d,
             ),
             resolve_concave_end_cap_plane(
-                brep, solid_id, edge.end, e_axis, n1_3, n2_3, u1_3, u2_3, edge.length, distance,
+                brep, solid_id, edge.end, e_axis, n1_3, n2_3, u1_3, u2_3, edge.length, max_d,
             ),
         )
     };
@@ -465,7 +484,7 @@ pub fn chamfer_brep_edge(
         g.z_end,
         start_cap,
         end_cap,
-        distance * 2.5 + 0.05,
+        max_d * 2.5 + 0.05,
         &groups,
         feature,
         "chamfer_face",
@@ -492,8 +511,21 @@ pub fn chamfer_brep_edges(
     distance: f64,
     feature_base: FeatureId,
 ) -> Result<EdgeChamferResult, FilletError> {
-    if distance <= 1e-7 {
-        return Err(FilletError::InvalidParameter("chamfer distance must be positive"));
+    chamfer_brep_edges_asymmetric(brep, solid_id, edge_indices, distance, distance, feature_base)
+}
+
+/// Applies a **2-Distance Asymmetric Chamfer** (`d1` along face A, `d2` along face B) to a batch
+/// of edge indices on a `BRep` solid, with automatic mitered chain-sweep across curved loops!
+pub fn chamfer_brep_edges_asymmetric(
+    brep: &mut BRep,
+    solid_id: SolidId,
+    edge_indices: &[usize],
+    d1: f64,
+    d2: f64,
+    feature_base: FeatureId,
+) -> Result<EdgeChamferResult, FilletError> {
+    if d1 <= 1e-7 || d2 <= 1e-7 || !d1.is_finite() || !d2.is_finite() {
+        return Err(FilletError::InvalidParameter("chamfer distances must be positive"));
     }
     let initial_edges = brep.extract_edges(solid_id);
     let targets: Vec<SolidEdge> = edge_indices
@@ -521,11 +553,12 @@ pub fn chamfer_brep_edges(
         }
         let mut trial_brep = brep.clone();
         let (new_solid, manifold, step_applied) = if live_edges.len() == 1 {
-            let res = chamfer_brep_edge(
+            let res = chamfer_brep_edge_asymmetric(
                 &mut trial_brep,
                 cur_solid,
                 &live_edges[0],
-                distance,
+                d1,
+                d2,
                 FeatureId(feature_base.0 + feat_off),
             )?;
             (res.solid, res.manifold, res.applied_edges)
@@ -538,7 +571,7 @@ pub fn chamfer_brep_edges(
                 &mut trial_brep,
                 cur_solid,
                 &live_chain,
-                SweepProfileSpec::Chamfer { distance },
+                SweepProfileSpec::Chamfer { d1, d2 },
                 FeatureId(feature_base.0 + feat_off),
             )?;
             (ns, mf, live_chain.edges.len())
@@ -849,7 +882,7 @@ pub fn expand_tangent_edge_chain(edges: &[SolidEdge], seed_index: usize) -> Vec<
 
 #[derive(Debug, Clone, Copy)]
 enum SweepProfileSpec {
-    Chamfer { distance: f64 },
+    Chamfer { d1: f64, d2: f64 },
     Fillet { radius: f64, n_seg: usize },
 }
 
@@ -1059,11 +1092,11 @@ fn build_segment_profile(edge: &SolidEdge, spec: SweepProfileSpec) -> Result<Seg
         ));
     }
 
-    let (leg, arc_pts, exact_nurbs) = match spec {
-        SweepProfileSpec::Chamfer { distance } => {
-            let q1 = u1 * distance;
-            let q2 = u2 * distance;
-            (distance, vec![q1, q2], None)
+    let (leg, q1, q2, arc_pts, exact_nurbs) = match spec {
+        SweepProfileSpec::Chamfer { d1, d2 } => {
+            let q1 = u1 * d1;
+            let q2 = u2 * d2;
+            (d1.max(d2), q1, q2, vec![q1, q2], None)
         }
         SweepProfileSpec::Fillet { radius, n_seg } => {
             let leg = radius * (0.5 * theta).tan();
@@ -1100,12 +1133,9 @@ fn build_segment_profile(edge: &SolidEdge, spec: SweepProfileSpec) -> Result<Seg
             }
             pts[0] = q1;
             pts[n_seg] = q2;
-            (leg, pts, Some(nurbs))
+            (leg, q1, q2, pts, Some(nurbs))
         }
     };
-
-    let q1 = u1 * leg;
-    let q2 = u2 * leg;
 
     // Build strictly CCW cross-section loop in `(x_ax = u1, y_ax = n1)` with strictly transverse
     // wall crossings so shallow-drafted walls never suffer coplanar vertex grazing in BSP!
@@ -2053,5 +2083,56 @@ mod tests {
         assert!(res_c.manifold.is_closed_manifold);
         assert_eq!(res_c.manifold.euler_characteristic, 2);
         assert!(brep_c.solid_volume(res_c.solid) < vol_before - 0.10);
+    }
+
+    #[test]
+    fn asymmetric_chamfer_and_360_cylinder_rim_fillet_are_watertight() {
+        // 1. 2-Distance Asymmetric Chamfer (d1=0.60, d2=0.20) on a 4x4x4 box edge
+        let mut brep = BRep::new();
+        let bx = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 4.0), FeatureId(1));
+        let edges = brep.extract_edges(bx);
+        let top_edge = edges
+            .iter()
+            .find(|e| (e.start.z - 4.0).abs() < 1e-4 && (e.end.z - 4.0).abs() < 1e-4)
+            .expect("top edge")
+            .edge_index;
+        let res_ac = chamfer_brep_edges_asymmetric(&mut brep, bx, &[top_edge], 0.60, 0.20, FeatureId(2))
+            .expect("asymmetric chamfer succeeds");
+        assert!(res_ac.manifold.is_closed_manifold && res_ac.manifold.unmatched_half_edges == 0);
+        assert_eq!(res_ac.manifold.euler_characteristic, 2);
+        let expected_vol = 64.0 - 0.5 * 0.60 * 0.20 * 4.0;
+        let actual_vol = brep.solid_volume(res_ac.solid);
+        assert!(
+            (actual_vol - expected_vol).abs() < 1e-4,
+            "asymmetric chamfer volume mismatch: got {actual_vol:.6}, expected {expected_vol:.6}"
+        );
+
+        // 2. Full 360° circular cylinder top rim rolling-ball fillet (24 segments)!
+        let mut brep_cyl = BRep::new();
+        let cyl = brep_cyl
+            .create_cylinder(DVec3::ZERO, DVec3::Z, 2.0, 4.0, 24, FeatureId(10))
+            .expect("create_cylinder succeeds");
+        let c_edges = brep_cyl.extract_edges(cyl);
+        let rim_seed = c_edges
+            .iter()
+            .find(|e| (e.start.z - 4.0).abs() < 1e-4 && (e.end.z - 4.0).abs() < 1e-4)
+            .expect("top circular rim edge")
+            .edge_index;
+        let rim_loop = expand_tangent_edge_chain(&c_edges, rim_seed);
+        assert_eq!(
+            rim_loop.len(),
+            24,
+            "Tangent Propagation must grab all 24 edges of the 360° cylinder rim"
+        );
+        let vol_cyl = brep_cyl.solid_volume(cyl);
+        let filleted_cyl = fillet_brep_edges(&mut brep_cyl, cyl, &rim_loop, 0.30, 10, FeatureId(11))
+            .expect("360° circular cylinder top rim fillet succeeds");
+        assert!(
+            filleted_cyl.manifold.is_closed_manifold && filleted_cyl.manifold.unmatched_half_edges == 0,
+            "Filleted cylinder must remain watertight manifold: {:?}",
+            filleted_cyl.manifold
+        );
+        assert_eq!(filleted_cyl.manifold.euler_characteristic, 2);
+        assert!(brep_cyl.solid_volume(filleted_cyl.solid) < vol_cyl - 0.1);
     }
 }

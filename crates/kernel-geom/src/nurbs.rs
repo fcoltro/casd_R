@@ -141,6 +141,145 @@ impl NurbsCurve {
             ctrl_hom: new_ctrl,
         })
     }
+
+    /// Reverses the curve direction while preserving its exact 3D shape and domain `[u_min, u_max]`.
+    pub fn reverse(&self) -> Self {
+        let (u_min, u_max) = self.domain();
+        let sum = u_min + u_max;
+        let knots: Vec<f64> = self.knots.iter().rev().map(|&k| sum - k).collect();
+        let ctrl_hom: Vec<DVec4> = self.ctrl_hom.iter().rev().copied().collect();
+        Self {
+            degree: self.degree,
+            knots,
+            ctrl_hom,
+        }
+    }
+
+    /// Exact curve splitting at interior parameter `u` via repeated Boehm knot insertion.
+    /// Returns `(left, right)` sub-curves whose union reproduces `self` identically.
+    pub fn split(&self, u: f64) -> Result<(Self, Self), GeomError> {
+        let (u_min, u_max) = self.domain();
+        if u <= u_min + 1e-12 || u >= u_max - 1e-12 {
+            return Err(GeomError::InvalidParameter(
+                "split parameter must lie strictly inside the curve domain",
+            ));
+        }
+        let p = self.degree;
+        let mut cur = self.clone();
+        loop {
+            let mult = cur
+                .knots
+                .iter()
+                .filter(|&&kv| (kv - u).abs() <= 1e-12)
+                .count();
+            if mult >= p {
+                break;
+            }
+            cur = cur.insert_knot(u)?;
+        }
+        let first_idx = cur
+            .knots
+            .iter()
+            .position(|&kv| (kv - u).abs() <= 1e-12)
+            .ok_or(GeomError::InvalidParameter("split knot missing after insertion"))?;
+        if first_idx == 0 || first_idx + p > cur.knots.len() {
+            return Err(GeomError::InvalidParameter("degenerate knot split index"));
+        }
+
+        let mut left_knots = Vec::with_capacity(first_idx + p + 1);
+        left_knots.extend_from_slice(&cur.knots[..first_idx + p]);
+        left_knots.push(u);
+        let left_ctrl = cur.ctrl_hom[..first_idx].to_vec();
+
+        let mut right_knots = Vec::with_capacity(cur.knots.len() - first_idx + 1);
+        right_knots.push(u);
+        right_knots.extend_from_slice(&cur.knots[first_idx..]);
+        let right_ctrl = cur.ctrl_hom[(first_idx - 1)..].to_vec();
+
+        Ok((
+            Self {
+                degree: p,
+                knots: left_knots,
+                ctrl_hom: left_ctrl,
+            },
+            Self {
+                degree: p,
+                knots: right_knots,
+                ctrl_hom: right_ctrl,
+            },
+        ))
+    }
+
+    /// Computes accurate curve arc length via composite 3-point Gauss–Legendre quadrature.
+    pub fn arc_length(&self, intervals: usize) -> f64 {
+        let (t0, t1) = self.domain();
+        let n = intervals.max(8);
+        let dt = (t1 - t0) / (n as f64);
+        // 3-point Gauss-Legendre nodes & weights on [-1, 1]
+        const NODES: [f64; 3] = [-0.774_596_669_241_483_4, 0.0, 0.774_596_669_241_483_4];
+        const WEIGHTS: [f64; 3] = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
+        let mut total = 0.0;
+        for i in 0..n {
+            let a = t0 + (i as f64) * dt;
+            let mid = a + 0.5 * dt;
+            let half = 0.5 * dt;
+            let mut seg = 0.0;
+            for (&xi, &w) in NODES.iter().zip(WEIGHTS.iter()) {
+                let t = (mid + half * xi).clamp(t0, t1);
+                seg += w * self.evaluate(t).d1.length();
+            }
+            total += half * seg;
+        }
+        total
+    }
+
+    /// Projects a 3D point onto the curve via coarse search + damped Newton–Raphson refinement.
+    /// Returns `(best_t, closest_point, distance)`.
+    pub fn closest_point(&self, query: DVec3) -> (f64, DVec3, f64) {
+        let (t0, t1) = self.domain();
+        let coarse = (self.ctrl_hom.len() * 8).clamp(32, 256);
+        let mut best_t = t0;
+        let mut best_pt = self.evaluate(t0).point;
+        let mut best_d2 = (best_pt - query).length_squared();
+        for i in 1..=coarse {
+            let t = t0 + (t1 - t0) * (i as f64) / (coarse as f64);
+            let p = self.evaluate(t).point;
+            let d2 = (p - query).length_squared();
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_t = t;
+                best_pt = p;
+            }
+        }
+        let mut t = best_t;
+        for _ in 0..12 {
+            let ev = self.evaluate(t);
+            let diff = ev.point - query;
+            let f = diff.dot(ev.d1);
+            let df = ev.d1.length_squared() + diff.dot(ev.d2);
+            if df.abs() < 1e-14 {
+                break;
+            }
+            let step = (f / df).clamp(-0.15 * (t1 - t0), 0.15 * (t1 - t0));
+            let t_next = (t - step).clamp(t0, t1);
+            let ev_next = self.evaluate(t_next);
+            let d2_next = (ev_next.point - query).length_squared();
+            if d2_next <= best_d2 + 1e-15 {
+                t = t_next;
+                if d2_next < best_d2 {
+                    best_d2 = d2_next;
+                    best_t = t_next;
+                    best_pt = ev_next.point;
+                }
+                if step.abs() < 1e-12 * (t1 - t0).max(1.0) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        (best_t, best_pt, best_d2.sqrt())
+    }
 }
 
 impl ParametricCurve for NurbsCurve {
@@ -332,6 +471,52 @@ impl NurbsSurface {
     pub fn cp_hom(&self, i: usize, j: usize) -> DVec4 {
         self.ctrl_hom[i * self.nv + j]
     }
+
+    /// Reverses the `u` parameter direction (flips surface orientation / outward normal `du × dv`).
+    pub fn reverse_u(&self) -> Self {
+        let (u0, u1) = self.domain_u();
+        let sum = u0 + u1;
+        let knots_u: Vec<f64> = self.knots_u.iter().rev().map(|&k| sum - k).collect();
+        let mut ctrl_hom = vec![DVec4::ZERO; self.ctrl_hom.len()];
+        for i in 0..self.nu {
+            let src_i = self.nu - 1 - i;
+            for j in 0..self.nv {
+                ctrl_hom[i * self.nv + j] = self.ctrl_hom[src_i * self.nv + j];
+            }
+        }
+        Self {
+            deg_u: self.deg_u,
+            deg_v: self.deg_v,
+            knots_u,
+            knots_v: self.knots_v.clone(),
+            nu: self.nu,
+            nv: self.nv,
+            ctrl_hom,
+        }
+    }
+
+    /// Reverses the `v` parameter direction (flips surface orientation / outward normal `du × dv`).
+    pub fn reverse_v(&self) -> Self {
+        let (v0, v1) = self.domain_v();
+        let sum = v0 + v1;
+        let knots_v: Vec<f64> = self.knots_v.iter().rev().map(|&k| sum - k).collect();
+        let mut ctrl_hom = vec![DVec4::ZERO; self.ctrl_hom.len()];
+        for i in 0..self.nu {
+            for j in 0..self.nv {
+                let src_j = self.nv - 1 - j;
+                ctrl_hom[i * self.nv + j] = self.ctrl_hom[i * self.nv + src_j];
+            }
+        }
+        Self {
+            deg_u: self.deg_u,
+            deg_v: self.deg_v,
+            knots_u: self.knots_u.clone(),
+            knots_v,
+            nu: self.nu,
+            nv: self.nv,
+            ctrl_hom,
+        }
+    }
 }
 
 impl ParametricSurface for NurbsSurface {
@@ -442,5 +627,81 @@ mod tests {
             assert!((e1.d1 - e2.d1).length() < 1e-11);
             assert!((e1.d2 - e2.d2).length() < 1e-10);
         }
+    }
+
+    #[test]
+    fn nurbs_curve_reverse_split_arc_length_closest_point_and_surface_reverse_exact() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let r = 2.0;
+        let arc = NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &[
+                DVec3::new(r, 0.0, 0.0),
+                DVec3::new(r, r, 0.0),
+                DVec3::new(0.0, r, 0.0),
+            ],
+            &[1.0, w, 1.0],
+        )
+        .unwrap();
+
+        // Exact arc length of quarter circle radius 2 is pi
+        let len = arc.arc_length(32);
+        assert!(
+            (len - std::f64::consts::PI).abs() < 1e-6,
+            "arc_length expected pi, got {len}"
+        );
+
+        // Reverse reproduces curve identically in reversed direction
+        let rev = arc.reverse();
+        for k in 0..=10 {
+            let t = k as f64 / 10.0;
+            let p1 = arc.evaluate(t).point;
+            let p2 = rev.evaluate(1.0 - t).point;
+            assert!((p1 - p2).length() < 1e-12);
+        }
+
+        // Split at u = 0.35 preserves exact points & total arc length
+        let (left, right) = arc.split(0.35).unwrap();
+        for k in 0..=5 {
+            let t = 0.35 * (k as f64) / 5.0;
+            assert!((arc.evaluate(t).point - left.evaluate(t).point).length() < 1e-12);
+        }
+        for k in 0..=5 {
+            let t = 0.35 + 0.65 * (k as f64) / 5.0;
+            assert!((arc.evaluate(t).point - right.evaluate(t).point).length() < 1e-12);
+        }
+        let sum_len = left.arc_length(24) + right.arc_length(24);
+        assert!((sum_len - len).abs() < 1e-6);
+
+        // Closest point from (3, 3, 0) must land on 45° midpoint (sqrt(2), sqrt(2), 0)
+        let (_, cp, dist) = arc.closest_point(DVec3::new(3.0, 3.0, 0.0));
+        let expected = DVec3::new(std::f64::consts::SQRT_2, std::f64::consts::SQRT_2, 0.0);
+        assert!((cp - expected).length() < 1e-8);
+        assert!((dist - (DVec3::new(3.0, 3.0, 0.0) - expected).length()).abs() < 1e-8);
+
+        // Surface reverse_u preserves exact shape and flips normal
+        let pts = vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.0, 2.0, 0.0),
+            DVec3::new(3.0, 0.0, 0.5),
+            DVec3::new(3.0, 2.0, 0.5),
+        ];
+        let surf = NurbsSurface::new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            2,
+            2,
+            &pts,
+            &[1.0; 4],
+        )
+        .unwrap();
+        let surf_rev = surf.reverse_u();
+        let e1 = surf.evaluate(0.25, 0.5);
+        let e2 = surf_rev.evaluate(0.75, 0.5);
+        assert!((e1.point - e2.point).length() < 1e-12);
+        assert!(e1.normal().unwrap().dot(e2.normal().unwrap()) < -0.999999);
     }
 }

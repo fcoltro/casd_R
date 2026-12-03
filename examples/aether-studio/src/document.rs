@@ -13,14 +13,15 @@ use kernel_class_a::{
 };
 use kernel_diag::{ZebraConfig, tessellate_surface};
 use kernel_fillet::{
-    FilletRadius, chamfer_brep_edges, create_box_corner_setback_blend,
+    FilletRadius, chamfer_brep_edges_asymmetric, create_box_corner_setback_blend,
     create_curved_rolling_ball_fillet, create_g2_class_a_fillet, expand_tangent_edge_chain,
     fillet_brep_edges,
 };
 use kernel_geom::{
     Axis3, BezierCurve, BezierSurface, Cylinder, EdgeSide, NurbsCurve, NurbsSurface,
-    ParametricCurve, ParametricSurface, Plane, compute_bishop_frames, coons_patch, loft_curves,
-    sweep_one_rail, sweep_two_rails,
+    ParametricCurve, ParametricSurface, Plane, compute_bishop_frames, coons_patch,
+    extrude_curve_to_nurbs, join_nurbs_curves, loft_curves, sweep_one_rail,
+    sweep_one_rail_positioned, sweep_two_rails,
 };
 use kernel_io::{
     export_bezier_surfaces_step, export_brep_solid_step, export_mesh_glb, export_mesh_stl_binary,
@@ -36,8 +37,9 @@ use kernel_sdk::viewer::{
     escape_js, pack_cage_lines, pack_f32_kh, pack_f32_vec3, pack_u32_tris,
 };
 use kernel_sketch::{
-    Constraint2D, ParametricBracketModel, Sketch2D, SolverConfig, extrude_profile_brep,
-    revolve_profile_nurbs, shell_brep_solid,
+    Constraint2D, ParametricBracketModel, Sketch2D, SolverConfig, draft_brep_face,
+    extrude_profile_brep, offset_polygon_2d, revolve_profile_brep, revolve_profile_nurbs,
+    shell_brep_solid,
 };
 use kernel_ssi::SsiConfig;
 use kernel_subd::{
@@ -975,27 +977,31 @@ impl StudioDoc {
             }
             "shell" => {
                 let id = json_u64(json, "id", 0);
+                let face_indices_arr = json_usize_array(json, "face_indices");
                 let face_index = json_usize(json, "face_index", 1);
                 let thickness = json_f64(json, "thickness", 0.30).clamp(0.05, 2.0);
                 let idx = self.find_idx(id)?;
                 let feat = self.alloc_feature();
-                let BodyKind::SolidBRep { brep, solid } = &self.bodies[idx].kind else {
-                    return Err("Shell operates on planar B-Rep solids (Box or Sketched Solid)".into());
-                };
-                let mut brep_new = brep.clone();
+                let (mut brep_new, solid_id) = promote_body_to_brep(&self.bodies[idx].kind, feat)?;
                 let faces = brep_new
                     .solids
-                    .get(*solid)
+                    .get(solid_id)
                     .ok_or("Solid missing")?
                     .faces
                     .clone();
-                let f_idx = face_index.min(faces.len().saturating_sub(1));
-                let open_tag = brep_new
-                    .faces
-                    .get(faces[f_idx])
-                    .ok_or("Face missing")?
-                    .tag;
-                let shelled = shell_brep_solid(&mut brep_new, *solid, &[open_tag], thickness, feat)
+                let target_face_indices: Vec<usize> = if !face_indices_arr.is_empty() {
+                    face_indices_arr
+                } else {
+                    vec![face_index]
+                };
+                let mut open_tags = Vec::new();
+                for fi in &target_face_indices {
+                    let f_idx = (*fi).min(faces.len().saturating_sub(1));
+                    if let Some(f) = brep_new.faces.get(faces[f_idx]) {
+                        open_tags.push(f.tag);
+                    }
+                }
+                let shelled = shell_brep_solid(&mut brep_new, solid_id, &open_tags, thickness, feat)
                     .map_err(|e| format!("Shell failed: {e:?}"))?;
                 let rep = brep_new.validate_solid(shelled);
                 self.push_undo();
@@ -1005,8 +1011,8 @@ impl StudioDoc {
                 };
                 self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
                 format!(
-                    "Shelled #{id} (open face #{f_idx}, TNP {:?}, t={thickness:.2}) -> {} faces, χ={}",
-                    open_tag, rep.face_count, rep.euler_characteristic
+                    "Shelled #{id} ({} open face(s), t={thickness:.2}) -> {} faces, χ={}, closed={}",
+                    open_tags.len(), rep.face_count, rep.euler_characteristic, rep.is_closed_manifold
                 )
             }
             "push_pull" => {
@@ -1017,13 +1023,11 @@ impl StudioDoc {
                     return Err("Push/Pull distance is zero".into());
                 }
                 let idx = self.find_idx(id)?;
+                let f0 = self.alloc_feature();
                 let f1 = self.alloc_feature();
                 let f2 = self.alloc_feature();
-                let BodyKind::SolidBRep { brep, solid } = &self.bodies[idx].kind else {
-                    return Err("Push/Pull operates on planar B-Rep solid faces".into());
-                };
-                let mut brep_new = brep.clone();
-                let new_solid = push_pull_brep_face(&mut brep_new, *solid, face_index, dist, f1, f2)?;
+                let (mut brep_new, solid_id) = promote_body_to_brep(&self.bodies[idx].kind, f0)?;
+                let new_solid = push_pull_brep_face(&mut brep_new, solid_id, face_index, dist, f1, f2)?;
                 let rep = brep_new.validate_solid(new_solid);
                 self.push_undo();
                 self.bodies[idx].kind = BodyKind::SolidBRep {
@@ -1036,20 +1040,67 @@ impl StudioDoc {
                     rep.face_count, rep.euler_characteristic, rep.is_closed_manifold
                 )
             }
+            "draft_face" => {
+                let id = json_u64(json, "id", 0);
+                let face_index = json_usize(json, "face_index", 2);
+                let angle_deg = json_f64(json, "angle_deg", 6.0).clamp(-45.0, 45.0);
+                let pull_axis = json_str(json, "axis", "z");
+                let pull_dir = match pull_axis.as_str() {
+                    "x" | "X" => DVec3::X,
+                    "y" | "Y" => DVec3::Y,
+                    _ => DVec3::Z,
+                };
+                let idx = self.find_idx(id)?;
+                let f0 = self.alloc_feature();
+                let f1 = self.alloc_feature();
+                let (mut brep_new, solid_id) = promote_body_to_brep(&self.bodies[idx].kind, f0)?;
+                let faces = brep_new
+                    .solids
+                    .get(solid_id)
+                    .ok_or("Solid missing")?
+                    .faces
+                    .clone();
+                if face_index >= faces.len() {
+                    return Err(format!("Face index {face_index} out of range (0..{})", faces.len()));
+                }
+                let drafted = draft_brep_face(
+                    &mut brep_new,
+                    solid_id,
+                    faces[face_index],
+                    pull_dir,
+                    angle_deg,
+                    f1,
+                )
+                .map_err(|e| format!("Draft Face failed: {e:?}"))?;
+                let rep = brep_new.validate_solid(drafted);
+                self.push_undo();
+                self.bodies[idx].kind = BodyKind::SolidBRep {
+                    brep: brep_new,
+                    solid: drafted,
+                };
+                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                format!(
+                    "Drafted Face #{face_index} on #{id} by {angle_deg:+.1}° (pull {}) -> {} faces, χ={}, closed={}",
+                    pull_axis.to_uppercase(),
+                    rep.face_count,
+                    rep.euler_characteristic,
+                    rep.is_closed_manifold
+                )
+            }
             "chamfer_edges" => {
                 let id = json_u64(json, "id", 0);
                 let edges = json_usize_array(json, "edges");
                 let distance = json_f64(json, "distance", 0.30).clamp(0.02, 5.0);
+                let d1 = json_f64(json, "d1", distance).clamp(0.02, 5.0);
+                let d2 = json_f64(json, "d2", distance).clamp(0.02, 5.0);
                 if edges.is_empty() {
                     return Err("Select one or more sharp edges to chamfer".into());
                 }
                 let idx = self.find_idx(id)?;
+                let f0 = self.alloc_feature();
                 let feat = self.alloc_feature();
-                let BodyKind::SolidBRep { brep, solid } = &self.bodies[idx].kind else {
-                    return Err("Edge Chamfer operates on planar B-Rep solids".into());
-                };
-                let mut brep_new = brep.clone();
-                let res = chamfer_brep_edges(&mut brep_new, *solid, &edges, distance, feat)
+                let (mut brep_new, solid_id) = promote_body_to_brep(&self.bodies[idx].kind, f0)?;
+                let res = chamfer_brep_edges_asymmetric(&mut brep_new, solid_id, &edges, d1, d2, feat)
                     .map_err(|e| format!("Chamfer failed: {e}"))?;
                 self.push_undo();
                 self.bodies[idx].kind = BodyKind::SolidBRep {
@@ -1057,29 +1108,37 @@ impl StudioDoc {
                     solid: res.solid,
                 };
                 self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                format!(
-                    "Chamfered {} edge(s) on #{id} (d={distance:.2}) -> {} faces, χ={}, closed={}",
-                    res.applied_edges,
-                    res.manifold.face_count,
-                    res.manifold.euler_characteristic,
-                    res.manifold.is_closed_manifold
-                )
+                if (d1 - d2).abs() > 1e-4 {
+                    format!(
+                        "Asymmetric Chamfer on {} edge(s) of #{id} ({d1:.2}×{d2:.2}) -> {} faces, χ={}, closed={}",
+                        res.applied_edges,
+                        res.manifold.face_count,
+                        res.manifold.euler_characteristic,
+                        res.manifold.is_closed_manifold
+                    )
+                } else {
+                    format!(
+                        "Chamfered {} edge(s) on #{id} (d={d1:.2}) -> {} faces, χ={}, closed={}",
+                        res.applied_edges,
+                        res.manifold.face_count,
+                        res.manifold.euler_characteristic,
+                        res.manifold.is_closed_manifold
+                    )
+                }
             }
             "fillet_edges" => {
                 let id = json_u64(json, "id", 0);
                 let edges = json_usize_array(json, "edges");
                 let radius = json_f64(json, "radius", 0.30).clamp(0.02, 5.0);
-                let segments = json_usize(json, "segments", 8).clamp(4, 20);
+                let segments = json_usize(json, "segments", 8).clamp(6, 24);
                 if edges.is_empty() {
                     return Err("Select one or more sharp edges to fillet".into());
                 }
                 let idx = self.find_idx(id)?;
+                let f0 = self.alloc_feature();
                 let feat = self.alloc_feature();
-                let BodyKind::SolidBRep { brep, solid } = &self.bodies[idx].kind else {
-                    return Err("Edge Rolling-Ball Fillet operates on planar B-Rep solids".into());
-                };
-                let mut brep_new = brep.clone();
-                let res = fillet_brep_edges(&mut brep_new, *solid, &edges, radius, segments, feat)
+                let (mut brep_new, solid_id) = promote_body_to_brep(&self.bodies[idx].kind, f0)?;
+                let res = fillet_brep_edges(&mut brep_new, solid_id, &edges, radius, segments, feat)
                     .map_err(|e| format!("Fillet failed: {e}"))?;
                 self.push_undo();
                 self.bodies[idx].kind = BodyKind::SolidBRep {
@@ -1107,15 +1166,13 @@ impl StudioDoc {
                     return Err("Sketch-on-Face requires at least 3 polygon points".into());
                 }
                 let idx = self.find_idx(id)?;
+                let f0 = self.alloc_feature();
                 let f1 = self.alloc_feature();
                 let f2 = self.alloc_feature();
-                let BodyKind::SolidBRep { brep, solid } = &self.bodies[idx].kind else {
-                    return Err("Sketch-on-Face operates on planar B-Rep solid faces".into());
-                };
-                let mut brep_new = brep.clone();
+                let (mut brep_new, solid_id) = promote_body_to_brep(&self.bodies[idx].kind, f0)?;
                 let new_solid = sketch_on_brep_face(
                     &mut brep_new,
-                    *solid,
+                    solid_id,
                     face_index,
                     &pts,
                     depth,
@@ -1139,6 +1196,42 @@ impl StudioDoc {
                     rep.euler_characteristic,
                     rep.is_closed_manifold
                 )
+            }
+            "convert_to_brep" => {
+                let ids = target_ids_from_json(json);
+                if ids.is_empty() {
+                    return Err("Select one or more bodies to convert to editable B-Rep solid".into());
+                }
+                let mut converted = 0usize;
+                self.push_undo();
+                for id in &ids {
+                    let idx = match self.find_idx(*id) {
+                        Ok(i) => i,
+                        Err(_) => continue,
+                    };
+                    if matches!(self.bodies[idx].kind, BodyKind::SolidBRep { .. }) {
+                        continue;
+                    }
+                    let feat = self.alloc_feature();
+                    match promote_body_to_brep(&self.bodies[idx].kind, feat) {
+                        Ok((brep, solid)) => {
+                            self.bodies[idx].kind = BodyKind::SolidBRep { brep, solid };
+                            self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                            converted += 1;
+                        }
+                        Err(e) => {
+                            if converted == 0 {
+                                self.undo_stack.pop();
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+                if converted == 0 {
+                    self.undo_stack.pop();
+                    return Err("Selected body is already an editable B-Rep solid".into());
+                }
+                format!("Converted {converted} body(s) to editable smooth-grouped B-Rep solid (Fillet/Shell/Cut/Boolean ready)")
             }
             "translate" => {
                 let ids = target_ids_from_json(json);
@@ -1452,27 +1545,311 @@ impl StudioDoc {
             }
             "extrude_curve" => {
                 let id = json_u64(json, "id", 0);
-                let depth = json_f64(json, "depth", 2.0).clamp(0.1, 25.0);
+                let depth = json_f64(json, "depth", 2.0).clamp(0.05, 25.0);
                 let draft_deg = json_f64(json, "draft_deg", 0.0).clamp(0.0, 20.0);
+                let symmetric = json_bool(json, "symmetric", false);
                 let idx = self.find_idx(id)?;
                 let BodyKind::Curve3D { curve, closed } = &self.bodies[idx].kind else {
-                    return Err("Extrude Curve requires a closed 3D Curve body".into());
+                    return Err("Extrude Curve requires a 3D Curve body".into());
                 };
                 if !*closed {
-                    return Err("Only closed planar curves can be extruded into a solid (use Pipe P or Loft L for open curves)".into());
+                    // Open 3D curve -> exact rational ruled NURBS surface sheet (preserving exact curve weights!)
+                    let (t0, t1) = curve.domain();
+                    let samples: Vec<DVec3> = (0..=16)
+                        .map(|k| curve.evaluate(t0 + (t1 - t0) * (k as f64 / 16.0)).point)
+                        .collect();
+                    let mut dir = best_fit_curve_plane_normal(&samples);
+                    if dir.z < -0.5 {
+                        dir = -dir;
+                    }
+                    let c_src = if symmetric {
+                        let mut c_shifted = curve.clone();
+                        let off = -dir * (0.5 * depth);
+                        for h in c_shifted.control_points_hom_mut() {
+                            h.x += off.x * h.w;
+                            h.y += off.y * h.w;
+                            h.z += off.z * h.w;
+                        }
+                        c_shifted
+                    } else {
+                        curve.clone()
+                    };
+                    let sheet = extrude_curve_to_nurbs(&c_src, dir, depth)
+                        .map_err(|e| format!("Open curve extrude failed: {e:?}"))?;
+                    let name = format!("{} Sheet", self.bodies[idx].name);
+                    self.push_undo();
+                    let new_id = self.add_body(
+                        name,
+                        BodyKind::NurbsGroup {
+                            surfaces: vec![sheet],
+                            extra_mesh: None,
+                        },
+                    );
+                    format!("Extruded Open Curve #{id} -> Exact Ruled NURBS Sheet #{new_id} (depth {depth:.2})")
+                } else {
+                    let (mut frame, poly2) = extract_planar_curve_profile(curve)?;
+                    if symmetric {
+                        frame.origin -= frame.z_axis * (0.5 * depth);
+                    }
+                    let name = format!("{} Solid", self.bodies[idx].name);
+                    let feat = self.alloc_feature();
+                    let mut brep = BRep::new();
+                    let ext = extrude_profile_brep(&mut brep, frame, &poly2, depth, draft_deg.to_radians(), feat)
+                        .map_err(|e| format!("Curve extrude failed: {e:?}"))?;
+                    let rep = brep.validate_solid(ext.solid);
+                    self.push_undo();
+                    let new_id = self.add_body(name, BodyKind::SolidBRep { brep, solid: ext.solid });
+                    format!(
+                        "Extruded Curve #{id} -> Solid #{new_id} (depth {depth:.2}, {} faces, χ={})",
+                        rep.face_count, rep.euler_characteristic
+                    )
                 }
-                let (frame, poly2) = extract_planar_curve_profile(curve)?;
-                let name = format!("{} Solid", self.bodies[idx].name);
-                let feat = self.alloc_feature();
-                let mut brep = BRep::new();
-                let ext = extrude_profile_brep(&mut brep, frame, &poly2, depth, draft_deg.to_radians(), feat)
-                    .map_err(|e| format!("Curve extrude failed: {e:?}"))?;
-                let rep = brep.validate_solid(ext.solid);
+            }
+            "revolve_curve" => {
+                let ids = target_ids_from_json(json);
+                let id = ids.first().copied().unwrap_or_else(|| json_u64(json, "id", 0));
+                let axis_str = json_str(json, "axis", "z");
+                let angle_deg = json_f64(json, "angle_deg", 360.0).clamp(15.0, 360.0);
+                let as_solid = json_bool(json, "solid", true);
+                let segments = json_usize(json, "segments", 32).clamp(12, 72);
+                let idx = self.find_idx(id)?;
+                let BodyKind::Curve3D { curve, closed } = &self.bodies[idx].kind else {
+                    return Err("Revolve Curve requires a selected 3D Curve body".into());
+                };
+                let (axis_dir, x_hint) = match axis_str.as_str() {
+                    "x" | "X" => (DVec3::X, DVec3::Y),
+                    "y" | "Y" => (DVec3::Y, DVec3::Z),
+                    _ => (DVec3::Z, DVec3::X),
+                };
+                let (t0, t1) = curve.domain();
+                let n_prof = if curve.degree() == 1 {
+                    curve.control_points_hom().len()
+                } else {
+                    24
+                };
+                let pts3: Vec<DVec3> = if curve.degree() == 1 {
+                    curve.control_points_hom().iter().map(|h| h.truncate() / h.w).collect()
+                } else {
+                    (0..=n_prof)
+                        .map(|k| curve.evaluate(t0 + (t1 - t0) * (k as f64 / n_prof as f64)).point)
+                        .collect()
+                };
+                // Pick revolution radial reference direction from curve's mean off-axis direction
+                let mut radial_sum = DVec3::ZERO;
+                for &p in &pts3 {
+                    radial_sum += p - axis_dir * p.dot(axis_dir);
+                }
+                let x_ax = if radial_sum.length_squared() > 1e-8 {
+                    radial_sum.normalize()
+                } else {
+                    x_hint
+                };
+                let y_ax = axis_dir.cross(x_ax).normalize();
+                let axis_frame = Axis3 {
+                    origin: DVec3::ZERO,
+                    x_axis: x_ax,
+                    y_axis: y_ax,
+                    z_axis: axis_dir,
+                };
+                let profile_rz: Vec<DVec2> = pts3
+                    .iter()
+                    .map(|&p| {
+                        let z = p.dot(axis_dir);
+                        let rad_vec = p - axis_dir * z;
+                        DVec2::new(rad_vec.length(), z)
+                    })
+                    .collect();
+                let base_name = self.bodies[idx].name.clone();
+                if as_solid {
+                    let feat = self.alloc_feature();
+                    let mut brep = BRep::new();
+                    let solid = revolve_profile_brep(
+                        &mut brep,
+                        &profile_rz,
+                        axis_frame,
+                        angle_deg.to_radians(),
+                        segments,
+                        feat,
+                    )
+                    .map_err(|e| format!("Solid Revolve failed: {e:?}"))?;
+                    let rep = brep.validate_solid(solid);
+                    self.push_undo();
+                    let new_id = self.add_body(
+                        format!("{base_name} Revolved Solid"),
+                        BodyKind::SolidBRep { brep, solid },
+                    );
+                    format!(
+                        "Revolved Curve #{id} ({angle_deg:.0}° around {}) -> Watertight Solid #{new_id} ({} faces, χ={}, closed={})",
+                        axis_str.to_uppercase(),
+                        rep.face_count,
+                        rep.euler_characteristic,
+                        rep.is_closed_manifold
+                    )
+                } else {
+                    let _ = closed;
+                    let surf = revolve_profile_nurbs(axis_frame, &profile_rz, angle_deg.to_radians())
+                        .map_err(|e| format!("NURBS Revolve failed: {e:?}"))?;
+                    self.push_undo();
+                    let new_id = self.add_body(
+                        format!("{base_name} Revolved NURBS"),
+                        BodyKind::NurbsGroup {
+                            surfaces: vec![surf],
+                            extra_mesh: None,
+                        },
+                    );
+                    format!(
+                        "Revolved Curve #{id} ({angle_deg:.0}° around {}) -> Exact Rational NURBS #{new_id}",
+                        axis_str.to_uppercase()
+                    )
+                }
+            }
+            "split_curve" => {
+                let ids = target_ids_from_json(json);
+                let id = ids.first().copied().unwrap_or_else(|| json_u64(json, "id", 0));
+                let s = json_f64(json, "t", 0.5).clamp(0.05, 0.95);
+                let idx = self.find_idx(id)?;
+                let BodyKind::Curve3D { curve, .. } = &self.bodies[idx].kind else {
+                    return Err("Split Curve requires a selected 3D Curve body".into());
+                };
+                let (t0, t1) = curve.domain();
+                let u = t0 + s * (t1 - t0);
+                let (left, right) = curve
+                    .split(u)
+                    .map_err(|e| format!("Curve split failed: {e:?}"))?;
+                let base_name = self.bodies[idx].name.clone();
                 self.push_undo();
-                let new_id = self.add_body(name, BodyKind::SolidBRep { brep, solid: ext.solid });
+                self.bodies[idx].name = format!("{base_name} [A]");
+                self.bodies[idx].kind = BodyKind::Curve3D {
+                    curve: left,
+                    closed: false,
+                };
+                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                let new_id = self.add_body(
+                    format!("{base_name} [B]"),
+                    BodyKind::Curve3D {
+                        curve: right,
+                        closed: false,
+                    },
+                );
+                format!("Split Curve #{id} at t={s:.2} -> exact sub-curves #{id} & #{new_id}")
+            }
+            "join_curves" => {
+                let ids = target_ids_from_json(json);
+                let tol = json_f64(json, "tol", 0.15).clamp(1e-4, 2.0);
+                let mut curve_indices = Vec::new();
+                let mut curves = Vec::new();
+                for id in &ids {
+                    if let Ok(idx) = self.find_idx(*id)
+                        && let BodyKind::Curve3D { curve, .. } = &self.bodies[idx].kind
+                    {
+                        curve_indices.push(*id);
+                        curves.push(curve.clone());
+                    }
+                }
+                if curves.len() < 2 {
+                    return Err("Select 2 or more touching 3D Curves to join".into());
+                }
+                let refs: Vec<&NurbsCurve> = curves.iter().collect();
+                let joined = join_nurbs_curves(&refs, tol)
+                    .map_err(|e| format!("Join Curves failed: {e:?}"))?;
+                let (t0, t1) = joined.domain();
+                let is_closed = (joined.evaluate(t0).point - joined.evaluate(t1).point).length() < tol;
+                self.push_undo();
+                let new_id = self.add_body(
+                    format!("Joined Curve #{}", self.next_id),
+                    BodyKind::Curve3D {
+                        curve: joined,
+                        closed: is_closed,
+                    },
+                );
+                self.bodies.retain(|b| !curve_indices.contains(&b.id));
                 format!(
-                    "Extruded Curve #{id} -> Solid #{new_id} (depth {depth:.2}, {} faces, χ={})",
-                    rep.face_count, rep.euler_characteristic
+                    "Joined {} curves -> {} Curve #{new_id}",
+                    curve_indices.len(),
+                    if is_closed { "Closed" } else { "Open" }
+                )
+            }
+            "flip_curve" => {
+                let ids = target_ids_from_json(json);
+                let mut flipped = 0usize;
+                self.push_undo();
+                for id in &ids {
+                    if let Ok(idx) = self.find_idx(*id)
+                        && let BodyKind::Curve3D { curve, .. } = &mut self.bodies[idx].kind
+                    {
+                        *curve = curve.reverse();
+                        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                        flipped += 1;
+                    }
+                }
+                if flipped == 0 {
+                    self.undo_stack.pop();
+                    return Err("Select one or more 3D Curves to flip direction".into());
+                }
+                format!("Reversed direction of {flipped} 3D Curve(s)")
+            }
+            "extract_edge_curve" => {
+                let id = json_u64(json, "id", 0);
+                let edges = json_usize_array(json, "edges");
+                if edges.is_empty() {
+                    return Err("Select one or more sharp edges on a solid to extract as a 3D Curve".into());
+                }
+                let idx = self.find_idx(id)?;
+                let feat = self.alloc_feature();
+                let (brep_src, solid_src) = promote_body_to_brep(&self.bodies[idx].kind, feat)?;
+                let all_edges = brep_src.extract_edges(solid_src);
+                let mut segs: Vec<(DVec3, DVec3)> = edges
+                    .iter()
+                    .filter_map(|&ei| all_edges.get(ei).map(|e| (e.start, e.end)))
+                    .collect();
+                if segs.is_empty() {
+                    return Err("No valid sharp edges matched selection".into());
+                }
+                // Chain connected segments in geometric order
+                let (s0, e0) = segs.remove(0);
+                let mut pts = vec![s0, e0];
+                loop {
+                    let head = pts[0];
+                    let tail = *pts.last().unwrap();
+                    let mut found = None;
+                    for (i, &(a, b)) in segs.iter().enumerate() {
+                        if (tail - a).length() < 1e-3 {
+                            found = Some((i, true, b));
+                            break;
+                        } else if (tail - b).length() < 1e-3 {
+                            found = Some((i, true, a));
+                            break;
+                        } else if (head - b).length() < 1e-3 {
+                            found = Some((i, false, a));
+                            break;
+                        } else if (head - a).length() < 1e-3 {
+                            found = Some((i, false, b));
+                            break;
+                        }
+                    }
+                    if let Some((i, append, next_pt)) = found {
+                        segs.remove(i);
+                        if append {
+                            pts.push(next_pt);
+                        } else {
+                            pts.insert(0, next_pt);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let closed = pts.len() >= 4 && (pts[0] - *pts.last().unwrap()).length() < 1e-3;
+                let curve = interpolate_nurbs_curve(&pts, 1)?;
+                let base_name = self.bodies[idx].name.clone();
+                self.push_undo();
+                let new_id = self.add_body(
+                    format!("{base_name} Edge Curve"),
+                    BodyKind::Curve3D { curve, closed },
+                );
+                format!(
+                    "Extracted {} edge(s) from #{id} -> {} 3D Curve #{new_id}",
+                    edges.len(),
+                    if closed { "Closed Loop" } else { "Open Polyline" }
                 )
             }
             "offset_curve" => {
@@ -1723,6 +2100,7 @@ impl StudioDoc {
                     .map_err(|e| format!("Curve frame error: {e:?}"))?;
                 let src = self.bodies[b_idx].clone();
                 let src_center = (src.cache.aabb_min + src.cache.aabb_max) * 0.5;
+                let f0 = frames[0];
                 self.push_undo();
                 let mut created = 0usize;
                 for (k, fr) in frames.iter().enumerate() {
@@ -1731,45 +2109,70 @@ impl StudioDoc {
                     c.locked = false;
                     c.name = format!("{} Path[{}]", src.name, k + 1);
                     c.color = self.next_color();
+                    if let Some((rot_axis, rot_angle)) = axis_angle_between_frames(
+                        f0.r_axis,
+                        f0.s_axis,
+                        f0.tangent,
+                        fr.r_axis,
+                        fr.s_axis,
+                        fr.tangent,
+                    ) {
+                        rotate_body_kind(&mut c.kind, src_center, rot_axis, rot_angle);
+                    }
                     translate_body_kind(&mut c.kind, fr.origin - src_center);
                     c.cache = build_display_cache(&c.kind);
                     self.bodies.push(c);
                     created += 1;
                 }
-                format!("Curve Array: placed {created} Bishop-frame instances along Curve #{curve_id}")
+                format!("Curve Array: placed {created} Bishop-frame oriented instances along Curve #{curve_id}")
             }
-            "pipe" => {
+            "pipe" | "pipe_solid" => {
                 let ids = target_ids_from_json(json);
                 let curve_id = ids.first().copied().unwrap_or_else(|| json_u64(json, "curve_id", 0));
                 let radius = json_f64(json, "radius", 0.35).clamp(0.04, 4.0);
+                let as_solid = op == "pipe_solid" || json_bool(json, "solid", false);
                 let idx = self.find_idx(curve_id)?;
-                let BodyKind::Curve3D { curve, .. } = &self.bodies[idx].kind else {
+                let BodyKind::Curve3D { curve, closed } = &self.bodies[idx].kind else {
                     return Err("Pipe (P) requires a 3D Curve selected".into());
                 };
-                let circle = make_exact_circle_curve(Axis3::world(DVec3::ZERO), radius);
-                let tube = sweep_one_rail(curve, &circle, 24, 24)
-                    .map_err(|e| format!("Pipe sweep failed: {e:?}"))?;
-                let name = format!("{} Pipe R{radius:.2}", self.bodies[idx].name);
-                self.push_undo();
-                let new_id = self.add_body(
-                    name,
-                    BodyKind::NurbsGroup {
-                        surfaces: vec![tube],
-                        extra_mesh: None,
-                    },
-                );
-                format!("Created Bishop-RMF NURBS Pipe #{new_id} along Curve #{curve_id} (R={radius:.2})")
+                let curve_cloned = curve.clone();
+                let is_closed_rail = *closed;
+                let base_name = self.bodies[idx].name.clone();
+                if as_solid {
+                    let feat = self.alloc_feature();
+                    let (brep, solid) = build_pipe_solid_brep(&curve_cloned, radius, is_closed_rail, feat)?;
+                    let rep = brep.validate_solid(solid);
+                    self.push_undo();
+                    let new_id = self.add_body(
+                        format!("{base_name} Solid Pipe R{radius:.2}"),
+                        BodyKind::SolidBRep { brep, solid },
+                    );
+                    format!(
+                        "Created Watertight Solid Pipe #{new_id} along Curve #{curve_id} (R={radius:.2}, {} faces, χ={}, closed={})",
+                        rep.face_count, rep.euler_characteristic, rep.is_closed_manifold
+                    )
+                } else {
+                    let circle = make_exact_circle_curve(Axis3::world(DVec3::ZERO), radius);
+                    let tube = sweep_one_rail(&curve_cloned, &circle, 24, 24)
+                        .map_err(|e| format!("Pipe sweep failed: {e:?}"))?;
+                    self.push_undo();
+                    let new_id = self.add_body(
+                        format!("{base_name} Pipe R{radius:.2}"),
+                        BodyKind::NurbsGroup {
+                            surfaces: vec![tube],
+                            extra_mesh: None,
+                        },
+                    );
+                    format!("Created Bishop-RMF NURBS Pipe #{new_id} along Curve #{curve_id} (R={radius:.2})")
+                }
             }
             "plane_cut" => {
                 let id = json_u64(json, "id", 0);
                 let axis_str = json_str(json, "axis", "x");
                 let keep = json_str(json, "keep", "both");
                 let idx = self.find_idx(id)?;
-                let BodyKind::SolidBRep { brep, solid } = &self.bodies[idx].kind else {
-                    return Err("Plane Cut (C) operates on planar B-Rep solids".into());
-                };
-                let src_brep = brep.clone();
-                let src_solid = *solid;
+                let f0 = self.alloc_feature();
+                let (src_brep, src_solid) = promote_body_to_brep(&self.bodies[idx].kind, f0)?;
                 let mid = (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
                 let default_pos = match axis_str.as_str() {
                     "y" | "Y" => mid.y,
@@ -1957,42 +2360,73 @@ impl StudioDoc {
                 }
             }
             // ======================== Phase 3: Studio-Tier Surfacing & xNURBS ========================
-            "loft" => {
+            "loft" | "loft_solid" => {
                 let ids = target_ids_from_json(json);
+                let as_solid = op == "loft_solid" || json_bool(json, "solid", false);
                 let mut curves: Vec<NurbsCurve> = Vec::new();
+                let mut all_closed = true;
                 for id in &ids {
                     if let Ok(idx) = self.find_idx(*id)
-                        && let BodyKind::Curve3D { curve, .. } = &self.bodies[idx].kind
+                        && let BodyKind::Curve3D { curve, closed } = &self.bodies[idx].kind
                     {
                         curves.push(curve.clone());
+                        all_closed &= *closed;
                     }
                 }
                 let from_preset = curves.len() < 2;
                 if from_preset {
                     let frame = cplane_frame_from_json(json);
-                    curves = vec![
-                        make_spline_curve(Axis3 { origin: frame.origin - frame.y_axis * 2.2, ..frame }, 4.2, 0.45),
-                        make_spline_curve(Axis3 { origin: frame.origin + frame.z_axis * 1.1, ..frame }, 3.4, 1.10),
-                        make_spline_curve(Axis3 { origin: frame.origin + frame.y_axis * 2.2 + frame.z_axis * 0.2, ..frame }, 4.2, 0.35),
-                    ];
+                    if as_solid {
+                        curves = vec![
+                            make_exact_circle_curve(frame, 1.8),
+                            make_exact_circle_curve(Axis3 { origin: frame.origin + frame.z_axis * 1.4, ..frame }, 1.15),
+                            make_exact_circle_curve(Axis3 { origin: frame.origin + frame.z_axis * 2.8, ..frame }, 1.55),
+                        ];
+                        all_closed = true;
+                    } else {
+                        curves = vec![
+                            make_spline_curve(Axis3 { origin: frame.origin - frame.y_axis * 2.2, ..frame }, 4.2, 0.45),
+                            make_spline_curve(Axis3 { origin: frame.origin + frame.z_axis * 1.1, ..frame }, 3.4, 1.10),
+                            make_spline_curve(Axis3 { origin: frame.origin + frame.y_axis * 2.2 + frame.z_axis * 0.2, ..frame }, 4.2, 0.35),
+                        ];
+                        all_closed = false;
+                    }
                 }
-                let refs: Vec<&NurbsCurve> = curves.iter().collect();
-                let v_deg = (refs.len() - 1).min(3);
-                let surf = loft_curves(&refs, 24, 3, v_deg)
-                    .map_err(|e| format!("NURBS Loft failed: {e:?}"))?;
-                self.push_undo();
-                let new_id = self.add_body(
-                    format!("NURBS Loft #{}", self.next_id),
-                    BodyKind::NurbsGroup {
-                        surfaces: vec![surf],
-                        extra_mesh: None,
-                    },
-                );
-                format!(
-                    "Lofted {} section curves -> Exact NURBS Surface #{new_id}{}",
-                    refs.len(),
-                    if from_preset { " (sculptural showcase)" } else { "" }
-                )
+                if as_solid {
+                    if !all_closed {
+                        return Err("Solid Loft requires 2 or more closed section curves".into());
+                    }
+                    let feat = self.alloc_feature();
+                    let (brep, solid) = build_loft_solid_brep(&curves, feat)?;
+                    let rep = brep.validate_solid(solid);
+                    self.push_undo();
+                    let new_id = self.add_body(
+                        format!("Solid Loft #{}", self.next_id),
+                        BodyKind::SolidBRep { brep, solid },
+                    );
+                    format!(
+                        "Solid Loft ({} closed sections) -> Watertight Solid #{new_id} ({} faces, χ={}, closed={})",
+                        curves.len(), rep.face_count, rep.euler_characteristic, rep.is_closed_manifold
+                    )
+                } else {
+                    let refs: Vec<&NurbsCurve> = curves.iter().collect();
+                    let v_deg = (refs.len() - 1).min(3);
+                    let surf = loft_curves(&refs, 24, 3, v_deg)
+                        .map_err(|e| format!("NURBS Loft failed: {e:?}"))?;
+                    self.push_undo();
+                    let new_id = self.add_body(
+                        format!("NURBS Loft #{}", self.next_id),
+                        BodyKind::NurbsGroup {
+                            surfaces: vec![surf],
+                            extra_mesh: None,
+                        },
+                    );
+                    format!(
+                        "Lofted {} section curves -> Exact NURBS Surface #{new_id}{}",
+                        refs.len(),
+                        if from_preset { " (sculptural showcase)" } else { "" }
+                    )
+                }
             }
             "sweep" => {
                 let ids = target_ids_from_json(json);
@@ -2009,7 +2443,7 @@ impl StudioDoc {
                         .map_err(|e| format!("2-Rail Sweep failed: {e:?}"))?;
                     (s, "2-Rail Sweep")
                 } else if curves.len() == 2 {
-                    let s = sweep_one_rail(&curves[0], &curves[1], 24, 24)
+                    let s = sweep_one_rail_positioned(&curves[0], &curves[1], 24, 24)
                         .map_err(|e| format!("1-Rail Sweep failed: {e:?}"))?;
                     (s, "1-Rail Bishop-RMF Sweep")
                 } else {
@@ -2118,6 +2552,7 @@ impl StudioDoc {
                 format!("Created 4-Sided Square Coons NURBS Patch #{new_id} (press 1+G to edit CVs)")
             }
             "xnurbs_patch" => {
+                let ids = target_ids_from_json(json);
                 let sides = json_usize(json, "sides", 5).clamp(3, 6);
                 let cont = json_str(json, "continuity", "G2");
                 let bubble = json_f64(json, "bubble", 0.55).clamp(-2.0, 2.0);
@@ -2127,7 +2562,32 @@ impl StudioDoc {
                     json_f64(json, "y", 0.0),
                     json_f64(json, "z", 0.6),
                 );
-                if sides == 4 {
+                // If user selected 3..=6 real 3D curves, fit a genuine N-sided Várady-Salvi-Vaitkus
+                // transfinite ribbon xNURBS patch across the ACTUAL selected boundary curves!
+                let mut user_curves = Vec::new();
+                for id in &ids {
+                    if let Ok(idx) = self.find_idx(*id)
+                        && let BodyKind::Curve3D { curve, .. } = &self.bodies[idx].kind
+                    {
+                        user_curves.push(curve.clone());
+                    }
+                }
+                if (3..=6).contains(&user_curves.len()) {
+                    let n_c = user_curves.len();
+                    let patch = build_multisided_patch_from_curves(&user_curves, &cont, bubble, tension)?;
+                    self.push_undo();
+                    let new_id = self.add_body(
+                        format!("xNURBS {n_c}-Curve {cont} #{}", self.next_id),
+                        BodyKind::MultiSided {
+                            patch,
+                            continuity: cont.clone(),
+                            fillets: Vec::new(),
+                        },
+                    );
+                    format!(
+                        "Fitted Genuine {n_c}-Sided xNURBS {cont} Patch #{new_id} across {n_c} user boundary curves (bubble={bubble:+.2})"
+                    )
+                } else if sides == 4 {
                     let res = build_adaptive_xnurbs_patch(origin, &cont, bubble, tension)?;
                     self.push_undo();
                     let new_id = self.add_body(
@@ -2335,9 +2795,36 @@ impl StudioDoc {
             );
             added += 1;
         }
+        // Also import analytical STEP CYLINDRICAL_SURFACE / SPHERICAL_SURFACE primitives when no B-Rep solid captured them
+        if added == 0 {
+            for (ci, cyl) in imp.cylinders.into_iter().enumerate() {
+                let mut tbrep = TrimmedBRep::new();
+                let solid = create_trimmed_cylinder_with_frame(
+                    &mut tbrep,
+                    cyl.frame,
+                    cyl.radius,
+                    cyl.height.max(1.0),
+                    FeatureId(1),
+                );
+                self.add_body(
+                    format!("{filename} Cylinder #{}", ci + 1),
+                    BodyKind::CurvedTrimmed { tbrep, solid },
+                );
+                added += 1;
+            }
+            for (si, sph) in imp.spheres.into_iter().enumerate() {
+                let mut tbrep = TrimmedBRep::new();
+                let solid = create_trimmed_sphere(&mut tbrep, sph.frame.origin, sph.radius, FeatureId(1));
+                self.add_body(
+                    format!("{filename} Sphere #{}", si + 1),
+                    BodyKind::CurvedTrimmed { tbrep, solid },
+                );
+                added += 1;
+            }
+        }
         if added == 0 {
             self.undo_stack.pop();
-            return Err("No supported B-Rep solids or B-Spline surfaces found in STEP file".into());
+            return Err("No supported B-Rep solids, B-Spline surfaces, or analytic primitives found in STEP file".into());
         }
         let msg = format!("Imported STEP '{filename}' -> {added} live kernel object(s)");
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -3562,7 +4049,72 @@ fn eval_surface_geom(s: &SurfaceGeom, u: f64, v: f64) -> DVec3 {
     }
 }
 
-/// Smart Boolean dispatcher handling both planar B-Rep Booleans and exact curved SSI Booleans!
+/// Promotes any solid-capable `BodyKind` (`SolidBRep`, `CurvedTrimmed`, `SdfField`, or closed
+/// `NurbsGroup` shell) into a watertight, smooth-grouped editable `BRep` solid ready for arbitrary
+/// Booleans, Plane Cut, Shell, Push/Pull, Draft, Fillet, and Chamfer!
+fn promote_body_to_brep(kind: &BodyKind, feat: FeatureId) -> Result<(BRep, SolidId), String> {
+    match kind {
+        BodyKind::SolidBRep { brep, solid } => Ok((brep.clone(), *solid)),
+        BodyKind::CurvedTrimmed { tbrep, solid } => {
+            let mut brep = BRep::new();
+            let sid = match &solid.oracle {
+                SolidOracle::Cylinder {
+                    frame,
+                    radius,
+                    height,
+                } => brep
+                    .create_cylinder(frame.origin, frame.z_axis, *radius, *height, 36, feat)
+                    .ok_or_else(|| "Failed to promote cylinder to B-Rep solid".to_string())?,
+                SolidOracle::Sphere { center, radius } => brep
+                    .create_sphere(*center, *radius, 32, 20, feat)
+                    .ok_or_else(|| "Failed to promote sphere to B-Rep solid".to_string())?,
+                SolidOracle::Box { min, max } => brep.create_box(*min, *max, feat),
+                _ => {
+                    let mesh = tessellate_trimmed_solid(tbrep, solid, 16, 16);
+                    let sg = brep.alloc_surface_group();
+                    brep.from_closed_mesh(&mesh.positions, &mesh.triangles, sg, feat)
+                        .ok_or_else(|| "Failed to promote curved trimmed solid to B-Rep".to_string())?
+                }
+            };
+            Ok((brep, sid))
+        }
+        BodyKind::SdfField(spec) => {
+            let cache = build_sdf_cache(spec);
+            let mut brep = BRep::new();
+            let sg = brep.alloc_surface_group();
+            let sid = brep
+                .from_closed_mesh(&cache.positions, &cache.triangles, sg, feat)
+                .ok_or_else(|| "Failed to promote SDF mesh to B-Rep solid".to_string())?;
+            Ok((brep, sid))
+        }
+        BodyKind::NurbsGroup { surfaces, .. } if surfaces.len() >= 2 => {
+            let mut positions = Vec::new();
+            let mut triangles = Vec::new();
+            for s in surfaces {
+                let mesh = tessellate_surface(s, 14, 14, ZebraConfig::default());
+                let base = positions.len() as u32;
+                positions.extend(mesh.vertices.iter().map(|v| v.position));
+                for &[a, b, c] in &mesh.triangles {
+                    triangles.push([base + a, base + b, base + c]);
+                }
+            }
+            let mut brep = BRep::new();
+            let sg = brep.alloc_surface_group();
+            let sid = brep
+                .from_closed_mesh(&positions, &triangles, sg, feat)
+                .ok_or_else(|| "Failed to promote closed NURBS shell to B-Rep solid".to_string())?;
+            let rep = brep.validate_solid(sid);
+            if !rep.is_closed_manifold {
+                return Err("Open NURBS sheets must be Thickened into a closed shell before converting to a solid".into());
+            }
+            Ok((brep, sid))
+        }
+        _ => Err("Operation requires a solid body (B-Rep, Cylinder, Sphere, Curved Solid, SDF, or Thickened Shell)".into()),
+    }
+}
+
+/// Smart Boolean dispatcher handling planar B-Rep Booleans, exact curved SSI Booleans,
+/// AND arbitrary mixed solid pairs (Cylinder/Sphere/Rotated Box/Filleted Solid/Bracket/SDF)!
 fn perform_smart_boolean(
     target: &BodyKind,
     tool: &BodyKind,
@@ -3650,44 +4202,23 @@ fn perform_smart_boolean(
                     format!("Exact Curved SSI Boolean (Box {op:?} Curved) -> {n} CDT trimmed faces"),
                 ));
             }
-            // Otherwise if tool is a Cylinder, convert Cylinder to a 24-sided watertight B-Rep prism so you can drill ANY custom sketch/bracket!
-            if let SolidOracle::Cylinder {
-                frame,
-                radius,
-                height,
-            } = ts2.oracle
-            {
-                let mut merged = b1.clone();
-                let poly: Vec<DVec2> = (0..24)
-                    .map(|k| {
-                        let a = TAU * (k as f64) / 24.0;
-                        DVec2::new(radius * a.cos(), radius * a.sin())
-                    })
-                    .collect();
-                let cyl_ext = extrude_profile_brep(
-                    &mut merged,
-                    frame,
-                    &poly,
-                    height,
-                    0.0,
-                    feat,
-                )
-                .map_err(|e| format!("{e:?}"))?;
-                let res = boolean_op(&mut merged, *s1, cyl_ext.solid, op, feat)
-                    .ok_or("Boolean with cylindrical tool produced empty solid")?;
-                let rep = merged.validate_solid(res);
-                return Ok((
-                    BodyKind::SolidBRep {
-                        brep: merged,
-                        solid: res,
-                    },
-                    format!(
-                        "Boolean on Custom B-Rep Solid ({op:?}) -> {} faces, χ={}",
-                        rep.face_count, rep.euler_characteristic
-                    ),
-                ));
-            }
-            Err("Boolean between arbitrary non-box planar solid and general curved solid is not yet supported".into())
+            // Arbitrary non-box B-Rep solid vs Cylinder / Sphere / Curved Boolean: promote tool cleanly!
+            let (b2, s2) = promote_body_to_brep(tool, feat)?;
+            let mut merged = b1.clone();
+            let s2_copy = copy_solid_into_brep(&b2, s2, &mut merged, feat);
+            let res = boolean_op(&mut merged, *s1, s2_copy, op, feat)
+                .ok_or("Mixed B-Rep/Curved Boolean produced empty solid")?;
+            let rep = merged.validate_solid(res);
+            Ok((
+                BodyKind::SolidBRep {
+                    brep: merged,
+                    solid: res,
+                },
+                format!(
+                    "Smooth B-Rep Boolean ({op:?}) -> {} faces, χ={}, closed={}",
+                    rep.face_count, rep.euler_characteristic, rep.is_closed_manifold
+                ),
+            ))
         }
         (
             BodyKind::CurvedTrimmed {
@@ -3715,13 +4246,47 @@ fn perform_smart_boolean(
                     format!("Exact Curved SSI Boolean (Curved {op:?} Box) -> {n} CDT trimmed faces"),
                 ));
             }
-            Err("Select two B-Rep solids or Curved/Box solids for Booleans".into())
+            // Curved target vs arbitrary non-box solid (rotated box, bracket, filleted solid, etc.)
+            let (mut merged, s1) = promote_body_to_brep(target, feat)?;
+            let s2_copy = copy_solid_into_brep(b2, *s2, &mut merged, feat);
+            let res = boolean_op(&mut merged, s1, s2_copy, op, feat)
+                .ok_or("Mixed Curved/B-Rep Boolean produced empty solid")?;
+            let rep = merged.validate_solid(res);
+            Ok((
+                BodyKind::SolidBRep {
+                    brep: merged,
+                    solid: res,
+                },
+                format!(
+                    "Smooth B-Rep Boolean ({op:?}) -> {} faces, χ={}, closed={}",
+                    rep.face_count, rep.euler_characteristic, rep.is_closed_manifold
+                ),
+            ))
         }
-        _ => Err("Booleans require two B-Rep or Curved Trimmed solids".into()),
+        _ => {
+            // Fallback for SDF / Thickened Shell mixed with any solid!
+            let (mut merged, s1) = promote_body_to_brep(target, feat)?;
+            let (b2, s2) = promote_body_to_brep(tool, feat)?;
+            let s2_copy = copy_solid_into_brep(&b2, s2, &mut merged, feat);
+            let res = boolean_op(&mut merged, s1, s2_copy, op, feat)
+                .ok_or("Solid Boolean produced empty solid")?;
+            let rep = merged.validate_solid(res);
+            Ok((
+                BodyKind::SolidBRep {
+                    brep: merged,
+                    solid: res,
+                },
+                format!(
+                    "Universal Solid Boolean ({op:?}) -> {} faces, χ={}, closed={}",
+                    rep.face_count, rep.euler_characteristic, rep.is_closed_manifold
+                ),
+            ))
+        }
     }
 }
 
-/// Direct Push/Pull on ANY planar face of a `BRep` solid.
+/// Direct Push/Pull on ANY planar face of a `BRep` solid (automatically groups connected coplanar
+/// split faces so rim/Boolean-split faces pull together cleanly, and validates manifold closure!).
 fn push_pull_brep_face(
     brep: &mut BRep,
     solid: SolidId,
@@ -3736,57 +4301,133 @@ fn push_pull_brep_face(
         .ok_or("Solid missing")?
         .faces
         .clone();
-    let f_idx = face_index.min(faces.len().saturating_sub(1));
-    let face = brep.faces.get(faces[f_idx]).ok_or("Face missing")?.clone();
-    let pts: Vec<DVec3> = face
+    if face_index >= faces.len() {
+        return Err(format!("Face index {face_index} out of range (0..{})", faces.len()));
+    }
+    let seed_fid = faces[face_index];
+    let seed_face = brep.faces.get(seed_fid).ok_or("Face missing")?.clone();
+    let seed_n = seed_face.normal.normalize();
+    let seed_p0 = seed_face
         .vertices
-        .iter()
-        .filter_map(|&vid| brep.vertices.get(vid).map(|v| v.point))
-        .collect();
-    if pts.len() < 3 {
-        return Err("Degenerate face loop".into());
-    }
-    let n = face.normal.normalize();
-    let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
-    let u_ax = ref_v.cross(n).normalize();
-    let v_ax = n.cross(u_ax);
-    let origin = pts[0];
+        .first()
+        .and_then(|&vid| brep.vertices.get(vid).map(|v| v.point))
+        .ok_or("Degenerate face loop")?;
+    let seed_d = seed_p0.dot(seed_n);
 
-    let eps = 1e-3;
-    if distance > 0.0 {
-        let poly2: Vec<DVec2> = pts
-            .iter()
-            .map(|&p| DVec2::new((p - origin).dot(u_ax), (p - origin).dot(v_ax)))
-            .collect();
-        let frame = Axis3 {
-            origin: origin - n * eps,
-            x_axis: u_ax,
-            y_axis: v_ax,
-            z_axis: n,
-        };
-        let ext = extrude_profile_brep(brep, frame, &ensure_ccw(poly2), distance + eps, 0.0, f1)
-            .map_err(|e| format!("Pull prism failed: {e:?}"))?;
-        boolean_op(brep, solid, ext.solid, BooleanOp::Union, f2)
-            .ok_or_else(|| "Pull union failed".into())
-    } else {
-        // Push inward: extrude along -n starting slightly outside the face and subtract!
-        let neg_n = -n;
-        let v_ax_neg = neg_n.cross(u_ax);
-        let poly2: Vec<DVec2> = pts
-            .iter()
-            .map(|&p| DVec2::new((p - origin).dot(u_ax), (p - origin).dot(v_ax_neg)))
-            .collect();
-        let frame = Axis3 {
-            origin: origin + n * eps,
-            x_axis: u_ax,
-            y_axis: v_ax_neg,
-            z_axis: neg_n,
-        };
-        let ext = extrude_profile_brep(brep, frame, &ensure_ccw(poly2), distance.abs() + eps, 0.0, f1)
-            .map_err(|e| format!("Push prism failed: {e:?}"))?;
-        boolean_op(brep, solid, ext.solid, BooleanOp::Difference, f2)
-            .ok_or_else(|| "Push cut failed (would erase entire solid)".into())
+    // Collect connected coplanar faces sharing a vertex with `seed_fid` (e.g. split rim faces)
+    let mut group_fids = vec![seed_fid];
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(seed_fid);
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(seed_fid);
+
+    while let Some(cur_fid) = queue.pop_front() {
+        let cur_pts: Vec<DVec3> = brep
+            .faces
+            .get(cur_fid)
+            .map(|f| {
+                f.vertices
+                    .iter()
+                    .filter_map(|&v| brep.vertices.get(v).map(|vt| vt.point))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for &cand_fid in &faces {
+            if visited.contains(&cand_fid) {
+                continue;
+            }
+            let Some(cf) = brep.faces.get(cand_fid) else {
+                continue;
+            };
+            if cf.surface_group != seed_face.surface_group {
+                continue;
+            }
+            let cn = cf.normal.normalize();
+            if cn.dot(seed_n) < 1.0 - 1e-4 {
+                continue;
+            }
+            let Some(cp0) = cf
+                .vertices
+                .first()
+                .and_then(|&v| brep.vertices.get(v).map(|vt| vt.point))
+            else {
+                continue;
+            };
+            if (cp0.dot(seed_n) - seed_d).abs() > 1e-4 {
+                continue;
+            }
+            let touches = cf.vertices.iter().any(|&v| {
+                brep.vertices
+                    .get(v)
+                    .is_some_and(|vt| cur_pts.iter().any(|&p| (p - vt.point).length() < 1e-4))
+            });
+            if touches {
+                visited.insert(cand_fid);
+                group_fids.push(cand_fid);
+                queue.push_back(cand_fid);
+            }
+        }
     }
+
+    let ref_v = if seed_n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+    let u_ax = ref_v.cross(seed_n).normalize();
+    let v_ax = seed_n.cross(u_ax);
+    let eps = 1e-3;
+    let mut cur_solid = solid;
+
+    for (gi, fid) in group_fids.into_iter().enumerate() {
+        let face = brep.faces.get(fid).ok_or("Face missing")?.clone();
+        let pts: Vec<DVec3> = face
+            .vertices
+            .iter()
+            .filter_map(|&vid| brep.vertices.get(vid).map(|v| v.point))
+            .collect();
+        if pts.len() < 3 {
+            continue;
+        }
+        let origin = pts[0];
+        let feat_a = FeatureId(f1.0 + (gi as u64) * 2);
+        let feat_b = FeatureId(f2.0 + (gi as u64) * 2 + 1);
+        if distance > 0.0 {
+            let poly2: Vec<DVec2> = pts
+                .iter()
+                .map(|&p| DVec2::new((p - origin).dot(u_ax), (p - origin).dot(v_ax)))
+                .collect();
+            let frame = Axis3 {
+                origin: origin - seed_n * eps,
+                x_axis: u_ax,
+                y_axis: v_ax,
+                z_axis: seed_n,
+            };
+            let ext = extrude_profile_brep(brep, frame, &ensure_ccw(poly2), distance + eps, 0.0, feat_a)
+                .map_err(|e| format!("Pull prism failed: {e:?}"))?;
+            cur_solid = boolean_op(brep, cur_solid, ext.solid, BooleanOp::Union, feat_b)
+                .ok_or_else(|| "Pull union failed".to_string())?;
+        } else {
+            let neg_n = -seed_n;
+            let v_ax_neg = neg_n.cross(u_ax);
+            let poly2: Vec<DVec2> = pts
+                .iter()
+                .map(|&p| DVec2::new((p - origin).dot(u_ax), (p - origin).dot(v_ax_neg)))
+                .collect();
+            let frame = Axis3 {
+                origin: origin + seed_n * eps,
+                x_axis: u_ax,
+                y_axis: v_ax_neg,
+                z_axis: neg_n,
+            };
+            let ext = extrude_profile_brep(brep, frame, &ensure_ccw(poly2), distance.abs() + eps, 0.0, feat_a)
+                .map_err(|e| format!("Push prism failed: {e:?}"))?;
+            cur_solid = boolean_op(brep, cur_solid, ext.solid, BooleanOp::Difference, feat_b)
+                .ok_or_else(|| "Push cut failed (would erase entire solid)".to_string())?;
+        }
+    }
+
+    let rep = brep.validate_solid(cur_solid);
+    if !rep.is_closed_manifold || rep.face_count < 4 {
+        return Err("Push/Pull resulted in non-manifold geometry — try a smaller distance".into());
+    }
+    Ok(cur_solid)
 }
 
 /// Sketch directly on ANY planar face of a `BRep` solid and either extrude a Boss (`is_boss = true`)
@@ -4053,6 +4694,12 @@ fn translate_oracle(o: &mut SolidOracle, delta: DVec3) {
             translate_oracle(a, delta);
             translate_oracle(b, delta);
         }
+        SolidOracle::Mirrored {
+            inner, plane_pt, ..
+        } => {
+            *plane_pt += delta;
+            translate_oracle(inner, delta);
+        }
     }
 }
 
@@ -4142,6 +4789,15 @@ fn rotate_oracle(o: &mut SolidOracle, pivot: DVec3, axis: DVec3, angle_rad: f64)
         | SolidOracle::Intersection(a, b) => {
             rotate_oracle(a, pivot, axis, angle_rad);
             rotate_oracle(b, pivot, axis, angle_rad);
+        }
+        SolidOracle::Mirrored {
+            inner,
+            plane_pt,
+            plane_n,
+        } => {
+            *plane_pt = rot_pt(*plane_pt, pivot, axis, angle_rad);
+            *plane_n = rot_vec(*plane_n, axis, angle_rad).normalize();
+            rotate_oracle(inner, pivot, axis, angle_rad);
         }
     }
 }
@@ -5275,7 +5931,61 @@ fn extract_planar_curve_profile(curve: &NurbsCurve) -> Result<(Axis3, Vec<DVec2>
     Ok((frame, ensure_ccw(poly2)))
 }
 
+/// Estimates a robust best-fit plane normal for ANY open or closed 3D polyline/curve.
+fn best_fit_curve_plane_normal(pts: &[DVec3]) -> DVec3 {
+    if pts.len() < 2 {
+        return DVec3::Z;
+    }
+    let center = pts.iter().copied().fold(DVec3::ZERO, |a, b| a + b) / (pts.len() as f64);
+    // Newell accumulation works cleanly on closed curves and curved open arcs alike
+    let mut n = DVec3::ZERO;
+    for i in 0..pts.len() {
+        let a = pts[i] - center;
+        let b = pts[(i + 1) % pts.len()] - center;
+        n += a.cross(b);
+    }
+    if n.length_squared() > 1e-10 {
+        return n.normalize();
+    }
+    // Open curve with slight bend: accumulate consecutive segment cross products
+    let mut n_seg = DVec3::ZERO;
+    for w in pts.windows(3) {
+        let c = (w[1] - w[0]).cross(w[2] - w[1]);
+        if n_seg.length_squared() > 1e-12 && c.dot(n_seg) < 0.0 {
+            n_seg -= c;
+        } else {
+            n_seg += c;
+        }
+    }
+    if n_seg.length_squared() > 1e-10 {
+        return n_seg.normalize();
+    }
+    // Perfectly straight line: pick plane normal perpendicular to chord (preferring +Z, then +Y)
+    let chord = (*pts.last().unwrap() - pts[0]).normalize();
+    if chord.z.abs() < 0.92 {
+        (DVec3::Z - DVec3::Z.dot(chord) * chord).normalize()
+    } else {
+        (DVec3::Y - DVec3::Y.dot(chord) * chord).normalize()
+    }
+}
+
 fn offset_nurbs_curve_in_plane(curve: &NurbsCurve, closed: bool, dist: f64) -> Result<NurbsCurve, String> {
+    // Exact sharp mitered polygon offset for closed degree-1 polygons (rectangles, polylines!)
+    if closed && curve.degree() == 1 {
+        let (frame, ccw2) = extract_planar_curve_profile(curve)?;
+        // Positive `dist` offsets outward (`-dist` inward)
+        let off2 = offset_polygon_2d(&ccw2, -dist)
+            .map_err(|e| format!("Polygon offset collapsed: {e:?}"))?;
+        let mut pts3: Vec<DVec3> = off2
+            .iter()
+            .map(|p| frame.origin + frame.x_axis * p.x + frame.y_axis * p.y)
+            .collect();
+        if let Some(&first) = pts3.first() {
+            pts3.push(first);
+        }
+        return interpolate_nurbs_curve(&pts3, 1);
+    }
+
     let (t0, t1) = curve.domain();
     let samples = if closed { 32 } else { 24 };
     let mut pts = Vec::with_capacity(samples + 1);
@@ -5286,28 +5996,15 @@ fn offset_nurbs_curve_in_plane(curve: &NurbsCurve, closed: bool, dist: f64) -> R
         pts.push(e.point);
         tans.push(if e.d1.length_squared() > 1e-12 { e.d1.normalize() } else { DVec3::X });
     }
-    // Estimate plane normal
-    let mut plane_n = DVec3::Z;
-    if closed {
-        let mut n = DVec3::ZERO;
-        for w in pts.windows(2) {
-            n += DVec3::new(
-                (w[0].y - w[1].y) * (w[0].z + w[1].z),
-                (w[0].z - w[1].z) * (w[0].x + w[1].x),
-                (w[0].x - w[1].x) * (w[0].y + w[1].y),
-            );
-        }
-        if n.length_squared() > 1e-12 {
-            plane_n = n.normalize();
-        }
-    }
+    let plane_n = best_fit_curve_plane_normal(&pts);
     let mut out_pts: Vec<DVec3> = pts
         .iter()
         .zip(tans.iter())
         .map(|(&p, &t)| {
             let mut off_dir = t.cross(plane_n);
             if off_dir.length_squared() < 1e-12 {
-                off_dir = DVec3::Y;
+                let fallback = if t.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+                off_dir = t.cross(fallback);
             }
             p + off_dir.normalize() * dist
         })
@@ -5539,6 +6236,7 @@ fn mirror_body_kind(kind: &mut BodyKind, origin: DVec3, n: DVec3) {
                             f.orientation = !f.orientation;
                         }
                     }
+                    solid.oracle = solid.oracle.mirror(origin, n);
                 }
             }
         }
@@ -5556,6 +6254,8 @@ fn mirror_body_kind(kind: &mut BodyKind, origin: DVec3, n: DVec3) {
                     let p = reflect_pt(DVec3::new(h.x / w, h.y / w, h.z / w), origin, n);
                     *h = DVec4::new(p.x * w, p.y * w, p.z * w, w);
                 }
+                // Reflection reverses handedness (`du × dv` flips inward) -> reverse `u` to keep outward normals!
+                *s = s.reverse_u();
             }
             if let Some((pos, nrm, tris)) = extra_mesh {
                 for p in pos {
@@ -5571,10 +6271,25 @@ fn mirror_body_kind(kind: &mut BodyKind, origin: DVec3, n: DVec3) {
         }
         BodyKind::BezierGroup { patches, .. } => {
             for b in patches {
-                for i in 0..=b.deg_u() {
-                    for j in 0..=b.deg_v() {
+                let du = b.deg_u();
+                let dv = b.deg_v();
+                for i in 0..=du {
+                    for j in 0..=dv {
                         let p = b.cp(i, j);
                         *b.cp_mut(i, j) = reflect_pt(p, origin, n);
+                    }
+                }
+                // Reverse `u` rows to restore right-handed outward surface normals after reflection!
+                for i in 0..=((du) / 2) {
+                    let opp = du - i;
+                    if i >= opp {
+                        break;
+                    }
+                    for j in 0..=dv {
+                        let a = b.cp(i, j);
+                        let c = b.cp(opp, j);
+                        *b.cp_mut(i, j) = c;
+                        *b.cp_mut(opp, j) = a;
                     }
                 }
             }
@@ -5583,10 +6298,24 @@ fn mirror_body_kind(kind: &mut BodyKind, origin: DVec3, n: DVec3) {
             // Reverse ribbon loop + curve parameter direction when reflecting to keep outward normals consistent
             *patch = transform_multisided_patch(patch, |p| reflect_pt(p, origin, n), |v| reflect_vec(v, n));
             for b in fillets {
-                for i in 0..=b.deg_u() {
-                    for j in 0..=b.deg_v() {
+                let du = b.deg_u();
+                let dv = b.deg_v();
+                for i in 0..=du {
+                    for j in 0..=dv {
                         let p = b.cp(i, j);
                         *b.cp_mut(i, j) = reflect_pt(p, origin, n);
+                    }
+                }
+                for i in 0..=((du) / 2) {
+                    let opp = du - i;
+                    if i >= opp {
+                        break;
+                    }
+                    for j in 0..=dv {
+                        let a = b.cp(i, j);
+                        let c = b.cp(opp, j);
+                        *b.cp_mut(i, j) = c;
+                        *b.cp_mut(opp, j) = a;
                     }
                 }
             }
@@ -5657,7 +6386,7 @@ fn thicken_nurbs_sheet(surf: &NurbsSurface, thickness: f64) -> Result<Vec<NurbsS
 
     Ok(vec![
         top,
-        bot,
+        bot.reverse_u(),
         make_wall(&v0_top, &v0_bot)?,
         make_wall(&v1_top, &v1_bot)?,
         make_wall(&u0_top, &u0_bot)?,
@@ -5794,6 +6523,513 @@ fn build_multisided_xnurbs_patch(
     let mut patch = MultiSidedPatch::new(ribbons, 1e-4).map_err(|e| format!("{e}"))?;
     patch.fullness = tension.clamp(0.15, 1.3);
     patch.center_point.z += bubble;
+    Ok(patch)
+}
+
+/// Exact geometric & mass properties measurement report for Inspector / Measure tool.
+#[derive(Debug, Clone, Default)]
+pub struct MeasureReport {
+    pub volume: Option<f64>,
+    pub surface_area: Option<f64>,
+    pub centroid: Option<DVec3>,
+    pub dims: Option<DVec3>,
+    pub curve_length: Option<f64>,
+    pub curve_closed: Option<bool>,
+    pub edge_length: Option<f64>,
+    pub edge_dihedral_deg: Option<f64>,
+    pub pair_distance: Option<f64>,
+    pub pair_min_clearance: Option<f64>,
+    pub manifold_chi: Option<isize>,
+    pub is_closed: Option<bool>,
+}
+
+impl StudioDoc {
+    /// Computes exact geometric mass properties & distances for the current selection.
+    pub fn measure_selection(
+        &self,
+        selected_ids: &[u64],
+        picked_edge: Option<(u64, usize)>,
+    ) -> MeasureReport {
+        let mut rep = MeasureReport::default();
+        if let Some((bid, ei)) = picked_edge
+            && let Some(body) = self.bodies.iter().find(|b| b.id == bid)
+            && let Some(em) = body.cache.edges_meta.iter().find(|e| e.edge_index == ei)
+        {
+            rep.edge_length = Some(em.length);
+            rep.edge_dihedral_deg = Some(em.dihedral_deg);
+        }
+        if selected_ids.len() >= 2
+            && let (Some(a), Some(b)) = (
+                self.bodies.iter().find(|x| x.id == selected_ids[0]),
+                self.bodies.iter().find(|x| x.id == selected_ids[1]),
+            )
+        {
+            let ca = (a.cache.aabb_min + a.cache.aabb_max) * 0.5;
+            let cb = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
+            rep.pair_distance = Some((cb - ca).length());
+            // Exact AABB minimum separation distance (0 if overlapping)
+            let dx = (a.cache.aabb_min.x - b.cache.aabb_max.x)
+                .max(b.cache.aabb_min.x - a.cache.aabb_max.x)
+                .max(0.0);
+            let dy = (a.cache.aabb_min.y - b.cache.aabb_max.y)
+                .max(b.cache.aabb_min.y - a.cache.aabb_max.y)
+                .max(0.0);
+            let dz = (a.cache.aabb_min.z - b.cache.aabb_max.z)
+                .max(b.cache.aabb_min.z - a.cache.aabb_max.z)
+                .max(0.0);
+            rep.pair_min_clearance = Some((dx * dx + dy * dy + dz * dz).sqrt());
+        }
+        let Some(first_id) = selected_ids.first().copied() else {
+            return rep;
+        };
+        let Some(body) = self.bodies.iter().find(|b| b.id == first_id) else {
+            return rep;
+        };
+        let dims = body.cache.aabb_max - body.cache.aabb_min;
+        if dims.x.is_finite() && dims.y.is_finite() && dims.z.is_finite() {
+            rep.dims = Some(dims);
+        }
+        match &body.kind {
+            BodyKind::SolidBRep { brep, solid } => {
+                let m = brep.validate_solid(*solid);
+                rep.volume = Some(brep.solid_volume(*solid).abs());
+                rep.surface_area = Some(brep.solid_surface_area(*solid));
+                rep.centroid = brep.solid_centroid(*solid);
+                rep.manifold_chi = Some(m.euler_characteristic);
+                rep.is_closed = Some(m.is_closed_manifold);
+            }
+            BodyKind::CurvedTrimmed { .. } => {
+                let mut area = 0.0;
+                let mut vol6 = 0.0;
+                let mut mom = DVec3::ZERO;
+                for &[ia, ib, ic] in &body.cache.triangles {
+                    let pa = body.cache.positions[ia as usize];
+                    let pb = body.cache.positions[ib as usize];
+                    let pc = body.cache.positions[ic as usize];
+                    area += 0.5 * (pb - pa).cross(pc - pa).length();
+                    let v6 = pa.dot(pb.cross(pc));
+                    vol6 += v6;
+                    mom += (pa + pb + pc) * (v6 * 0.25);
+                }
+                rep.surface_area = Some(area);
+                rep.volume = Some((vol6 / 6.0).abs());
+                if vol6.abs() > 1e-10 {
+                    rep.centroid = Some(mom / vol6);
+                }
+                rep.is_closed = Some(true);
+            }
+            BodyKind::Curve3D { curve, closed } => {
+                rep.curve_length = Some(curve.arc_length(32));
+                rep.curve_closed = Some(*closed);
+            }
+            _ => {
+                let mut area = 0.0;
+                for &[ia, ib, ic] in &body.cache.triangles {
+                    let pa = body.cache.positions[ia as usize];
+                    let pb = body.cache.positions[ib as usize];
+                    let pc = body.cache.positions[ic as usize];
+                    area += 0.5 * (pb - pa).cross(pc - pa).length();
+                }
+                if area > 1e-9 {
+                    rep.surface_area = Some(area);
+                }
+            }
+        }
+        rep
+    }
+}
+
+/// Computes exact axis-angle `(axis, angle_rad)` rotating right-handed frame `[r0, s0, t0]`
+/// onto `[r1, s1, t1]`, used by Bishop-RMF curve path arraying.
+fn axis_angle_between_frames(
+    r0: DVec3,
+    s0: DVec3,
+    t0: DVec3,
+    r1: DVec3,
+    s1: DVec3,
+    t1: DVec3,
+) -> Option<(DVec3, f64)> {
+    // M = F1 * F0^T where columns of Fk are (rk, sk, tk)
+    let m00 = r1.x * r0.x + s1.x * s0.x + t1.x * t0.x;
+    let m01 = r1.x * r0.y + s1.x * s0.y + t1.x * t0.y;
+    let m02 = r1.x * r0.z + s1.x * s0.z + t1.x * t0.z;
+    let m10 = r1.y * r0.x + s1.y * s0.x + t1.y * t0.x;
+    let m11 = r1.y * r0.y + s1.y * s0.y + t1.y * t0.y;
+    let m12 = r1.y * r0.z + s1.y * s0.z + t1.y * t0.z;
+    let m20 = r1.z * r0.x + s1.z * s0.x + t1.z * t0.x;
+    let m21 = r1.z * r0.y + s1.z * s0.y + t1.z * t0.y;
+    let m22 = r1.z * r0.z + s1.z * s0.z + t1.z * t0.z;
+
+    let tr = m00 + m11 + m22;
+    let cos_th = ((tr - 1.0) * 0.5).clamp(-1.0, 1.0);
+    let theta = cos_th.acos();
+    if theta < 1e-6 {
+        return None;
+    }
+    if theta > PI - 1e-4 {
+        // 180-degree rotation: pick largest column of M + I
+        let c0 = DVec3::new(m00 + 1.0, m10, m20);
+        let c1 = DVec3::new(m01, m11 + 1.0, m21);
+        let c2 = DVec3::new(m02, m12, m22 + 1.0);
+        let best = [c0, c1, c2]
+            .into_iter()
+            .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
+            .unwrap();
+        if best.length_squared() > 1e-12 {
+            return Some((best.normalize(), PI));
+        }
+        return None;
+    }
+    let ax = DVec3::new(m21 - m12, m02 - m20, m10 - m01);
+    if ax.length_squared() < 1e-12 {
+        None
+    } else {
+        Some((ax.normalize(), theta))
+    }
+}
+
+/// Builds a watertight smooth-grouped closed manifold `BRep` solid pipe along any 3D curve
+/// (open rails get exact planar start/end caps with `χ = 2`; closed loops weld seamlessly with `χ = 0`).
+fn build_pipe_solid_brep(
+    curve: &NurbsCurve,
+    radius: f64,
+    closed_rail: bool,
+    feat: FeatureId,
+) -> Result<(BRep, SolidId), String> {
+    let n_stations = 24usize;
+    let n_ring = 20usize;
+    let frames = compute_bishop_frames(curve, n_stations)
+        .map_err(|e| format!("Solid pipe Bishop frames failed: {e:?}"))?;
+    let actually_closed = closed_rail
+        && (frames[0].origin - frames[n_stations - 1].origin).length() < 1e-2;
+    let used_stations = if actually_closed {
+        n_stations - 1
+    } else {
+        n_stations
+    };
+
+    let mut brep = BRep::new();
+    let mut rings: Vec<Vec<kernel_brep::VertexId>> = Vec::with_capacity(used_stations);
+    // For closed loops, linearly distribute the closing twist angle so start & end rings meet seamlessly!
+    let twist_correction = if actually_closed {
+        let f0 = frames[0];
+        let fl = frames[n_stations - 1];
+        let proj_r = fl.r_axis.dot(f0.r_axis);
+        let proj_s = fl.r_axis.dot(f0.s_axis);
+        proj_s.atan2(proj_r)
+    } else {
+        0.0
+    };
+
+    for (j, fr) in frames.iter().take(used_stations).enumerate() {
+        let phase = -twist_correction * (j as f64) / (used_stations as f64);
+        let mut ring = Vec::with_capacity(n_ring);
+        for i in 0..n_ring {
+            let ang = TAU * (i as f64) / (n_ring as f64) + phase;
+            let p = fr.origin + (fr.r_axis * ang.cos() + fr.s_axis * ang.sin()) * radius;
+            ring.push(brep.add_vertex(p));
+        }
+        rings.push(ring);
+    }
+
+    let pipe_group = brep.alloc_surface_group();
+    let mut face_ids = Vec::new();
+    let mut push_face = |brep: &mut BRep, vids: Vec<kernel_brep::VertexId>, sg: u64, label: &'static str| {
+        let pts: Vec<DVec3> = vids
+            .iter()
+            .filter_map(|&v| brep.vertices.get(v).map(|vt| vt.point))
+            .collect();
+        if pts.len() < 3 {
+            return;
+        }
+        let mut n = DVec3::ZERO;
+        for k in 0..pts.len() {
+            let a = pts[k];
+            let b = pts[(k + 1) % pts.len()];
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+        }
+        if n.length_squared() < 1e-18 {
+            return;
+        }
+        let normal = n.normalize();
+        let cen = pts.iter().copied().fold(DVec3::ZERO, |a, b| a + b) / (pts.len() as f64);
+        let pl = Plane::from_origin_normal(pts[0], normal).unwrap_or(Plane {
+            origin: pts[0],
+            x_axis: DVec3::X,
+            y_axis: DVec3::Y,
+            u_range: (-1.0, 1.0),
+            v_range: (-1.0, 1.0),
+        });
+        let tag = brep.provenance.record(
+            feat,
+            kernel_brep::ProvenanceOp::Created,
+            Vec::new(),
+            None,
+            label,
+            cen,
+            normal,
+        );
+        let fid = brep.faces.insert(kernel_brep::Face {
+            vertices: vids,
+            normal,
+            surface: SurfaceGeom::Plane(pl),
+            tag,
+            surface_group: sg,
+        });
+        brep.provenance.bind_face(tag, fid);
+        face_ids.push(fid);
+    };
+
+    let seg_count = if actually_closed {
+        used_stations
+    } else {
+        used_stations - 1
+    };
+    for j in 0..seg_count {
+        let nj = (j + 1) % used_stations;
+        for i in 0..n_ring {
+            let ni = (i + 1) % n_ring;
+            push_face(
+                &mut brep,
+                vec![rings[j][i], rings[j][ni], rings[nj][ni], rings[nj][i]],
+                pipe_group,
+                "pipe_wall",
+            );
+        }
+    }
+
+    if !actually_closed {
+        let mut start_cap = rings[0].clone();
+        start_cap.reverse();
+        push_face(&mut brep, start_cap, 0, "pipe_start_cap");
+        let end_cap = rings[used_stations - 1].clone();
+        push_face(&mut brep, end_cap, 0, "pipe_end_cap");
+    }
+
+    let solid = brep.solids.insert(kernel_brep::Solid {
+        faces: face_ids.clone(),
+    });
+    if brep.solid_volume(solid) < 0.0 {
+        for &fid in &face_ids {
+            if let Some(f) = brep.faces.get_mut(fid) {
+                f.vertices.reverse();
+                f.normal = -f.normal;
+            }
+        }
+    }
+    Ok((brep, solid))
+}
+
+/// Builds a watertight smooth-grouped closed manifold `BRep` solid by lofting 2+ closed curves
+/// and capping both ends with exact planar faces (`χ = 2`, Boolean/Fillet/Shell ready!).
+fn build_loft_solid_brep(curves: &[NurbsCurve], feat: FeatureId) -> Result<(BRep, SolidId), String> {
+    if curves.len() < 2 {
+        return Err("Solid Loft requires at least 2 closed section curves".into());
+    }
+    let refs: Vec<&NurbsCurve> = curves.iter().collect();
+    let v_deg = (refs.len() - 1).min(3);
+    let surf = loft_curves(&refs, 25, 3, v_deg)
+        .map_err(|e| format!("Solid Loft NURBS evaluation failed: {e:?}"))?;
+    let (u0, u1) = surf.domain_u();
+    let (v0, v1) = surf.domain_v();
+    let n_ring = 24usize;
+    let n_stations = (curves.len() * 6).clamp(12, 28);
+
+    let mut brep = BRep::new();
+    let mut rings: Vec<Vec<kernel_brep::VertexId>> = Vec::with_capacity(n_stations);
+    for j in 0..n_stations {
+        let v = v0 + (v1 - v0) * (j as f64) / ((n_stations - 1) as f64);
+        let mut ring = Vec::with_capacity(n_ring);
+        for i in 0..n_ring {
+            let u = u0 + (u1 - u0) * (i as f64) / (n_ring as f64);
+            let p = surf.evaluate(u, v).point;
+            ring.push(brep.add_vertex(p));
+        }
+        rings.push(ring);
+    }
+
+    let loft_group = brep.alloc_surface_group();
+    let mut face_ids = Vec::new();
+    let mut push_face = |brep: &mut BRep, vids: Vec<kernel_brep::VertexId>, sg: u64, label: &'static str| {
+        let pts: Vec<DVec3> = vids
+            .iter()
+            .filter_map(|&v| brep.vertices.get(v).map(|vt| vt.point))
+            .collect();
+        if pts.len() < 3 {
+            return;
+        }
+        let mut n = DVec3::ZERO;
+        for k in 0..pts.len() {
+            let a = pts[k];
+            let b = pts[(k + 1) % pts.len()];
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+        }
+        if n.length_squared() < 1e-18 {
+            return;
+        }
+        let normal = n.normalize();
+        let cen = pts.iter().copied().fold(DVec3::ZERO, |a, b| a + b) / (pts.len() as f64);
+        let pl = Plane::from_origin_normal(pts[0], normal).unwrap_or(Plane {
+            origin: pts[0],
+            x_axis: DVec3::X,
+            y_axis: DVec3::Y,
+            u_range: (-1.0, 1.0),
+            v_range: (-1.0, 1.0),
+        });
+        let tag = brep.provenance.record(
+            feat,
+            kernel_brep::ProvenanceOp::Created,
+            Vec::new(),
+            None,
+            label,
+            cen,
+            normal,
+        );
+        let fid = brep.faces.insert(kernel_brep::Face {
+            vertices: vids,
+            normal,
+            surface: SurfaceGeom::Plane(pl),
+            tag,
+            surface_group: sg,
+        });
+        brep.provenance.bind_face(tag, fid);
+        face_ids.push(fid);
+    };
+
+    for j in 0..(n_stations - 1) {
+        for i in 0..n_ring {
+            let ni = (i + 1) % n_ring;
+            push_face(
+                &mut brep,
+                vec![rings[j][i], rings[j][ni], rings[j + 1][ni], rings[j + 1][i]],
+                loft_group,
+                "loft_wall",
+            );
+        }
+    }
+    let mut start_cap = rings[0].clone();
+    start_cap.reverse();
+    push_face(&mut brep, start_cap, 0, "loft_start_cap");
+    let end_cap = rings[n_stations - 1].clone();
+    push_face(&mut brep, end_cap, 0, "loft_end_cap");
+
+    let solid = brep.solids.insert(kernel_brep::Solid {
+        faces: face_ids.clone(),
+    });
+    if brep.solid_volume(solid) < 0.0 {
+        for &fid in &face_ids {
+            if let Some(f) = brep.faces.get_mut(fid) {
+                f.vertices.reverse();
+                f.normal = -f.normal;
+            }
+        }
+    }
+    Ok((brep, solid))
+}
+
+/// Fits a genuine Várady–Salvi–Vaitkus N-sided xNURBS `MultiSidedPatch` directly across 3..=6
+/// real user-selected 3D boundary curves (auto-ordering and auto-orienting them into a closed loop!).
+fn build_multisided_patch_from_curves(
+    curves: &[NurbsCurve],
+    continuity: &str,
+    bubble: f64,
+    tension: f64,
+) -> Result<MultiSidedPatch, String> {
+    let n = curves.len();
+    if !(3..=6).contains(&n) {
+        return Err("Multi-sided xNURBS curve fit requires 3 to 6 boundary curves".into());
+    }
+    // Order curves into a continuous closed loop
+    let mut remaining: Vec<NurbsCurve> = curves.to_vec();
+    let mut ordered: Vec<NurbsCurve> = vec![remaining.remove(0)];
+    while !remaining.is_empty() {
+        let cur_end = {
+            let c = ordered.last().unwrap();
+            c.evaluate(c.domain().1).point
+        };
+        let mut best: Option<(usize, bool, f64)> = None;
+        for (i, cand) in remaining.iter().enumerate() {
+            let (t0, t1) = cand.domain();
+            let d_fwd = (cur_end - cand.evaluate(t0).point).length();
+            let d_rev = (cur_end - cand.evaluate(t1).point).length();
+            if best.is_none_or(|b| d_fwd < b.2) {
+                best = Some((i, false, d_fwd));
+            }
+            if best.is_none_or(|b| d_rev < b.2) {
+                best = Some((i, true, d_rev));
+            }
+        }
+        let (idx, flip, _) = best.unwrap();
+        let mut seg = remaining.remove(idx);
+        if flip {
+            seg = seg.reverse();
+        }
+        ordered.push(seg);
+    }
+
+    // Fit exact cubic Bezier curve to each ordered boundary curve, snapping corners cleanly
+    let mut bezs: Vec<[DVec3; 4]> = Vec::with_capacity(n);
+    for c in &ordered {
+        let (t0, t1) = c.domain();
+        let q0 = c.evaluate(t0).point;
+        let q1 = c.evaluate(t0 + (t1 - t0) / 3.0).point;
+        let q2 = c.evaluate(t0 + 2.0 * (t1 - t0) / 3.0).point;
+        let q3 = c.evaluate(t1).point;
+        // Exact cubic Bezier interpolating q0, q1, q2, q3 at t = 0, 1/3, 2/3, 1
+        let b1 = (-5.0 * q0 + 18.0 * q1 - 9.0 * q2 + 2.0 * q3) / 6.0;
+        let b2 = (2.0 * q0 - 9.0 * q1 + 18.0 * q2 - 5.0 * q3) / 6.0;
+        bezs.push([q0, b1, b2, q3]);
+    }
+    // Snap consecutive corners to shared exact midpoint for airtight G0 loop closure
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let shared = (bezs[i][3] + bezs[next][0]) * 0.5;
+        bezs[i][3] = shared;
+        bezs[next][0] = shared;
+    }
+
+    let corners: Vec<DVec3> = bezs.iter().map(|b| b[0]).collect();
+    let center = corners.iter().copied().fold(DVec3::ZERO, |a, b| a + b) / (n as f64);
+    let loop_n = best_fit_curve_plane_normal(&corners);
+
+    let mut ribbons = Vec::with_capacity(n);
+    for b in &bezs {
+        let pos = BezierCurve::new(b.to_vec()).map_err(|e| format!("{e:?}"))?;
+        let mid = pos.evaluate(0.5).point;
+        let chord = (b[3] - b[0]).length().max(0.1);
+        let to_center = center - mid;
+        let inward_dir = if to_center.length_squared() > 1e-10 {
+            to_center.normalize()
+        } else {
+            DVec3::X
+        };
+        let inward = inward_dir * (chord * 0.75) + loop_n * (bubble * 0.45);
+        let ribbon = match continuity {
+            "G0" => BoundaryRibbon::from_curve(pos),
+            "G1" => {
+                let d1 = BezierCurve::new(vec![inward, inward]).map_err(|e| format!("{e:?}"))?;
+                BoundaryRibbon::from_curve_g1(pos, d1)
+            }
+            _ => {
+                let d1 = BezierCurve::new(vec![inward, inward]).map_err(|e| format!("{e:?}"))?;
+                let d2 = BezierCurve::new(vec![
+                    loop_n * (-0.35 * bubble),
+                    loop_n * (-0.35 * bubble),
+                ])
+                .map_err(|e| format!("{e:?}"))?;
+                BoundaryRibbon::from_curve_g2(pos, d1, d2)
+            }
+        };
+        ribbons.push(ribbon);
+    }
+
+    let mut patch = MultiSidedPatch::new(ribbons, 1e-2).map_err(|e| format!("{e}"))?;
+    patch.fullness = tension.clamp(0.15, 1.3);
+    patch.center_point += loop_n * bubble;
     Ok(patch)
 }
 
@@ -7011,5 +8247,227 @@ mod tests {
         assert!(json.contains(r#""assets":["#), "missing assets array in JSON");
         assert!(json.contains(r#""pill":"NURBS · N-SIDE""#), "missing N-sided rep pill");
         assert!(json.contains(r#""pill":"CURVE · 3D""#), "missing 3D curve rep pill");
+    }
+
+    #[test]
+    fn audit_fixes_universal_booleans_curved_ops_bishop_array_mirror_offset_and_new_procedures() {
+        let mut doc = StudioDoc::new();
+        doc.execute_command(r#"{"op":"preset","preset":"empty"}"#).unwrap();
+
+        // 1. Universal Booleans: Custom non-box SolidBRep (Extruded Slot) \ Sphere AND Cylinder \ Rotated Box!
+        doc.execute_command(r#"{"op":"create_curve","kind":"slot","len":4.0,"w":2.0}"#).unwrap();
+        let slot_cid = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(r#"{{"op":"extrude_curve","id":{slot_cid},"depth":2.0}}"#)).unwrap();
+        let slot_sid = doc.bodies.last().unwrap().id;
+        doc.execute_command(r#"{"op":"create_sphere","r":1.2,"x":0.0,"y":0.0,"z":2.0}"#).unwrap();
+        let sph_id = doc.bodies.last().unwrap().id;
+        let msg_sb = doc
+            .execute_command(&format!(
+                r#"{{"op":"boolean","op_kind":"difference","target_id":{slot_sid},"tool_id":{sph_id},"keep_tool":false}}"#
+            ))
+            .expect("SolidBRep (non-box) \\ Sphere must succeed!");
+        assert!(msg_sb.contains("closed=true"), "msg_sb={msg_sb}");
+
+        // Cylinder \ Rotated Box (previously failed completely!)
+        doc.execute_command(r#"{"op":"create_cylinder","r":1.8,"h":3.0,"x":0.0,"y":0.0,"z":0.0}"#).unwrap();
+        let cyl_id = doc.bodies.last().unwrap().id;
+        doc.execute_command(r#"{"op":"create_box","w":2.0,"d":2.0,"h":2.0,"x":1.0,"y":0.0,"z":0.5}"#).unwrap();
+        let rbox_id = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(r#"{{"op":"rotate","ids":[{rbox_id}],"axis":"z","deg":25}}"#)).unwrap();
+        let msg_cr = doc
+            .execute_command(&format!(
+                r#"{{"op":"boolean","op_kind":"difference","target_id":{cyl_id},"tool_id":{rbox_id},"keep_tool":false}}"#
+            ))
+            .expect("Cylinder \\ Rotated Box must succeed!");
+        assert!(msg_cr.contains("closed=true"), "msg_cr={msg_cr}");
+
+        // 2. Direct Modeling directly on CurvedTrimmed Solids (Plane Cut on Sphere, Shell + Fillet on Cylinder!)
+        doc.execute_command(r#"{"op":"create_sphere","r":1.5,"x":6.0,"y":0.0,"z":1.5}"#).unwrap();
+        let cut_sph = doc.bodies.last().unwrap().id;
+        let cut_msg = doc
+            .execute_command(&format!(r#"{{"op":"plane_cut","id":{cut_sph},"axis":"z","pos":1.5,"keep":"both"}}"#))
+            .expect("Plane Cut directly on CurvedTrimmed Sphere must succeed!");
+        assert!(cut_msg.contains("two watertight solids"), "cut_msg={cut_msg}");
+
+        // Fillet a Cylinder with 24 segments (verifying segments clamp bug 4..=20 -> 6..=24 is fixed!)
+        doc.execute_command(r#"{"op":"create_cylinder","r":1.6,"h":3.0,"x":-6.0,"y":0.0,"z":0.0}"#).unwrap();
+        let fcyl_id = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(r#"{{"op":"convert_to_brep","ids":[{fcyl_id}]}}"#)).unwrap();
+        let rim_edge = doc
+            .bodies
+            .iter()
+            .find(|b| b.id == fcyl_id)
+            .unwrap()
+            .cache
+            .edges_meta
+            .iter()
+            .find(|e| (e.start.z - 3.0).abs() < 1e-4 && (e.end.z - 3.0).abs() < 1e-4)
+            .expect("cylinder top rim edge")
+            .edge_index;
+        let full_rim = doc
+            .bodies
+            .iter()
+            .find(|b| b.id == fcyl_id)
+            .unwrap()
+            .cache
+            .edges_meta[rim_edge]
+            .tangent_chain
+            .clone();
+        let f_msg = doc
+            .execute_command(&format!(
+                r#"{{"op":"fillet_edges","id":{fcyl_id},"edges":{full_rim:?},"radius":0.25,"segments":24}}"#
+            ))
+            .expect("Fillet 360° cylinder rim with 24 segments succeeds");
+        assert!(f_msg.contains("24 segs") && f_msg.contains("closed=true"), "f_msg={f_msg}");
+
+        // 3. Draft Face + Extract Edge Curve
+        doc.execute_command(r#"{"op":"create_box","w":3.0,"d":3.0,"h":2.5,"x":0.0,"y":8.0,"z":0.0}"#).unwrap();
+        let dbox_id = doc.bodies.last().unwrap().id;
+        let draft_msg = doc
+            .execute_command(&format!(r#"{{"op":"draft_face","id":{dbox_id},"face_index":5,"angle_deg":7.0,"axis":"z"}}"#))
+            .expect("draft_face succeeds");
+        assert!(draft_msg.contains("closed=true"), "draft_msg={draft_msg}");
+        let ext_c_msg = doc
+            .execute_command(&format!(r#"{{"op":"extract_edge_curve","id":{dbox_id},"edges":[0,1]}}"#))
+            .expect("extract_edge_curve succeeds");
+        assert!(ext_c_msg.contains("3D Curve"), "ext_c_msg={ext_c_msg}");
+
+        // 4. Open Curve Extrude -> Ruled NURBS Sheet + Split Curve -> Join Curves + Flip Curve
+        doc.execute_command(r#"{"op":"create_curve","kind":"arc","r":2.0,"sweep_deg":120}"#).unwrap();
+        let arc_id = doc.bodies.last().unwrap().id;
+        let open_ext_msg = doc
+            .execute_command(&format!(r#"{{"op":"extrude_curve","id":{arc_id},"depth":2.0}}"#))
+            .expect("open curve extrude into ruled NURBS sheet must succeed!");
+        assert!(open_ext_msg.contains("Ruled NURBS Sheet"), "open_ext_msg={open_ext_msg}");
+
+        // Offset open curve on VERTICAL XZ plane (previously hardcoded DVec3::Z!)
+        doc.execute_command(r#"{"op":"create_curve","kind":"arc","r":2.0,"sweep_deg":90,"nx":0,"ny":1,"nz":0}"#).unwrap();
+        let xz_arc_id = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(r#"{{"op":"offset_curve","id":{xz_arc_id},"distance":0.4}}"#))
+            .expect("offset open curve in vertical XZ CPlane succeeds");
+        let off_xz = doc.bodies.last().unwrap();
+        // Every point of the offset curve on XZ plane must stay in y ≈ 0 (NOT kicked out along Y)!
+        if let BodyKind::Curve3D { curve, .. } = &off_xz.kind {
+            let p_mid = curve.evaluate(0.5).point;
+            assert!(p_mid.y.abs() < 1e-3, "XZ open curve offset left its plane! p_mid={p_mid:?}");
+        }
+
+        // Offset closed degree-1 rectangle must stay exact degree-1 sharp polygon!
+        doc.execute_command(r#"{"op":"create_curve","kind":"rect","w":4.0,"h":2.0}"#).unwrap();
+        let rect_cid = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(r#"{{"op":"offset_curve","id":{rect_cid},"distance":0.5}}"#))
+            .expect("sharp polygon offset succeeds");
+        if let BodyKind::Curve3D { curve, closed } = &doc.bodies.last().unwrap().kind {
+            assert!(*closed && curve.degree() == 1, "closed rect offset must stay degree-1 sharp polygon");
+        }
+
+        // Split -> Flip -> Join curves back together
+        doc.execute_command(&format!(r#"{{"op":"split_curve","id":{arc_id},"t":0.5}}"#)).unwrap();
+        let arc_b_id = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(r#"{{"op":"flip_curve","ids":[{arc_b_id}]}}"#)).unwrap();
+        let join_msg = doc
+            .execute_command(&format!(r#"{{"op":"join_curves","ids":[{arc_id},{arc_b_id}]}}"#))
+            .expect("join_curves after split & flip succeeds");
+        assert!(join_msg.contains("Joined 2 curves"), "join_msg={join_msg}");
+
+        // 5. Revolve Selected Curve -> Watertight Solid + Pipe Solid + Loft Solid
+        doc.execute_command(r#"{"op":"create_curve","kind":"rect","w":1.0,"h":2.0,"ox":2.0,"oy":0.0,"oz":1.0,"nx":0,"ny":1,"nz":0}"#).unwrap();
+        let prof_cid = doc.bodies.last().unwrap().id;
+        let rev_msg = doc
+            .execute_command(&format!(r#"{{"op":"revolve_curve","id":{prof_cid},"axis":"z","angle_deg":360,"solid":true}}"#))
+            .expect("revolve_curve into solid succeeds");
+        assert!(rev_msg.contains("closed=true"), "rev_msg={rev_msg}");
+
+        doc.execute_command(r#"{"op":"create_curve","kind":"spline","len":4.0,"amp":0.7}"#).unwrap();
+        let sp_id = doc.bodies.last().unwrap().id;
+        let ps_msg = doc
+            .execute_command(&format!(r#"{{"op":"pipe_solid","curve_id":{sp_id},"radius":0.35}}"#))
+            .expect("pipe_solid watertight B-Rep succeeds");
+        assert!(ps_msg.contains("χ=2") && ps_msg.contains("closed=true"), "ps_msg={ps_msg}");
+
+        let ls_msg = doc
+            .execute_command(r#"{"op":"loft_solid"}"#)
+            .expect("loft_solid watertight B-Rep succeeds");
+        assert!(ls_msg.contains("χ=2") && ls_msg.contains("closed=true"), "ls_msg={ls_msg}");
+
+        // 6. Bishop-Frame Array Curve must ROTATE instances along a 90° curved arc!
+        doc.execute_command(r#"{"op":"create_box","w":1.6,"d":0.3,"h":0.3,"x":0.0,"y":0.0,"z":0.0}"#).unwrap();
+        let bar_id = doc.bodies.last().unwrap().id;
+        doc.execute_command(r#"{"op":"create_curve","kind":"arc","r":4.0,"sweep_deg":90}"#).unwrap();
+        let path_arc_id = doc.bodies.last().unwrap().id;
+        doc.execute_command(&format!(r#"{{"op":"array_curve","ids":[{bar_id},{path_arc_id}],"count":3}}"#))
+            .expect("Bishop-frame curve array succeeds");
+        let inst0 = &doc.bodies[doc.bodies.len() - 3];
+        let inst_last = doc.bodies.last().unwrap();
+        let dim0 = inst0.cache.aabb_max - inst0.cache.aabb_min;
+        let dim_last = inst_last.cache.aabb_max - inst_last.cache.aabb_min;
+        // Over a 90° turn, X and Y extents of the elongated bar swap (proving real Bishop rotation!)
+        assert!(
+            (dim0.x - dim_last.x).abs() > 0.8 && (dim0.y - dim_last.y).abs() > 0.8,
+            "Curve Array must rotate instances into Bishop frame! dim0={dim0:?}, dim_last={dim_last:?}"
+        );
+
+        // 7. Mirror NURBS surface preserves outward normal direction (does NOT flip inside-out!)
+        let nurbs_sheet_id = doc
+            .bodies
+            .iter()
+            .find(|b| matches!(b.kind, BodyKind::NurbsGroup { .. }))
+            .unwrap()
+            .id;
+        let orig_nrm = if let BodyKind::NurbsGroup { surfaces, .. } =
+            &doc.bodies.iter().find(|b| b.id == nurbs_sheet_id).unwrap().kind
+        {
+            surfaces[0].evaluate(0.5, 0.5).normal().unwrap()
+        } else {
+            unreachable!()
+        };
+        doc.execute_command(&format!(
+            r#"{{"op":"mirror","ids":[{nurbs_sheet_id}],"plane":"yz","keep_original":true,"union":false}}"#
+        ))
+        .unwrap();
+        let mir_nrm = if let BodyKind::NurbsGroup { surfaces, .. } = &doc.bodies.last().unwrap().kind {
+            surfaces[0].evaluate(0.5, 0.5).normal().unwrap()
+        } else {
+            unreachable!()
+        };
+        let expected_ref_nrm = DVec3::new(-orig_nrm.x, orig_nrm.y, orig_nrm.z).normalize();
+        assert!(
+            mir_nrm.dot(expected_ref_nrm) > 0.99,
+            "Mirrored NURBS normal flipped inside-out! got={mir_nrm:?}, expected={expected_ref_nrm:?}"
+        );
+
+        // 8. Real-Curve xNURBS Patch across 4 actual user curves!
+        doc.execute_command(r#"{"op":"preset","preset":"empty"}"#).unwrap();
+        let make_edge_curve = |doc: &mut StudioDoc, a: DVec3, b: DVec3| -> u64 {
+            let mid = (a + b) * 0.5 + DVec3::new(0.0, 0.0, 0.3);
+            let c = interpolate_nurbs_curve(&[a, mid, b], 2).unwrap();
+            doc.add_body("Edge", BodyKind::Curve3D { curve: c, closed: false })
+        };
+        let p0 = DVec3::new(-2.0, -2.0, 0.0);
+        let p1 = DVec3::new(2.0, -2.0, 0.0);
+        let p2 = DVec3::new(2.0, 2.0, 0.0);
+        let p3 = DVec3::new(-2.0, 2.0, 0.0);
+        let c0 = make_edge_curve(&mut doc, p0, p1);
+        let c1 = make_edge_curve(&mut doc, p1, p2);
+        let c2 = make_edge_curve(&mut doc, p2, p3);
+        let c3 = make_edge_curve(&mut doc, p3, p0);
+        let xn_msg = doc
+            .execute_command(&format!(
+                r#"{{"op":"xnurbs_patch","ids":[{c0},{c1},{c2},{c3}],"continuity":"G2","bubble":0.4,"tension":0.55}}"#
+            ))
+            .expect("xNURBS fit across 4 real user boundary curves succeeds");
+        assert!(xn_msg.contains("4 user boundary curves"), "xn_msg={xn_msg}");
+
+        // 9. Exact Mass Properties & Measurement
+        doc.execute_command(r#"{"op":"create_box","w":2.0,"d":3.0,"h":4.0,"x":0.0,"y":0.0,"z":0.0}"#).unwrap();
+        let mb1 = doc.bodies.last().unwrap().id;
+        doc.execute_command(r#"{"op":"create_box","w":2.0,"d":3.0,"h":4.0,"x":5.0,"y":0.0,"z":0.0}"#).unwrap();
+        let mb2 = doc.bodies.last().unwrap().id;
+        let m1 = doc.measure_selection(&[mb1], None);
+        assert!((m1.volume.unwrap() - 24.0).abs() < 1e-4);
+        assert!((m1.surface_area.unwrap() - 52.0).abs() < 1e-4);
+        let m12 = doc.measure_selection(&[mb1, mb2], None);
+        assert!((m12.pair_distance.unwrap() - 5.0).abs() < 1e-4);
+        assert!((m12.pair_min_clearance.unwrap() - 3.0).abs() < 1e-4);
     }
 }

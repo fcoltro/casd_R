@@ -12,8 +12,8 @@ pub mod history;
 pub mod sketch;
 
 pub use features::{
-    ExtrudeResult, extrude_profile_brep, extrude_profile_with_holes_trimmed, offset_polygon_2d,
-    revolve_profile_nurbs, shell_brep_solid,
+    ExtrudeResult, draft_brep_face, extrude_profile_brep, extrude_profile_with_holes_trimmed,
+    offset_polygon_2d, revolve_profile_brep, revolve_profile_nurbs, shell_brep_solid,
 };
 pub use history::{FeatureTreeRebuild, ParametricBracketModel};
 pub use sketch::{

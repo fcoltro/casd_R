@@ -30,9 +30,24 @@ pub enum SolidOracle {
     Union(Box<SolidOracle>, Box<SolidOracle>),
     Difference(Box<SolidOracle>, Box<SolidOracle>),
     Intersection(Box<SolidOracle>, Box<SolidOracle>),
+    Mirrored {
+        inner: Box<SolidOracle>,
+        plane_pt: DVec3,
+        plane_n: DVec3,
+    },
 }
 
 impl SolidOracle {
+    /// Returns a mirrored oracle reflected across the plane `(plane_pt, plane_n)`.
+    pub fn mirror(&self, plane_pt: DVec3, plane_n: DVec3) -> Self {
+        let n = plane_n.normalize();
+        Self::Mirrored {
+            inner: Box::new(self.clone()),
+            plane_pt,
+            plane_n: n,
+        }
+    }
+
     /// Returns `true` iff point `p` lies strictly inside the solid (with small tolerance `tol`).
     pub fn contains(&self, p: DVec3, tol: f64) -> bool {
         match self {
@@ -62,6 +77,15 @@ impl SolidOracle {
             Self::Union(a, b) => a.contains(p, tol) || b.contains(p, tol),
             Self::Difference(a, b) => a.contains(p, tol) && !b.contains(p, -tol),
             Self::Intersection(a, b) => a.contains(p, tol) && b.contains(p, tol),
+            Self::Mirrored {
+                inner,
+                plane_pt,
+                plane_n,
+            } => {
+                let d = (p - *plane_pt).dot(*plane_n);
+                let p_ref = p - *plane_n * (2.0 * d);
+                inner.contains(p_ref, tol)
+            }
         }
     }
 }

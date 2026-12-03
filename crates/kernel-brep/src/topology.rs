@@ -454,6 +454,388 @@ impl BRep {
         vol6 / 6.0
     }
 
+    /// Computes exact total surface area of a `BRep` solid from its ear-clipped triangles.
+    pub fn solid_surface_area(&self, solid_id: SolidId) -> f64 {
+        let (pos, _, tris) = self.tessellate_solid(solid_id);
+        let mut area = 0.0;
+        for [a, b, c] in tris {
+            let pa = pos[a as usize];
+            let pb = pos[b as usize];
+            let pc = pos[c as usize];
+            area += 0.5 * (pb - pa).cross(pc - pa).length();
+        }
+        area
+    }
+
+    /// Computes the exact 3D volume-weighted center of mass (centroid) of a closed `BRep` solid.
+    pub fn solid_centroid(&self, solid_id: SolidId) -> Option<DVec3> {
+        let (pos, _, tris) = self.tessellate_solid(solid_id);
+        let mut vol6 = 0.0;
+        let mut mom = DVec3::ZERO;
+        for [a, b, c] in tris {
+            let pa = pos[a as usize];
+            let pb = pos[b as usize];
+            let pc = pos[c as usize];
+            let v6 = pa.dot(pb.cross(pc));
+            vol6 += v6;
+            mom += (pa + pb + pc) * (v6 * 0.25);
+        }
+        if vol6.abs() < 1e-12 {
+            None
+        } else {
+            Some(mom / vol6)
+        }
+    }
+
+    /// Returns the exact axis-aligned bounding box `(min, max)` of a `BRep` solid.
+    pub fn solid_bounding_box(&self, solid_id: SolidId) -> Option<(DVec3, DVec3)> {
+        let solid = self.solids.get(solid_id)?;
+        let mut mn = DVec3::splat(f64::INFINITY);
+        let mut mx = DVec3::splat(f64::NEG_INFINITY);
+        let mut any = false;
+        for &fid in &solid.faces {
+            if let Some(face) = self.faces.get(fid) {
+                for &vid in &face.vertices {
+                    if let Some(v) = self.vertices.get(vid) {
+                        mn = mn.min(v.point);
+                        mx = mx.max(v.point);
+                        any = true;
+                    }
+                }
+            }
+        }
+        any.then_some((mn, mx))
+    }
+
+    /// Creates a watertight, closed-manifold (`χ = 2`) B-Rep cylinder with smooth-grouped lateral
+    /// wall faces (for G1 shading) and crisp sharp planar top/bottom circular caps (allowing 360°
+    /// tangent-propagated edge fillets, chamfers, shelling, push/pull, plane cut, and Booleans).
+    pub fn create_cylinder(
+        &mut self,
+        base_center: DVec3,
+        axis: DVec3,
+        radius: f64,
+        height: f64,
+        segments: usize,
+        feature: FeatureId,
+    ) -> Option<SolidId> {
+        if radius <= 1e-7 || height <= 1e-7 || axis.length_squared() < 1e-14 {
+            return None;
+        }
+        let n = segments.clamp(8, 128);
+        let z_ax = axis.normalize();
+        let ref_v = if z_ax.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+        let x_ax = (ref_v - ref_v.dot(z_ax) * z_ax).normalize();
+        let y_ax = z_ax.cross(x_ax).normalize();
+
+        let mut bot = Vec::with_capacity(n);
+        let mut top = Vec::with_capacity(n);
+        for i in 0..n {
+            let ang = std::f64::consts::TAU * (i as f64) / (n as f64);
+            let p_bot = base_center + (x_ax * ang.cos() + y_ax * ang.sin()) * radius;
+            let p_top = p_bot + z_ax * height;
+            bot.push(self.add_vertex(p_bot));
+            top.push(self.add_vertex(p_top));
+        }
+
+        let cyl_group = self.alloc_surface_group();
+        let mut face_ids = Vec::with_capacity(n + 2);
+
+        // Bottom cap (-z_ax, CW from +z = CCW from -z)
+        let mut bot_loop = Vec::with_capacity(n);
+        bot_loop.push(bot[0]);
+        for i in (1..n).rev() {
+            bot_loop.push(bot[i]);
+        }
+        let bot_plane = Plane::from_origin_normal(base_center, -z_ax).unwrap_or(Plane {
+            origin: base_center,
+            x_axis: x_ax,
+            y_axis: -y_ax,
+            u_range: (-radius, radius),
+            v_range: (-radius, radius),
+        });
+        let bot_tag = self.provenance.record(
+            feature,
+            ProvenanceOp::Created,
+            Vec::new(),
+            None,
+            "cyl_bottom",
+            base_center,
+            -z_ax,
+        );
+        let bot_fid = self.faces.insert(Face {
+            vertices: bot_loop,
+            normal: -z_ax,
+            surface: SurfaceGeom::Plane(bot_plane),
+            tag: bot_tag,
+            surface_group: 0,
+        });
+        self.provenance.bind_face(bot_tag, bot_fid);
+        face_ids.push(bot_fid);
+
+        // Top cap (+z_ax)
+        let top_center = base_center + z_ax * height;
+        let top_plane = Plane::from_origin_normal(top_center, z_ax).unwrap_or(Plane {
+            origin: top_center,
+            x_axis: x_ax,
+            y_axis: y_ax,
+            u_range: (-radius, radius),
+            v_range: (-radius, radius),
+        });
+        let top_tag = self.provenance.record(
+            feature,
+            ProvenanceOp::Created,
+            Vec::new(),
+            None,
+            "cyl_top",
+            top_center,
+            z_ax,
+        );
+        let top_fid = self.faces.insert(Face {
+            vertices: top.clone(),
+            normal: z_ax,
+            surface: SurfaceGeom::Plane(top_plane),
+            tag: top_tag,
+            surface_group: 0,
+        });
+        self.provenance.bind_face(top_tag, top_fid);
+        face_ids.push(top_fid);
+
+        // Lateral smooth-grouped cylinder wall quads
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let pa = self.vertices.get(bot[i])?.point;
+            let pb = self.vertices.get(bot[j])?.point;
+            let pc = self.vertices.get(top[j])?.point;
+            let pd = self.vertices.get(top[i])?.point;
+            let normal = (pb - pa).cross(pc - pa).normalize();
+            let centroid = (pa + pb + pc + pd) * 0.25;
+            let plane = Plane::from_origin_normal(pa, normal).unwrap_or(Plane {
+                origin: pa,
+                x_axis: (pb - pa).normalize(),
+                y_axis: z_ax,
+                u_range: (-1.0, 1.0),
+                v_range: (-1.0, 1.0),
+            });
+            let tag = self.provenance.record(
+                feature,
+                ProvenanceOp::Created,
+                Vec::new(),
+                None,
+                "cyl_side",
+                centroid,
+                normal,
+            );
+            let fid = self.faces.insert(Face {
+                vertices: vec![bot[i], bot[j], top[j], top[i]],
+                normal,
+                surface: SurfaceGeom::Plane(plane),
+                tag,
+                surface_group: cyl_group,
+            });
+            self.provenance.bind_face(tag, fid);
+            face_ids.push(fid);
+        }
+
+        Some(self.solids.insert(Solid { faces: face_ids }))
+    }
+
+    /// Creates a watertight, closed-manifold (`χ = 2`) smooth-grouped B-Rep UV sphere solid
+    /// ready for arbitrary B-Rep Booleans, Plane Cut, and Shelling.
+    pub fn create_sphere(
+        &mut self,
+        center: DVec3,
+        radius: f64,
+        u_segs: usize,
+        v_segs: usize,
+        feature: FeatureId,
+    ) -> Option<SolidId> {
+        if radius <= 1e-7 {
+            return None;
+        }
+        let nu = u_segs.clamp(8, 96);
+        let nv = v_segs.clamp(6, 48);
+        let v_south = self.add_vertex(center - DVec3::Z * radius);
+        let v_north = self.add_vertex(center + DVec3::Z * radius);
+
+        let mut rings: Vec<Vec<VertexId>> = Vec::with_capacity(nv - 1);
+        for r in 1..nv {
+            let phi = -std::f64::consts::FRAC_PI_2
+                + std::f64::consts::PI * (r as f64) / (nv as f64);
+            let cp = phi.cos();
+            let sp = phi.sin();
+            let mut ring = Vec::with_capacity(nu);
+            for i in 0..nu {
+                let th = std::f64::consts::TAU * (i as f64) / (nu as f64);
+                let p = center + DVec3::new(cp * th.cos(), cp * th.sin(), sp) * radius;
+                ring.push(self.add_vertex(p));
+            }
+            rings.push(ring);
+        }
+
+        let sph_group = self.alloc_surface_group();
+        let mut face_ids = Vec::with_capacity(nu * nv);
+        let mut push_face = |brep: &mut Self, vids: Vec<VertexId>, label: &'static str| {
+            let pts: Vec<DVec3> = vids
+                .iter()
+                .filter_map(|&vid| brep.vertices.get(vid).map(|v| v.point))
+                .collect();
+            if pts.len() < 3 {
+                return;
+            }
+            let n_raw = (pts[1] - pts[0]).cross(pts[2] - pts[0]);
+            if n_raw.length_squared() < 1e-18 {
+                return;
+            }
+            let normal = n_raw.normalize();
+            let centroid = pts.iter().copied().fold(DVec3::ZERO, |a, b| a + b) / (pts.len() as f64);
+            let plane = Plane::from_origin_normal(pts[0], normal).unwrap_or(Plane {
+                origin: pts[0],
+                x_axis: DVec3::X,
+                y_axis: DVec3::Y,
+                u_range: (-1.0, 1.0),
+                v_range: (-1.0, 1.0),
+            });
+            let tag = brep.provenance.record(
+                feature,
+                ProvenanceOp::Created,
+                Vec::new(),
+                None,
+                label,
+                centroid,
+                normal,
+            );
+            let fid = brep.faces.insert(Face {
+                vertices: vids,
+                normal,
+                surface: SurfaceGeom::Plane(plane),
+                tag,
+                surface_group: sph_group,
+            });
+            brep.provenance.bind_face(tag, fid);
+            face_ids.push(fid);
+        };
+
+        // South cap triangles
+        for i in 0..nu {
+            let j = (i + 1) % nu;
+            push_face(self, vec![v_south, rings[0][j], rings[0][i]], "sph_south");
+        }
+        // Middle quad rings
+        for r in 0..(nv - 2) {
+            for i in 0..nu {
+                let j = (i + 1) % nu;
+                push_face(
+                    self,
+                    vec![rings[r][i], rings[r][j], rings[r + 1][j], rings[r + 1][i]],
+                    "sph_mid",
+                );
+            }
+        }
+        // North cap triangles
+        let last = nv - 2;
+        for i in 0..nu {
+            let j = (i + 1) % nu;
+            push_face(self, vec![rings[last][i], rings[last][j], v_north], "sph_north");
+        }
+
+        (!face_ids.is_empty()).then(|| self.solids.insert(Solid { faces: face_ids }))
+    }
+
+    /// Converts a closed triangle mesh `(positions, triangles)` into a watertight `BRep` solid,
+    /// welding coincident vertices (within `1e-5`), filtering degenerate triangles, and ensuring
+    /// positive outward orientation.
+    pub fn from_closed_mesh(
+        &mut self,
+        positions: &[DVec3],
+        triangles: &[[u32; 3]],
+        smooth_group: u64,
+        feature: FeatureId,
+    ) -> Option<SolidId> {
+        if positions.is_empty() || triangles.len() < 4 {
+            return None;
+        }
+        let scale = 1e5;
+        let quant = |p: DVec3| -> (i64, i64, i64) {
+            (
+                (p.x * scale).round() as i64,
+                (p.y * scale).round() as i64,
+                (p.z * scale).round() as i64,
+            )
+        };
+        let mut weld_map: HashMap<(i64, i64, i64), VertexId> = HashMap::new();
+        let mut idx_to_vid: Vec<VertexId> = Vec::with_capacity(positions.len());
+        for &p in positions {
+            let vid = *weld_map.entry(quant(p)).or_insert_with(|| self.add_vertex(p));
+            idx_to_vid.push(vid);
+        }
+
+        // Collect non-degenerate triangles and compute signed volume
+        let mut clean_tris: Vec<[VertexId; 3]> = Vec::with_capacity(triangles.len());
+        let mut vol6 = 0.0;
+        for &[ia, ib, ic] in triangles {
+            let (Some(&va), Some(&vb), Some(&vc)) = (
+                idx_to_vid.get(ia as usize),
+                idx_to_vid.get(ib as usize),
+                idx_to_vid.get(ic as usize),
+            ) else {
+                continue;
+            };
+            if va == vb || vb == vc || vc == va {
+                continue;
+            }
+            let pa = self.vertices.get(va)?.point;
+            let pb = self.vertices.get(vb)?.point;
+            let pc = self.vertices.get(vc)?.point;
+            if (pb - pa).cross(pc - pa).length_squared() < 1e-16 {
+                continue;
+            }
+            vol6 += pa.dot(pb.cross(pc));
+            clean_tris.push([va, vb, vc]);
+        }
+        if clean_tris.len() < 4 {
+            return None;
+        }
+        let flip = vol6 < 0.0;
+        let mut face_ids = Vec::with_capacity(clean_tris.len());
+        for mut tri in clean_tris {
+            if flip {
+                tri.swap(1, 2);
+            }
+            let pa = self.vertices.get(tri[0])?.point;
+            let pb = self.vertices.get(tri[1])?.point;
+            let pc = self.vertices.get(tri[2])?.point;
+            let normal = (pb - pa).cross(pc - pa).normalize();
+            let centroid = (pa + pb + pc) / 3.0;
+            let plane = Plane::from_origin_normal(pa, normal).unwrap_or(Plane {
+                origin: pa,
+                x_axis: DVec3::X,
+                y_axis: DVec3::Y,
+                u_range: (-1.0, 1.0),
+                v_range: (-1.0, 1.0),
+            });
+            let tag = self.provenance.record(
+                feature,
+                ProvenanceOp::Created,
+                Vec::new(),
+                None,
+                "mesh_face",
+                centroid,
+                normal,
+            );
+            let fid = self.faces.insert(Face {
+                vertices: tri.to_vec(),
+                normal,
+                surface: SurfaceGeom::Plane(plane),
+                tag,
+                surface_group: smooth_group,
+            });
+            self.provenance.bind_face(tag, fid);
+            face_ids.push(fid);
+        }
+        Some(self.solids.insert(Solid { faces: face_ids }))
+    }
+
     /// Point-in-solid membership test via generalized winding number / odd-even ray casting
     /// along an irrational-slope direction to avoid edge/vertex degeneracies.
     pub fn contains_point(&self, solid_id: SolidId, p: DVec3) -> bool {
@@ -642,4 +1024,50 @@ fn ear_clip_2d(pts: &[(f64, f64)]) -> Vec<[usize; 3]> {
         }
     }
     tris
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use super::*;
+    use crate::curved_boolean::SolidOracle;
+
+    #[test]
+    fn brep_cylinder_sphere_mass_properties_and_mirrored_oracle_exact() {
+        let mut brep = BRep::new();
+        let cyl = brep
+            .create_cylinder(DVec3::new(0.0, 0.0, 0.0), DVec3::Z, 1.5, 4.0, 36, FeatureId(1))
+            .expect("create_cylinder succeeds");
+        let rep_c = brep.validate_solid(cyl);
+        assert!(rep_c.is_closed_manifold && rep_c.unmatched_half_edges == 0 && rep_c.euler_characteristic == 2);
+        let exact_cyl_vol = PI * 1.5 * 1.5 * 4.0;
+        let cyl_vol = brep.solid_volume(cyl);
+        assert!((cyl_vol - exact_cyl_vol).abs() / exact_cyl_vol < 0.01);
+        let exact_cyl_area = 2.0 * PI * 1.5 * 4.0 + 2.0 * PI * 1.5 * 1.5;
+        let cyl_area = brep.solid_surface_area(cyl);
+        assert!((cyl_area - exact_cyl_area).abs() / exact_cyl_area < 0.01);
+        let cyl_cen = brep.solid_centroid(cyl).unwrap();
+        assert!((cyl_cen - DVec3::new(0.0, 0.0, 2.0)).length() < 1e-6);
+
+        let sph = brep
+            .create_sphere(DVec3::new(3.0, -1.0, 2.0), 2.0, 32, 20, FeatureId(2))
+            .expect("create_sphere succeeds");
+        let rep_s = brep.validate_solid(sph);
+        assert!(rep_s.is_closed_manifold && rep_s.unmatched_half_edges == 0 && rep_s.euler_characteristic == 2);
+        let exact_sph_vol = (4.0 / 3.0) * PI * 8.0;
+        let sph_vol = brep.solid_volume(sph);
+        assert!((sph_vol - exact_sph_vol).abs() / exact_sph_vol < 0.02);
+        let sph_cen = brep.solid_centroid(sph).unwrap();
+        assert!((sph_cen - DVec3::new(3.0, -1.0, 2.0)).length() < 1e-6);
+
+        // Mirrored SolidOracle must reflect point-membership classification identically!
+        let orig = SolidOracle::Box {
+            min: DVec3::new(1.0, 0.0, 0.0),
+            max: DVec3::new(3.0, 2.0, 2.0),
+        };
+        let mirrored = orig.mirror(DVec3::ZERO, DVec3::X);
+        assert!(mirrored.contains(DVec3::new(-2.0, 1.0, 1.0), 1e-4));
+        assert!(!mirrored.contains(DVec3::new(2.0, 1.0, 1.0), 1e-4));
+    }
 }

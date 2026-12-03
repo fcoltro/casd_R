@@ -161,11 +161,9 @@ impl Camera {
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
         let s = self.dist * 0.0017;
-        let sy = self.yaw.sin();
-        let cy = self.yaw.cos();
-        self.target.x -= f64::from(dx) * (-sy) * s;
-        self.target.y -= f64::from(dx) * cy * s;
-        self.target.z += f64::from(dy) * s;
+        let b = self.basis();
+        self.target -= b.right * (f64::from(dx) * s);
+        self.target += b.up * (f64::from(dy) * s);
     }
 
     pub fn zoom(&mut self, scroll_y: f32) {
@@ -350,7 +348,81 @@ pub fn pick_cv(doc: &StudioDoc, vp: &Mat4, rect: Rect, pos: Pos2) -> Option<(u64
     best.map(|(_, bid, idx, pt)| (bid, idx, pt))
 }
 
-pub fn pick_edge(doc: &StudioDoc, vp: &Mat4, rect: Rect, pos: Pos2) -> Option<(u64, usize)> {
+fn is_point_occluded_by_scene(doc: &StudioDoc, cam: &Camera, pt: DVec3) -> bool {
+    let b = cam.basis();
+    let (orig, dir, max_t) = if cam.ortho {
+        let d = 120.0;
+        (pt - b.fwd * d, b.fwd, d - 0.03)
+    } else {
+        let diff = pt - b.eye;
+        let dist = diff.length();
+        if dist < 0.05 {
+            return false;
+        }
+        (b.eye, diff / dist, dist - 0.03)
+    };
+    for body in &doc.bodies {
+        if !body.visible || body.cache.triangles.is_empty() {
+            continue;
+        }
+        // Fast AABB slab prune
+        let mn = body.cache.aabb_min - DVec3::splat(0.05);
+        let mx = body.cache.aabb_max + DVec3::splat(0.05);
+        let mut tmin = 0.001_f64;
+        let mut tmax = max_t;
+        let mut hit_box = true;
+        for (o, d, lo, hi) in [
+            (orig.x, dir.x, mn.x, mx.x),
+            (orig.y, dir.y, mn.y, mx.y),
+            (orig.z, dir.z, mn.z, mx.z),
+        ] {
+            if d.abs() < 1e-12 {
+                if o < lo || o > hi {
+                    hit_box = false;
+                    break;
+                }
+            } else {
+                let mut t1 = (lo - o) / d;
+                let mut t2 = (hi - o) / d;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                tmin = tmin.max(t1);
+                tmax = tmax.min(t2);
+                if tmin > tmax {
+                    hit_box = false;
+                    break;
+                }
+            }
+        }
+        if !hit_box {
+            continue;
+        }
+        let positions = &body.cache.positions;
+        for &[i0, i1, i2] in &body.cache.triangles {
+            if let Some(hit_t) = ray_tri(
+                orig,
+                dir,
+                positions[i0 as usize],
+                positions[i1 as usize],
+                positions[i2 as usize],
+            ) && hit_t > 1e-3
+                && hit_t < max_t
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn pick_edge(
+    doc: &StudioDoc,
+    cam: &Camera,
+    vp: &Mat4,
+    rect: Rect,
+    pos: Pos2,
+) -> Option<(u64, usize)> {
     let mut best: Option<(f32, u64, usize)> = None;
     for b in &doc.bodies {
         if !b.visible || b.locked || b.cache.edges_meta.is_empty() {
@@ -373,7 +445,13 @@ pub fn pick_edge(doc: &StudioDoc, vp: &Mat4, rect: Rect, pos: Pos2) -> Option<(u
             let d = (pos - (pa + v * t)).length();
             if d <= 13.0 {
                 let depth = da + t * (db - da);
-                let score = d + depth * 6.0;
+                let p_world = em.start + (em.end - em.start) * f64::from(t);
+                let occ_penalty = if is_point_occluded_by_scene(doc, cam, p_world) {
+                    60.0
+                } else {
+                    0.0
+                };
+                let score = d + depth * 6.0 + occ_penalty;
                 if best.as_ref().is_none_or(|(bs, _, _)| score < *bs) {
                     best = Some((score, b.id, em.edge_index));
                 }
@@ -538,7 +616,7 @@ mod tests {
         let edge = &block.cache.edges_meta[0];
         let mid = (edge.start + edge.end) * 0.5;
         let (ep, _) = project_to_screen(mid, &vp, rect).expect("edge visible");
-        let ehit = pick_edge(&doc, &vp, rect, ep);
+        let ehit = pick_edge(&doc, &cam, &vp, rect, ep);
         assert!(ehit.is_some(), "edge picker should hit sharp edge");
 
         // Create a 3D spline curve and verify both curve-body picking and CV picking
@@ -557,5 +635,57 @@ mod tests {
         let ovp = cam.view_proj(rect.width() / rect.height());
         let (_, od) = project_to_screen(centroid, &ovp, rect).expect("ortho visible");
         assert!((0.0..=1.0).contains(&od));
+    }
+
+    #[test]
+    fn camera_pan_works_in_top_view_and_pick_edge_prefers_unoccluded_front_edge() {
+        // 1. TOP view pan must move along camera screen-up (world Y), NOT stalled Z!
+        let mut cam = Camera::default();
+        cam.snap_view("top");
+        let before = cam.target;
+        cam.pan(0.0, 80.0);
+        let delta = cam.target - before;
+        assert!(
+            delta.y.abs() > 0.5,
+            "TOP-view vertical pan must shift target along Y, got delta={delta:?}"
+        );
+
+        // 2. Occluded back edge behind a solid box must NOT beat a front visible edge!
+        let mut doc = StudioDoc::new();
+        doc.execute_command(r#"{"op":"preset","preset":"empty"}"#).unwrap();
+        doc.execute_command(r#"{"op":"create_box","w":4.0,"d":4.0,"h":4.0,"x":0.0,"y":0.0,"z":0.0}"#)
+            .unwrap();
+        let cam2 = Camera {
+            yaw: 0.72,
+            pitch: 0.45,
+            target: DVec3::new(0.0, 0.0, 2.0),
+            dist: 14.0,
+            ..Camera::default()
+        };
+        let rect = Rect::from_min_size(Pos2::ZERO, eframe::egui::Vec2::new(1280.0, 800.0));
+        let vp = cam2.view_proj(rect.width() / rect.height());
+
+        let bx = &doc.bodies[0];
+        let front_edge = bx
+            .cache
+            .edges_meta
+            .iter()
+            .find(|e| (e.start.x - 2.0).abs() < 0.1 && (e.start.y - 2.0).abs() < 0.1 && (e.end.x - 2.0).abs() < 0.1)
+            .expect("front vertical edge");
+        let back_edge = bx
+            .cache
+            .edges_meta
+            .iter()
+            .find(|e| (e.start.x + 2.0).abs() < 0.1 && (e.start.y + 2.0).abs() < 0.1 && (e.end.x + 2.0).abs() < 0.1)
+            .expect("back occluded vertical edge");
+
+        let f_mid = (front_edge.start + front_edge.end) * 0.5;
+        let b_mid = (back_edge.start + back_edge.end) * 0.5;
+        assert!(!is_point_occluded_by_scene(&doc, &cam2, f_mid), "front edge must not be occluded");
+        assert!(is_point_occluded_by_scene(&doc, &cam2, b_mid), "back edge behind box must be occluded");
+
+        let (fp, _) = project_to_screen(f_mid, &vp, rect).unwrap();
+        let hit = pick_edge(&doc, &cam2, &vp, rect, fp);
+        assert_eq!(hit, Some((bx.id, front_edge.edge_index)));
     }
 }

@@ -620,10 +620,151 @@ fn build_halfspace_solid(
     }
 }
 
+/// Offsets a closed CCW 2D polygon inward with a custom per-edge `inward_offsets[i]` distance.
+fn offset_polygon_2d_per_edge(
+    ccw_poly: &[DVec2],
+    inward_offsets: &[f64],
+) -> Result<Vec<DVec2>, SketchError> {
+    let m = ccw_poly.len();
+    if m < 3 || inward_offsets.len() != m {
+        return Err(SketchError::InvalidGeometry("invalid polygon / offset lengths"));
+    }
+    let mut lines: Vec<(DVec2, DVec2)> = Vec::with_capacity(m);
+    for i in 0..m {
+        let a = ccw_poly[i];
+        let b = ccw_poly[(i + 1) % m];
+        let e = b - a;
+        let len = e.length();
+        if len < 1e-12 {
+            return Err(SketchError::InvalidGeometry("zero-length profile edge"));
+        }
+        let dir = e / len;
+        let n_in = DVec2::new(-dir.y, dir.x);
+        lines.push((a + inward_offsets[i] * n_in, dir));
+    }
+    let mut out = Vec::with_capacity(m);
+    for i in 0..m {
+        let (p1, d1) = lines[(i + m - 1) % m];
+        let (p2, d2) = lines[i];
+        let det = d1.x * d2.y - d1.y * d2.x;
+        if det.abs() < 1e-10 {
+            out.push(p2);
+        } else {
+            let dp = p2 - p1;
+            let t = (dp.x * d2.y - dp.y * d2.x) / det;
+            let pt = p1 + t * d1;
+            let max_off = inward_offsets[(i + m - 1) % m]
+                .abs()
+                .max(inward_offsets[i].abs())
+                .max(1e-3);
+            if (pt - ccw_poly[i]).length() > 4.0 * max_off {
+                out.push(ccw_poly[i] + (pt - ccw_poly[i]).normalize() * (4.0 * max_off));
+            } else {
+                out.push(pt);
+            }
+        }
+    }
+    let mut area = 0.0;
+    for i in 0..m {
+        let a = out[i];
+        let b = out[(i + 1) % m];
+        area += a.x * b.y - b.x * a.y;
+    }
+    if area <= 1e-8 {
+        return Err(SketchError::InvalidGeometry("offset polygon collapsed"));
+    }
+    Ok(out)
+}
+
+/// Checks if a closed 2D polygon has any non-adjacent edge self-intersections.
+fn polygon_has_self_intersection_2d(poly: &[DVec2]) -> bool {
+    let m = poly.len();
+    if m < 4 {
+        return false;
+    }
+    let cross = |a: DVec2, b: DVec2, c: DVec2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    for i in 0..m {
+        let a = poly[i];
+        let b = poly[(i + 1) % m];
+        for j in (i + 2)..m {
+            if i == 0 && j == m - 1 {
+                continue;
+            }
+            let c = poly[j];
+            let d = poly[(j + 1) % m];
+            let d1 = cross(a, b, c);
+            let d2 = cross(a, b, d);
+            let d3 = cross(c, d, a);
+            let d4 = cross(c, d, b);
+            if ((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9))
+                && ((d3 > 1e-9 && d4 < -1e-9) || (d3 < -1e-9 && d4 > 1e-9))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Helper: extracts a face's vertices projected into a right-handed local 2D plane `(origin, u, v, n)`
+/// guaranteed to be CCW in `(u, v)`.
+fn face_local_ccw_polygon(brep: &BRep, fid: kernel_brep::FaceId) -> Option<(Axis3, Vec<DVec2>)> {
+    let face = brep.faces.get(fid)?;
+    let pts: Vec<DVec3> = face
+        .vertices
+        .iter()
+        .filter_map(|&vid| brep.vertices.get(vid).map(|v| v.point))
+        .collect();
+    if pts.len() < 3 {
+        return None;
+    }
+    let n = face.normal.normalize();
+    let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+    let u = (ref_v - ref_v.dot(n) * n).normalize();
+    let v = n.cross(u).normalize();
+    let origin = pts[0];
+    let mut poly: Vec<DVec2> = pts
+        .iter()
+        .map(|&p| DVec2::new((p - origin).dot(u), (p - origin).dot(v)))
+        .collect();
+    // Deduplicate consecutive tiny edges
+    let mut clean: Vec<DVec2> = Vec::with_capacity(poly.len());
+    for p in poly.drain(..) {
+        if clean.last().is_none_or(|&prev| (p - prev).length() > 1e-7) {
+            clean.push(p);
+        }
+    }
+    if clean.len() >= 2 && (clean[0] - *clean.last().unwrap()).length() <= 1e-7 {
+        clean.pop();
+    }
+    if clean.len() < 3 {
+        return None;
+    }
+    let mut area2 = 0.0;
+    for i in 0..clean.len() {
+        let a = clean[i];
+        let b = clean[(i + 1) % clean.len()];
+        area2 += a.x * b.y - b.x * a.y;
+    }
+    if area2 < 0.0 {
+        clean.reverse();
+    }
+    Some((
+        Axis3 {
+            origin,
+            x_axis: u,
+            y_axis: v,
+            z_axis: n,
+        },
+        clean,
+    ))
+}
+
 /// **Shell / Hollow Feature Operator (`shell_brep_solid`):**
-/// hollows out a closed convex/drafted `BRep` solid to uniform `wall_thickness`, removing all faces
-/// whose lineage resolves from `open_face_tags` via `ProvenanceDag`!
-/// Returns a guaranteed watertight closed 2-manifold thin-walled housing (`χ = 2`).
+/// hollows out ANY closed convex OR non-convex planar/drafted `BRep` solid (including L-brackets,
+/// stepped housings, notched parts, and multi-open-face tubes) to uniform `wall_thickness`, removing
+/// all faces whose lineage resolves from `open_face_tags` via `ProvenanceDag`!
+/// Returns a guaranteed watertight closed 2-manifold thin-walled housing.
 pub fn shell_brep_solid(
     brep: &mut BRep,
     solid_id: SolidId,
@@ -646,51 +787,504 @@ pub fn shell_brep_solid(
         }
     }
 
-    // Collect deduplicated unique face planes; inset kept faces by `-wall_thickness`,
-    // push open faces outward by `+0.5` so the cavity cuts cleanly through the opening!
-    let mut cavity_planes: Vec<(DVec3, f64, u64)> = Vec::new();
-    let mut inner_group_map: HashMap<u64, u64> = HashMap::new();
-    let mut max_coord = 1.0_f64;
-
+    // Check whether the solid is convex (all vertices lie behind or on every face plane)
+    let mut all_pts: Vec<DVec3> = Vec::new();
+    let mut seen_v = std::collections::HashSet::new();
     for &fid in &solid.faces {
+        if let Some(face) = brep.faces.get(fid) {
+            for &vid in &face.vertices {
+                if seen_v.insert(vid)
+                    && let Some(v) = brep.vertices.get(vid)
+                {
+                    all_pts.push(v.point);
+                }
+            }
+        }
+    }
+    let is_convex = solid.faces.iter().all(|&fid| {
         let Some(face) = brep.faces.get(fid) else {
-            continue;
+            return true;
         };
-        let p0 = brep.vertices.get(face.vertices[0]).unwrap().point;
-        max_coord = max_coord.max(p0.length());
+        let Some(p0) = face
+            .vertices
+            .first()
+            .and_then(|&v| brep.vertices.get(v).map(|vt| vt.point))
+        else {
+            return true;
+        };
         let n = face.normal.normalize();
-        let d_orig = p0.dot(n);
-        let is_open = open_faces.contains(&fid);
-        let d_cavity = if is_open {
-            d_orig + 0.5
-        } else {
-            d_orig - wall_thickness
-        };
-        let src_g = face.surface_group;
-        let inner_g = if !is_open && src_g > 0 {
-            *inner_group_map
-                .entry(src_g)
-                .or_insert_with(|| brep.alloc_surface_group())
-        } else {
-            0
-        };
+        all_pts.iter().all(|&p| (p - p0).dot(n) <= 1e-4)
+    });
 
-        let is_dup = cavity_planes
-            .iter()
-            .any(|&(en, ed, _)| en.dot(n) > 1.0 - 1e-6 && (ed - d_cavity).abs() < 1e-5);
-        if !is_dup {
-            cavity_planes.push((n, d_cavity, inner_g));
+    if is_convex {
+        // Fast exact half-space intersection cavity for convex/drafted solids & multi-open faces
+        let mut cavity_planes: Vec<(DVec3, f64, u64)> = Vec::new();
+        let mut inner_group_map: HashMap<u64, u64> = HashMap::new();
+        let mut max_coord = 1.0_f64;
+
+        for &fid in &solid.faces {
+            let Some(face) = brep.faces.get(fid) else {
+                continue;
+            };
+            let Some(p0) = face
+                .vertices
+                .first()
+                .and_then(|&v| brep.vertices.get(v).map(|vt| vt.point))
+            else {
+                continue;
+            };
+            max_coord = max_coord.max(p0.length());
+            let n = face.normal.normalize();
+            let d_orig = p0.dot(n);
+            let is_open = open_faces.contains(&fid);
+            let d_cavity = if is_open {
+                d_orig + 0.5
+            } else {
+                d_orig - wall_thickness
+            };
+            let src_g = face.surface_group;
+            let inner_g = if !is_open && src_g > 0 {
+                *inner_group_map
+                    .entry(src_g)
+                    .or_insert_with(|| brep.alloc_surface_group())
+            } else {
+                0
+            };
+
+            let is_dup = cavity_planes
+                .iter()
+                .any(|&(en, ed, _)| en.dot(n) > 1.0 - 1e-6 && (ed - d_cavity).abs() < 1e-5);
+            if !is_dup {
+                cavity_planes.push((n, d_cavity, inner_g));
+            }
+        }
+
+        let cavity = build_halfspace_solid(brep, &cavity_planes, max_coord * 4.0 + 20.0, feature)
+            .ok_or(SketchError::InvalidGeometry(
+                "wall thickness too large: inner shell cavity collapsed",
+            ))?;
+
+        return boolean_op(brep, solid_id, cavity, BooleanOp::Difference, feature).ok_or(
+            SketchError::InvalidGeometry("shell boolean subtraction returned empty solid"),
+        );
+    }
+
+    // General non-convex solid shelling (L-brackets, stepped housings, notched blocks, etc.):
+    // 1. Extend S outward across every open face by `ext_margin` -> `s_ext`.
+    // 2. Subtract an exact inward wall slab `W_i` (thickness `t` inward, per-edge exact miter
+    //    `t * tan(theta/2)` at concave reflex edges, and `ext_margin` at open-face borders) for
+    //    every kept face `F_i` to carve the exact inner cavity `C`.
+    // 3. Return `S \ C`.
+    let ext_margin = (wall_thickness * 0.65).clamp(0.06, 0.35);
+    let out_eps = (wall_thickness * 0.08).clamp(0.005, 0.04);
+
+    // Build edge-adjacency list for exact per-edge concave miter & open-face extension
+    let solid_edges = brep.extract_edges(solid_id);
+    let mut s_ext = solid_id;
+    for &ofid in &open_faces {
+        if let Some((mut frame, poly2)) = face_local_ccw_polygon(brep, ofid) {
+            let overlap = (wall_thickness * 0.15).clamp(0.01, 0.05);
+            frame.origin -= frame.z_axis * overlap;
+            if let Ok(cap) = extrude_profile_brep(
+                brep,
+                frame,
+                &poly2,
+                ext_margin + overlap,
+                0.0,
+                feature,
+            ) && let Some(merged) = boolean_op(brep, s_ext, cap.solid, BooleanOp::Union, feature)
+            {
+                s_ext = merged;
+            }
         }
     }
 
-    let cavity = build_halfspace_solid(brep, &cavity_planes, max_coord * 4.0 + 20.0, feature)
-        .ok_or(SketchError::InvalidGeometry(
+    let mut cavity = s_ext;
+    for &fid in &solid.faces {
+        if open_faces.contains(&fid) {
+            continue;
+        }
+        let Some((frame, poly2)) = face_local_ccw_polygon(brep, fid) else {
+            continue;
+        };
+        let m = poly2.len();
+        // Determine exact per-edge outward expansion so concave reflex corners miter cleanly
+        // (`t * tan(dihedral / 2)`) and borders along open faces extend past `ext_margin`.
+        let mut edge_inward_offsets = Vec::with_capacity(m);
+        for i in 0..m {
+            let a2 = poly2[i];
+            let b2 = poly2[(i + 1) % m];
+            let a3 = frame.origin + frame.x_axis * a2.x + frame.y_axis * a2.y;
+            let b3 = frame.origin + frame.x_axis * b2.x + frame.y_axis * b2.y;
+            let mid = (a3 + b3) * 0.5;
+            let mut pad_out = wall_thickness * 0.25;
+            for se in &solid_edges {
+                if se.face_a_id != fid && se.face_b_id != fid {
+                    continue;
+                }
+                let se_mid = (se.start + se.end) * 0.5;
+                if (se_mid - mid).length() < 1e-3
+                    || ((se.start - a3).length() < 1e-3 && (se.end - b3).length() < 1e-3)
+                    || ((se.start - b3).length() < 1e-3 && (se.end - a3).length() < 1e-3)
+                {
+                    let other_fid = if se.face_a_id == fid {
+                        se.face_b_id
+                    } else {
+                        se.face_a_id
+                    };
+                    if open_faces.contains(&other_fid) {
+                        pad_out = pad_out.max(ext_margin + wall_thickness * 0.2);
+                    } else if !se.is_convex {
+                        let miter = wall_thickness * (0.5 * se.dihedral_rad).tan();
+                        pad_out = pad_out.max(miter.clamp(wall_thickness * 0.25, wall_thickness * 2.5));
+                    }
+                    break;
+                }
+            }
+            edge_inward_offsets.push(-pad_out);
+        }
+
+        let slab_poly = match offset_polygon_2d_per_edge(&poly2, &edge_inward_offsets) {
+            Ok(p) if !polygon_has_self_intersection_2d(&p) => p,
+            _ => poly2.clone(),
+        };
+        let mut slab_frame = frame;
+        slab_frame.origin -= frame.z_axis * wall_thickness;
+        if let Ok(slab) = extrude_profile_brep(
+            brep,
+            slab_frame,
+            &slab_poly,
+            wall_thickness + out_eps,
+            0.0,
+            feature,
+        ) {
+            let Some(next_cav) =
+                boolean_op(brep, cavity, slab.solid, BooleanOp::Difference, feature)
+            else {
+                return Err(SketchError::InvalidGeometry(
+                    "wall thickness too large: inner shell cavity collapsed",
+                ));
+            };
+            cavity = next_cav;
+        }
+    }
+
+    if brep.solid_volume(cavity) <= 1e-7 {
+        return Err(SketchError::InvalidGeometry(
             "wall thickness too large: inner shell cavity collapsed",
-        ))?;
+        ));
+    }
 
     boolean_op(brep, solid_id, cavity, BooleanOp::Difference, feature).ok_or(
         SketchError::InvalidGeometry("shell boolean subtraction returned empty solid"),
     )
+}
+
+/// **Direct Face Draft / Taper Operator (`draft_brep_face`):**
+/// tilts a selected planar side face `face_id` by `angle_deg` (`> 0` tapers inward toward
+/// `+pull_dir`, `< 0` flares outward) around its neutral base edge, returning a watertight
+/// closed 2-manifold `BRep` solid (`χ = 2`).
+pub fn draft_brep_face(
+    brep: &mut BRep,
+    solid_id: SolidId,
+    face_id: kernel_brep::FaceId,
+    pull_dir: DVec3,
+    angle_deg: f64,
+    feature: FeatureId,
+) -> Result<SolidId, SketchError> {
+    if !angle_deg.is_finite() || angle_deg.abs() < 0.05 || angle_deg.abs() > 60.0 {
+        return Err(SketchError::InvalidGeometry(
+            "draft angle must be between 0.05° and 60° (positive = taper inward, negative = flare outward)",
+        ));
+    }
+    if pull_dir.length_squared() < 1e-14 {
+        return Err(SketchError::InvalidGeometry("pull direction must be non-zero"));
+    }
+    let pull = pull_dir.normalize();
+    let face = brep
+        .faces
+        .get(face_id)
+        .cloned()
+        .ok_or(SketchError::InvalidGeometry("invalid face handle"))?;
+    let n = face.normal.normalize();
+    if n.dot(pull).abs() > 0.92 {
+        return Err(SketchError::InvalidGeometry(
+            "cannot draft a face nearly perpendicular to the pull direction",
+        ));
+    }
+
+    let pts: Vec<DVec3> = face
+        .vertices
+        .iter()
+        .filter_map(|&vid| brep.vertices.get(vid).map(|v| v.point))
+        .collect();
+    if pts.len() < 3 {
+        return Err(SketchError::InvalidGeometry("degenerate face geometry"));
+    }
+
+    let n_perp = (n - n.dot(pull) * pull).normalize();
+    let side = pull.cross(n_perp).normalize();
+
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    let mut s_min = f64::INFINITY;
+    let mut s_max = f64::NEG_INFINITY;
+    let mut pivot = pts[0];
+    for &p in &pts {
+        let pz = p.dot(pull);
+        let ps = p.dot(side);
+        if pz < z_min {
+            z_min = pz;
+            pivot = p;
+        }
+        z_max = z_max.max(pz);
+        s_min = s_min.min(ps);
+        s_max = s_max.max(ps);
+    }
+    let height = z_max - z_min;
+    if height < 1e-6 {
+        return Err(SketchError::InvalidGeometry("face has zero height along pull direction"));
+    }
+
+    let (bb_min, bb_max) = brep
+        .solid_bounding_box(solid_id)
+        .ok_or(SketchError::InvalidGeometry("empty solid"))?;
+    let diag = (bb_max - bb_min).length().max(1.0);
+    let theta = angle_deg.to_radians();
+    let n_tilted = (n * theta.cos() + pull * theta.sin()).normalize();
+    let d_tilt = pivot.dot(n_tilted);
+    let d_orig = pivot.dot(n);
+    let pad = diag * 0.15 + 0.25;
+
+    if angle_deg > 0.0 {
+        // Taper inward: cut away the local wedge on the positive side of the tilted draft plane
+        let planes = vec![
+            (-n_tilted, -d_tilt, 0u64),
+            (n, d_orig + pad, 0u64),
+            (-pull, -(z_min - 0.02), 0u64),
+            (pull, z_max + pad, 0u64),
+            (-side, -(s_min - pad), 0u64),
+            (side, s_max + pad, 0u64),
+        ];
+        let cutter = build_halfspace_solid(brep, &planes, diag * 4.0 + 10.0, feature)
+            .ok_or(SketchError::InvalidGeometry("draft cutter collapsed"))?;
+        boolean_op(brep, solid_id, cutter, BooleanOp::Difference, feature)
+            .ok_or(SketchError::InvalidGeometry("draft boolean subtraction failed"))
+    } else {
+        // Flare outward: union a local wedge outside the face up to the tilted plane
+        let flare = height * theta.abs().tan();
+        let overlap = (height * 0.02).clamp(0.005, 0.03);
+        let planes = vec![
+            (n_tilted, d_tilt, 0u64),
+            (-n, -(d_orig - overlap), 0u64),
+            (n, d_orig + flare + pad, 0u64),
+            (-pull, -z_min, 0u64),
+            (pull, z_max, 0u64),
+            (-side, -s_min, 0u64),
+            (side, s_max, 0u64),
+        ];
+        let wedge = build_halfspace_solid(brep, &planes, diag * 4.0 + 10.0, feature)
+            .ok_or(SketchError::InvalidGeometry("draft flare wedge collapsed"))?;
+        boolean_op(brep, solid_id, wedge, BooleanOp::Union, feature)
+            .ok_or(SketchError::InvalidGeometry("draft boolean union failed"))
+    }
+}
+
+/// **Solid Revolution Operator (`revolve_profile_brep`):**
+/// revolves a 2D `(radius, z)` profile in `axis_frame` around `axis_frame.z_axis` by `angle_rad`
+/// `(0 < angle_rad <= 2π)` into a guaranteed watertight, smooth-grouped `BRep` solid ready for
+/// Booleans, Fillets, Chamfers, Shell, Plane Cut, and STEP export.
+/// - Closed profiles with `r > 0` revolve into toroidal rings (`χ = 0` for 360°, `χ = 2` for partial).
+/// - Profiles touching `r = 0` at top/bottom collapse cleanly onto shared axis pole vertices (`χ = 2`).
+/// - Open profiles are automatically closed to the revolution axis `r = 0` to form a closed solid.
+pub fn revolve_profile_brep(
+    brep: &mut BRep,
+    profile_rz: &[DVec2],
+    axis_frame: Axis3,
+    angle_rad: f64,
+    segments: usize,
+    feature: FeatureId,
+) -> Result<SolidId, SketchError> {
+    if profile_rz.len() < 2 {
+        return Err(SketchError::InvalidGeometry("revolve profile needs >= 2 points"));
+    }
+    if !angle_rad.is_finite() || angle_rad <= 1e-4 || angle_rad > TAU + 1e-5 {
+        return Err(SketchError::InvalidGeometry("revolve angle must be in (0, 2π]"));
+    }
+    let n_seg = segments.clamp(8, 96);
+    let full_rev = angle_rad >= TAU - 1e-4;
+
+    // Clean & close the 2D (r, z) loop (clamping tiny negative r to 0)
+    let mut ring_rz: Vec<DVec2> = Vec::with_capacity(profile_rz.len() + 2);
+    for &pt in profile_rz {
+        let p = DVec2::new(pt.x.max(0.0), pt.y);
+        if ring_rz.last().is_none_or(|&prev| (p - prev).length() > 1e-6) {
+            ring_rz.push(p);
+        }
+    }
+    let is_closed_input = ring_rz.len() >= 3 && (ring_rz[0] - *ring_rz.last().unwrap()).length() < 1e-4;
+    if is_closed_input {
+        ring_rz.pop();
+    } else {
+        // Open curve: close cleanly to the revolution axis r = 0 if endpoints are off-axis
+        if ring_rz.last().is_some_and(|p| p.x > 1e-5) {
+            let z_end = ring_rz.last().unwrap().y;
+            ring_rz.push(DVec2::new(0.0, z_end));
+        }
+        if ring_rz.first().is_some_and(|p| p.x > 1e-5) {
+            let z_start = ring_rz[0].y;
+            ring_rz.push(DVec2::new(0.0, z_start));
+        }
+    }
+    if ring_rz.len() < 3 {
+        return Err(SketchError::InvalidGeometry("revolve profile collapsed to < 3 vertices"));
+    }
+
+    // Ensure positive CCW orientation in the (r, z) half-plane so revolved outward normals point out!
+    let mut area2 = 0.0;
+    for i in 0..ring_rz.len() {
+        let a = ring_rz[i];
+        let b = ring_rz[(i + 1) % ring_rz.len()];
+        area2 += a.x * b.y - b.x * a.y;
+    }
+    if area2.abs() < 1e-8 {
+        return Err(SketchError::InvalidGeometry("revolve profile has zero cross-sectional area"));
+    }
+    if area2 < 0.0 {
+        ring_rz.reverse();
+    }
+
+    let m = ring_rz.len();
+    let num_stations = if full_rev { n_seg } else { n_seg + 1 };
+    let z_ax = axis_frame.z_axis.normalize();
+    let x_ax = (axis_frame.x_axis - axis_frame.x_axis.dot(z_ax) * z_ax).normalize();
+    let y_ax = z_ax.cross(x_ax).normalize();
+
+    // Allocate shared axis pole vertices for r <= 1e-5 and station rings for r > 1e-5
+    let mut grid: Vec<Vec<kernel_brep::VertexId>> = vec![Vec::with_capacity(num_stations); m];
+    for i in 0..m {
+        let rz = ring_rz[i];
+        if rz.x <= 1e-5 {
+            let pole_v = brep.add_vertex(axis_frame.origin + z_ax * rz.y);
+            grid[i].resize(num_stations, pole_v);
+        } else {
+            for s in 0..num_stations {
+                let th = if full_rev {
+                    TAU * (s as f64) / (n_seg as f64)
+                } else {
+                    angle_rad * (s as f64) / (n_seg as f64)
+                };
+                let p = axis_frame.origin
+                    + (x_ax * th.cos() + y_ax * th.sin()) * rz.x
+                    + z_ax * rz.y;
+                grid[i].push(brep.add_vertex(p));
+            }
+        }
+    }
+
+    let mut face_ids = Vec::new();
+    let mut add_face = |brep: &mut BRep, vids: Vec<kernel_brep::VertexId>, sgroup: u64, label: &'static str| {
+        let pts: Vec<DVec3> = vids
+            .iter()
+            .filter_map(|&v| brep.vertices.get(v).map(|vt| vt.point))
+            .collect();
+        if pts.len() < 3 {
+            return;
+        }
+        // Robust Newell normal
+        let mut n_acc = DVec3::ZERO;
+        for k in 0..pts.len() {
+            let a = pts[k];
+            let b = pts[(k + 1) % pts.len()];
+            n_acc.x += (a.y - b.y) * (a.z + b.z);
+            n_acc.y += (a.z - b.z) * (a.x + b.x);
+            n_acc.z += (a.x - b.x) * (a.y + b.y);
+        }
+        if n_acc.length_squared() < 1e-18 {
+            return;
+        }
+        let normal = n_acc.normalize();
+        let centroid = pts.iter().copied().fold(DVec3::ZERO, |a, b| a + b) / (pts.len() as f64);
+        let plane = Plane::from_origin_normal(pts[0], normal).unwrap_or(Plane {
+            origin: pts[0],
+            x_axis: DVec3::X,
+            y_axis: DVec3::Y,
+            u_range: (-1.0, 1.0),
+            v_range: (-1.0, 1.0),
+        });
+        let tag = brep.provenance.record(
+            feature,
+            ProvenanceOp::Created,
+            Vec::new(),
+            None,
+            label,
+            centroid,
+            normal,
+        );
+        let fid = brep.faces.insert(Face {
+            vertices: vids,
+            normal,
+            surface: SurfaceGeom::Plane(plane),
+            tag,
+            surface_group: sgroup,
+        });
+        brep.provenance.bind_face(tag, fid);
+        face_ids.push(fid);
+    };
+
+    // Revolved lateral strips: one smooth surface_group per profile segment
+    for i in 0..m {
+        let ni = (i + 1) % m;
+        let on_axis_i = ring_rz[i].x <= 1e-5;
+        let on_axis_ni = ring_rz[ni].x <= 1e-5;
+        if on_axis_i && on_axis_ni {
+            // Segment lies directly on the revolution axis (interior closing line, no surface)
+            continue;
+        }
+        let sgroup = brep.alloc_surface_group();
+        for s in 0..n_seg {
+            let ns = if full_rev { (s + 1) % n_seg } else { s + 1 };
+            let a = grid[i][s];
+            let b = grid[ni][s];
+            let c = grid[ni][ns];
+            let d = grid[i][ns];
+            if on_axis_i {
+                // Triangle fan from pole a (= d)
+                add_face(brep, vec![a, b, c], sgroup, "rev_pole_start");
+            } else if on_axis_ni {
+                // Triangle fan to pole b (= c)
+                add_face(brep, vec![a, b, d], sgroup, "rev_pole_end");
+            } else {
+                add_face(brep, vec![a, b, c, d], sgroup, "rev_quad");
+            }
+        }
+    }
+
+    // Partial revolution planar end caps
+    if !full_rev {
+        let mut start_cap: Vec<kernel_brep::VertexId> = (0..m).map(|i| grid[i][0]).collect();
+        start_cap.reverse();
+        add_face(brep, start_cap, 0, "rev_start_cap");
+
+        let end_cap: Vec<kernel_brep::VertexId> = (0..m).map(|i| grid[i][n_seg]).collect();
+        add_face(brep, end_cap, 0, "rev_end_cap");
+    }
+
+    if face_ids.len() < 4 {
+        return Err(SketchError::InvalidGeometry("revolve produced insufficient faces"));
+    }
+    let solid_id = brep.solids.insert(Solid { faces: face_ids.clone() });
+
+    // Guarantee strictly positive outward orientation
+    if brep.solid_volume(solid_id) < 0.0 {
+        for &fid in &face_ids {
+            if let Some(f) = brep.faces.get_mut(fid) {
+                f.vertices.reverse();
+                f.normal = -f.normal;
+            }
+        }
+    }
+    Ok(solid_id)
 }
 
 #[cfg(test)]
@@ -795,5 +1389,133 @@ mod tests {
             (vol - exact).abs() / exact < 0.02,
             "Trimmed sketch extrude volume mismatch: got {vol:.4}, exact {exact:.4}"
         );
+    }
+
+    #[test]
+    fn non_convex_l_bracket_shell_and_multi_face_tube_shell_are_watertight() {
+        // 1. Non-convex L-bracket [0,6]x[0,6] \ [2.5,6]x[2.5,6], height = 3.0
+        let mut brep = BRep::new();
+        let l_poly = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(6.0, 0.0),
+            DVec2::new(6.0, 2.5),
+            DVec2::new(2.5, 2.5),
+            DVec2::new(2.5, 6.0),
+            DVec2::new(0.0, 6.0),
+        ];
+        let ext = extrude_profile_brep(
+            &mut brep,
+            Axis3::world(DVec3::ZERO),
+            &l_poly,
+            3.0,
+            0.0,
+            FeatureId(1),
+        )
+        .unwrap();
+        let vol_solid = brep.solid_volume(ext.solid);
+        let shelled = shell_brep_solid(&mut brep, ext.solid, &[ext.top_tag], 0.4, FeatureId(2))
+            .expect("non-convex L-bracket shelling must succeed!");
+        let srep = brep.validate_solid(shelled);
+        assert!(
+            srep.is_closed_manifold && srep.unmatched_half_edges == 0 && srep.euler_characteristic == 2,
+            "Shelled L-bracket must be watertight genus-0 manifold: {srep:?}"
+        );
+        // Both legs of the L-bracket must be hollowed out, while floor and reflex walls remain solid!
+        assert!(!brep.contains_point(shelled, DVec3::new(4.5, 1.25, 1.5)), "Leg 1 must be hollow");
+        assert!(!brep.contains_point(shelled, DVec3::new(1.25, 4.5, 1.5)), "Leg 2 must be hollow");
+        assert!(brep.contains_point(shelled, DVec3::new(1.25, 4.5, 0.2)), "Bottom floor must be solid");
+        assert!(brep.contains_point(shelled, DVec3::new(2.3, 4.5, 1.5)), "Inner reflex wall must be solid");
+        let vol_shell = brep.solid_volume(shelled);
+        // Exact analytical cavity area = (6-0.8)*(2.5-0.8) + (2.5-0.8)*(6-2.5) = 5.2*1.7 + 1.7*3.5 = 14.79; height = 2.6
+        let expected_vol = vol_solid - 14.79 * 2.6;
+        assert!(
+            (vol_shell - expected_vol).abs() < 0.05,
+            "Shelled L-bracket volume mismatch: got {vol_shell:.4}, expected {expected_vol:.4}"
+        );
+
+        // 2. Multi-face shelling: open BOTH bottom & top of a 4x4x3 box -> hollow square tube (χ = 0)!
+        let mut brep2 = BRep::new();
+        let rect = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(4.0, 0.0),
+            DVec2::new(4.0, 4.0),
+            DVec2::new(0.0, 4.0),
+        ];
+        let bx = extrude_profile_brep(&mut brep2, Axis3::world(DVec3::ZERO), &rect, 3.0, 0.0, FeatureId(10)).unwrap();
+        let tube = shell_brep_solid(&mut brep2, bx.solid, &[bx.bottom_tag, bx.top_tag], 0.5, FeatureId(11))
+            .expect("multi-face tube shelling succeeds");
+        let trep = brep2.validate_solid(tube);
+        assert!(
+            trep.is_closed_manifold && trep.unmatched_half_edges == 0 && trep.euler_characteristic == 0,
+            "Through-shelled tube must be closed genus-1 manifold (χ=0): {trep:?}"
+        );
+        let tube_vol = brep2.solid_volume(tube);
+        let expected_tube_vol = (16.0 - 9.0) * 3.0;
+        assert!((tube_vol - expected_tube_vol).abs() < 1e-4);
+    }
+
+    #[test]
+    fn draft_face_and_revolve_solid_produce_watertight_manifolds() {
+        // 1. Draft a vertical side face inward (+10°) and outward (-8°)
+        let mut brep = BRep::new();
+        let bx = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 3.0), FeatureId(1));
+        let max_x_face = brep.solids.get(bx).unwrap().faces.iter().copied()
+            .find(|&fid| brep.faces.get(fid).unwrap().normal.x > 0.9)
+            .unwrap();
+        let tapered = draft_brep_face(&mut brep, bx, max_x_face, DVec3::Z, 10.0, FeatureId(2))
+            .expect("positive draft taper succeeds");
+        let rep_t = brep.validate_solid(tapered);
+        assert!(rep_t.is_closed_manifold && rep_t.unmatched_half_edges == 0 && rep_t.euler_characteristic == 2);
+        let expected_cut = 0.5 * 3.0 * (3.0 * 10.0_f64.to_radians().tan()) * 4.0;
+        assert!((brep.solid_volume(tapered) - (48.0 - expected_cut)).abs() < 0.02);
+
+        let mut brep2 = BRep::new();
+        let bx2 = brep2.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 3.0), FeatureId(1));
+        let max_x_f2 = brep2.solids.get(bx2).unwrap().faces.iter().copied()
+            .find(|&fid| brep2.faces.get(fid).unwrap().normal.x > 0.9)
+            .unwrap();
+        let flared = draft_brep_face(&mut brep2, bx2, max_x_f2, DVec3::Z, -8.0, FeatureId(2))
+            .expect("negative draft flare succeeds");
+        let rep_f = brep2.validate_solid(flared);
+        assert!(rep_f.is_closed_manifold && rep_f.unmatched_half_edges == 0 && rep_f.euler_characteristic == 2);
+        let expected_add = 0.5 * 3.0 * (3.0 * 8.0_f64.to_radians().tan()) * 4.0;
+        assert!((brep2.solid_volume(flared) - (48.0 + expected_add)).abs() < 0.02);
+
+        // 2. Revolve off-axis closed rectangle 360° -> toroidal ring (χ = 0)
+        let mut brep_r = BRep::new();
+        let ring_prof = vec![
+            DVec2::new(1.0, 0.0),
+            DVec2::new(2.0, 0.0),
+            DVec2::new(2.0, 1.0),
+            DVec2::new(1.0, 1.0),
+            DVec2::new(1.0, 0.0),
+        ];
+        let torus = revolve_profile_brep(&mut brep_r, &ring_prof, Axis3::world(DVec3::ZERO), TAU, 36, FeatureId(3))
+            .expect("360° ring revolve succeeds");
+        let rep_tor = brep_r.validate_solid(torus);
+        assert!(rep_tor.is_closed_manifold && rep_tor.unmatched_half_edges == 0 && rep_tor.euler_characteristic == 0);
+        let exact_ring_vol = PI * (4.0 - 1.0) * 1.0;
+        assert!((brep_r.solid_volume(torus) - exact_ring_vol).abs() / exact_ring_vol < 0.01);
+
+        // 3. Revolve axis-touching frustum 360° -> closed genus-0 solid (χ = 2)
+        let frustum_prof = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(2.0, 0.0),
+            DVec2::new(1.0, 3.0),
+            DVec2::new(0.0, 3.0),
+        ];
+        let frustum = revolve_profile_brep(&mut brep_r, &frustum_prof, Axis3::world(DVec3::ZERO), TAU, 36, FeatureId(4))
+            .expect("axis-touching 360° revolve succeeds");
+        let rep_fr = brep_r.validate_solid(frustum);
+        assert!(rep_fr.is_closed_manifold && rep_fr.unmatched_half_edges == 0 && rep_fr.euler_characteristic == 2);
+        let exact_fr_vol = (PI / 3.0) * 3.0 * (4.0 + 2.0 + 1.0);
+        assert!((brep_r.solid_volume(frustum) - exact_fr_vol).abs() / exact_fr_vol < 0.01);
+
+        // 4. Partial 180° revolve -> capped closed genus-0 solid (χ = 2) with half volume
+        let half_fr = revolve_profile_brep(&mut brep_r, &frustum_prof, Axis3::world(DVec3::ZERO), PI, 24, FeatureId(5))
+            .expect("partial 180° revolve succeeds");
+        let rep_hf = brep_r.validate_solid(half_fr);
+        assert!(rep_hf.is_closed_manifold && rep_hf.unmatched_half_edges == 0 && rep_hf.euler_characteristic == 2);
+        assert!((brep_r.solid_volume(half_fr) - 0.5 * exact_fr_vol).abs() / exact_fr_vol < 0.02);
     }
 }
