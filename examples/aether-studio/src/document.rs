@@ -6637,6 +6637,365 @@ impl StudioDoc {
         }
         rep
     }
+
+    /// Extrudes one or more closed 2D sketch profiles (including any nested inner holes!)
+    /// from an arbitrary 3D `Axis3` sketch plane into watertight `SolidBRep` bodies.
+    pub fn extrude_sketch_profiles(
+        &mut self,
+        plane: Axis3,
+        profiles: &[crate::sketch_ui::SketchProfile],
+        depth: f64,
+        draft_deg: f64,
+        symmetric: bool,
+    ) -> Result<String, String> {
+        let t0 = Instant::now();
+        if profiles.is_empty() {
+            return Err("No closed 2D profile detected in sketch".into());
+        }
+        let d = depth.clamp(0.05, 30.0);
+        let draft_rad = draft_deg.clamp(0.0, 20.0).to_radians();
+        let mut frame = plane;
+        if symmetric {
+            frame.origin -= frame.z_axis * (0.5 * d);
+        }
+
+        self.push_undo();
+        let mut created_ids = Vec::new();
+        let mut total_holes = 0usize;
+        for prof in profiles {
+            if prof.outer.len() < 3 {
+                continue;
+            }
+            let f_outer = self.alloc_feature();
+            let mut brep = BRep::new();
+            let ext = extrude_profile_brep(
+                &mut brep,
+                frame,
+                &ensure_ccw(prof.outer.clone()),
+                d,
+                draft_rad,
+                f_outer,
+            )
+            .map_err(|e| format!("Sketch extrude failed: {e:?}"))?;
+            let mut cur_solid = ext.solid;
+
+            // Cut every nested inner hole loop cleanly all the way through the extruded solid!
+            let mut hole_frame = frame;
+            hole_frame.origin -= frame.z_axis * 0.1;
+            for hole in &prof.holes {
+                if hole.len() < 3 {
+                    continue;
+                }
+                let f_h1 = self.alloc_feature();
+                let f_h2 = self.alloc_feature();
+                if let Ok(hext) = extrude_profile_brep(
+                    &mut brep,
+                    hole_frame,
+                    &ensure_ccw(hole.clone()),
+                    d + 0.2,
+                    0.0,
+                    f_h1,
+                ) && let Some(cut_s) =
+                    boolean_op(&mut brep, cur_solid, hext.solid, BooleanOp::Difference, f_h2)
+                {
+                    cur_solid = cut_s;
+                    total_holes += 1;
+                }
+            }
+            let new_id = self.add_body(
+                format!("Sketch Solid #{}", self.next_id),
+                BodyKind::SolidBRep {
+                    brep,
+                    solid: cur_solid,
+                },
+            );
+            created_ids.push(new_id);
+        }
+        if created_ids.is_empty() {
+            self.undo_stack.pop();
+            return Err("No valid closed profiles to extrude".into());
+        }
+        let msg = format!(
+            "Extruded {} sketch profile(s) ({} hole(s), depth {d:.2}, draft {draft_deg:.1}°) -> Solid #{}",
+            created_ids.len(),
+            total_holes,
+            created_ids.last().copied().unwrap_or(0)
+        );
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Extrudes (Boss +) or Cuts (Pocket −) one or more sketched profiles (with inner holes!)
+    /// directly onto a planar face of a solid body.
+    pub fn sketch_profiles_on_face(
+        &mut self,
+        body_id: u64,
+        face_index: usize,
+        profiles: &[crate::sketch_ui::SketchProfile],
+        depth: f64,
+        draft_deg: f64,
+        boss: bool,
+    ) -> Result<String, String> {
+        let t0 = Instant::now();
+        if profiles.is_empty() {
+            return Err("No closed 2D profile detected in sketch".into());
+        }
+        let idx = self.find_idx(body_id)?;
+        let f0 = self.alloc_feature();
+        let (mut brep_new, mut cur_solid) = promote_body_to_brep(&self.bodies[idx].kind, f0)?;
+        let d = depth.clamp(0.05, 20.0);
+        let draft_rad = draft_deg.clamp(0.0, 20.0).to_radians();
+
+        let faces = brep_new
+            .solids
+            .get(cur_solid)
+            .ok_or("Solid missing")?
+            .faces
+            .clone();
+        let f_idx = face_index.min(faces.len().saturating_sub(1));
+        let fid = faces[f_idx];
+        let face = brep_new.faces.get(fid).ok_or("Face missing")?.clone();
+        let n = face.normal.normalize();
+        let centroid = brep_new.face_centroid(fid);
+        let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+        let u_ax = ref_v.cross(n).normalize();
+        let v_ax = n.cross(u_ax);
+        let eps = 1e-3;
+
+        for prof in profiles {
+            if prof.outer.len() < 3 {
+                continue;
+            }
+            let f1 = self.alloc_feature();
+            let f2 = self.alloc_feature();
+            if boss {
+                let frame = Axis3 {
+                    origin: centroid - n * eps,
+                    x_axis: u_ax,
+                    y_axis: v_ax,
+                    z_axis: n,
+                };
+                let mut boss_solid = extrude_profile_brep(
+                    &mut brep_new,
+                    frame,
+                    &ensure_ccw(prof.outer.clone()),
+                    d + eps,
+                    draft_rad,
+                    f1,
+                )
+                .map_err(|e| format!("Boss extrude failed: {e:?}"))?
+                .solid;
+                let mut h_frame = frame;
+                h_frame.origin -= n * 0.05;
+                for hole in &prof.holes {
+                    if hole.len() >= 3 {
+                        let fh1 = self.alloc_feature();
+                        let fh2 = self.alloc_feature();
+                        if let Ok(he) = extrude_profile_brep(
+                            &mut brep_new,
+                            h_frame,
+                            &ensure_ccw(hole.clone()),
+                            d + 0.15,
+                            0.0,
+                            fh1,
+                        ) && let Some(s) =
+                            boolean_op(&mut brep_new, boss_solid, he.solid, BooleanOp::Difference, fh2)
+                        {
+                            boss_solid = s;
+                        }
+                    }
+                }
+                cur_solid = boolean_op(&mut brep_new, cur_solid, boss_solid, BooleanOp::Union, f2)
+                    .ok_or("Boss union failed")?;
+            } else {
+                let neg_n = -n;
+                let v_ax_neg = neg_n.cross(u_ax);
+                let frame = Axis3 {
+                    origin: centroid + n * eps,
+                    x_axis: u_ax,
+                    y_axis: v_ax_neg,
+                    z_axis: neg_n,
+                };
+                let flip_poly = |pts: &[DVec2]| -> Vec<DVec2> {
+                    ensure_ccw(pts.iter().map(|p| DVec2::new(p.x, -p.y)).collect())
+                };
+                let mut cut_solid = extrude_profile_brep(
+                    &mut brep_new,
+                    frame,
+                    &flip_poly(&prof.outer),
+                    d + eps,
+                    draft_rad,
+                    f1,
+                )
+                .map_err(|e| format!("Pocket cut extrude failed: {e:?}"))?
+                .solid;
+                let mut h_frame = frame;
+                h_frame.origin -= neg_n * 0.05;
+                for hole in &prof.holes {
+                    if hole.len() >= 3 {
+                        let fh1 = self.alloc_feature();
+                        let fh2 = self.alloc_feature();
+                        if let Ok(he) = extrude_profile_brep(
+                            &mut brep_new,
+                            h_frame,
+                            &flip_poly(hole),
+                            d + 0.15,
+                            0.0,
+                            fh1,
+                        ) && let Some(s) =
+                            boolean_op(&mut brep_new, cut_solid, he.solid, BooleanOp::Difference, fh2)
+                        {
+                            cut_solid = s;
+                        }
+                    }
+                }
+                cur_solid = boolean_op(&mut brep_new, cur_solid, cut_solid, BooleanOp::Difference, f2)
+                    .ok_or("Pocket cut failed (would erase entire solid)")?;
+            }
+        }
+
+        let rep = brep_new.validate_solid(cur_solid);
+        self.push_undo();
+        self.bodies[idx].kind = BodyKind::SolidBRep {
+            brep: brep_new,
+            solid: cur_solid,
+        };
+        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+        let msg = format!(
+            "Sketch-on-Face #{f_idx} ({}, {} profile(s), depth {d:.2}) -> {} faces, χ={}, closed={}",
+            if boss { "Boss +" } else { "Pocket −" },
+            profiles.len(),
+            rep.face_count,
+            rep.euler_characteristic,
+            rep.is_closed_manifold
+        );
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Revolves a closed 2D sketch profile around a 2D axis `(axis_origin_2d, axis_dir_2d)` lying
+    /// in `plane`, producing a watertight smooth-grouped `SolidBRep`.
+    pub fn revolve_sketch_profile(
+        &mut self,
+        plane: Axis3,
+        profile: &[DVec2],
+        axis_origin_2d: DVec2,
+        axis_dir_2d: DVec2,
+        angle_deg: f64,
+    ) -> Result<String, String> {
+        let t0 = Instant::now();
+        if profile.len() < 3 {
+            return Err("Revolve requires a closed 2D profile".into());
+        }
+        let dir2 = if axis_dir_2d.length_squared() > 1e-12 {
+            axis_dir_2d.normalize()
+        } else {
+            DVec2::new(0.0, 1.0)
+        };
+        let rad2 = DVec2::new(dir2.y, -dir2.x).normalize();
+
+        // Pick radial sign so the profile centroid lies on positive `r`
+        let cen = profile.iter().copied().fold(DVec2::ZERO, |a, b| a + b) / (profile.len() as f64);
+        let r_sign = if (cen - axis_origin_2d).dot(rad2) < 0.0 { -1.0 } else { 1.0 };
+        let rad2_pos = rad2 * r_sign;
+
+        let profile_rz: Vec<DVec2> = profile
+            .iter()
+            .map(|&p| {
+                let d = p - axis_origin_2d;
+                DVec2::new(d.dot(rad2_pos).max(0.0), d.dot(dir2))
+            })
+            .collect();
+
+        let ax_origin_3d =
+            plane.origin + plane.x_axis * axis_origin_2d.x + plane.y_axis * axis_origin_2d.y;
+        let ax_z = (plane.x_axis * dir2.x + plane.y_axis * dir2.y).normalize();
+        let ax_x = (plane.x_axis * rad2_pos.x + plane.y_axis * rad2_pos.y).normalize();
+        let ax_y = ax_z.cross(ax_x).normalize();
+        let axis_frame = Axis3 {
+            origin: ax_origin_3d,
+            x_axis: ax_x,
+            y_axis: ax_y,
+            z_axis: ax_z,
+        };
+
+        let feat = self.alloc_feature();
+        let mut brep = BRep::new();
+        let solid = revolve_profile_brep(
+            &mut brep,
+            &profile_rz,
+            axis_frame,
+            angle_deg.clamp(15.0, 360.0).to_radians(),
+            36,
+            feat,
+        )
+        .map_err(|e| format!("Sketch Revolve failed: {e:?}"))?;
+        let rep = brep.validate_solid(solid);
+        self.push_undo();
+        let new_id = self.add_body(
+            format!("Sketch Revolve #{}", self.next_id),
+            BodyKind::SolidBRep { brep, solid },
+        );
+        let msg = format!(
+            "Revolved Sketch ({angle_deg:.0}°) -> Watertight Solid #{new_id} ({} faces, χ={}, closed={})",
+            rep.face_count, rep.euler_characteristic, rep.is_closed_manifold
+        );
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Commits closed 2D loops and open 2D polylines from a sketch on `plane` as live `BodyKind::Curve3D` bodies.
+    pub fn commit_sketch_curves(
+        &mut self,
+        plane: Axis3,
+        closed_loops: &[Vec<DVec2>],
+        open_polylines: &[Vec<DVec2>],
+    ) -> Result<String, String> {
+        let t0 = Instant::now();
+        let to3 = |p: DVec2| plane.origin + plane.x_axis * p.x + plane.y_axis * p.y;
+        self.push_undo();
+        let mut added = 0usize;
+        for lp in closed_loops {
+            if lp.len() < 3 {
+                continue;
+            }
+            let mut pts3: Vec<DVec3> = lp.iter().map(|&p| to3(p)).collect();
+            pts3.push(pts3[0]);
+            if let Ok(curve) = interpolate_nurbs_curve(&pts3, 1) {
+                self.add_body(
+                    format!("Sketch Profile #{}", self.next_id),
+                    BodyKind::Curve3D { curve, closed: true },
+                );
+                added += 1;
+            }
+        }
+        if added == 0 {
+            for pl in open_polylines {
+                if pl.len() < 2 {
+                    continue;
+                }
+                let pts3: Vec<DVec3> = pl.iter().map(|&p| to3(p)).collect();
+                if let Ok(curve) = interpolate_nurbs_curve(&pts3, 1) {
+                    self.add_body(
+                        format!("Sketch Curve #{}", self.next_id),
+                        BodyKind::Curve3D { curve, closed: false },
+                    );
+                    added += 1;
+                }
+            }
+        }
+        if added == 0 {
+            self.undo_stack.pop();
+            return Err("No geometry in sketch to commit as 3D curves".into());
+        }
+        let msg = format!("Committed {added} live 3D curve(s) from 2D sketch");
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_message = msg.clone();
+        Ok(msg)
+    }
 }
 
 /// Computes exact axis-angle `(axis, angle_rad)` rotating right-handed frame `[r0, s0, t0]`

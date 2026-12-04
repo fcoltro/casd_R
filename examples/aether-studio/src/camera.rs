@@ -169,6 +169,48 @@ impl Camera {
     pub fn zoom(&mut self, scroll_y: f32) {
         self.dist = (self.dist * (-f64::from(scroll_y) * 0.0015).exp()).clamp(1.2, 90.0);
     }
+
+    /// Computes world-space picking ray `(origin, unit_direction)` for screen point `pos` inside `rect`.
+    pub fn ray(&self, rect: Rect, pos: Pos2) -> (DVec3, DVec3) {
+        let ndc_x = f64::from(((pos.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0);
+        let ndc_y = f64::from(1.0 - ((pos.y - rect.top()) / rect.height().max(1.0)) * 2.0);
+        let aspect = f64::from(rect.width() / rect.height().max(1.0));
+        let tan_half = (0.75_f64 * 0.5).tan();
+        let b = self.basis();
+        if self.ortho {
+            let half_h = self.dist * tan_half;
+            (
+                b.eye + b.right * (ndc_x * aspect * half_h) + b.up * (ndc_y * half_h),
+                b.fwd,
+            )
+        } else {
+            (
+                b.eye,
+                (b.fwd + b.right * (ndc_x * aspect * tan_half) + b.up * (ndc_y * tan_half))
+                    .normalize(),
+            )
+        }
+    }
+
+    /// Snaps the camera face-on ("Look At") perpendicular to a 3D sketch plane `(origin, normal)`.
+    pub fn look_at_plane(&mut self, origin: DVec3, normal: DVec3, dist: Option<f64>) {
+        let n = if normal.length_squared() > 1e-12 {
+            normal.normalize()
+        } else {
+            DVec3::Z
+        };
+        self.target = origin;
+        self.pitch = n.z.clamp(-1.0, 1.0).asin().clamp(-1.52, 1.52);
+        self.yaw = if n.x.hypot(n.y) > 1e-4 {
+            n.y.atan2(n.x)
+        } else {
+            -std::f64::consts::FRAC_PI_2
+        };
+        if let Some(d) = dist {
+            self.dist = d.clamp(2.5, 60.0);
+        }
+        self.ortho = true;
+    }
 }
 
 pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {

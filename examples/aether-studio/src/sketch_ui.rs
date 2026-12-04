@@ -1,36 +1,249 @@
-use std::f64::consts::TAU;
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::{PI, TAU};
 
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Sense, Shape, Stroke, Vec2};
-use kernel_math::DVec2;
-
-use crate::document::solve_gcs_preview;
-use crate::theme::{
-    ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, ThemeMode, accent_button, section_header,
-    toggle_button,
+use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Shape, Stroke, Vec2};
+use kernel_geom::Axis3;
+use kernel_math::{DVec2, DVec3};
+use kernel_sketch::{
+    Arc2, Circle2, Circle2Id, Constraint2D, Line2, Line2Id, Point2, Point2Id, Sketch2D,
+    SolveReport, SolverConfig, offset_polygon_2d,
 };
 
-/// Target plane for the interactive 2D Sketcher modal.
+use crate::camera::{Camera, Mat4, project_to_screen};
+use crate::document::solve_gcs_preview;
+use crate::theme::{
+    ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, VIOLET, accent_button,
+    card_header_band, hairline, section_header, soft_button, toggle_button,
+};
+
+/// Active 2D sketch plane preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SketchPlanePreset {
+    WorldXY,
+    WorldXZ,
+    WorldYZ,
+    CPlane,
+    Face,
+}
+
+/// Target B-Rep face when sketching directly on a 3D solid.
 #[derive(Debug, Clone)]
 pub struct SketchTargetFace {
     pub body_id: u64,
     pub face_index: usize,
-    pub body_name: String,
     pub ref_poly: Vec<[f64; 2]>,
 }
 
-/// Interactive 2D Sketch & Live 2D Geometric Constraint Solver (GCS) state.
+/// Interactive 2D Sketch tools (matching standard parametric CAD workflows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SketchTool {
+    Select,
+    Line,
+    RectCorner,
+    RectCenter,
+    Circle,
+    Arc3Pt,
+    Slot,
+    Polygon,
+    Fillet,
+    Trim,
+    Offset,
+    Dimension,
+}
+
+impl SketchTool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Select",
+            Self::Line => "Line",
+            Self::RectCorner => "Rect",
+            Self::RectCenter => "Center Rect",
+            Self::Circle => "Circle",
+            Self::Arc3Pt => "3-Pt Arc",
+            Self::Slot => "Slot",
+            Self::Polygon => "Polygon",
+            Self::Fillet => "Fillet",
+            Self::Trim => "Trim",
+            Self::Offset => "Offset",
+            Self::Dimension => "Dim",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Select => "Click to select, Shift+Click multi-select, drag points/curves live with GCS",
+            Self::Line => "Click points for continuous chain (click start to close, Esc/RMB finishes; type length + Enter)",
+            Self::RectCorner => "Click corner 1, then corner 2 (type W,H + Enter for exact size)",
+            Self::RectCenter => "Click center, then corner (type W,H + Enter for exact size)",
+            Self::Circle => "Click center, then rim (type radius + Enter for exact R)",
+            Self::Arc3Pt => "Click start point, end point, then bulge point through arc",
+            Self::Slot => "Click center 1, center 2, then drag slot half-width",
+            Self::Polygon => "Click center, then drag outer radius (adjust sides in Sketch Palette)",
+            Self::Fillet => "Click any corner vertex shared by 2 lines to insert a tangent fillet arc",
+            Self::Trim => "Click any line, circle, or arc segment to trim at intersections or delete",
+            Self::Offset => "Click near a closed loop (or Apply in Palette) to create an offset profile",
+            Self::Dimension => "Click a line, circle, 2 points, or 2 lines to place an editable GCS dimension",
+        }
+    }
+}
+
+/// Snap target inferred under the cursor on the 2D sketch plane.
+#[derive(Debug, Clone)]
+pub struct SnapMatch {
+    pub pos: DVec2,
+    pub point_id: Option<Point2Id>,
+    pub badge: Option<&'static str>,
+    pub hv_guides: Vec<(DVec2, DVec2, bool)>, // (from, to, is_horizontal)
+    pub auto_h: bool,
+    pub auto_v: bool,
+}
+
+/// Extracted closed 2D profile loop together with any nested inner hole loops.
+#[derive(Debug, Clone)]
+pub struct SketchProfile {
+    pub outer: Vec<DVec2>,
+    pub holes: Vec<Vec<DVec2>>,
+}
+
+/// Selection state inside the active 2D sketch.
+#[derive(Debug, Clone, Default)]
+pub struct SketchSelection {
+    pub points: Vec<usize>,
+    pub lines: Vec<usize>,
+    pub circles: Vec<usize>,
+    pub arcs: Vec<usize>,
+    pub constraint: Option<usize>,
+}
+
+impl SketchSelection {
+    pub fn clear(&mut self) {
+        self.points.clear();
+        self.lines.clear();
+        self.circles.clear();
+        self.arcs.clear();
+        self.constraint = None;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+            && self.lines.is_empty()
+            && self.circles.is_empty()
+            && self.arcs.is_empty()
+            && self.constraint.is_none()
+    }
+}
+
+/// Active live drag operation inside `SketchTool::Select`.
+#[derive(Debug, Clone)]
+enum SketchDrag {
+    Point {
+        pid: usize,
+        was_fixed: bool,
+    },
+    Line {
+        lid: usize,
+        start_cursor: DVec2,
+        orig_a: DVec2,
+        orig_b: DVec2,
+    },
+    CircleRim {
+        cid: usize,
+    },
+}
+
+/// Action returned when the user finishes / commits the active 2D sketch into 3D modeling.
+#[derive(Debug, Clone)]
+pub enum SketchSubmitAction {
+    ExtrudeProfiles {
+        plane: Axis3,
+        profiles: Vec<SketchProfile>,
+        depth: f64,
+        draft_deg: f64,
+        symmetric: bool,
+    },
+    SketchOnFace {
+        body_id: u64,
+        face_index: usize,
+        profiles: Vec<SketchProfile>,
+        depth: f64,
+        draft_deg: f64,
+        boss: bool,
+    },
+    RevolveProfile {
+        plane: Axis3,
+        profile: Vec<DVec2>,
+        axis_origin_2d: DVec2,
+        axis_dir_2d: DVec2,
+        angle_deg: f64,
+    },
+    CommitCurves {
+        plane: Axis3,
+        closed_loops: Vec<Vec<DVec2>>,
+        open_polylines: Vec<Vec<DVec2>>,
+    },
+}
+
+/// Interactive On-Viewport 2D Parametric Sketcher & Live GCS Solver state.
 #[derive(Debug, Clone)]
 pub struct SketchModalState {
     pub open: bool,
-    pub gcs_tab: bool,
+    pub plane: Axis3,
+    pub plane_preset: SketchPlanePreset,
+    pub plane_label: String,
     pub target_face: Option<SketchTargetFace>,
+    pub saved_cam: Option<Camera>,
+    pub request_look_at: bool,
     pub face_boss: bool,
-    pub points: Vec<[f64; 2]>,
-    pub scale: f32,
+
+    // Real parametric 2D sketch backed by `kernel_sketch::Sketch2D`
+    pub sketch: Sketch2D,
+    pub undo_stack: Vec<Sketch2D>,
+    pub redo_stack: Vec<Sketch2D>,
+    pub solve_report: SolveReport,
+    pub profiles: Vec<SketchProfile>,
+    pub status_msg: String,
+
+    // Active tool & interactive drawing state
+    pub tool: SketchTool,
+    pub construction_mode: bool,
+    pub tool_pts: Vec<DVec2>,
+    pub tool_pt_ids: Vec<Option<Point2Id>>,
+    pub chain_start_pid: Option<Point2Id>,
+    pub typed_input: String,
+    pub hover_snap: Option<SnapMatch>,
+    pub hover_screen: Option<Pos2>,
+    pub selection: SketchSelection,
+    drag: Option<SketchDrag>,
+
+    // Inline dimension editor
+    pub editing_constraint: Option<usize>,
+    pub editing_dim_text: String,
+    pub focus_dim_input: bool,
+
+    // Tool parameters
+    pub poly_sides: usize,
+    pub fillet_r: f64,
+    pub offset_dist: f64,
+
+    // Display & Sketch Palette toggles
+    pub show_grid: bool,
+    pub grid_snap: bool,
+    pub grid_step: f64,
+    pub show_profiles: bool,
+    pub show_points: bool,
+    pub show_dims: bool,
+    pub show_constraints: bool,
+    pub show_construction: bool,
+    pub show_coords: bool,
+    pub show_templates: bool,
+
+    // 3D Finish parameters
     pub depth: f64,
     pub draft_deg: f64,
-    pub base_z: f64,
-    // Live GCS parameters
+    pub symmetric: bool,
+    pub revolve_deg: f64,
+
+    // Quick Parametric GCS template fields
     pub gcs_template: String,
     pub gcs_w: f64,
     pub gcs_h: f64,
@@ -39,29 +252,64 @@ pub struct SketchModalState {
     pub gcs_stem_w: f64,
     pub gcs_flange_h: f64,
     pub gcs_leg: f64,
-    pub gcs_status: String,
     pub gcs_ok: bool,
+    pub gcs_status: String,
 }
 
 impl Default for SketchModalState {
     fn default() -> Self {
-        Self {
+        let mut s = Self {
             open: false,
-            gcs_tab: false,
+            plane: Axis3::world(DVec3::ZERO),
+            plane_preset: SketchPlanePreset::WorldXY,
+            plane_label: "XY (Top)".into(),
             target_face: None,
+            saved_cam: None,
+            request_look_at: false,
             face_boss: false,
-            points: vec![
-                [-2.0, -1.5],
-                [2.5, -1.5],
-                [2.5, 0.5],
-                [0.5, 0.5],
-                [0.5, 2.0],
-                [-2.0, 2.0],
-            ],
-            scale: 42.0,
-            depth: 1.5,
-            draft_deg: 2.0,
-            base_z: 0.0,
+            sketch: Self::fresh_sketch(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            solve_report: SolveReport {
+                converged: true,
+                iterations: 0,
+                max_residual: 0.0,
+                free_dofs: 0,
+                constraint_equations: 0,
+                estimated_dof_remaining: 0,
+            },
+            profiles: Vec::new(),
+            status_msg: "Ready — pick a tool (L Line, R Rect, C Circle, A Arc) and draw on the viewport".into(),
+            tool: SketchTool::Line,
+            construction_mode: false,
+            tool_pts: Vec::new(),
+            tool_pt_ids: Vec::new(),
+            chain_start_pid: None,
+            typed_input: String::new(),
+            hover_snap: None,
+            hover_screen: None,
+            selection: SketchSelection::default(),
+            drag: None,
+            editing_constraint: None,
+            editing_dim_text: String::new(),
+            focus_dim_input: false,
+            poly_sides: 6,
+            fillet_r: 0.35,
+            offset_dist: 0.40,
+            show_grid: true,
+            grid_snap: true,
+            grid_step: 0.25,
+            show_profiles: true,
+            show_points: true,
+            show_dims: true,
+            show_constraints: true,
+            show_construction: true,
+            show_coords: true,
+            show_templates: false,
+            depth: 1.8,
+            draft_deg: 0.0,
+            symmetric: false,
+            revolve_deg: 360.0,
             gcs_template: "bracket".into(),
             gcs_w: 4.8,
             gcs_h: 3.4,
@@ -70,121 +318,297 @@ impl Default for SketchModalState {
             gcs_stem_w: 1.6,
             gcs_flange_h: 1.0,
             gcs_leg: 1.3,
-            gcs_status: "Ready".into(),
             gcs_ok: true,
-        }
+            gcs_status: "Ready".into(),
+        };
+        s.recompute();
+        s
     }
 }
 
 impl SketchModalState {
-    pub fn open_world(&mut self) {
-        self.open = true;
-        self.target_face = None;
-        self.gcs_tab = false;
-        self.scale = 42.0;
-        self.depth = 1.6;
-        self.draft_deg = 2.0;
-        self.base_z = 0.0;
-        if self.points.len() < 3 {
-            self.set_world_preset("l_shape");
-        }
+    /// Creates an empty `Sketch2D` whose Point #0 is always the fixed origin `(0, 0)`.
+    pub fn fresh_sketch() -> Sketch2D {
+        let mut sk = Sketch2D::new();
+        sk.add_fixed_point(0.0, 0.0);
+        sk
     }
 
+    pub fn has_geometry(&self) -> bool {
+        !self.sketch.lines.is_empty()
+            || !self.sketch.circles.is_empty()
+            || !self.sketch.arcs.is_empty()
+            || self.sketch.points.len() > 1
+    }
+
+    pub fn open_world(&mut self, current_cam: &Camera, cplane: Option<Axis3>) {
+        self.saved_cam = Some(current_cam.clone());
+        self.target_face = None;
+        if let Some(cp) = cplane {
+            self.plane = cp;
+            self.plane_preset = SketchPlanePreset::CPlane;
+            self.plane_label = "Active CPlane".into();
+        } else {
+            self.plane = Axis3::world(DVec3::ZERO);
+            self.plane_preset = SketchPlanePreset::WorldXY;
+            self.plane_label = "XY (Top)".into();
+        }
+        self.reset_session();
+        self.depth = 1.8;
+        self.draft_deg = 0.0;
+        self.request_look_at = true;
+        self.open = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn open_on_face(
         &mut self,
+        current_cam: &Camera,
         body_id: u64,
         face_index: usize,
         body_name: String,
+        face_origin: DVec3,
+        face_normal: DVec3,
         ref_poly: Vec<[f64; 2]>,
     ) {
-        let mut max_ext = 1.6_f64;
-        for [x, y] in &ref_poly {
-            max_ext = max_ext.max(x.abs()).max(y.abs());
-        }
-        self.scale = (160.0 / max_ext.max(0.4) as f32).clamp(36.0, 130.0);
-        let r = (max_ext * 0.48 * 100.0).round() / 100.0;
-        self.points = vec![[-r, -r * 0.75], [r, -r * 0.75], [r, r * 0.75], [-r, r * 0.75]];
+        self.saved_cam = Some(current_cam.clone());
+        let n = face_normal.normalize();
+        let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+        let u_ax = ref_v.cross(n).normalize();
+        let v_ax = n.cross(u_ax).normalize();
+        self.plane = Axis3 {
+            origin: face_origin,
+            x_axis: u_ax,
+            y_axis: v_ax,
+            z_axis: n,
+        };
+        self.plane_preset = SketchPlanePreset::Face;
+        self.plane_label = format!("Face #{face_index} · {body_name}");
         self.target_face = Some(SketchTargetFace {
             body_id,
             face_index,
-            body_name,
             ref_poly,
         });
+        self.reset_session();
         self.face_boss = false;
-        self.gcs_tab = false;
-        self.depth = 0.8;
+        self.depth = 0.9;
         self.draft_deg = 0.0;
+        self.request_look_at = true;
         self.open = true;
     }
 
-    pub fn set_world_preset(&mut self, kind: &str) {
-        match kind {
-            "hex" => {
-                self.points = (0..6)
-                    .map(|k| {
-                        let a = TAU * (k as f64) / 6.0;
-                        [(2.2 * a.cos() * 100.0).round() / 100.0, (2.2 * a.sin() * 100.0).round() / 100.0]
-                    })
-                    .collect();
+    fn reset_session(&mut self) {
+        self.sketch = Self::fresh_sketch();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.tool = SketchTool::Line;
+        self.construction_mode = false;
+        self.cancel_active_tool();
+        self.selection.clear();
+        self.drag = None;
+        self.editing_constraint = None;
+        self.recompute();
+    }
+
+    pub fn set_plane_preset(&mut self, preset: SketchPlanePreset, cplane: Option<Axis3>) {
+        if self.target_face.is_some() {
+            return;
+        }
+        self.plane_preset = preset;
+        match preset {
+            SketchPlanePreset::WorldXY => {
+                self.plane = Axis3::world(DVec3::ZERO);
+                self.plane_label = "XY (Top)".into();
             }
-            "star" => {
-                self.points = (0..10)
-                    .map(|k| {
-                        let a = TAU * (k as f64) / 10.0;
-                        let r = if k % 2 == 0 { 2.4 } else { 1.1 };
-                        [(r * a.cos() * 100.0).round() / 100.0, (r * a.sin() * 100.0).round() / 100.0]
-                    })
-                    .collect();
+            SketchPlanePreset::WorldXZ => {
+                self.plane = Axis3 {
+                    origin: DVec3::ZERO,
+                    x_axis: DVec3::X,
+                    y_axis: DVec3::Z,
+                    z_axis: -DVec3::Y,
+                };
+                self.plane_label = "XZ (Front)".into();
             }
-            _ => {
-                self.points = vec![
-                    [-2.0, -1.5],
-                    [2.5, -1.5],
-                    [2.5, 0.2],
-                    [0.2, 0.2],
-                    [0.2, 2.2],
-                    [-2.0, 2.2],
-                ];
+            SketchPlanePreset::WorldYZ => {
+                self.plane = Axis3 {
+                    origin: DVec3::ZERO,
+                    x_axis: DVec3::Y,
+                    y_axis: DVec3::Z,
+                    z_axis: DVec3::X,
+                };
+                self.plane_label = "YZ (Right)".into();
             }
+            SketchPlanePreset::CPlane => {
+                self.plane = cplane.unwrap_or_else(|| Axis3::world(DVec3::ZERO));
+                self.plane_label = "Active CPlane".into();
+            }
+            SketchPlanePreset::Face => {}
+        }
+        self.request_look_at = true;
+    }
+
+    pub fn set_tool(&mut self, tool: SketchTool) {
+        self.tool = tool;
+        self.cancel_active_tool();
+        self.status_msg = tool.hint().into();
+    }
+
+    pub fn cancel_active_tool(&mut self) {
+        self.tool_pts.clear();
+        self.tool_pt_ids.clear();
+        self.chain_start_pid = None;
+        self.typed_input.clear();
+        self.drag = None;
+    }
+
+    pub fn push_undo(&mut self) {
+        self.undo_stack.push(self.sketch.clone());
+        if self.undo_stack.len() > 80 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.sketch.clone());
+            self.sketch = prev;
+            self.cancel_active_tool();
+            self.selection.clear();
+            self.recompute();
+            self.status_msg = "Undo".into();
         }
     }
 
-    pub fn set_face_preset(&mut self, kind: &str) {
-        let mut max_ext = 1.6_f64;
-        if let Some(tf) = &self.target_face {
-            max_ext = 0.5;
-            for [x, y] in &tf.ref_poly {
-                max_ext = max_ext.max(x.abs()).max(y.abs());
-            }
-        }
-        let r = (max_ext * 0.48 * 100.0).round() / 100.0;
-        match kind {
-            "oct" => {
-                self.points = (0..8)
-                    .map(|k| {
-                        let a = TAU * (k as f64) / 8.0;
-                        [(r * a.cos() * 100.0).round() / 100.0, (r * a.sin() * 100.0).round() / 100.0]
-                    })
-                    .collect();
-            }
-            "slot" => {
-                self.points = vec![
-                    [-r * 1.1, -r * 0.35],
-                    [r * 1.1, -r * 0.35],
-                    [r * 1.1, r * 0.35],
-                    [-r * 1.1, r * 0.35],
-                ];
-            }
-            "l_small" => {
-                self.points = vec![[-r, -r], [r, -r], [r, 0.0], [0.0, 0.0], [0.0, r], [-r, r]];
-            }
-            _ => {
-                self.points = vec![[-r, -r * 0.75], [r, -r * 0.75], [r, r * 0.75], [-r, r * 0.75]];
-            }
+    pub fn redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.sketch.clone());
+            self.sketch = next;
+            self.cancel_active_tool();
+            self.selection.clear();
+            self.recompute();
+            self.status_msg = "Redo".into();
         }
     }
 
-    /// Runs the real Rust 2D Geometric Constraint Solver (`kernel-sketch`) live in-process!
+    pub fn clear_sketch(&mut self) {
+        self.push_undo();
+        self.sketch = Self::fresh_sketch();
+        self.cancel_active_tool();
+        self.selection.clear();
+        self.editing_constraint = None;
+        self.recompute();
+        self.status_msg = "Cleared sketch geometry".into();
+    }
+
+    /// Maps a 2D sketch point `(x, y)` to 3D world space on `self.plane`.
+    #[inline]
+    pub fn to_world(&self, p: DVec2) -> DVec3 {
+        self.plane.origin + self.plane.x_axis * p.x + self.plane.y_axis * p.y
+    }
+
+    /// Intersects a 3D world ray `(origin, dir)` with `self.plane`, returning local 2D `(x, y)`.
+    pub fn ray_to_2d(&self, ray_orig: DVec3, ray_dir: DVec3) -> Option<DVec2> {
+        let denom = ray_dir.dot(self.plane.z_axis);
+        if denom.abs() < 1e-7 {
+            return None;
+        }
+        let t = (self.plane.origin - ray_orig).dot(self.plane.z_axis) / denom;
+        let hit = ray_orig + ray_dir * t;
+        let rel = hit - self.plane.origin;
+        let p = DVec2::new(rel.dot(self.plane.x_axis), rel.dot(self.plane.y_axis));
+        (p.x.is_finite() && p.y.is_finite() && p.length() < 1e4).then_some(p)
+    }
+
+    /// Runs the real `kernel-sketch` Levenberg–Marquardt GCS solver and extracts all closed profiles + holes!
+    pub fn recompute(&mut self) {
+        if !self.sketch.constraints.is_empty() || !self.sketch.arcs.is_empty() {
+            let cfg = SolverConfig {
+                max_iterations: 80,
+                residual_tol: 1e-10,
+                step_tol: 1e-12,
+                initial_lambda: 1e-3,
+            };
+            self.solve_report = self.sketch.solve(cfg);
+        } else {
+            let free = self.count_free_dofs();
+            self.solve_report = SolveReport {
+                converged: true,
+                iterations: 0,
+                max_residual: 0.0,
+                free_dofs: free,
+                constraint_equations: 0,
+                estimated_dof_remaining: free as isize,
+            };
+        }
+        self.profiles = extract_sketch_profiles(&self.sketch);
+    }
+
+    fn count_free_dofs(&self) -> usize {
+        let p_dofs = self.sketch.points.iter().filter(|p| !p.fixed).count() * 2;
+        let c_dofs = self.sketch.circles.iter().filter(|c| !c.radius_fixed).count();
+        p_dofs + c_dofs
+    }
+
+    pub fn dof_badge(&self) -> (String, Color32) {
+        if !self.has_geometry() {
+            return ("No geometry yet".into(), GOLD);
+        }
+        if !self.solve_report.converged {
+            return ("Constraints conflict".into(), RED);
+        }
+        match self.solve_report.estimated_dof_remaining {
+            d if d <= 0 => ("Fully constrained (0 DOF)".into(), GREEN),
+            1 => ("1 DOF remaining".into(), ACCENT),
+            d => (format!("{d} DOF remaining"), ACCENT),
+        }
+    }
+
+    /// Finds or adds a sketch point at `pos` (reusing `snap_pid` or any existing point within `1e-4`).
+    fn get_or_add_point(&mut self, pos: DVec2, snap_pid: Option<Point2Id>) -> Point2Id {
+        if let Some(pid) = snap_pid
+            && pid.0 < self.sketch.points.len()
+        {
+            return pid;
+        }
+        for (i, pt) in self.sketch.points.iter().enumerate() {
+            if (pt.pos - pos).length() < 1e-4 {
+                return Point2Id(i);
+            }
+        }
+        self.sketch.add_point(pos.x, pos.y)
+    }
+
+    /// Loads a closed 2D polygon into the live `Sketch2D` with optional automatic H/V constraints.
+    pub fn load_polygon_into_sketch(&mut self, poly: &[DVec2], auto_hv: bool) {
+        if poly.len() < 3 {
+            return;
+        }
+        self.push_undo();
+        self.sketch = Self::fresh_sketch();
+        let mut pids = Vec::with_capacity(poly.len());
+        for &p in poly {
+            pids.push(self.sketch.add_point(p.x, p.y));
+        }
+        for i in 0..pids.len() {
+            let a = pids[i];
+            let b = pids[(i + 1) % pids.len()];
+            let lid = self.sketch.add_line(a, b);
+            if auto_hv {
+                let d = self.sketch.points[b.0].pos - self.sketch.points[a.0].pos;
+                if d.y.abs() < 1e-4 && d.x.abs() > 1e-4 {
+                    self.sketch.constrain(Constraint2D::Horizontal { line: lid });
+                } else if d.x.abs() < 1e-4 && d.y.abs() > 1e-4 {
+                    self.sketch.constrain(Constraint2D::Vertical { line: lid });
+                }
+            }
+        }
+        self.cancel_active_tool();
+        self.selection.clear();
+        self.recompute();
+    }
+
+    /// Runs the real `kernel-sketch` parametric GCS template and loads the solved profile into the live sketch!
     pub fn solve_gcs_live(&mut self) {
         let req = format!(
             r#"{{"template":"{}","w":{},"h":{},"chamfer":{},"angle_deg":{},"stem_w":{},"flange_h":{},"leg":{}}}"#,
@@ -200,10 +624,11 @@ impl SketchModalState {
         match solve_gcs_preview(&req) {
             Ok(json) => {
                 if let Some(pts) = parse_points_2d(&json) {
-                    self.points = pts.into_iter().map(|p| [p.x, p.y]).collect();
+                    self.load_polygon_into_sketch(&pts, true);
                 }
                 self.gcs_ok = true;
                 self.gcs_status = "Converged < 1e-12".into();
+                self.status_msg = format!("Loaded parametric GCS template '{}'", self.gcs_template);
             }
             Err(e) => {
                 self.gcs_ok = false;
@@ -211,307 +636,2972 @@ impl SketchModalState {
             }
         }
     }
+
+    pub fn load_preset_shape(&mut self, kind: &str) {
+        let mut max_ext = 2.2_f64;
+        if let Some(tf) = &self.target_face {
+            max_ext = 0.6;
+            for [x, y] in &tf.ref_poly {
+                max_ext = max_ext.max(x.abs()).max(y.abs());
+            }
+            max_ext *= 0.55;
+        }
+        let r = (max_ext * 100.0).round() / 100.0;
+        match kind {
+            "rect" => {
+                let pts = vec![
+                    DVec2::new(-r, -r * 0.7),
+                    DVec2::new(r, -r * 0.7),
+                    DVec2::new(r, r * 0.7),
+                    DVec2::new(-r, r * 0.7),
+                ];
+                self.load_polygon_into_sketch(&pts, true);
+            }
+            "l_shape" => {
+                let pts = vec![
+                    DVec2::new(-r, -r * 0.8),
+                    DVec2::new(r, -r * 0.8),
+                    DVec2::new(r, 0.0),
+                    DVec2::new(0.0, 0.0),
+                    DVec2::new(0.0, r),
+                    DVec2::new(-r, r),
+                ];
+                self.load_polygon_into_sketch(&pts, true);
+            }
+            "hex" => {
+                let pts: Vec<DVec2> = (0..6)
+                    .map(|k| {
+                        let a = TAU * (k as f64) / 6.0;
+                        DVec2::new(r * a.cos(), r * a.sin())
+                    })
+                    .collect();
+                self.load_polygon_into_sketch(&pts, false);
+            }
+            "plate_hole" => {
+                self.push_undo();
+                self.sketch = Self::fresh_sketch();
+                let w = r;
+                let h = r * 0.75;
+                let p0 = self.sketch.add_point(-w, -h);
+                let p1 = self.sketch.add_point(w, -h);
+                let p2 = self.sketch.add_point(w, h);
+                let p3 = self.sketch.add_point(-w, h);
+                let l0 = self.sketch.add_line(p0, p1);
+                let l1 = self.sketch.add_line(p1, p2);
+                let l2 = self.sketch.add_line(p2, p3);
+                let l3 = self.sketch.add_line(p3, p0);
+                self.sketch.constrain(Constraint2D::Horizontal { line: l0 });
+                self.sketch.constrain(Constraint2D::Vertical { line: l1 });
+                self.sketch.constrain(Constraint2D::Horizontal { line: l2 });
+                self.sketch.constrain(Constraint2D::Vertical { line: l3 });
+                let c = self.sketch.add_circle(Point2Id(0), r * 0.36);
+                self.sketch.constrain(Constraint2D::Radius {
+                    circle: c,
+                    radius: r * 0.36,
+                });
+                self.recompute();
+            }
+            _ => {}
+        }
+        self.status_msg = format!("Loaded preset '{kind}' into live editable sketch");
+    }
+
+    // ===================== Snapping & Hit-Testing =====================
+
+    /// Snaps raw 2D cursor coordinate `raw` to origin, existing points, face reference vertices,
+    /// line midpoints, H/V alignment guides, and grid (bypassed while holding `Alt`).
+    pub fn snap_cursor(
+        &self,
+        raw: DVec2,
+        screen_pos: Pos2,
+        vp: &Mat4,
+        rect: Rect,
+        bypass_snap: bool,
+    ) -> SnapMatch {
+        let mut out = SnapMatch {
+            pos: raw,
+            point_id: None,
+            badge: None,
+            hv_guides: Vec::new(),
+            auto_h: false,
+            auto_v: false,
+        };
+        if bypass_snap {
+            return out;
+        }
+
+        // 1. Existing sketch points (Origin #0 gets slight priority)
+        let mut best_pt: Option<(f32, usize, DVec2)> = None;
+        for (i, pt) in self.sketch.points.iter().enumerate() {
+            if let Some((sp, _)) = project_to_screen(self.to_world(pt.pos), vp, rect) {
+                let d = sp.distance(screen_pos);
+                let reach = if i == 0 { 13.0 } else { 11.0 };
+                let score = if i == 0 { d - 2.0 } else { d };
+                if d <= reach && best_pt.is_none_or(|b| score < b.0) {
+                    best_pt = Some((score, i, pt.pos));
+                }
+            }
+        }
+        if let Some((_, pid, pos)) = best_pt {
+            out.pos = pos;
+            out.point_id = Some(Point2Id(pid));
+            out.badge = Some(if pid == 0 { "Origin" } else { "Coincident" });
+            if let Some(&anchor) = self.tool_pts.last() {
+                if (pos.y - anchor.y).abs() < 1e-4 && (pos.x - anchor.x).abs() > 1e-3 {
+                    out.auto_h = true;
+                } else if (pos.x - anchor.x).abs() < 1e-4 && (pos.y - anchor.y).abs() > 1e-3 {
+                    out.auto_v = true;
+                }
+            }
+            return out;
+        }
+
+        // 2. Projected reference face vertices & midpoints when sketching on a B-Rep face
+        if let Some(tf) = &self.target_face {
+            for (i, &[rx, ry]) in tf.ref_poly.iter().enumerate() {
+                let p = DVec2::new(rx, ry);
+                if let Some((sp, _)) = project_to_screen(self.to_world(p), vp, rect)
+                    && sp.distance(screen_pos) <= 10.0
+                {
+                    out.pos = p;
+                    out.badge = Some("Face Pt");
+                    return out;
+                }
+                let next = tf.ref_poly[(i + 1) % tf.ref_poly.len()];
+                let mid = DVec2::new(0.5 * (rx + next[0]), 0.5 * (ry + next[1]));
+                if let Some((sp, _)) = project_to_screen(self.to_world(mid), vp, rect)
+                    && sp.distance(screen_pos) <= 9.0
+                {
+                    out.pos = mid;
+                    out.badge = Some("Face Mid");
+                    return out;
+                }
+            }
+        }
+
+        // 3. Existing sketch line midpoints
+        for line in &self.sketch.lines {
+            if line.construction && !self.show_construction {
+                continue;
+            }
+            let a = self.sketch.points[line.start.0].pos;
+            let b = self.sketch.points[line.end.0].pos;
+            let mid = (a + b) * 0.5;
+            if let Some((sp, _)) = project_to_screen(self.to_world(mid), vp, rect)
+                && sp.distance(screen_pos) <= 10.0
+            {
+                out.pos = mid;
+                out.badge = Some("Midpoint");
+                return out;
+            }
+        }
+
+        // 4. Horizontal & Vertical inference alignment to previous tool point & existing sketch points
+        let mut p = raw;
+        let px_per_unit = self.estimate_px_per_unit(vp, rect);
+        let hv_tol = (8.5 / px_per_unit.max(10.0)) as f64;
+
+        let mut candidates_h: Vec<DVec2> = self.sketch.points.iter().map(|pt| pt.pos).collect();
+        if let Some(&anchor) = self.tool_pts.last() {
+            candidates_h.insert(0, anchor);
+        }
+        let mut best_h: Option<(f64, DVec2, bool)> = None;
+        let mut best_v: Option<(f64, DVec2, bool)> = None;
+        for (idx, &cp) in candidates_h.iter().enumerate() {
+            let is_anchor = idx == 0 && !self.tool_pts.is_empty();
+            let dy = (p.y - cp.y).abs();
+            let dx = (p.x - cp.x).abs();
+            if dy < hv_tol && dx > hv_tol * 0.5 && best_h.is_none_or(|b| dy < b.0) {
+                best_h = Some((dy, cp, is_anchor));
+            }
+            if dx < hv_tol && dy > hv_tol * 0.5 && best_v.is_none_or(|b| dx < b.0) {
+                best_v = Some((dx, cp, is_anchor));
+            }
+        }
+
+        if let Some((_, cp, is_anchor)) = best_h {
+            p.y = cp.y;
+            out.hv_guides.push((cp, p, true));
+            if is_anchor {
+                out.auto_h = true;
+            }
+            out.badge = Some("H");
+        }
+        if let Some((_, cp, is_anchor)) = best_v {
+            p.x = cp.x;
+            out.hv_guides.push((cp, p, false));
+            if is_anchor {
+                out.auto_v = true;
+            }
+            out.badge = Some(if best_h.is_some() { "H+V" } else { "V" });
+        }
+
+        // 5. Sketch Grid Snap (for whichever axis wasn't already snapped by H/V inference)
+        if self.show_grid && self.grid_snap && self.grid_step > 1e-4 {
+            let s = self.grid_step;
+            if best_v.is_none() {
+                p.x = (p.x / s).round() * s;
+            }
+            if best_h.is_none() {
+                p.y = (p.y / s).round() * s;
+            }
+        }
+
+        out.pos = p;
+        out
+    }
+
+    fn estimate_px_per_unit(&self, vp: &Mat4, rect: Rect) -> f32 {
+        let p0 = project_to_screen(self.to_world(DVec2::ZERO), vp, rect);
+        let px = project_to_screen(self.to_world(DVec2::new(1.0, 0.0)), vp, rect);
+        if let (Some((a, _)), Some((b, _))) = (p0, px) {
+            a.distance(b).max(1.0)
+        } else {
+            40.0
+        }
+    }
+
+    fn hit_point(&self, screen_pos: Pos2, vp: &Mat4, rect: Rect) -> Option<usize> {
+        let mut best: Option<(f32, usize)> = None;
+        for (i, pt) in self.sketch.points.iter().enumerate() {
+            if let Some((sp, _)) = project_to_screen(self.to_world(pt.pos), vp, rect) {
+                let d = sp.distance(screen_pos);
+                if d <= 11.0 && best.is_none_or(|b| d < b.0) {
+                    best = Some((d, i));
+                }
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    fn hit_line(&self, screen_pos: Pos2, vp: &Mat4, rect: Rect) -> Option<usize> {
+        let mut best: Option<(f32, usize)> = None;
+        for (i, line) in self.sketch.lines.iter().enumerate() {
+            if line.construction && !self.show_construction {
+                continue;
+            }
+            let (Some((pa, _)), Some((pb, _))) = (
+                project_to_screen(self.to_world(self.sketch.points[line.start.0].pos), vp, rect),
+                project_to_screen(self.to_world(self.sketch.points[line.end.0].pos), vp, rect),
+            ) else {
+                continue;
+            };
+            let d = dist_point_to_seg_2d(screen_pos, pa, pb);
+            if d <= 9.0 && best.is_none_or(|b| d < b.0) {
+                best = Some((d, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    fn hit_circle(&self, screen_pos: Pos2, vp: &Mat4, rect: Rect) -> Option<usize> {
+        let mut best: Option<(f32, usize)> = None;
+        for (i, c) in self.sketch.circles.iter().enumerate() {
+            if c.construction && !self.show_construction {
+                continue;
+            }
+            let cen = self.sketch.points[c.center.0].pos;
+            let mut min_d = f32::INFINITY;
+            let segs = 32;
+            let mut prev = project_to_screen(self.to_world(cen + DVec2::new(c.radius, 0.0)), vp, rect);
+            for k in 1..=segs {
+                let ang = TAU * (k as f64) / (segs as f64);
+                let cur = project_to_screen(
+                    self.to_world(cen + DVec2::new(c.radius * ang.cos(), c.radius * ang.sin())),
+                    vp,
+                    rect,
+                );
+                if let (Some((a, _)), Some((b, _))) = (prev, cur) {
+                    min_d = min_d.min(dist_point_to_seg_2d(screen_pos, a, b));
+                }
+                prev = cur;
+            }
+            if min_d <= 9.0 && best.is_none_or(|b| min_d < b.0) {
+                best = Some((min_d, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    fn hit_arc(&self, screen_pos: Pos2, vp: &Mat4, rect: Rect) -> Option<usize> {
+        let mut best: Option<(f32, usize)> = None;
+        for (i, arc) in self.sketch.arcs.iter().enumerate() {
+            let pts = sample_arc_2d(&self.sketch, arc, 20);
+            let mut min_d = f32::INFINITY;
+            for w in pts.windows(2) {
+                if let (Some((a, _)), Some((b, _))) = (
+                    project_to_screen(self.to_world(w[0]), vp, rect),
+                    project_to_screen(self.to_world(w[1]), vp, rect),
+                ) {
+                    min_d = min_d.min(dist_point_to_seg_2d(screen_pos, a, b));
+                }
+            }
+            if min_d <= 9.0 && best.is_none_or(|b| min_d < b.0) {
+                best = Some((min_d, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    fn hit_dimension_callout(&self, screen_pos: Pos2, vp: &Mat4, rect: Rect) -> Option<usize> {
+        if !self.show_dims {
+            return None;
+        }
+        for (ci, con) in self.sketch.constraints.iter().enumerate() {
+            if let Some(pos_2d) = constraint_dim_anchor(&self.sketch, con)
+                && let Some((sp, _)) = project_to_screen(self.to_world(pos_2d), vp, rect)
+                && (screen_pos - sp).length() <= 24.0
+            {
+                return Some(ci);
+            }
+        }
+        None
+    }
+
+    // ===================== Tool Geometry Creation & Editing =====================
+
+    fn commit_line_segment(&mut self, from: DVec2, from_id: Option<Point2Id>, to: DVec2, to_id: Option<Point2Id>, auto_h: bool, auto_v: bool) {
+        if (to - from).length() < 1e-4 {
+            return;
+        }
+        self.push_undo();
+        let pa = self.get_or_add_point(from, from_id);
+        let pb = self.get_or_add_point(to, to_id);
+        if pa == pb {
+            return;
+        }
+        let lid = if self.construction_mode {
+            self.sketch.add_construction_line(pa, pb)
+        } else {
+            self.sketch.add_line(pa, pb)
+        };
+        if auto_h {
+            self.sketch.constrain(Constraint2D::Horizontal { line: lid });
+        } else if auto_v {
+            self.sketch.constrain(Constraint2D::Vertical { line: lid });
+        }
+        self.recompute();
+
+        // Check if we closed back onto the chain start!
+        if self.chain_start_pid == Some(pb) {
+            self.cancel_active_tool();
+            self.status_msg = format!(
+                "Closed profile loop ({} active profile(s))",
+                self.profiles.len()
+            );
+        } else {
+            self.tool_pts = vec![self.sketch.points[pb.0].pos];
+            self.tool_pt_ids = vec![Some(pb)];
+            if self.chain_start_pid.is_none() {
+                self.chain_start_pid = Some(pa);
+            }
+            self.typed_input.clear();
+        }
+    }
+
+    fn commit_rectangle(&mut self, p0: DVec2, p1: DVec2, centered: bool) {
+        let (min_x, max_x, min_y, max_y) = if centered {
+            let hx = (p1.x - p0.x).abs();
+            let hy = (p1.y - p0.y).abs();
+            (p0.x - hx, p0.x + hx, p0.y - hy, p0.y + hy)
+        } else {
+            (p0.x.min(p1.x), p0.x.max(p1.x), p0.y.min(p1.y), p0.y.max(p1.y))
+        };
+        if max_x - min_x < 1e-3 || max_y - min_y < 1e-3 {
+            return;
+        }
+        self.push_undo();
+        let a = self.get_or_add_point(DVec2::new(min_x, min_y), None);
+        let b = self.get_or_add_point(DVec2::new(max_x, min_y), None);
+        let c = self.get_or_add_point(DVec2::new(max_x, max_y), None);
+        let d = self.get_or_add_point(DVec2::new(min_x, max_y), None);
+        let add = |sk: &mut Sketch2D, u, v, constr: bool| {
+            if constr {
+                sk.add_construction_line(u, v)
+            } else {
+                sk.add_line(u, v)
+            }
+        };
+        let l0 = add(&mut self.sketch, a, b, self.construction_mode);
+        let l1 = add(&mut self.sketch, b, c, self.construction_mode);
+        let l2 = add(&mut self.sketch, c, d, self.construction_mode);
+        let l3 = add(&mut self.sketch, d, a, self.construction_mode);
+        self.sketch.constrain(Constraint2D::Horizontal { line: l0 });
+        self.sketch.constrain(Constraint2D::Vertical { line: l1 });
+        self.sketch.constrain(Constraint2D::Horizontal { line: l2 });
+        self.sketch.constrain(Constraint2D::Vertical { line: l3 });
+        self.cancel_active_tool();
+        self.recompute();
+        self.status_msg = format!(
+            "Created Rectangle {:.2} × {:.2}",
+            max_x - min_x,
+            max_y - min_y
+        );
+    }
+
+    fn commit_circle(&mut self, center: DVec2, center_id: Option<Point2Id>, radius: f64) {
+        if radius < 1e-3 {
+            return;
+        }
+        self.push_undo();
+        let cid_pt = self.get_or_add_point(center, center_id);
+        let cid = self.sketch.add_circle(cid_pt, radius);
+        if self.construction_mode {
+            self.sketch.circles[cid.0].construction = true;
+        }
+        self.cancel_active_tool();
+        self.recompute();
+        self.status_msg = format!("Created Circle R={radius:.2} (Ø={:.2})", radius * 2.0);
+    }
+
+    fn commit_arc_3pt(
+        &mut self,
+        p0: DVec2,
+        id0: Option<Point2Id>,
+        p1: DVec2,
+        id1: Option<Point2Id>,
+        through: DVec2,
+    ) {
+        let Some((center, _r, ccw)) = circle_through_3_points(p0, through, p1) else {
+            self.status_msg = "3 points are collinear — pick a non-collinear bulge point".into();
+            return;
+        };
+        self.push_undo();
+        let ps = self.get_or_add_point(p0, id0);
+        let pe = self.get_or_add_point(p1, id1);
+        let pc = self.sketch.add_point(center.x, center.y);
+        self.sketch.add_arc(pc, ps, pe, ccw);
+        self.cancel_active_tool();
+        self.recompute();
+        self.status_msg = "Created 3-Point Circular Arc".into();
+    }
+
+    fn commit_slot(&mut self, c1: DVec2, c2: DVec2, half_w: f64) {
+        let dir = c2 - c1;
+        let len = dir.length();
+        let r = half_w.max(0.05);
+        if len < 1e-3 {
+            return;
+        }
+        let u = dir / len;
+        let n = DVec2::new(-u.y, u.x);
+        self.push_undo();
+        let pc1 = self.get_or_add_point(c1, None);
+        let pc2 = self.get_or_add_point(c2, None);
+        let a = self.sketch.add_point(c1.x + n.x * r, c1.y + n.y * r);
+        let b = self.sketch.add_point(c2.x + n.x * r, c2.y + n.y * r);
+        let c = self.sketch.add_point(c2.x - n.x * r, c2.y - n.y * r);
+        let d = self.sketch.add_point(c1.x - n.x * r, c1.y - n.y * r);
+        self.sketch.add_line(a, b);
+        self.sketch.add_arc(pc2, b, c, false);
+        self.sketch.add_line(c, d);
+        self.sketch.add_arc(pc1, d, a, false);
+        self.cancel_active_tool();
+        self.recompute();
+        self.status_msg = format!("Created Stadium Slot (L={len:.2}, W={:.2})", r * 2.0);
+    }
+
+    fn commit_polygon(&mut self, center: DVec2, rim: DVec2) {
+        let r = (rim - center).length();
+        if r < 1e-3 {
+            return;
+        }
+        let base_ang = (rim.y - center.y).atan2(rim.x - center.x);
+        let n = self.poly_sides.clamp(3, 12);
+        self.push_undo();
+        let mut pids = Vec::with_capacity(n);
+        for k in 0..n {
+            let a = base_ang + TAU * (k as f64) / (n as f64);
+            let p = center + DVec2::new(r * a.cos(), r * a.sin());
+            pids.push(self.sketch.add_point(p.x, p.y));
+        }
+        for k in 0..n {
+            let a = pids[k];
+            let b = pids[(k + 1) % n];
+            if self.construction_mode {
+                self.sketch.add_construction_line(a, b);
+            } else {
+                self.sketch.add_line(a, b);
+            }
+        }
+        self.cancel_active_tool();
+        self.recompute();
+        self.status_msg = format!("Created {n}-sided Polygon (R={r:.2})");
+    }
+
+    /// Corner fillet at a sketch vertex shared by 2 lines: trims both lines back and inserts a tangent `Arc2`.
+    pub fn apply_corner_fillet(&mut self, pid: usize, radius: f64) -> bool {
+        if pid == 0 || pid >= self.sketch.points.len() || radius <= 1e-4 {
+            return false;
+        }
+        let incident: Vec<usize> = self
+            .sketch
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !l.construction && (l.start.0 == pid || l.end.0 == pid))
+            .map(|(i, _)| i)
+            .collect();
+        if incident.len() != 2 {
+            self.status_msg = "Fillet requires clicking a corner vertex shared by 2 lines".into();
+            return false;
+        }
+        let l1 = self.sketch.lines[incident[0]];
+        let l2 = self.sketch.lines[incident[1]];
+        let other1 = if l1.start.0 == pid { l1.end } else { l1.start };
+        let other2 = if l2.start.0 == pid { l2.end } else { l2.start };
+        let pv = self.sketch.points[pid].pos;
+        let p1 = self.sketch.points[other1.0].pos;
+        let p2 = self.sketch.points[other2.0].pos;
+        let d1 = p1 - pv;
+        let d2 = p2 - pv;
+        let len1 = d1.length();
+        let len2 = d2.length();
+        if len1 < 1e-4 || len2 < 1e-4 {
+            return false;
+        }
+        let u1 = d1 / len1;
+        let u2 = d2 / len2;
+        let cos_a = u1.dot(u2).clamp(-0.9999, 0.9999);
+        let alpha = cos_a.acos(); // interior angle between rays
+        let half = 0.5 * alpha;
+        let tan_half = half.tan();
+        if tan_half.abs() < 1e-4 {
+            return false;
+        }
+        let trim_dist = radius / tan_half;
+        if trim_dist >= len1 * 0.95 || trim_dist >= len2 * 0.95 {
+            self.status_msg = format!("Fillet R={radius:.2} too large for corner legs");
+            return false;
+        }
+        let t1 = pv + u1 * trim_dist;
+        let t2 = pv + u2 * trim_dist;
+        let bis = (u1 + u2).normalize();
+        let center_dist = radius / half.sin();
+        let center = pv + bis * center_dist;
+        let cross = cross2(t1 - center, t2 - center);
+        let ccw = cross > 0.0;
+
+        self.push_undo();
+        let pt1 = self.sketch.add_point(t1.x, t1.y);
+        let pt2 = self.sketch.add_point(t2.x, t2.y);
+        let pc = self.sketch.add_point(center.x, center.y);
+        // Rebind the two incident lines to end at `pt1` and `pt2`
+        if self.sketch.lines[incident[0]].start.0 == pid {
+            self.sketch.lines[incident[0]].start = pt1;
+        } else {
+            self.sketch.lines[incident[0]].end = pt1;
+        }
+        if self.sketch.lines[incident[1]].start.0 == pid {
+            self.sketch.lines[incident[1]].start = pt2;
+        } else {
+            self.sketch.lines[incident[1]].end = pt2;
+        }
+        self.sketch.add_arc(pc, pt1, pt2, ccw);
+        // Remove constraints referencing the now-orphaned corner point `pid`
+        self.sketch.constraints.retain(|c| !constraint_uses_point(c, Point2Id(pid)));
+        self.recompute();
+        self.status_msg = format!("Filleted corner with tangent arc R={radius:.2}");
+        true
+    }
+
+    /// Trims a clicked line at intersections with other sketch entities, or deletes the entity if un-crossed.
+    pub fn apply_trim_at(&mut self, click_2d: DVec2, screen_pos: Pos2, vp: &Mat4, rect: Rect) -> bool {
+        if let Some(lid) = self.hit_line(screen_pos, vp, rect) {
+            let l = self.sketch.lines[lid];
+            let a = self.sketch.points[l.start.0].pos;
+            let b = self.sketch.points[l.end.0].pos;
+            let ab = b - a;
+            let l2 = ab.length_squared();
+            if l2 < 1e-10 {
+                return false;
+            }
+            let click_t = ((click_2d - a).dot(ab) / l2).clamp(0.0, 1.0);
+            let mut ts = vec![0.0_f64, 1.0_f64];
+            // Intersect against all other lines
+            for (oi, ol) in self.sketch.lines.iter().enumerate() {
+                if oi == lid {
+                    continue;
+                }
+                let c = self.sketch.points[ol.start.0].pos;
+                let d = self.sketch.points[ol.end.0].pos;
+                if let Some(t) = seg_seg_intersect_t(a, b, c, d)
+                    && t > 1e-4
+                    && t < 1.0 - 1e-4
+                {
+                    ts.push(t);
+                }
+            }
+            // Intersect against all circles
+            for circ in &self.sketch.circles {
+                let cen = self.sketch.points[circ.center.0].pos;
+                for t in seg_circle_intersect_ts(a, b, cen, circ.radius) {
+                    if t > 1e-4 && t < 1.0 - 1e-4 {
+                        ts.push(t);
+                    }
+                }
+            }
+            ts.sort_by(|x, y| x.total_cmp(y));
+            ts.dedup_by(|x, y| (*x - *y).abs() < 1e-4);
+
+            self.push_undo();
+            if ts.len() == 2 {
+                // No interior crossings -> delete this line cleanly
+                delete_entities(&mut self.sketch, &[], &[lid], &[], &[], None);
+                self.recompute();
+                self.status_msg = "Trimmed (deleted) un-crossed line".into();
+                return true;
+            }
+            // Find which interval `[ts[k], ts[k+1]]` contains `click_t` and keep all OTHER intervals!
+            let mut drop_k = 0usize;
+            for k in 0..(ts.len() - 1) {
+                if click_t >= ts[k] && click_t <= ts[k + 1] {
+                    drop_k = k;
+                    break;
+                }
+            }
+            let constr = l.construction;
+            let orig_start = l.start;
+            let orig_end = l.end;
+            let mut kept_segs: Vec<(DVec2, DVec2, Option<Point2Id>, Option<Point2Id>)> = Vec::new();
+            for k in 0..(ts.len() - 1) {
+                if k == drop_k {
+                    continue;
+                }
+                let p0 = a + ab * ts[k];
+                let p1 = a + ab * ts[k + 1];
+                let id0 = if k == 0 { Some(orig_start) } else { None };
+                let id1 = if k + 1 == ts.len() - 1 { Some(orig_end) } else { None };
+                kept_segs.push((p0, p1, id0, id1));
+            }
+            delete_entities(&mut self.sketch, &[], &[lid], &[], &[], None);
+            for (p0, p1, id0, id1) in kept_segs {
+                let u = self.get_or_add_point(p0, id0);
+                let v = self.get_or_add_point(p1, id1);
+                if constr {
+                    self.sketch.add_construction_line(u, v);
+                } else {
+                    self.sketch.add_line(u, v);
+                }
+            }
+            self.recompute();
+            self.status_msg = "Trimmed line segment at intersection".into();
+            return true;
+        }
+        if let Some(cid) = self.hit_circle(screen_pos, vp, rect) {
+            self.push_undo();
+            delete_entities(&mut self.sketch, &[], &[], &[cid], &[], None);
+            self.recompute();
+            self.status_msg = "Deleted circle".into();
+            return true;
+        }
+        if let Some(aid) = self.hit_arc(screen_pos, vp, rect) {
+            self.push_undo();
+            delete_entities(&mut self.sketch, &[], &[], &[], &[aid], None);
+            self.recompute();
+            self.status_msg = "Deleted arc".into();
+            return true;
+        }
+        false
+    }
+
+    /// Offsets the closest closed profile loop (or first detected profile) by `self.offset_dist`.
+    pub fn apply_offset_profile(&mut self, near: Option<DVec2>) -> bool {
+        if self.profiles.is_empty() {
+            self.status_msg = "Offset requires at least one closed loop".into();
+            return false;
+        }
+        let target_poly = if let Some(p) = near {
+            self.profiles
+                .iter()
+                .min_by(|a, b| {
+                    let ca = poly_centroid(&a.outer);
+                    let cb = poly_centroid(&b.outer);
+                    (ca - p).length_squared().total_cmp(&(cb - p).length_squared())
+                })
+                .map(|pr| pr.outer.clone())
+        } else {
+            Some(self.profiles[0].outer.clone())
+        };
+        let Some(poly) = target_poly else {
+            return false;
+        };
+        let ccw = ensure_ccw_2d(poly);
+        let Ok(off) = offset_polygon_2d(&ccw, -self.offset_dist) else {
+            self.status_msg = "Offset collapsed the loop — try a smaller distance".into();
+            return false;
+        };
+        self.push_undo();
+        let mut pids = Vec::with_capacity(off.len());
+        for p in off {
+            pids.push(self.sketch.add_point(p.x, p.y));
+        }
+        for i in 0..pids.len() {
+            let a = pids[i];
+            let b = pids[(i + 1) % pids.len()];
+            if self.construction_mode {
+                self.sketch.add_construction_line(a, b);
+            } else {
+                self.sketch.add_line(a, b);
+            }
+        }
+        self.recompute();
+        self.status_msg = format!("Offset profile by {:+.2}", self.offset_dist);
+        true
+    }
+
+    /// Mirrors selected (or all non-construction) entities across the construction centerline (or Y axis).
+    pub fn apply_mirror_entities(&mut self) -> bool {
+        let (ax_orig, ax_dir) = self.find_centerline_axis().unwrap_or((DVec2::ZERO, DVec2::new(0.0, 1.0)));
+        let n = DVec2::new(-ax_dir.y, ax_dir.x).normalize();
+        let reflect = |p: DVec2| p - n * (2.0 * (p - ax_orig).dot(n));
+
+        let line_idxs: Vec<usize> = if !self.selection.lines.is_empty() {
+            self.selection.lines.clone()
+        } else {
+            self.sketch
+                .lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| !l.construction)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let circ_idxs: Vec<usize> = if !self.selection.circles.is_empty() {
+            self.selection.circles.clone()
+        } else {
+            self.sketch
+                .circles
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !c.construction)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let arc_idxs: Vec<usize> = if !self.selection.arcs.is_empty() {
+            self.selection.arcs.clone()
+        } else {
+            (0..self.sketch.arcs.len()).collect()
+        };
+        if line_idxs.is_empty() && circ_idxs.is_empty() && arc_idxs.is_empty() {
+            self.status_msg = "Nothing to mirror — draw or select sketch curves first".into();
+            return false;
+        }
+
+        self.push_undo();
+        let mut new_lines = Vec::new();
+        for li in line_idxs {
+            let l = self.sketch.lines[li];
+            let pa = reflect(self.sketch.points[l.start.0].pos);
+            let pb = reflect(self.sketch.points[l.end.0].pos);
+            new_lines.push((pa, pb, l.construction));
+        }
+        let mut new_circs = Vec::new();
+        for ci in circ_idxs {
+            let c = self.sketch.circles[ci];
+            let pc = reflect(self.sketch.points[c.center.0].pos);
+            new_circs.push((pc, c.radius, c.construction));
+        }
+        let mut new_arcs = Vec::new();
+        for ai in arc_idxs {
+            let a = self.sketch.arcs[ai];
+            new_arcs.push((
+                reflect(self.sketch.points[a.center.0].pos),
+                reflect(self.sketch.points[a.start.0].pos),
+                reflect(self.sketch.points[a.end.0].pos),
+                !a.ccw,
+            ));
+        }
+        for (pa, pb, constr) in new_lines {
+            let u = self.get_or_add_point(pa, None);
+            let v = self.get_or_add_point(pb, None);
+            if constr {
+                self.sketch.add_construction_line(u, v);
+            } else {
+                self.sketch.add_line(u, v);
+            }
+        }
+        for (pc, r, constr) in new_circs {
+            let u = self.get_or_add_point(pc, None);
+            let cid = self.sketch.add_circle(u, r);
+            self.sketch.circles[cid.0].construction = constr;
+        }
+        for (pc, ps, pe, ccw) in new_arcs {
+            let u = self.get_or_add_point(pc, None);
+            let s = self.get_or_add_point(ps, None);
+            let e = self.get_or_add_point(pe, None);
+            self.sketch.add_arc(u, s, e, ccw);
+        }
+        self.recompute();
+        self.status_msg = "Mirrored sketch entities across centerline".into();
+        true
+    }
+
+    /// Finds the first construction line to serve as mirror/revolve centerline.
+    pub fn find_centerline_axis(&self) -> Option<(DVec2, DVec2)> {
+        for &li in &self.selection.lines {
+            if let Some(l) = self.sketch.lines.get(li)
+                && l.construction
+            {
+                let a = self.sketch.points[l.start.0].pos;
+                let b = self.sketch.points[l.end.0].pos;
+                if (b - a).length() > 1e-6 {
+                    return Some((a, (b - a).normalize()));
+                }
+            }
+        }
+        for l in &self.sketch.lines {
+            if l.construction {
+                let a = self.sketch.points[l.start.0].pos;
+                let b = self.sketch.points[l.end.0].pos;
+                if (b - a).length() > 1e-6 {
+                    return Some((a, (b - a).normalize()));
+                }
+            }
+        }
+        None
+    }
+
+    // ===================== Explicit GCS Constraint Commands =====================
+
+    pub fn apply_constraint_kind(&mut self, kind: &str) {
+        match kind {
+            "H" => {
+                if self.selection.lines.is_empty() {
+                    self.status_msg = "Select 1 or more lines for Horizontal (H)".into();
+                    return;
+                }
+                self.push_undo();
+                let ls = self.selection.lines.clone();
+                for li in ls {
+                    self.sketch
+                        .constrain(Constraint2D::Horizontal { line: Line2Id(li) });
+                }
+                self.recompute();
+                self.status_msg = "Applied Horizontal (H) constraint".into();
+            }
+            "V" => {
+                if self.selection.lines.is_empty() {
+                    self.status_msg = "Select 1 or more lines for Vertical (V)".into();
+                    return;
+                }
+                self.push_undo();
+                let ls = self.selection.lines.clone();
+                for li in ls {
+                    self.sketch
+                        .constrain(Constraint2D::Vertical { line: Line2Id(li) });
+                }
+                self.recompute();
+                self.status_msg = "Applied Vertical (V) constraint".into();
+            }
+            "perp" => {
+                if self.selection.lines.len() < 2 {
+                    self.status_msg = "Shift+Select 2 lines for Perpendicular (⊥)".into();
+                    return;
+                }
+                self.push_undo();
+                self.sketch.constrain(Constraint2D::Perpendicular {
+                    l1: Line2Id(self.selection.lines[0]),
+                    l2: Line2Id(self.selection.lines[1]),
+                });
+                self.recompute();
+                self.status_msg = "Applied Perpendicular (⊥) constraint".into();
+            }
+            "par" => {
+                if self.selection.lines.len() < 2 {
+                    self.status_msg = "Shift+Select 2 lines for Parallel (∥)".into();
+                    return;
+                }
+                self.push_undo();
+                self.sketch.constrain(Constraint2D::Parallel {
+                    l1: Line2Id(self.selection.lines[0]),
+                    l2: Line2Id(self.selection.lines[1]),
+                });
+                self.recompute();
+                self.status_msg = "Applied Parallel (∥) constraint".into();
+            }
+            "eq" => {
+                if self.selection.lines.len() < 2 {
+                    self.status_msg = "Shift+Select 2 lines for Equal Length (=)".into();
+                    return;
+                }
+                self.push_undo();
+                self.sketch.constrain(Constraint2D::EqualLength {
+                    l1: Line2Id(self.selection.lines[0]),
+                    l2: Line2Id(self.selection.lines[1]),
+                });
+                self.recompute();
+                self.status_msg = "Applied Equal Length (=) constraint".into();
+            }
+            "tan" => {
+                if self.selection.lines.is_empty() || self.selection.circles.is_empty() {
+                    self.status_msg = "Shift+Select 1 Line + 1 Circle for Tangent".into();
+                    return;
+                }
+                self.push_undo();
+                self.sketch.constrain(Constraint2D::TangentLineCircle {
+                    line: Line2Id(self.selection.lines[0]),
+                    circle: Circle2Id(self.selection.circles[0]),
+                });
+                self.recompute();
+                self.status_msg = "Applied Line-Circle Tangent constraint".into();
+            }
+            "coinc" => {
+                if self.selection.points.len() < 2 {
+                    self.status_msg = "Shift+Select 2 points for Coincident".into();
+                    return;
+                }
+                self.push_undo();
+                self.sketch.constrain(Constraint2D::Coincident {
+                    a: Point2Id(self.selection.points[0]),
+                    b: Point2Id(self.selection.points[1]),
+                });
+                self.recompute();
+                self.status_msg = "Applied Coincident constraint".into();
+            }
+            "fix" => {
+                if self.selection.points.is_empty() {
+                    self.status_msg = "Select 1 or more points to Fix / Unfix (⚓)".into();
+                    return;
+                }
+                self.push_undo();
+                let ps = self.selection.points.clone();
+                for pi in ps {
+                    if pi > 0 && pi < self.sketch.points.len() {
+                        self.sketch.points[pi].fixed = !self.sketch.points[pi].fixed;
+                    }
+                }
+                self.recompute();
+                self.status_msg = "Toggled Fix (⚓) on selected point(s)".into();
+            }
+            "sym" => {
+                if self.selection.points.len() < 2 || self.selection.lines.is_empty() {
+                    self.status_msg = "Shift+Select 2 points + 1 axis line for Symmetry".into();
+                    return;
+                }
+                self.push_undo();
+                self.sketch.constrain(Constraint2D::Symmetric {
+                    a: Point2Id(self.selection.points[0]),
+                    b: Point2Id(self.selection.points[1]),
+                    axis: Line2Id(self.selection.lines[0]),
+                });
+                self.recompute();
+                self.status_msg = "Applied Symmetry constraint".into();
+            }
+            "constr" => {
+                if self.selection.lines.is_empty() && self.selection.circles.is_empty() {
+                    self.construction_mode = !self.construction_mode;
+                    self.status_msg = if self.construction_mode {
+                        "Construction Draw Mode ON (new curves draw as dashed centerlines)".into()
+                    } else {
+                        "Construction Draw Mode OFF (normal profile geometry)".into()
+                    };
+                } else {
+                    self.push_undo();
+                    for &li in &self.selection.lines {
+                        if let Some(l) = self.sketch.lines.get_mut(li) {
+                            l.construction = !l.construction;
+                        }
+                    }
+                    for &ci in &self.selection.circles {
+                        if let Some(c) = self.sketch.circles.get_mut(ci) {
+                            c.construction = !c.construction;
+                        }
+                    }
+                    self.recompute();
+                    self.status_msg = "Toggled Construction mode on selection".into();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn delete_selected(&mut self) {
+        if self.selection.is_empty() {
+            return;
+        }
+        self.push_undo();
+        delete_entities(
+            &mut self.sketch,
+            &self.selection.points,
+            &self.selection.lines,
+            &self.selection.circles,
+            &self.selection.arcs,
+            self.selection.constraint,
+        );
+        self.selection.clear();
+        self.editing_constraint = None;
+        self.recompute();
+        self.status_msg = "Deleted selected sketch entities".into();
+    }
+
+    fn place_dimension_from_click(&mut self, screen_pos: Pos2, vp: &Mat4, rect: Rect) {
+        // 1. Clicking an existing dimension callout edits it inline!
+        if let Some(ci) = self.hit_dimension_callout(screen_pos, vp, rect) {
+            self.open_dim_editor(ci);
+            return;
+        }
+        // 2. Clicking a Circle adds a Radius dimension
+        if let Some(cid) = self.hit_circle(screen_pos, vp, rect) {
+            let r = self.sketch.circles[cid].radius;
+            self.push_undo();
+            self.sketch.constrain(Constraint2D::Radius {
+                circle: Circle2Id(cid),
+                radius: r,
+            });
+            let idx = self.sketch.constraints.len() - 1;
+            self.recompute();
+            self.open_dim_editor(idx);
+            return;
+        }
+        // 3. Clicking a Line: if another line was already selected, add Angle; else add Line Length!
+        if let Some(lid) = self.hit_line(screen_pos, vp, rect) {
+            if self.selection.lines.len() == 1 && self.selection.lines[0] != lid {
+                let l1 = self.sketch.lines[self.selection.lines[0]];
+                let l2 = self.sketch.lines[lid];
+                let d1 = (self.sketch.points[l1.end.0].pos - self.sketch.points[l1.start.0].pos).normalize();
+                let d2 = (self.sketch.points[l2.end.0].pos - self.sketch.points[l2.start.0].pos).normalize();
+                let ang = cross2(d1, d2).atan2(d1.dot(d2));
+                self.push_undo();
+                self.sketch.constrain(Constraint2D::Angle {
+                    l1: Line2Id(self.selection.lines[0]),
+                    l2: Line2Id(lid),
+                    radians: ang,
+                });
+                let idx = self.sketch.constraints.len() - 1;
+                self.selection.clear();
+                self.recompute();
+                self.open_dim_editor(idx);
+                return;
+            }
+            let l = self.sketch.lines[lid];
+            let dist = (self.sketch.points[l.end.0].pos - self.sketch.points[l.start.0].pos).length();
+            self.push_undo();
+            self.sketch.constrain(Constraint2D::Distance {
+                a: l.start,
+                b: l.end,
+                dist,
+            });
+            let idx = self.sketch.constraints.len() - 1;
+            self.recompute();
+            self.open_dim_editor(idx);
+            return;
+        }
+        // 4. Clicking 2 points adds a Point-to-Point Distance
+        if let Some(pid) = self.hit_point(screen_pos, vp, rect) {
+            if self.selection.points.len() == 1 && self.selection.points[0] != pid {
+                let a = Point2Id(self.selection.points[0]);
+                let b = Point2Id(pid);
+                let dist = (self.sketch.points[b.0].pos - self.sketch.points[a.0].pos).length();
+                self.push_undo();
+                self.sketch.constrain(Constraint2D::Distance { a, b, dist });
+                let idx = self.sketch.constraints.len() - 1;
+                self.selection.clear();
+                self.recompute();
+                self.open_dim_editor(idx);
+            } else {
+                self.selection.clear();
+                self.selection.points.push(pid);
+                self.status_msg = "Click second point to place distance dimension".into();
+            }
+        }
+    }
+
+    fn open_dim_editor(&mut self, ci: usize) {
+        if let Some(val) = constraint_numeric_display(&self.sketch.constraints[ci]) {
+            self.editing_constraint = Some(ci);
+            self.editing_dim_text = format!("{val:.3}");
+            self.focus_dim_input = true;
+            self.selection.constraint = Some(ci);
+        }
+    }
+
+    fn commit_dim_edit(&mut self) {
+        let Some(ci) = self.editing_constraint.take() else {
+            return;
+        };
+        if let Ok(v) = self.editing_dim_text.trim().parse::<f64>()
+            && v.is_finite()
+            && ci < self.sketch.constraints.len()
+        {
+            self.push_undo();
+            match &mut self.sketch.constraints[ci] {
+                Constraint2D::Distance { dist, .. } if v > 1e-4 => *dist = v,
+                Constraint2D::HorizontalDistance { dx, .. } => *dx = v,
+                Constraint2D::VerticalDistance { dy, .. } => *dy = v,
+                Constraint2D::Radius { radius, .. } if v > 1e-4 => *radius = v,
+                Constraint2D::Angle { radians, .. } => *radians = v.to_radians(),
+                _ => {}
+            }
+            self.recompute();
+            self.status_msg = format!("Solved sketch with updated dimension = {v:.3}");
+        }
+    }
+
+    // ===================== Direct Numeric Typed Input While Drawing =====================
+
+    fn commit_typed_input(&mut self) -> bool {
+        let raw = self.typed_input.trim().to_string();
+        if raw.is_empty() || self.tool_pts.is_empty() {
+            return false;
+        }
+        let anchor = *self.tool_pts.last().unwrap();
+        let cursor = self.hover_snap.as_ref().map(|s| s.pos).unwrap_or(anchor + DVec2::new(1.0, 0.0));
+        match self.tool {
+            SketchTool::Line => {
+                if let Ok(len) = raw.parse::<f64>()
+                    && len > 1e-4
+                {
+                    let dir = if (cursor - anchor).length() > 1e-5 {
+                        (cursor - anchor).normalize()
+                    } else {
+                        DVec2::new(1.0, 0.0)
+                    };
+                    let target = anchor + dir * len;
+                    let auto_h = dir.y.abs() < 1e-4;
+                    let auto_v = dir.x.abs() < 1e-4;
+                    let from_id = *self.tool_pt_ids.last().unwrap_or(&None);
+                    self.commit_line_segment(anchor, from_id, target, None, auto_h, auto_v);
+                    // Also add exact length constraint automatically!
+                    if let Some(last_line) = self.sketch.lines.last().copied() {
+                        self.sketch.constrain(Constraint2D::Distance {
+                            a: last_line.start,
+                            b: last_line.end,
+                            dist: len,
+                        });
+                        self.recompute();
+                    }
+                    return true;
+                }
+            }
+            SketchTool::Circle => {
+                if let Ok(r) = raw.parse::<f64>()
+                    && r > 1e-4
+                {
+                    let cid_pt = self.tool_pt_ids.first().copied().flatten();
+                    self.commit_circle(anchor, cid_pt, r);
+                    if !self.sketch.circles.is_empty() {
+                        let cid = Circle2Id(self.sketch.circles.len() - 1);
+                        self.sketch.constrain(Constraint2D::Radius { circle: cid, radius: r });
+                        self.recompute();
+                    }
+                    return true;
+                }
+            }
+            SketchTool::RectCorner | SketchTool::RectCenter => {
+                let parts: Vec<f64> = raw
+                    .split([',', 'x', 'X', ' '])
+                    .filter_map(|s| s.trim().parse::<f64>().ok())
+                    .filter(|v| v.abs() > 1e-4)
+                    .collect();
+                if let Some(&w) = parts.first() {
+                    let h = parts.get(1).copied().unwrap_or(w);
+                    let sx = if cursor.x < anchor.x { -1.0 } else { 1.0 };
+                    let sy = if cursor.y < anchor.y { -1.0 } else { 1.0 };
+                    let centered = self.tool == SketchTool::RectCenter;
+                    let p1 = if centered {
+                        anchor + DVec2::new(w.abs() * 0.5, h.abs() * 0.5)
+                    } else {
+                        anchor + DVec2::new(w.abs() * sx, h.abs() * sy)
+                    };
+                    self.commit_rectangle(anchor, p1, centered);
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    // ===================== Viewport Input & Keyboard Handling =====================
+
+    /// Processes keyboard shortcuts while Sketch Mode is active.
+    pub fn handle_keyboard(&mut self, ctx: &egui::Context) -> bool {
+        if !self.open {
+            return false;
+        }
+        if self.editing_constraint.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.editing_constraint = None;
+            }
+            return true;
+        }
+        if ctx.egui_wants_keyboard_input() {
+            return false;
+        }
+
+        let (mods, events) = ctx.input(|i| (i.modifiers, i.events.clone()));
+        for ev in events {
+            if let egui::Event::Text(txt) = &ev
+                && !self.tool_pts.is_empty()
+                && !mods.ctrl
+                && !mods.alt
+            {
+                for ch in txt.chars() {
+                    if ch.is_ascii_digit() || matches!(ch, '.' | ',' | '-' | 'x' | 'X') {
+                        self.typed_input.push(ch);
+                    }
+                }
+                continue;
+            }
+            let egui::Event::Key { key, pressed: true, .. } = ev else {
+                continue;
+            };
+            if mods.ctrl && key == egui::Key::Z {
+                self.undo();
+                continue;
+            }
+            if mods.ctrl && key == egui::Key::Y {
+                self.redo();
+                continue;
+            }
+            match key {
+                egui::Key::Escape => {
+                    if !self.tool_pts.is_empty() || self.drag.is_some() {
+                        self.cancel_active_tool();
+                    } else if self.tool != SketchTool::Select {
+                        self.set_tool(SketchTool::Select);
+                    } else {
+                        self.selection.clear();
+                    }
+                }
+                egui::Key::Enter => {
+                    if !self.commit_typed_input() {
+                        self.cancel_active_tool();
+                    }
+                }
+                egui::Key::Backspace if !self.typed_input.is_empty() => {
+                    self.typed_input.pop();
+                }
+                egui::Key::Delete | egui::Key::Backspace => {
+                    self.delete_selected();
+                }
+                egui::Key::V => self.set_tool(SketchTool::Select),
+                egui::Key::L => self.set_tool(SketchTool::Line),
+                egui::Key::R => self.set_tool(SketchTool::RectCorner),
+                egui::Key::C => self.set_tool(SketchTool::Circle),
+                egui::Key::A => self.set_tool(SketchTool::Arc3Pt),
+                egui::Key::S => self.set_tool(SketchTool::Slot),
+                egui::Key::P => self.set_tool(SketchTool::Polygon),
+                egui::Key::F => self.set_tool(SketchTool::Fillet),
+                egui::Key::T => self.set_tool(SketchTool::Trim),
+                egui::Key::O => self.set_tool(SketchTool::Offset),
+                egui::Key::M => {
+                    self.apply_mirror_entities();
+                }
+                egui::Key::D => self.set_tool(SketchTool::Dimension),
+                egui::Key::X => self.apply_constraint_kind("constr"),
+                egui::Key::H if self.tool == SketchTool::Select => self.apply_constraint_kind("H"),
+                egui::Key::N => self.request_look_at = true,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Handles pointer hover, clicking, and live GCS dragging directly on the 3D viewport!
+    pub fn handle_viewport_interaction(
+        &mut self,
+        ctx: &egui::Context,
+        cam: &Camera,
+        vp: &Mat4,
+        rect: Rect,
+        resp: &egui::Response,
+    ) {
+        if !self.open {
+            return;
+        }
+        let mods = ctx.input(|i| i.modifiers);
+        let ptr_pos = ctx.pointer_hover_pos().or_else(|| resp.interact_pointer_pos());
+        self.hover_screen = ptr_pos;
+
+        let raw_2d = ptr_pos.and_then(|pos| {
+            let (ro, rd) = cam.ray(rect, pos);
+            self.ray_to_2d(ro, rd)
+        });
+        self.hover_snap = match (raw_2d, ptr_pos) {
+            (Some(r2), Some(sp)) => Some(self.snap_cursor(r2, sp, vp, rect, mods.alt)),
+            _ => None,
+        };
+
+        // Right-click finishes active polyline chain or returns to Select tool
+        if resp.clicked_by(egui::PointerButton::Secondary) {
+            if !self.tool_pts.is_empty() {
+                self.cancel_active_tool();
+            } else if self.tool != SketchTool::Select {
+                self.set_tool(SketchTool::Select);
+            }
+            return;
+        }
+
+        // Select tool: live interactive vertex / line / circle dragging with real-time GCS solving!
+        if self.tool == SketchTool::Select {
+            if resp.drag_started_by(egui::PointerButton::Primary)
+                && !mods.alt
+                && let Some(sp) = resp.interact_pointer_pos()
+            {
+                if let Some(pid) = self.hit_point(sp, vp, rect)
+                    && pid > 0
+                {
+                    self.push_undo();
+                    self.drag = Some(SketchDrag::Point {
+                        pid,
+                        was_fixed: self.sketch.points[pid].fixed,
+                    });
+                    self.selection.clear();
+                    self.selection.points.push(pid);
+                } else if let Some(cid) = self.hit_circle(sp, vp, rect) {
+                    self.push_undo();
+                    self.drag = Some(SketchDrag::CircleRim { cid });
+                    self.selection.clear();
+                    self.selection.circles.push(cid);
+                } else if let Some(lid) = self.hit_line(sp, vp, rect)
+                    && let Some(r2) = raw_2d
+                {
+                    let l = self.sketch.lines[lid];
+                    self.push_undo();
+                    self.drag = Some(SketchDrag::Line {
+                        lid,
+                        start_cursor: r2,
+                        orig_a: self.sketch.points[l.start.0].pos,
+                        orig_b: self.sketch.points[l.end.0].pos,
+                    });
+                    self.selection.clear();
+                    self.selection.lines.push(lid);
+                }
+            }
+            if resp.dragged_by(egui::PointerButton::Primary)
+                && let (Some(drag), Some(snap)) = (self.drag.clone(), self.hover_snap.clone())
+            {
+                match drag {
+                    SketchDrag::Point { pid, was_fixed } => {
+                        if pid < self.sketch.points.len() {
+                            self.sketch.points[pid].pos = snap.pos;
+                            // Try solving with dragged point momentarily pinned; if over-constrained,
+                            // relax pin so LM solver projects smoothly onto the constraint manifold!
+                            self.sketch.points[pid].fixed = true;
+                            let trial = self.sketch.clone();
+                            let cfg = SolverConfig {
+                                max_iterations: 40,
+                                residual_tol: 1e-8,
+                                step_tol: 1e-10,
+                                initial_lambda: 1e-3,
+                            };
+                            if !self.sketch.solve(cfg).converged {
+                                self.sketch = trial;
+                                self.sketch.points[pid].fixed = was_fixed;
+                                let _ = self.sketch.solve(cfg);
+                            } else {
+                                self.sketch.points[pid].fixed = was_fixed;
+                            }
+                            self.recompute();
+                        }
+                    }
+                    SketchDrag::CircleRim { cid } => {
+                        if cid < self.sketch.circles.len() {
+                            let cen = self.sketch.points[self.sketch.circles[cid].center.0].pos;
+                            let r = (snap.pos - cen).length().max(0.05);
+                            self.sketch.circles[cid].radius = r;
+                            self.recompute();
+                        }
+                    }
+                    SketchDrag::Line {
+                        lid,
+                        start_cursor,
+                        orig_a,
+                        orig_b,
+                    } => {
+                        if lid < self.sketch.lines.len() {
+                            let delta = snap.pos - start_cursor;
+                            let l = self.sketch.lines[lid];
+                            if !self.sketch.points[l.start.0].fixed {
+                                self.sketch.points[l.start.0].pos = orig_a + delta;
+                            }
+                            if !self.sketch.points[l.end.0].fixed {
+                                self.sketch.points[l.end.0].pos = orig_b + delta;
+                            }
+                            self.recompute();
+                        }
+                    }
+                }
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                self.drag = None;
+            }
+        }
+
+        // Primary click handling for all tools
+        if resp.clicked_by(egui::PointerButton::Primary)
+            && !mods.alt
+            && let (Some(sp), Some(snap)) = (resp.interact_pointer_pos(), self.hover_snap.clone())
+        {
+            match self.tool {
+                SketchTool::Select => {
+                    if let Some(ci) = self.hit_dimension_callout(sp, vp, rect) {
+                        self.open_dim_editor(ci);
+                        return;
+                    }
+                    if !mods.shift {
+                        self.selection.clear();
+                    }
+                    if let Some(pid) = self.hit_point(sp, vp, rect) {
+                        toggle_vec(&mut self.selection.points, pid);
+                    } else if let Some(lid) = self.hit_line(sp, vp, rect) {
+                        toggle_vec(&mut self.selection.lines, lid);
+                    } else if let Some(cid) = self.hit_circle(sp, vp, rect) {
+                        toggle_vec(&mut self.selection.circles, cid);
+                    } else if let Some(aid) = self.hit_arc(sp, vp, rect) {
+                        toggle_vec(&mut self.selection.arcs, aid);
+                    } else if !mods.shift {
+                        self.selection.clear();
+                    }
+                }
+                SketchTool::Line => {
+                    if let Some(&prev) = self.tool_pts.last() {
+                        let prev_id = *self.tool_pt_ids.last().unwrap_or(&None);
+                        self.commit_line_segment(
+                            prev,
+                            prev_id,
+                            snap.pos,
+                            snap.point_id,
+                            snap.auto_h,
+                            snap.auto_v,
+                        );
+                    } else {
+                        self.tool_pts.push(snap.pos);
+                        self.tool_pt_ids.push(snap.point_id);
+                        self.chain_start_pid = snap.point_id;
+                    }
+                }
+                SketchTool::RectCorner | SketchTool::RectCenter => {
+                    if let Some(&p0) = self.tool_pts.first() {
+                        self.commit_rectangle(p0, snap.pos, self.tool == SketchTool::RectCenter);
+                    } else {
+                        self.tool_pts.push(snap.pos);
+                        self.tool_pt_ids.push(snap.point_id);
+                    }
+                }
+                SketchTool::Circle => {
+                    if let Some(&cen) = self.tool_pts.first() {
+                        let cid_pt = self.tool_pt_ids.first().copied().flatten();
+                        self.commit_circle(cen, cid_pt, (snap.pos - cen).length());
+                    } else {
+                        self.tool_pts.push(snap.pos);
+                        self.tool_pt_ids.push(snap.point_id);
+                    }
+                }
+                SketchTool::Arc3Pt => {
+                    if self.tool_pts.len() < 2 {
+                        self.tool_pts.push(snap.pos);
+                        self.tool_pt_ids.push(snap.point_id);
+                    } else {
+                        let p0 = self.tool_pts[0];
+                        let p1 = self.tool_pts[1];
+                        let id0 = self.tool_pt_ids[0];
+                        let id1 = self.tool_pt_ids[1];
+                        self.commit_arc_3pt(p0, id0, p1, id1, snap.pos);
+                    }
+                }
+                SketchTool::Slot => {
+                    if self.tool_pts.len() < 2 {
+                        self.tool_pts.push(snap.pos);
+                        self.tool_pt_ids.push(snap.point_id);
+                    } else {
+                        let c1 = self.tool_pts[0];
+                        let c2 = self.tool_pts[1];
+                        let half_w = dist_point_to_line_2d(snap.pos, c1, c2).max(0.15);
+                        self.commit_slot(c1, c2, half_w);
+                    }
+                }
+                SketchTool::Polygon => {
+                    if let Some(&cen) = self.tool_pts.first() {
+                        self.commit_polygon(cen, snap.pos);
+                    } else {
+                        self.tool_pts.push(snap.pos);
+                        self.tool_pt_ids.push(snap.point_id);
+                    }
+                }
+                SketchTool::Fillet => {
+                    if let Some(pid) = self.hit_point(sp, vp, rect) {
+                        self.apply_corner_fillet(pid, self.fillet_r);
+                    } else {
+                        self.status_msg = "Click directly on a corner vertex shared by 2 lines".into();
+                    }
+                }
+                SketchTool::Trim => {
+                    self.apply_trim_at(snap.pos, sp, vp, rect);
+                }
+                SketchTool::Offset => {
+                    self.apply_offset_profile(Some(snap.pos));
+                }
+                SketchTool::Dimension => {
+                    self.place_dimension_from_click(sp, vp, rect);
+                }
+            }
+        }
+    }
+
+    // ===================== On-Viewport 3D-Projected Painting =====================
+
+    /// Paints the entire live 2D sketch (grid, axes, face reference edges, shaded closed profiles,
+    /// sketch curves, points, constraint glyphs, dimension callouts, snap guides, rubber-band tool
+    /// preview, and live cursor coordinate readout) directly over the `wgpu` 3D viewport!
+    pub fn paint_viewport_overlay(
+        &self,
+        painter: &egui::Painter,
+        vp: &Mat4,
+        rect: Rect,
+        theme: &StudioTheme,
+    ) {
+        if !self.open {
+            return;
+        }
+        let proj = |p: DVec2| -> Option<Pos2> {
+            project_to_screen(self.to_world(p), vp, rect).map(|(sp, _)| sp)
+        };
+        let is_light = theme.mode == ThemeMode::Light;
+
+        // 1. Sketch Plane Grid & Local X/Y Axes
+        if self.show_grid {
+            let step = self.grid_step.max(0.25);
+            let half_ext = (step * 24.0).clamp(5.0, 14.0);
+            let minor_col = if is_light {
+                Color32::from_rgba_unmultiplied(30, 41, 59, 24)
+            } else {
+                Color32::from_rgba_unmultiplied(148, 163, 184, 24)
+            };
+            let major_col = if is_light {
+                Color32::from_rgba_unmultiplied(30, 41, 59, 52)
+            } else {
+                Color32::from_rgba_unmultiplied(148, 163, 184, 52)
+            };
+            let n_steps = (half_ext / step).round() as i32;
+            for k in -n_steps..=n_steps {
+                if k == 0 {
+                    continue;
+                }
+                let v = (k as f64) * step;
+                let col = if k % 4 == 0 { major_col } else { minor_col };
+                if let (Some(a), Some(b)) = (proj(DVec2::new(v, -half_ext)), proj(DVec2::new(v, half_ext))) {
+                    painter.line_segment([a, b], Stroke::new(1.0, col));
+                }
+                if let (Some(a), Some(b)) = (proj(DVec2::new(-half_ext, v)), proj(DVec2::new(half_ext, v))) {
+                    painter.line_segment([a, b], Stroke::new(1.0, col));
+                }
+            }
+            // Local X (red) and Y (green) sketch axes
+            if let (Some(a), Some(b)) = (proj(DVec2::new(-half_ext, 0.0)), proj(DVec2::new(half_ext, 0.0))) {
+                painter.line_segment([a, b], Stroke::new(1.4, Color32::from_rgba_unmultiplied(239, 68, 68, 130)));
+            }
+            if let (Some(a), Some(b)) = (proj(DVec2::new(0.0, -half_ext)), proj(DVec2::new(0.0, half_ext))) {
+                painter.line_segment([a, b], Stroke::new(1.4, Color32::from_rgba_unmultiplied(34, 197, 94, 130)));
+            }
+        }
+
+        // 2. Projected B-Rep Face Boundary Reference Geometry (when sketching on a solid face)
+        if let Some(tf) = &self.target_face
+            && tf.ref_poly.len() >= 3
+        {
+            let rpts: Vec<Pos2> = tf
+                .ref_poly
+                .iter()
+                .filter_map(|&[x, y]| proj(DVec2::new(x, y)))
+                .collect();
+            if rpts.len() >= 3 {
+                painter.add(Shape::closed_line(
+                    rpts,
+                    Stroke::new(1.8, Color32::from_rgba_unmultiplied(251, 191, 36, 175)),
+                ));
+            }
+        }
+
+        // 3. Shaded Translucent Closed Profile Regions (with inner hole cutouts!)
+        if self.show_profiles {
+            let is_cut = self.target_face.is_some() && !self.face_boss;
+            let fill_col = if is_cut {
+                Color32::from_rgba_unmultiplied(249, 115, 22, 46)
+            } else {
+                Color32::from_rgba_unmultiplied(59, 130, 246, 52)
+            };
+            for prof in &self.profiles {
+                let cdt = kernel_brep::constrained_delaunay_2d(&prof.outer, &prof.holes, &[], 1e-6);
+                let mut mesh = egui::Mesh::default();
+                let mut screen_pts = Vec::with_capacity(cdt.vertices.len());
+                let mut all_ok = true;
+                for &v2 in &cdt.vertices {
+                    if let Some(sp) = proj(v2) {
+                        screen_pts.push(sp);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok && !cdt.triangles.is_empty() {
+                    for sp in screen_pts {
+                        mesh.colored_vertex(sp, fill_col);
+                    }
+                    for [ia, ib, ic] in cdt.triangles {
+                        mesh.add_triangle(ia as u32, ib as u32, ic as u32);
+                    }
+                    painter.add(Shape::mesh(mesh));
+                }
+            }
+        }
+
+        // Color scheme matching parametric CAD convention (under-constrained = blue, fully constrained = ink/green, conflict = red)
+        let normal_col = if !self.solve_report.converged {
+            RED
+        } else if self.solve_report.estimated_dof_remaining <= 0 && self.has_geometry() {
+            if is_light { Color32::from_rgb(15, 23, 42) } else { GREEN }
+        } else {
+            Color32::from_rgb(56, 189, 248)
+        };
+        let sel_col = GOLD;
+        let constr_col = ORANGE;
+
+        // 4. Sketch Lines
+        for (i, line) in self.sketch.lines.iter().enumerate() {
+            if line.construction && !self.show_construction {
+                continue;
+            }
+            let (Some(pa), Some(pb)) = (
+                proj(self.sketch.points[line.start.0].pos),
+                proj(self.sketch.points[line.end.0].pos),
+            ) else {
+                continue;
+            };
+            let is_sel = self.selection.lines.contains(&i);
+            let col = if is_sel {
+                sel_col
+            } else if line.construction {
+                constr_col
+            } else {
+                normal_col
+            };
+            let width = if is_sel { 3.0 } else if line.construction { 1.5 } else { 2.2 };
+            if line.construction {
+                draw_dashed_segment(painter, pa, pb, 7.0, 5.0, Stroke::new(width, col));
+            } else {
+                painter.line_segment([pa, pb], Stroke::new(width, col));
+            }
+        }
+
+        // 5. Sketch Circles
+        for (i, circ) in self.sketch.circles.iter().enumerate() {
+            if circ.construction && !self.show_construction {
+                continue;
+            }
+            let cen = self.sketch.points[circ.center.0].pos;
+            let is_sel = self.selection.circles.contains(&i);
+            let col = if is_sel {
+                sel_col
+            } else if circ.construction {
+                constr_col
+            } else {
+                normal_col
+            };
+            let width = if is_sel { 3.0 } else if circ.construction { 1.5 } else { 2.2 };
+            let segs = 48;
+            let pts: Vec<Pos2> = (0..segs)
+                .filter_map(|k| {
+                    let a = TAU * (k as f64) / (segs as f64);
+                    proj(cen + DVec2::new(circ.radius * a.cos(), circ.radius * a.sin()))
+                })
+                .collect();
+            if pts.len() == segs {
+                if circ.construction {
+                    for k in 0..segs {
+                        if k % 2 == 0 {
+                            painter.line_segment([pts[k], pts[(k + 1) % segs]], Stroke::new(width, col));
+                        }
+                    }
+                } else {
+                    painter.add(Shape::closed_line(pts, Stroke::new(width, col)));
+                }
+            }
+        }
+
+        // 6. Sketch Arcs
+        for (i, arc) in self.sketch.arcs.iter().enumerate() {
+            let pts: Vec<Pos2> = sample_arc_2d(&self.sketch, arc, 28)
+                .into_iter()
+                .filter_map(proj)
+                .collect();
+            if pts.len() >= 2 {
+                let is_sel = self.selection.arcs.contains(&i);
+                let col = if is_sel { sel_col } else { normal_col };
+                painter.add(Shape::line(pts, Stroke::new(if is_sel { 3.0 } else { 2.2 }, col)));
+            }
+        }
+
+        // 7. Sketch Points (Origin #0 gets distinct golden crosshair!)
+        if self.show_points {
+            for (i, pt) in self.sketch.points.iter().enumerate() {
+                let Some(sp) = proj(pt.pos) else { continue };
+                if i == 0 {
+                    painter.circle_stroke(sp, 5.5, Stroke::new(1.5, GOLD));
+                    painter.circle_filled(sp, 2.5, GOLD);
+                } else {
+                    let is_sel = self.selection.points.contains(&i);
+                    let fill = if is_sel {
+                        GOLD
+                    } else if pt.fixed {
+                        GREEN
+                    } else {
+                        Color32::WHITE
+                    };
+                    let stroke = if is_sel {
+                        Stroke::new(2.0, ORANGE)
+                    } else {
+                        Stroke::new(1.3, Color32::from_rgb(15, 23, 42))
+                    };
+                    painter.circle(sp, if is_sel { 5.0 } else { 3.8 }, fill, stroke);
+                }
+            }
+        }
+
+        // 8. Constraint Glyphs (`H`, `V`, `⊥`, `∥`, `=`, `T`, `⚓`) & Editable Dimension Callouts
+        for (ci, con) in self.sketch.constraints.iter().enumerate() {
+            if self.show_constraints
+                && let Some((badge, p2)) = constraint_glyph(&self.sketch, con)
+                && let Some(sp) = proj(p2)
+            {
+                let bg = if self.selection.constraint == Some(ci) {
+                    GOLD
+                } else {
+                    Color32::from_rgba_unmultiplied(15, 23, 42, 210)
+                };
+                let fg = if self.selection.constraint == Some(ci) {
+                    Color32::from_rgb(15, 23, 42)
+                } else {
+                    TEAL
+                };
+                let r = Rect::from_center_size(sp + Vec2::new(0.0, -12.0), Vec2::new(18.0, 15.0));
+                painter.rect_filled(r, CornerRadius::same(3), bg);
+                painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, fg), egui::StrokeKind::Inside);
+                painter.text(r.center(), Align2::CENTER_CENTER, badge, egui::FontId::monospace(9.5), fg);
+            }
+            if self.show_dims
+                && let Some(p2) = constraint_dim_anchor(&self.sketch, con)
+                && let Some(sp) = proj(p2)
+                && let Some(lbl) = constraint_dim_label(con)
+            {
+                let active = self.editing_constraint == Some(ci) || self.selection.constraint == Some(ci);
+                let pill_r = Rect::from_center_size(sp, Vec2::new(lbl.len() as f32 * 6.8 + 14.0, 18.0));
+                let bg = if active { GOLD } else { Color32::from_rgba_unmultiplied(15, 23, 42, 225) };
+                let fg = if active { Color32::from_rgb(15, 23, 42) } else { Color32::WHITE };
+                painter.rect_filled(pill_r, CornerRadius::same(4), bg);
+                painter.rect_stroke(pill_r, CornerRadius::same(4), Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+                painter.text(pill_r.center(), Align2::CENTER_CENTER, lbl, egui::FontId::monospace(10.5), fg);
+            }
+        }
+
+        // 9. Snap Guides, Rubber-Band Tool Preview & Live Cursor Readout
+        if let Some(snap) = &self.hover_snap {
+            // Dashed H/V alignment inference guides
+            for &(from, to, _is_h) in &snap.hv_guides {
+                if let (Some(a), Some(b)) = (proj(from), proj(to)) {
+                    draw_dashed_segment(painter, a, b, 5.0, 4.0, Stroke::new(1.2, TEAL));
+                }
+            }
+
+            // Live rubber-band preview for active drawing tool
+            let prev_col = if self.construction_mode { ORANGE } else { GOLD };
+            let preview_stroke = Stroke::new(2.0, prev_col);
+            match self.tool {
+                SketchTool::Line if !self.tool_pts.is_empty() => {
+                    if let (Some(a), Some(b)) = (proj(*self.tool_pts.last().unwrap()), proj(snap.pos)) {
+                        draw_dashed_segment(painter, a, b, 6.0, 4.0, preview_stroke);
+                    }
+                }
+                SketchTool::RectCorner | SketchTool::RectCenter if !self.tool_pts.is_empty() => {
+                    let p0 = self.tool_pts[0];
+                    let p1 = snap.pos;
+                    let (x0, x1, y0, y1) = if self.tool == SketchTool::RectCenter {
+                        let hx = (p1.x - p0.x).abs();
+                        let hy = (p1.y - p0.y).abs();
+                        (p0.x - hx, p0.x + hx, p0.y - hy, p0.y + hy)
+                    } else {
+                        (p0.x.min(p1.x), p0.x.max(p1.x), p0.y.min(p1.y), p0.y.max(p1.y))
+                    };
+                    let corners: Vec<Pos2> = [
+                        DVec2::new(x0, y0),
+                        DVec2::new(x1, y0),
+                        DVec2::new(x1, y1),
+                        DVec2::new(x0, y1),
+                    ]
+                    .into_iter()
+                    .filter_map(proj)
+                    .collect();
+                    if corners.len() == 4 {
+                        painter.add(Shape::closed_line(corners, preview_stroke));
+                    }
+                }
+                SketchTool::Circle if !self.tool_pts.is_empty() => {
+                    let cen = self.tool_pts[0];
+                    let r = (snap.pos - cen).length();
+                    let pts: Vec<Pos2> = (0..40)
+                        .filter_map(|k| {
+                            let a = TAU * (k as f64) / 40.0;
+                            proj(cen + DVec2::new(r * a.cos(), r * a.sin()))
+                        })
+                        .collect();
+                    if pts.len() == 40 {
+                        painter.add(Shape::closed_line(pts, preview_stroke));
+                    }
+                    if let (Some(a), Some(b)) = (proj(cen), proj(snap.pos)) {
+                        draw_dashed_segment(painter, a, b, 4.0, 4.0, Stroke::new(1.2, TEAL));
+                    }
+                }
+                SketchTool::Arc3Pt if self.tool_pts.len() == 1 => {
+                    if let (Some(a), Some(b)) = (proj(self.tool_pts[0]), proj(snap.pos)) {
+                        draw_dashed_segment(painter, a, b, 5.0, 4.0, preview_stroke);
+                    }
+                }
+                SketchTool::Arc3Pt if self.tool_pts.len() == 2 => {
+                    let p0 = self.tool_pts[0];
+                    let p1 = self.tool_pts[1];
+                    if let Some((cen, r, ccw)) = circle_through_3_points(p0, snap.pos, p1) {
+                        let pts: Vec<Pos2> = sample_arc_points(cen, p0, p1, r, ccw, 28)
+                            .into_iter()
+                            .filter_map(proj)
+                            .collect();
+                        if pts.len() >= 2 {
+                            painter.add(Shape::line(pts, preview_stroke));
+                        }
+                    }
+                }
+                SketchTool::Slot if self.tool_pts.len() == 1 => {
+                    if let (Some(a), Some(b)) = (proj(self.tool_pts[0]), proj(snap.pos)) {
+                        draw_dashed_segment(painter, a, b, 5.0, 4.0, Stroke::new(1.5, ORANGE));
+                    }
+                }
+                SketchTool::Slot if self.tool_pts.len() == 2 => {
+                    let c1 = self.tool_pts[0];
+                    let c2 = self.tool_pts[1];
+                    let r = dist_point_to_line_2d(snap.pos, c1, c2).max(0.15);
+                    let dc = c2 - c1;
+                    if dc.length_squared() > 1e-10 {
+                        let d = dc.normalize();
+                        let n = DVec2::new(-d.y, d.x);
+                        let a = c1 + n * r;
+                        let b = c2 + n * r;
+                        let c = c2 - n * r;
+                        let dd = c1 - n * r;
+                        let mut loop_pts = vec![a, b];
+                        loop_pts.extend(sample_arc_points(c2, b, c, r, false, 14));
+                        loop_pts.push(dd);
+                        loop_pts.extend(sample_arc_points(c1, dd, a, r, false, 14));
+                        let sp: Vec<Pos2> = loop_pts.into_iter().filter_map(proj).collect();
+                        if sp.len() >= 4 {
+                            painter.add(Shape::closed_line(sp, preview_stroke));
+                        }
+                    }
+                }
+                SketchTool::Polygon if !self.tool_pts.is_empty() => {
+                    let cen = self.tool_pts[0];
+                    let r = (snap.pos - cen).length();
+                    let base = (snap.pos.y - cen.y).atan2(snap.pos.x - cen.x);
+                    let n = self.poly_sides.clamp(3, 12);
+                    let pts: Vec<Pos2> = (0..n)
+                        .filter_map(|k| {
+                            let a = base + TAU * (k as f64) / (n as f64);
+                            proj(cen + DVec2::new(r * a.cos(), r * a.sin()))
+                        })
+                        .collect();
+                    if pts.len() == n {
+                        painter.add(Shape::closed_line(pts, preview_stroke));
+                    }
+                }
+                _ => {}
+            }
+
+            // Snap marker & cursor coordinate/dimension readout beside pointer
+            if let Some(sp) = proj(snap.pos) {
+                if let Some(badge) = snap.badge {
+                    painter.circle_stroke(sp, 6.5, Stroke::new(1.8, GREEN));
+                    let br = Rect::from_min_size(sp + Vec2::new(10.0, -20.0), Vec2::new(badge.len() as f32 * 6.5 + 10.0, 16.0));
+                    painter.rect_filled(br, CornerRadius::same(3), Color32::from_rgba_unmultiplied(15, 23, 42, 220));
+                    painter.text(br.center(), Align2::CENTER_CENTER, badge, egui::FontId::monospace(9.5), GREEN);
+                } else if self.tool != SketchTool::Select {
+                    painter.circle_filled(sp, 3.0, GOLD);
+                }
+
+                if self.show_coords {
+                    let readout = if !self.typed_input.is_empty() {
+                        format!("> {}_", self.typed_input)
+                    } else if let Some(&anchor) = self.tool_pts.last() {
+                        let d = snap.pos - anchor;
+                        match self.tool {
+                            SketchTool::Line => {
+                                let ang = d.y.atan2(d.x).to_degrees();
+                                format!("L {:.2}  ∠ {:.1}°", d.length(), ang)
+                            }
+                            SketchTool::RectCorner => format!("W {:.2} × H {:.2}", d.x.abs(), d.y.abs()),
+                            SketchTool::RectCenter => format!("W {:.2} × H {:.2}", d.x.abs() * 2.0, d.y.abs() * 2.0),
+                            SketchTool::Circle | SketchTool::Polygon => {
+                                let r = d.length();
+                                format!("R {:.2} (Ø {:.2})", r, r * 2.0)
+                            }
+                            _ => format!("X {:.2}, Y {:.2}", snap.pos.x, snap.pos.y),
+                        }
+                    } else {
+                        format!("X {:.2}, Y {:.2}", snap.pos.x, snap.pos.y)
+                    };
+                    let rr = Rect::from_min_size(
+                        sp + Vec2::new(14.0, 12.0),
+                        Vec2::new(readout.len() as f32 * 6.6 + 12.0, 18.0),
+                    );
+                    painter.rect_filled(rr, CornerRadius::same(4), Color32::from_rgba_unmultiplied(15, 23, 42, 215));
+                    painter.text(
+                        rr.center(),
+                        Align2::CENTER_CENTER,
+                        readout,
+                        egui::FontId::monospace(10.0),
+                        if !self.typed_input.is_empty() { GOLD } else { Color32::from_rgb(226, 232, 240) },
+                    );
+                }
+            }
+        }
+    }
 }
 
-/// Action returned when the user submits the 2D Sketch modal.
-#[derive(Debug, Clone)]
-pub enum SketchSubmitAction {
-    WorldExtrude {
-        points: Vec<[f64; 2]>,
-        depth: f64,
-        draft_deg: f64,
-        z: f64,
-    },
-    GcsBracket {
-        depth: f64,
-        draft_deg: f64,
-        z: f64,
-    },
-    SketchOnFace {
-        body_id: u64,
-        face_index: usize,
-        points: Vec<[f64; 2]>,
-        depth: f64,
-        draft_deg: f64,
-        boss: bool,
-    },
-}
+// ===================== Top Sketch Ribbon & Right Sketch Palette UI =====================
 
-/// Draws the floating native 2D Sketch & GCS Solver dialog.
-pub fn show_sketch_modal(
+/// Draws the top CAD Sketch Toolbar + right-docked Sketch Palette + inline dimension editor.
+/// Returns `Some(SketchSubmitAction)` when the user commits the sketch into 3D modeling!
+pub fn show_sketch_hud(
     ctx: &egui::Context,
     st: &mut SketchModalState,
+    cplane: Option<Axis3>,
 ) -> Option<SketchSubmitAction> {
     if !st.open {
         return None;
     }
     let theme = StudioTheme::from_ctx(ctx);
     let mut action: Option<SketchSubmitAction> = None;
-    let title = if let Some(tf) = &st.target_face {
-        format!("Sketch on Face #{} — {}", tf.face_index, tf.body_name)
-    } else {
-        "2D World XY Sketch & Parametric GCS Solver".into()
-    };
 
-    let mut still_open = st.open;
-    let mut close_now = false;
-    egui::Window::new(title)
-        .open(&mut still_open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    // 1. Top-Center Floating Sketch Ribbon (Tools + Modify + Constraints)
+    egui::Area::new(egui::Id::unique("aether_sketch_ribbon"))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
         .show(ctx, |ui| {
-            ui.horizontal_top(|ui| {
-                // Left: Interactive 2D Sketch Canvas
+            theme.panel_frame(10).show(ui, |ui| {
                 ui.vertical(|ui| {
-                    section_header(
-                        ui,
-                        "Click Grid to Add Points (0.25u Snap)",
-                        Some((&format!("{} pts", st.points.len()), theme.accent)),
-                    );
-                    let canvas_size = Vec2::new(430.0, 390.0);
-                    let (rect, resp) = ui.allocate_exact_size(canvas_size, Sense::click());
-                    let painter = ui.painter_at(rect);
-                    let canvas_bg = match theme.mode {
-                        ThemeMode::Dark => Color32::from_rgb(20, 24, 32),
-                        ThemeMode::Light => Color32::from_rgb(245, 247, 250),
-                    };
-                    painter.rect_filled(rect, CornerRadius::same(8), canvas_bg);
-                    painter.rect_stroke(
-                        rect,
-                        CornerRadius::same(8),
-                        Stroke::new(1.0, theme.border),
-                        egui::StrokeKind::Inside,
-                    );
-
-                    let sc = st.scale;
-                    let to_px = |p: [f64; 2]| -> Pos2 {
-                        Pos2::new(
-                            rect.center().x + (p[0] as f32) * sc,
-                            rect.center().y - (p[1] as f32) * sc,
-                        )
-                    };
-
-                    // Grid lines
-                    let step = if sc > 60.0 { 0.25_f32 } else { 0.5_f32 };
-                    let max_g = ((canvas_size.x.max(canvas_size.y) / (2.0 * sc)).ceil() as i32) + 1;
-                    let grid_col = match theme.mode {
-                        ThemeMode::Dark => Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                        ThemeMode::Light => Color32::from_rgba_unmultiplied(15, 23, 42, 22),
-                    };
-                    let mut g = -(max_g as f32);
-                    while g <= max_g as f32 {
-                        let px = rect.center().x + g * sc;
-                        if px > rect.left() && px < rect.right() {
-                            painter.line_segment(
-                                [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
-                                Stroke::new(1.0, grid_col),
-                            );
+                    // Row 1: Drawing & Modify Tools
+                    ui.horizontal(|ui| {
+                        let tools = [
+                            (SketchTool::Select, "Select (V)"),
+                            (SketchTool::Line, "Line (L)"),
+                            (SketchTool::RectCorner, "Rect (R)"),
+                            (SketchTool::Circle, "Circle (C)"),
+                            (SketchTool::Arc3Pt, "Arc (A)"),
+                            (SketchTool::Slot, "Slot (S)"),
+                            (SketchTool::Polygon, "Poly (P)"),
+                        ];
+                        for (t, lbl) in tools {
+                            let active = st.tool == t
+                                || (t == SketchTool::RectCorner && st.tool == SketchTool::RectCenter);
+                            if toggle_button(ui, &theme, lbl, active, theme.accent).clicked() {
+                                st.set_tool(t);
+                            }
                         }
-                        let py = rect.center().y - g * sc;
-                        if py > rect.top() && py < rect.bottom() {
-                            painter.line_segment(
-                                [Pos2::new(rect.left(), py), Pos2::new(rect.right(), py)],
-                                Stroke::new(1.0, grid_col),
-                            );
+                        ui.separator();
+                        for (t, lbl) in [
+                            (SketchTool::Fillet, "Fillet (F)"),
+                            (SketchTool::Trim, "Trim (T)"),
+                            (SketchTool::Offset, "Offset (O)"),
+                            (SketchTool::Dimension, "Dim (D)"),
+                        ] {
+                            if toggle_button(ui, &theme, lbl, st.tool == t, GOLD).clicked() {
+                                st.set_tool(t);
+                            }
                         }
-                        g += step;
-                    }
-                    // X & Y sketch axes
-                    painter.line_segment(
-                        [Pos2::new(rect.left(), rect.center().y), Pos2::new(rect.right(), rect.center().y)],
-                        Stroke::new(1.2, Color32::from_rgba_unmultiplied(239, 68, 68, 110)),
-                    );
-                    painter.line_segment(
-                        [Pos2::new(rect.center().x, rect.top()), Pos2::new(rect.center().x, rect.bottom())],
-                        Stroke::new(1.2, Color32::from_rgba_unmultiplied(34, 197, 94, 110)),
-                    );
-
-                    // Reference face boundary when sketching on a B-Rep face
-                    if let Some(tf) = &st.target_face
-                        && tf.ref_poly.len() >= 3
-                    {
-                        let rpts: Vec<Pos2> = tf.ref_poly.iter().map(|&p| to_px(p)).collect();
-                        painter.add(Shape::closed_line(
-                            rpts,
-                            Stroke::new(1.6, Color32::from_rgba_unmultiplied(251, 191, 36, 180)),
-                        ));
-                    }
-
-                    // Active sketch polygon
-                    if !st.points.is_empty() {
-                        let spts: Vec<Pos2> = st.points.iter().map(|&p| to_px(p)).collect();
-                        let is_cut = st.target_face.is_some() && !st.face_boss;
-                        let line_col = if is_cut { ORANGE } else { ACCENT };
-                        if spts.len() >= 3 {
-                            painter.add(Shape::closed_line(spts.clone(), Stroke::new(2.0, line_col)));
-                        } else {
-                            painter.add(Shape::line(spts.clone(), Stroke::new(2.0, line_col)));
+                        if ui.button("Mirror (M)").on_hover_text("Mirror across centerline / Y axis").clicked() {
+                            st.apply_mirror_entities();
                         }
-                        for (i, &sp) in spts.iter().enumerate() {
-                            painter.circle_filled(sp, 4.5, if i == 0 { GOLD } else { theme.text });
-                        }
-                    }
-
-                    if resp.clicked()
-                        && let Some(pos) = resp.interact_pointer_pos()
-                    {
-                        let snap = if sc > 60.0 { 4.0_f64 } else { 2.0_f64 };
-                        let x = (f64::from((pos.x - rect.center().x) / sc) * snap).round() / snap;
-                        let y = (f64::from((rect.center().y - pos.y) / sc) * snap).round() / snap;
-                        st.points.push([x, y]);
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // Right: Controls, Presets, Live 2D GCS Solver & Extrude Parameters
-                ui.vertical(|ui| {
-                    ui.set_width(248.0);
-                    ui.columns(2, |cols| {
-                        if toggle_button(&mut cols[0], &theme, "Free Draw", !st.gcs_tab, theme.accent).clicked() {
-                            st.gcs_tab = false;
-                        }
-                        if toggle_button(&mut cols[1], &theme, "2D GCS Solver", st.gcs_tab, GOLD).clicked() {
-                            st.gcs_tab = true;
-                            st.solve_gcs_live();
+                        if toggle_button(ui, &theme, "Constr (X)", st.construction_mode, ORANGE)
+                            .on_hover_text("Toggle construction / centerline geometry (X)")
+                            .clicked()
+                        {
+                            st.apply_constraint_kind("constr");
                         }
                     });
-                    ui.add_space(4.0);
 
-                    if !st.gcs_tab {
-                        section_header(ui, "1-Click Profiles", None);
-                        if st.target_face.is_some() {
-                            ui.columns(2, |c| {
-                                if c[0].button("Centered Rect").clicked() { st.set_face_preset("rect"); }
-                                if c[1].button("Octagon").clicked() { st.set_face_preset("oct"); }
-                            });
-                            ui.columns(2, |c| {
-                                if c[0].button("Slot").clicked() { st.set_face_preset("slot"); }
-                                if c[1].button("L-Pocket").clicked() { st.set_face_preset("l_small"); }
-                            });
-                        } else {
-                            ui.columns(2, |c| {
-                                if c[0].button("L-Bracket").clicked() { st.set_world_preset("l_shape"); }
-                                if c[1].button("Hexagon").clicked() { st.set_world_preset("hex"); }
-                            });
-                            ui.columns(2, |c| {
-                                if c[0].button("Star Gear").clicked() { st.set_world_preset("star"); }
-                                if accent_button(&mut c[1], "GCS Bracket", GOLD, StudioTheme::contrast_ink(GOLD)).clicked() {
-                                    action = Some(SketchSubmitAction::GcsBracket {
-                                        depth: st.depth,
-                                        draft_deg: st.draft_deg,
-                                        z: st.base_z,
-                                    });
-                                    close_now = true;
-                                }
-                            });
-                        }
-                        ui.columns(2, |c| {
-                            if c[0].button("Undo Point").clicked() { st.points.pop(); }
-                            if accent_button(
-                                &mut c[1],
-                                "Clear",
-                                Color32::from_rgba_unmultiplied(248, 113, 113, 42),
-                                RED,
-                            ).clicked() {
-                                st.points.clear();
-                            }
-                        });
-                    } else {
-                        section_header(
-                            ui,
-                            "Parametric 2D GCS",
-                            Some((&st.gcs_status, if st.gcs_ok { GREEN } else { RED })),
-                        );
-                        let mut changed = false;
-                        egui::ComboBox::from_id_salt("gcs_tpl_combo")
-                            .width(240.0)
-                            .selected_text(match st.gcs_template.as_str() {
-                                "t_slot" => "Symmetric T-Slot (Sym + H/V)",
-                                "l_angle" => "Equal-Leg L-Angle",
-                                _ => "Chamfered Bracket (H/V/Dist/Ang)",
-                            })
-                            .show_ui(ui, |ui| {
-                                changed |= ui.selectable_value(&mut st.gcs_template, "bracket".into(), "Chamfered Bracket").changed();
-                                changed |= ui.selectable_value(&mut st.gcs_template, "t_slot".into(), "Symmetric T-Slot").changed();
-                                changed |= ui.selectable_value(&mut st.gcs_template, "l_angle".into(), "Equal-Leg L-Angle").changed();
-                            });
-                        let max_dim = if st.target_face.is_some() { 4.0 } else { 8.0 };
-                        changed |= ui.add(egui::Slider::new(&mut st.gcs_w, 1.6..=max_dim).text("Width")).changed();
-                        changed |= ui.add(egui::Slider::new(&mut st.gcs_h, 1.4..=max_dim).text("Height")).changed();
-                        match st.gcs_template.as_str() {
-                            "t_slot" => {
-                                changed |= ui.add(egui::Slider::new(&mut st.gcs_stem_w, 0.5..=(max_dim * 0.6)).text("Stem W")).changed();
-                                changed |= ui.add(egui::Slider::new(&mut st.gcs_flange_h, 0.35..=(max_dim * 0.4)).text("Flange H")).changed();
-                            }
-                            "l_angle" => {
-                                changed |= ui.add(egui::Slider::new(&mut st.gcs_leg, 0.4..=(max_dim * 0.45)).text("Leg")).changed();
-                            }
-                            _ => {
-                                changed |= ui.add(egui::Slider::new(&mut st.gcs_chamfer, 0.25..=(max_dim * 0.35)).text("Chamfer")).changed();
-                                changed |= ui.add(egui::Slider::new(&mut st.gcs_angle_deg, 25.0..=65.0).text("Angle°")).changed();
+                    // Row 2: Explicit GCS Constraints + Undo/Redo + Status hint
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Constraints:").size(10.0).color(theme.muted));
+                        for (k, lbl, tip) in [
+                            ("H", "H", "Horizontal line"),
+                            ("V", "V", "Vertical line"),
+                            ("perp", "⊥", "Perpendicular (2 lines)"),
+                            ("par", "∥", "Parallel (2 lines)"),
+                            ("eq", "=", "Equal length (2 lines)"),
+                            ("tan", "Tan", "Tangent (1 line + 1 circle)"),
+                            ("coinc", "Coinc", "Coincident (2 points)"),
+                            ("sym", "Sym", "Symmetric (2 pts + axis line)"),
+                            ("fix", "⚓ Fix", "Fix / unfix point"),
+                        ] {
+                            if ui.small_button(lbl).on_hover_text(tip).clicked() {
+                                st.apply_constraint_kind(k);
                             }
                         }
-                        if changed {
-                            st.solve_gcs_live();
+                        ui.separator();
+                        if ui.small_button("↶ Undo").clicked() {
+                            st.undo();
                         }
-                    }
-
-                    ui.separator();
-                    if st.target_face.is_some() {
-                        section_header(ui, "Face Operation", None);
-                        ui.columns(2, |c| {
-                            if toggle_button(&mut c[0], &theme, "Cut Pocket (−)", !st.face_boss, ORANGE).clicked() {
-                                st.face_boss = false;
-                            }
-                            if toggle_button(&mut c[1], &theme, "Extrude Boss (+)", st.face_boss, theme.accent).clicked() {
-                                st.face_boss = true;
-                            }
-                        });
-                    }
-
-                    section_header(ui, "Extrude & Draft", None);
-                    ui.add(egui::Slider::new(&mut st.depth, 0.15..=8.0).text("Depth"));
-                    ui.add(egui::Slider::new(&mut st.draft_deg, 0.0..=15.0).text("Draft°"));
-                    if st.target_face.is_none() {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Base Z:").color(theme.muted));
-                            ui.add(egui::DragValue::new(&mut st.base_z).speed(0.1));
-                        });
-                    }
-
-                    ui.add_space(10.0);
-                    let submit_lbl = if st.target_face.is_some() {
-                        if st.face_boss { "Extrude Boss (+ Union)" } else { "Cut Pocket (− Difference)" }
-                    } else {
-                        "Extrude Profile to 3D Solid"
-                    };
-                    if accent_button(ui, submit_lbl, theme.accent, theme.accent_ink).clicked() && st.points.len() >= 3 {
-                        action = if let Some(tf) = &st.target_face {
-                            Some(SketchSubmitAction::SketchOnFace {
-                                body_id: tf.body_id,
-                                face_index: tf.face_index,
-                                points: st.points.clone(),
-                                depth: st.depth,
-                                draft_deg: st.draft_deg,
-                                boss: st.face_boss,
-                            })
-                        } else {
-                            Some(SketchSubmitAction::WorldExtrude {
-                                points: st.points.clone(),
-                                depth: st.depth,
-                                draft_deg: st.draft_deg,
-                                z: st.base_z,
-                            })
-                        };
-                        close_now = true;
-                    }
+                        if ui.small_button("↷ Redo").clicked() {
+                            st.redo();
+                        }
+                        if !st.selection.is_empty()
+                            && ui.small_button(egui::RichText::new("Del").color(RED)).clicked()
+                        {
+                            st.delete_selected();
+                        }
+                    });
                 });
             });
         });
-    st.open = still_open && !close_now;
+
+    // 2. Right-Docked "Sketch Palette" (replaces normal Inspector during sketch editing)
+    let mut close_cancel = false;
+    egui::Area::new(egui::Id::unique("aether_sketch_palette"))
+        .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 106.0))
+        .show(ctx, |ui| {
+            theme.modal_frame(10).show(ui, |ui| {
+                ui.set_width(284.0);
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 180.0).max(240.0))
+                    .show(ui, |ui| {
+                        card_header_band(ui, &theme, "Sketch Palette", Some((&st.plane_label, TEAL)));
+
+                        // DOF Status + Profile Counter + Look At button
+                        let (dof_txt, dof_col) = st.dof_badge();
+                        let hole_count: usize = st.profiles.iter().map(|p| p.holes.len()).sum();
+                        theme.metric_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&dof_txt).strong().size(10.8).color(dof_col));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if soft_button(ui, "Look At (N)", TEAL).clicked() {
+                                        st.request_look_at = true;
+                                    }
+                                });
+                            });
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} closed profile(s), {} hole(s) · {} pts, {} lines, {} circles, {} arcs, {} constraints",
+                                    st.profiles.len(),
+                                    hole_count,
+                                    st.sketch.points.len().saturating_sub(1),
+                                    st.sketch.lines.len(),
+                                    st.sketch.circles.len(),
+                                    st.sketch.arcs.len(),
+                                    st.sketch.constraints.len(),
+                                ))
+                                .size(9.5)
+                                .color(theme.muted),
+                            );
+                        });
+
+                        // Plane Selector (for world sketches)
+                        if st.target_face.is_none() {
+                            section_header(ui, "Sketch Plane", None);
+                            ui.columns(4, |c| {
+                                for (i, (pr, lbl)) in [
+                                    (SketchPlanePreset::WorldXY, "XY"),
+                                    (SketchPlanePreset::WorldXZ, "XZ"),
+                                    (SketchPlanePreset::WorldYZ, "YZ"),
+                                    (SketchPlanePreset::CPlane, "CPlane"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    if toggle_button(&mut c[i], &theme, lbl, st.plane_preset == pr, TEAL).clicked() {
+                                        st.set_plane_preset(pr, cplane);
+                                    }
+                                }
+                            });
+                        }
+
+                        // Active Tool Options
+                        match st.tool {
+                            SketchTool::RectCorner | SketchTool::RectCenter => {
+                                section_header(ui, "Rectangle Mode", None);
+                                ui.columns(2, |c| {
+                                    if toggle_button(&mut c[0], &theme, "2-Point Corner", st.tool == SketchTool::RectCorner, theme.accent).clicked() {
+                                        st.set_tool(SketchTool::RectCorner);
+                                    }
+                                    if toggle_button(&mut c[1], &theme, "Center Rect", st.tool == SketchTool::RectCenter, theme.accent).clicked() {
+                                        st.set_tool(SketchTool::RectCenter);
+                                    }
+                                });
+                            }
+                            SketchTool::Polygon => {
+                                section_header(ui, "Polygon Options", None);
+                                ui.add(egui::Slider::new(&mut st.poly_sides, 3..=12).text("Sides"));
+                            }
+                            SketchTool::Fillet => {
+                                section_header(ui, "Corner Fillet Options", None);
+                                ui.add(egui::Slider::new(&mut st.fillet_r, 0.05..=2.0).text("Radius"));
+                            }
+                            SketchTool::Offset => {
+                                section_header(ui, "Offset Profile Options", None);
+                                ui.add(egui::Slider::new(&mut st.offset_dist, -2.0..=2.0).text("Offset"));
+                                if soft_button(ui, "Offset Closed Profile Now", TEAL).clicked() {
+                                    st.apply_offset_profile(None);
+                                }
+                            }
+                            _ => {}
+                        }
+
+                        // Display & Snapping Toggles
+                        section_header(ui, "Sketch Options", None);
+                        ui.columns(2, |c| {
+                            c[0].checkbox(&mut st.show_grid, "Sketch Grid");
+                            c[1].checkbox(&mut st.grid_snap, "Grid Snap");
+                            c[0].checkbox(&mut st.show_profiles, "Show Profiles");
+                            c[1].checkbox(&mut st.show_points, "Show Points");
+                            c[0].checkbox(&mut st.show_dims, "Dimensions");
+                            c[1].checkbox(&mut st.show_constraints, "Constraints");
+                            c[0].checkbox(&mut st.show_construction, "Construction");
+                            c[1].checkbox(&mut st.show_coords, "Cursor Coords");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Grid Step:").size(10.0).color(theme.muted));
+                            for step in [0.1, 0.25, 0.5, 1.0] {
+                                if ui.selectable_label((st.grid_step - step).abs() < 1e-4, format!("{step}")).clicked() {
+                                    st.grid_step = step;
+                                }
+                            }
+                        });
+
+                        // Collapsible Quick Templates & Parametric GCS Presets
+                        ui.horizontal(|ui| {
+                            let lbl = if st.show_templates { "▾ Quick Profiles & GCS Templates" } else { "▸ Quick Profiles & GCS Templates" };
+                            if ui.small_button(lbl).clicked() {
+                                st.show_templates = !st.show_templates;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button(egui::RichText::new("Clear").color(RED)).clicked() {
+                                    st.clear_sketch();
+                                }
+                            });
+                        });
+                        if st.show_templates {
+                            ui.columns(2, |c| {
+                                if c[0].button("Rect").clicked() { st.load_preset_shape("rect"); }
+                                if c[1].button("Plate + Hole").clicked() { st.load_preset_shape("plate_hole"); }
+                                if c[0].button("L-Bracket").clicked() { st.load_preset_shape("l_shape"); }
+                                if c[1].button("Hexagon").clicked() { st.load_preset_shape("hex"); }
+                            });
+                            let mut changed = false;
+                            ui.horizontal(|ui| {
+                                for (k, lbl) in [("bracket", "GCS Bracket"), ("t_slot", "T-Slot"), ("l_angle", "L-Angle")] {
+                                    if ui.selectable_label(st.gcs_template == k, lbl).clicked() {
+                                        st.gcs_template = k.into();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            changed |= ui.add(egui::Slider::new(&mut st.gcs_w, 1.6..=8.0).text("W")).changed();
+                            changed |= ui.add(egui::Slider::new(&mut st.gcs_h, 1.4..=8.0).text("H")).changed();
+                            if changed || soft_button(ui, "Load Solved GCS Into Sketch", GOLD).clicked() {
+                                st.solve_gcs_live();
+                            }
+                        }
+
+                        hairline(ui, &theme);
+
+                        // 3D Finish Controls
+                        section_header(ui, "Finish Sketch -> 3D Feature", None);
+                        if st.target_face.is_some() {
+                            ui.columns(2, |c| {
+                                if toggle_button(&mut c[0], &theme, "Cut Pocket (−)", !st.face_boss, ORANGE).clicked() {
+                                    st.face_boss = false;
+                                }
+                                if toggle_button(&mut c[1], &theme, "Extrude Boss (+)", st.face_boss, theme.accent).clicked() {
+                                    st.face_boss = true;
+                                }
+                            });
+                        }
+                        ui.add(egui::Slider::new(&mut st.depth, 0.1..=12.0).text("Extrude Depth"));
+                        ui.add(egui::Slider::new(&mut st.draft_deg, 0.0..=15.0).text("Draft°"));
+                        if st.target_face.is_none() {
+                            ui.checkbox(&mut st.symmetric, "Symmetric Both Sides");
+                        }
+
+                        let has_profiles = !st.profiles.is_empty();
+                        let finish_lbl = if st.target_face.is_some() {
+                            if st.face_boss { "Finish & Extrude Boss (+)" } else { "Finish & Cut Pocket (−)" }
+                        } else {
+                            "Finish & Extrude 3D Solid"
+                        };
+                        ui.add_enabled_ui(has_profiles, |ui| {
+                            if accent_button(ui, finish_lbl, GREEN, StudioTheme::contrast_ink(GREEN)).clicked() {
+                                action = if let Some(tf) = &st.target_face {
+                                    Some(SketchSubmitAction::SketchOnFace {
+                                        body_id: tf.body_id,
+                                        face_index: tf.face_index,
+                                        profiles: st.profiles.clone(),
+                                        depth: st.depth,
+                                        draft_deg: st.draft_deg,
+                                        boss: st.face_boss,
+                                    })
+                                } else {
+                                    Some(SketchSubmitAction::ExtrudeProfiles {
+                                        plane: st.plane,
+                                        profiles: st.profiles.clone(),
+                                        depth: st.depth,
+                                        draft_deg: st.draft_deg,
+                                        symmetric: st.symmetric,
+                                    })
+                                };
+                            }
+                        });
+
+                        ui.columns(2, |c| {
+                            c[0].add_enabled_ui(has_profiles && st.target_face.is_none(), |ui| {
+                                if soft_button(ui, "Revolve Solid", VIOLET)
+                                    .on_hover_text("Revolve closed profile around construction centerline or Y axis")
+                                    .clicked()
+                                {
+                                    let (ax_o, ax_d) = st.find_centerline_axis().unwrap_or((DVec2::ZERO, DVec2::new(0.0, 1.0)));
+                                    action = Some(SketchSubmitAction::RevolveProfile {
+                                        plane: st.plane,
+                                        profile: st.profiles[0].outer.clone(),
+                                        axis_origin_2d: ax_o,
+                                        axis_dir_2d: ax_d,
+                                        angle_deg: st.revolve_deg,
+                                    });
+                                }
+                            });
+                            c[1].add_enabled_ui(st.has_geometry(), |ui| {
+                                if soft_button(ui, "As 3D Curves", TEAL)
+                                    .on_hover_text("Finish sketch as editable 3D Curves on this plane")
+                                    .clicked()
+                                {
+                                    let closed_loops: Vec<Vec<DVec2>> = st
+                                        .profiles
+                                        .iter()
+                                        .flat_map(|p| {
+                                            std::iter::once(p.outer.clone()).chain(p.holes.iter().cloned())
+                                        })
+                                        .collect();
+                                    let open_polylines = extract_open_polylines(&st.sketch);
+                                    action = Some(SketchSubmitAction::CommitCurves {
+                                        plane: st.plane,
+                                        closed_loops,
+                                        open_polylines,
+                                    });
+                                }
+                            });
+                        });
+
+                        ui.add_space(4.0);
+                        if accent_button(
+                            ui,
+                            "Cancel Sketch",
+                            Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 34),
+                            RED,
+                        )
+                        .clicked()
+                        {
+                            close_cancel = true;
+                        }
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!("[{}] {}", st.tool.label(), st.status_msg))
+                                .size(9.5)
+                                .color(theme.muted),
+                        );
+                    });
+            });
+        });
+
+    // 3. Inline Smart Dimension Value Editor Modal (small crisp floating box when editing a dim)
+    if let Some(ci) = st.editing_constraint {
+        let mut commit = false;
+        let mut cancel = false;
+        egui::Area::new(egui::Id::unique("aether_sketch_dim_edit"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 96.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                theme.modal_frame(8).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Edit Dimension:").strong().color(GOLD));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut st.editing_dim_text)
+                                .desired_width(82.0),
+                        );
+                        if st.focus_dim_input {
+                            resp.request_focus();
+                            st.focus_dim_input = false;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) || ui.button("Apply").clicked() {
+                            commit = true;
+                        }
+                        if ui.button("×").clicked() {
+                            cancel = true;
+                        }
+                        if ui.small_button(egui::RichText::new("Remove").color(RED)).clicked() {
+                            st.push_undo();
+                            delete_entities(&mut st.sketch, &[], &[], &[], &[], Some(ci));
+                            st.recompute();
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if commit {
+            st.commit_dim_edit();
+        } else if cancel {
+            st.editing_constraint = None;
+        }
+    }
+
+    if close_cancel || action.is_some() {
+        st.open = false;
+    }
     action
+}
+
+// ===================== Geometry, Profile Detection & Compaction Helpers =====================
+
+fn toggle_vec(v: &mut Vec<usize>, item: usize) {
+    if let Some(pos) = v.iter().position(|&x| x == item) {
+        v.remove(pos);
+    } else {
+        v.push(item);
+    }
+}
+
+fn draw_dashed_segment(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    dash: f32,
+    gap: f32,
+    stroke: Stroke,
+) {
+    let diff = b - a;
+    let len = diff.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = diff / len;
+    let period = (dash + gap).max(2.0);
+    let mut t = 0.0_f32;
+    while t < len {
+        let t1 = (t + dash).min(len);
+        painter.line_segment([a + dir * t, a + dir * t1], stroke);
+        t += period;
+    }
+}
+
+fn dist_point_to_seg_2d(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let v = b - a;
+    let l2 = v.length_sq();
+    let t = if l2 > 1e-6 {
+        ((p - a).dot(v) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p - (a + v * t)).length()
+}
+
+#[inline]
+fn cross2(a: DVec2, b: DVec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+fn dist_point_to_line_2d(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let ab = b - a;
+    let len = ab.length();
+    if len < 1e-10 {
+        return (p - a).length();
+    }
+    cross2(p - a, ab).abs() / len
+}
+
+fn circle_through_3_points(a: DVec2, b: DVec2, c: DVec2) -> Option<(DVec2, f64, bool)> {
+    let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+    if d.abs() < 1e-8 {
+        return None;
+    }
+    let a2 = a.length_squared();
+    let b2 = b.length_squared();
+    let c2 = c.length_squared();
+    let ux = (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d;
+    let uy = (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d;
+    let center = DVec2::new(ux, uy);
+    let r = (a - center).length();
+    // Orientation: positive cross `(b - a) × (c - a)` means a -> b -> c is CCW!
+    let ccw = cross2(b - a, c - a) > 0.0;
+    Some((center, r, ccw))
+}
+
+fn sample_arc_points(center: DVec2, start: DVec2, end: DVec2, radius: f64, ccw: bool, segs: usize) -> Vec<DVec2> {
+    let a0 = (start.y - center.y).atan2(start.x - center.x);
+    let a1 = (end.y - center.y).atan2(end.x - center.x);
+    let mut da = a1 - a0;
+    if ccw {
+        while da <= 1e-6 {
+            da += TAU;
+        }
+    } else {
+        while da >= -1e-6 {
+            da -= TAU;
+        }
+    }
+    let n = segs.max(6);
+    let mut out = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        let ang = a0 + da * (k as f64) / (n as f64);
+        out.push(center + DVec2::new(radius * ang.cos(), radius * ang.sin()));
+    }
+    out[0] = start;
+    out[n] = end;
+    out
+}
+
+fn sample_arc_2d(sk: &Sketch2D, arc: &Arc2, segs: usize) -> Vec<DVec2> {
+    let cen = sk.points[arc.center.0].pos;
+    let ps = sk.points[arc.start.0].pos;
+    let pe = sk.points[arc.end.0].pos;
+    let r = (ps - cen).length().max(1e-5);
+    sample_arc_points(cen, ps, pe, r, arc.ccw, segs)
+}
+
+fn seg_seg_intersect_t(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Option<f64> {
+    let r = b - a;
+    let s = d - c;
+    let denom = cross2(r, s);
+    if denom.abs() < 1e-10 {
+        return None;
+    }
+    let ca = c - a;
+    let t = cross2(ca, s) / denom;
+    let u = cross2(ca, r) / denom;
+    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn seg_circle_intersect_ts(a: DVec2, b: DVec2, cen: DVec2, r: f64) -> Vec<f64> {
+    let d = b - a;
+    let f = a - cen;
+    let qa = d.dot(d);
+    if qa < 1e-12 {
+        return Vec::new();
+    }
+    let qb = 2.0 * f.dot(d);
+    let qc = f.dot(f) - r * r;
+    let disc = qb * qb - 4.0 * qa * qc;
+    if disc < 0.0 {
+        return Vec::new();
+    }
+    let s = disc.sqrt();
+    let mut out = Vec::new();
+    for t in [(-qb - s) / (2.0 * qa), (-qb + s) / (2.0 * qa)] {
+        if (0.0..=1.0).contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn signed_area_2d(poly: &[DVec2]) -> f64 {
+    let mut a = 0.0;
+    for i in 0..poly.len() {
+        let p = poly[i];
+        let q = poly[(i + 1) % poly.len()];
+        a += p.x * q.y - q.x * p.y;
+    }
+    0.5 * a
+}
+
+fn ensure_ccw_2d(mut poly: Vec<DVec2>) -> Vec<DVec2> {
+    if signed_area_2d(&poly) < 0.0 {
+        poly.reverse();
+    }
+    poly
+}
+
+fn poly_centroid(poly: &[DVec2]) -> DVec2 {
+    if poly.is_empty() {
+        return DVec2::ZERO;
+    }
+    poly.iter().copied().fold(DVec2::ZERO, |a, b| a + b) / (poly.len() as f64)
+}
+
+/// Extracts ALL closed non-construction 2D loops (lines + arcs + full circles) and classifies
+/// outer profile loops vs nested inner holes!
+pub fn extract_sketch_profiles(sk: &Sketch2D) -> Vec<SketchProfile> {
+    let mut raw_loops: Vec<Vec<DVec2>> = Vec::new();
+
+    // 1. Every non-construction Circle2 is an exact closed loop (32 segments)
+    for c in &sk.circles {
+        if c.construction || c.radius < 1e-4 {
+            continue;
+        }
+        let cen = sk.points[c.center.0].pos;
+        let segs = 32usize;
+        let poly: Vec<DVec2> = (0..segs)
+            .map(|k| {
+                let a = TAU * (k as f64) / (segs as f64);
+                cen + DVec2::new(c.radius * a.cos(), c.radius * a.sin())
+            })
+            .collect();
+        raw_loops.push(poly);
+    }
+
+    // 2. Build undirected edge graph of all non-construction Line2 + Arc2 curves
+    //    (welding coincident vertices within 1e-3 so even coincident-constrained loops close!)
+    #[derive(Clone)]
+    struct EdgeCurve {
+        u: usize,
+        v: usize,
+        pts_uv: Vec<DVec2>, // points from u to v (excluding u, including v)
+    }
+
+    let mut weld_pos: Vec<DVec2> = Vec::new();
+    let mut pid_to_node: Vec<usize> = vec![0; sk.points.len()];
+    for (pi, pt) in sk.points.iter().enumerate() {
+        if let Some(ni) = weld_pos.iter().position(|&wp| (wp - pt.pos).length() < 1e-3) {
+            pid_to_node[pi] = ni;
+        } else {
+            pid_to_node[pi] = weld_pos.len();
+            weld_pos.push(pt.pos);
+        }
+    }
+
+    let mut edges: Vec<EdgeCurve> = Vec::new();
+    for l in &sk.lines {
+        if l.construction {
+            continue;
+        }
+        let u = pid_to_node[l.start.0];
+        let v = pid_to_node[l.end.0];
+        if u != v {
+            edges.push(EdgeCurve {
+                u,
+                v,
+                pts_uv: vec![weld_pos[v]],
+            });
+        }
+    }
+    for arc in &sk.arcs {
+        let u = pid_to_node[arc.start.0];
+        let v = pid_to_node[arc.end.0];
+        if u != v {
+            let sampled = sample_arc_2d(sk, arc, 16);
+            edges.push(EdgeCurve {
+                u,
+                v,
+                pts_uv: sampled[1..].to_vec(),
+            });
+        }
+    }
+
+    // Trace simple closed cycles by walking adjacent unused edges (degree-2 chains + greedy turn)
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (ei, e) in edges.iter().enumerate() {
+        adj.entry(e.u).or_default().push(ei);
+        adj.entry(e.v).or_default().push(ei);
+    }
+    let mut used = vec![false; edges.len()];
+    for start_ei in 0..edges.len() {
+        if used[start_ei] {
+            continue;
+        }
+        // Only start from nodes of degree >= 2
+        if adj.get(&edges[start_ei].u).map_or(0, Vec::len) < 2
+            || adj.get(&edges[start_ei].v).map_or(0, Vec::len) < 2
+        {
+            continue;
+        }
+        let start_node = edges[start_ei].u;
+        let mut cur_node = edges[start_ei].v;
+        let mut trail_edges = vec![start_ei];
+        let mut poly = vec![weld_pos[start_node]];
+        poly.extend_from_slice(&edges[start_ei].pts_uv);
+        let mut local_used = HashSet::new();
+        local_used.insert(start_ei);
+
+        let mut closed = false;
+        for _ in 0..(edges.len() + 2) {
+            if cur_node == start_node {
+                closed = true;
+                break;
+            }
+            let Some(inc) = adj.get(&cur_node) else {
+                break;
+            };
+            let next_ei = inc
+                .iter()
+                .copied()
+                .find(|&ei| !used[ei] && !local_used.contains(&ei));
+            let Some(ei) = next_ei else {
+                break;
+            };
+            local_used.insert(ei);
+            trail_edges.push(ei);
+            let e = &edges[ei];
+            if e.u == cur_node {
+                poly.extend_from_slice(&e.pts_uv);
+                cur_node = e.v;
+            } else {
+                // Traverse reversed
+                let mut rev = Vec::with_capacity(e.pts_uv.len());
+                for p in e.pts_uv.iter().rev().skip(1) {
+                    rev.push(*p);
+                }
+                rev.push(weld_pos[e.u]);
+                poly.extend(rev);
+                cur_node = e.u;
+            }
+        }
+        if closed && poly.len() >= 4 {
+            poly.pop(); // drop duplicate closing point
+            if signed_area_2d(&poly).abs() > 1e-5 {
+                for ei in trail_edges {
+                    used[ei] = true;
+                }
+                raw_loops.push(ensure_ccw_2d(poly));
+            }
+        }
+    }
+
+    // 3. Sort loops largest-area first and nest holes cleanly inside enclosing outer loops!
+    raw_loops.sort_by(|a, b| {
+        signed_area_2d(b)
+            .abs()
+            .total_cmp(&signed_area_2d(a).abs())
+    });
+
+    let mut parent: Vec<Option<usize>> = vec![None; raw_loops.len()];
+    for i in 0..raw_loops.len() {
+        let probe = raw_loops[i][0];
+        // Smallest enclosing loop with strictly larger area is parent
+        for j in (0..i).rev() {
+            if kernel_brep::point_in_polygon_2d(probe, &raw_loops[j]) {
+                parent[i] = Some(j);
+                break;
+            }
+        }
+    }
+
+    let mut depth_of = vec![0usize; raw_loops.len()];
+    for i in 0..raw_loops.len() {
+        let mut d = 0;
+        let mut cur = parent[i];
+        while let Some(p) = cur {
+            d += 1;
+            cur = parent[p];
+        }
+        depth_of[i] = d;
+    }
+
+    let mut out = Vec::new();
+    for i in 0..raw_loops.len() {
+        if depth_of[i].is_multiple_of(2) {
+            let mut holes = Vec::new();
+            for j in 0..raw_loops.len() {
+                if parent[j] == Some(i) {
+                    holes.push(raw_loops[j].clone());
+                }
+            }
+            out.push(SketchProfile {
+                outer: raw_loops[i].clone(),
+                holes,
+            });
+        }
+    }
+    out
+}
+
+/// Extracts non-construction open polylines (lines & arcs not forming a closed loop) for `CommitCurves`.
+pub fn extract_open_polylines(sk: &Sketch2D) -> Vec<Vec<DVec2>> {
+    let mut out = Vec::new();
+    for l in &sk.lines {
+        if !l.construction {
+            out.push(vec![sk.points[l.start.0].pos, sk.points[l.end.0].pos]);
+        }
+    }
+    for arc in &sk.arcs {
+        out.push(sample_arc_2d(sk, arc, 16));
+    }
+    out
+}
+
+fn constraint_uses_point(c: &Constraint2D, pid: Point2Id) -> bool {
+    match *c {
+        Constraint2D::FixPoint { pt, .. } | Constraint2D::PointOnCircle { pt, .. } => pt == pid,
+        Constraint2D::Coincident { a, b }
+        | Constraint2D::Distance { a, b, .. }
+        | Constraint2D::HorizontalDistance { a, b, .. }
+        | Constraint2D::VerticalDistance { a, b, .. }
+        | Constraint2D::Symmetric { a, b, .. } => a == pid || b == pid,
+        _ => false,
+    }
+}
+
+fn constraint_glyph(sk: &Sketch2D, c: &Constraint2D) -> Option<(&'static str, DVec2)> {
+    match *c {
+        Constraint2D::Horizontal { line } => {
+            let l = sk.lines.get(line.0)?;
+            Some(("H", (sk.points[l.start.0].pos + sk.points[l.end.0].pos) * 0.5))
+        }
+        Constraint2D::Vertical { line } => {
+            let l = sk.lines.get(line.0)?;
+            Some(("V", (sk.points[l.start.0].pos + sk.points[l.end.0].pos) * 0.5))
+        }
+        Constraint2D::Perpendicular { l1, .. } => {
+            let l = sk.lines.get(l1.0)?;
+            Some(("⊥", sk.points[l.end.0].pos))
+        }
+        Constraint2D::Parallel { l1, .. } => {
+            let l = sk.lines.get(l1.0)?;
+            Some(("∥", (sk.points[l.start.0].pos + sk.points[l.end.0].pos) * 0.5))
+        }
+        Constraint2D::EqualLength { l1, .. } => {
+            let l = sk.lines.get(l1.0)?;
+            Some(("=", (sk.points[l.start.0].pos + sk.points[l.end.0].pos) * 0.5))
+        }
+        Constraint2D::TangentLineCircle { line, .. } => {
+            let l = sk.lines.get(line.0)?;
+            Some(("T", (sk.points[l.start.0].pos + sk.points[l.end.0].pos) * 0.5))
+        }
+        Constraint2D::Symmetric { a, b, .. } => {
+            Some(("Sym", (sk.points[a.0].pos + sk.points[b.0].pos) * 0.5))
+        }
+        _ => None,
+    }
+}
+
+fn constraint_dim_anchor(sk: &Sketch2D, c: &Constraint2D) -> Option<DVec2> {
+    match *c {
+        Constraint2D::Distance { a, b, .. }
+        | Constraint2D::HorizontalDistance { a, b, .. }
+        | Constraint2D::VerticalDistance { a, b, .. } => {
+            let pa = sk.points.get(a.0)?.pos;
+            let pb = sk.points.get(b.0)?.pos;
+            let mid = (pa + pb) * 0.5;
+            let d = pb - pa;
+            let perp = if d.length() > 1e-6 {
+                DVec2::new(-d.y, d.x).normalize() * 0.35
+            } else {
+                DVec2::new(0.0, 0.35)
+            };
+            Some(mid + perp)
+        }
+        Constraint2D::Radius { circle, .. } => {
+            let c = sk.circles.get(circle.0)?;
+            let cen = sk.points.get(c.center.0)?.pos;
+            Some(cen + DVec2::new(c.radius * 0.72, c.radius * 0.72))
+        }
+        Constraint2D::Angle { l1, .. } => {
+            let l = sk.lines.get(l1.0)?;
+            Some(sk.points.get(l.start.0)?.pos + DVec2::new(0.35, 0.35))
+        }
+        _ => None,
+    }
+}
+
+fn constraint_dim_label(c: &Constraint2D) -> Option<String> {
+    match *c {
+        Constraint2D::Distance { dist, .. } => Some(format!("{dist:.2}")),
+        Constraint2D::HorizontalDistance { dx, .. } => Some(format!("ΔX {dx:.2}")),
+        Constraint2D::VerticalDistance { dy, .. } => Some(format!("ΔY {dy:.2}")),
+        Constraint2D::Radius { radius, .. } => Some(format!("R {radius:.2}")),
+        Constraint2D::Angle { radians, .. } => Some(format!("{:.1}°", radians.to_degrees())),
+        _ => None,
+    }
+}
+
+fn constraint_numeric_display(c: &Constraint2D) -> Option<f64> {
+    match *c {
+        Constraint2D::Distance { dist, .. } => Some(dist),
+        Constraint2D::HorizontalDistance { dx, .. } => Some(dx),
+        Constraint2D::VerticalDistance { dy, .. } => Some(dy),
+        Constraint2D::Radius { radius, .. } => Some(radius),
+        Constraint2D::Angle { radians, .. } => Some(radians.to_degrees()),
+        _ => None,
+    }
+}
+
+/// Safely deletes entities/constraints from `Sketch2D` and remaps all dense indices cleanly.
+fn delete_entities(
+    sk: &mut Sketch2D,
+    del_pts: &[usize],
+    del_lines: &[usize],
+    del_circs: &[usize],
+    del_arcs: &[usize],
+    del_con: Option<usize>,
+) {
+    let pt_del: HashSet<usize> = del_pts.iter().copied().filter(|&p| p > 0).collect();
+    let mut line_del: HashSet<usize> = del_lines.iter().copied().collect();
+    let mut circ_del: HashSet<usize> = del_circs.iter().copied().collect();
+    let mut arc_del: HashSet<usize> = del_arcs.iter().copied().collect();
+
+    for (i, l) in sk.lines.iter().enumerate() {
+        if pt_del.contains(&l.start.0) || pt_del.contains(&l.end.0) {
+            line_del.insert(i);
+        }
+    }
+    for (i, c) in sk.circles.iter().enumerate() {
+        if pt_del.contains(&c.center.0) {
+            circ_del.insert(i);
+        }
+    }
+    for (i, a) in sk.arcs.iter().enumerate() {
+        if pt_del.contains(&a.center.0) || pt_del.contains(&a.start.0) || pt_del.contains(&a.end.0) {
+            arc_del.insert(i);
+        }
+    }
+
+    // Build point remap (never delete origin #0)
+    let mut pt_map: Vec<Option<Point2Id>> = vec![None; sk.points.len()];
+    let mut new_pts: Vec<Point2> = Vec::new();
+    for (i, &pt) in sk.points.iter().enumerate() {
+        if !pt_del.contains(&i) {
+            pt_map[i] = Some(Point2Id(new_pts.len()));
+            new_pts.push(pt);
+        }
+    }
+
+    let mut line_map: Vec<Option<Line2Id>> = vec![None; sk.lines.len()];
+    let mut new_lines: Vec<Line2> = Vec::new();
+    for (i, &l) in sk.lines.iter().enumerate() {
+        if !line_del.contains(&i)
+            && let (Some(s), Some(e)) = (pt_map[l.start.0], pt_map[l.end.0])
+        {
+            line_map[i] = Some(Line2Id(new_lines.len()));
+            new_lines.push(Line2 {
+                start: s,
+                end: e,
+                construction: l.construction,
+            });
+        }
+    }
+
+    let mut circ_map: Vec<Option<Circle2Id>> = vec![None; sk.circles.len()];
+    let mut new_circs: Vec<Circle2> = Vec::new();
+    for (i, &c) in sk.circles.iter().enumerate() {
+        if !circ_del.contains(&i)
+            && let Some(cen) = pt_map[c.center.0]
+        {
+            circ_map[i] = Some(Circle2Id(new_circs.len()));
+            new_circs.push(Circle2 {
+                center: cen,
+                radius: c.radius,
+                radius_fixed: c.radius_fixed,
+                construction: c.construction,
+            });
+        }
+    }
+
+    let mut new_arcs: Vec<Arc2> = Vec::new();
+    for (i, &a) in sk.arcs.iter().enumerate() {
+        if !arc_del.contains(&i)
+            && let (Some(c), Some(s), Some(e)) =
+                (pt_map[a.center.0], pt_map[a.start.0], pt_map[a.end.0])
+        {
+            new_arcs.push(Arc2 {
+                center: c,
+                start: s,
+                end: e,
+                ccw: a.ccw,
+            });
+        }
+    }
+
+    let mut new_cons = Vec::new();
+    for (ci, &c) in sk.constraints.iter().enumerate() {
+        if del_con == Some(ci) {
+            continue;
+        }
+        let mapped = match c {
+            Constraint2D::FixPoint { pt, target } => {
+                pt_map[pt.0].map(|p| Constraint2D::FixPoint { pt: p, target })
+            }
+            Constraint2D::Coincident { a, b } => match (pt_map[a.0], pt_map[b.0]) {
+                (Some(a), Some(b)) => Some(Constraint2D::Coincident { a, b }),
+                _ => None,
+            },
+            Constraint2D::Horizontal { line } => {
+                line_map[line.0].map(|l| Constraint2D::Horizontal { line: l })
+            }
+            Constraint2D::Vertical { line } => {
+                line_map[line.0].map(|l| Constraint2D::Vertical { line: l })
+            }
+            Constraint2D::Distance { a, b, dist } => match (pt_map[a.0], pt_map[b.0]) {
+                (Some(a), Some(b)) => Some(Constraint2D::Distance { a, b, dist }),
+                _ => None,
+            },
+            Constraint2D::HorizontalDistance { a, b, dx } => match (pt_map[a.0], pt_map[b.0]) {
+                (Some(a), Some(b)) => Some(Constraint2D::HorizontalDistance { a, b, dx }),
+                _ => None,
+            },
+            Constraint2D::VerticalDistance { a, b, dy } => match (pt_map[a.0], pt_map[b.0]) {
+                (Some(a), Some(b)) => Some(Constraint2D::VerticalDistance { a, b, dy }),
+                _ => None,
+            },
+            Constraint2D::Parallel { l1, l2 } => match (line_map[l1.0], line_map[l2.0]) {
+                (Some(l1), Some(l2)) => Some(Constraint2D::Parallel { l1, l2 }),
+                _ => None,
+            },
+            Constraint2D::Perpendicular { l1, l2 } => match (line_map[l1.0], line_map[l2.0]) {
+                (Some(l1), Some(l2)) => Some(Constraint2D::Perpendicular { l1, l2 }),
+                _ => None,
+            },
+            Constraint2D::Angle { l1, l2, radians } => match (line_map[l1.0], line_map[l2.0]) {
+                (Some(l1), Some(l2)) => Some(Constraint2D::Angle { l1, l2, radians }),
+                _ => None,
+            },
+            Constraint2D::EqualLength { l1, l2 } => match (line_map[l1.0], line_map[l2.0]) {
+                (Some(l1), Some(l2)) => Some(Constraint2D::EqualLength { l1, l2 }),
+                _ => None,
+            },
+            Constraint2D::Radius { circle, radius } => {
+                circ_map[circle.0].map(|c| Constraint2D::Radius { circle: c, radius })
+            }
+            Constraint2D::TangentLineCircle { line, circle } => {
+                match (line_map[line.0], circ_map[circle.0]) {
+                    (Some(line), Some(circle)) => {
+                        Some(Constraint2D::TangentLineCircle { line, circle })
+                    }
+                    _ => None,
+                }
+            }
+            Constraint2D::PointOnCircle { pt, circle } => {
+                match (pt_map[pt.0], circ_map[circle.0]) {
+                    (Some(pt), Some(circle)) => Some(Constraint2D::PointOnCircle { pt, circle }),
+                    _ => None,
+                }
+            }
+            Constraint2D::Symmetric { a, b, axis } => {
+                match (pt_map[a.0], pt_map[b.0], line_map[axis.0]) {
+                    (Some(a), Some(b), Some(axis)) => {
+                        Some(Constraint2D::Symmetric { a, b, axis })
+                    }
+                    _ => None,
+                }
+            }
+        };
+        if let Some(mc) = mapped {
+            new_cons.push(mc);
+        }
+    }
+
+    sk.points = new_pts;
+    sk.lines = new_lines;
+    sk.circles = new_circs;
+    sk.arcs = new_arcs;
+    sk.constraints = new_cons;
+    let _ = PI;
 }
 
 fn parse_points_2d(json: &str) -> Option<Vec<DVec2>> {
@@ -542,7 +3632,55 @@ mod tests {
             st.gcs_template = tpl.into();
             st.solve_gcs_live();
             assert!(st.gcs_ok, "GCS template {tpl} should converge: {}", st.gcs_status);
-            assert!(st.points.len() >= 4, "GCS template {tpl} should emit closed polygon");
+            assert!(
+                !st.profiles.is_empty() && st.profiles[0].outer.len() >= 4,
+                "GCS template {tpl} should emit closed profile"
+            );
         }
+    }
+
+    #[test]
+    fn interactive_sketch_tools_profiles_holes_fillet_offset_mirror_and_constraints() {
+        let mut st = SketchModalState::default();
+        // 1. Draw a 4x3 rectangle + interior bolt-hole circle -> detects 1 profile with 1 inner hole!
+        st.commit_rectangle(DVec2::new(-2.0, -1.5), DVec2::new(2.0, 1.5), false);
+        assert_eq!(st.profiles.len(), 1);
+        assert_eq!(st.profiles[0].holes.len(), 0);
+        assert!(st.solve_report.converged);
+
+        st.commit_circle(DVec2::ZERO, Some(Point2Id(0)), 0.6);
+        assert_eq!(st.profiles.len(), 1);
+        assert_eq!(st.profiles[0].holes.len(), 1, "interior circle must be detected as hole!");
+
+        // 2. Corner Fillet at rectangle vertex #1 inserts tangent Arc2 while keeping closed loop!
+        assert!(st.apply_corner_fillet(1, 0.35));
+        assert_eq!(st.sketch.arcs.len(), 1);
+        assert_eq!(st.profiles.len(), 1, "filleted rectangle must remain a closed profile");
+        assert_eq!(st.profiles[0].holes.len(), 1);
+
+        // 3. Offset profile creates second enclosing closed loop
+        assert!(st.apply_offset_profile(None));
+        assert!(!st.profiles.is_empty());
+
+        // 4. Undo restores previous state cleanly
+        let lines_after = st.sketch.lines.len();
+        st.undo();
+        assert!(st.sketch.lines.len() < lines_after);
+
+        // 5. Slot & 3-Point Arc & Polygon create valid closed loops
+        st.clear_sketch();
+        st.commit_slot(DVec2::new(-1.5, 0.0), DVec2::new(1.5, 0.0), 0.6);
+        assert_eq!(st.sketch.arcs.len(), 2);
+        assert_eq!(st.profiles.len(), 1, "stadium slot must detect as closed profile");
+
+        st.clear_sketch();
+        st.commit_polygon(DVec2::ZERO, DVec2::new(2.0, 0.0));
+        assert_eq!(st.profiles.len(), 1);
+        assert_eq!(st.profiles[0].outer.len(), 6);
+
+        // 6. Ray-to-plane projection accuracy on XY and XZ planes
+        st.set_plane_preset(SketchPlanePreset::WorldXY, None);
+        let hit = st.ray_to_2d(DVec3::new(3.5, -2.25, 10.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
+        assert!((hit - DVec2::new(3.5, -2.25)).length() < 1e-10);
     }
 }

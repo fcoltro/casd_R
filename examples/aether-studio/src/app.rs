@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Pos2, Rect, Sense, Vec2};
-use kernel_geom::ParametricCurve;
+use kernel_geom::{Axis3, ParametricCurve};
 use kernel_math::DVec3;
 
 use crate::camera::{
@@ -13,7 +13,7 @@ use crate::camera::{
     pick_surface, project_to_screen,
 };
 use crate::document::{BodyKind, StudioDoc};
-use crate::sketch_ui::{SketchModalState, SketchSubmitAction, show_sketch_modal};
+use crate::sketch_ui::{SketchModalState, SketchSubmitAction, show_sketch_hud};
 use crate::theme::{StudioTheme, ThemeMode, apply_studio_theme};
 use crate::viewport::{
     BodyDrawCmd, BodyUpload, DynamicLineBatch, DynamicPointBatch, ViewportFrame, build_doc_uploads,
@@ -1547,6 +1547,23 @@ impl StudioApp {
             }
         }
 
+        // Active On-Viewport 2D Sketch Mode: RMB/MMB pan & orbit, LMB draws/selects/drags on sketch plane!
+        if self.sketch.open {
+            if resp.dragged_by(egui::PointerButton::Secondary)
+                || (resp.dragged_by(egui::PointerButton::Middle) && mods.shift)
+                || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt)
+            {
+                let d = resp.drag_delta();
+                self.cam.pan(d.x, d.y);
+            } else if resp.dragged_by(egui::PointerButton::Middle) {
+                let d = resp.drag_delta();
+                self.cam.orbit(d.x, d.y);
+            }
+            self.sketch
+                .handle_viewport_interaction(ctx, &self.cam, &self.last_vp, rect, resp);
+            return;
+        }
+
         // Active Modal Command: live mouse driving + LMB/RMB tap confirms!
         if self.modal.is_some() {
             let dragging_cam = resp.dragged_by(egui::PointerButton::Secondary)
@@ -1994,14 +2011,31 @@ impl StudioApp {
     }
 
     pub fn open_sketch_context(&mut self) {
+        self.open_popover = None;
+        self.create_tool = None;
+        self.modal = None;
         if let Some(pf) = &self.picked_face
             && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
             && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
         {
-            self.sketch.open_on_face(b.id, fm.face_index, b.name.clone(), fm.poly_2d.clone());
+            self.sketch.open_on_face(
+                &self.cam,
+                b.id,
+                fm.face_index,
+                b.name.clone(),
+                fm.centroid,
+                fm.normal,
+                fm.poly_2d.clone(),
+            );
             return;
         }
-        self.sketch.open_world();
+        let cp_axis = self.cplane.as_ref().map(|cp| Axis3 {
+            origin: cp.origin,
+            x_axis: cp.u,
+            y_axis: cp.v,
+            z_axis: cp.n,
+        });
+        self.sketch.open_world(&self.cam, cp_axis);
     }
 
     pub fn do_boolean(&mut self, bool_op: &str) {
@@ -2022,50 +2056,67 @@ impl StudioApp {
     }
 
     fn apply_sketch_submit(&mut self, act: SketchSubmitAction) {
-        match act {
-            SketchSubmitAction::WorldExtrude { points, depth, draft_deg, z } => {
-                let flat: Vec<String> = points
-                    .iter()
-                    .flat_map(|[x, y]| [format!("{x:.4}"), format!("{y:.4}")])
-                    .collect();
-                if self.exec_cmd(
-                    &format!(
-                        r#"{{"op":"create_sketch_extrude","preset":"custom","points":[{}],"depth":{depth:.4},"draft_deg":{draft_deg:.2},"z":{z:.4}}}"#,
-                        flat.join(",")
-                    ),
-                    false,
-                ) && let Some(last) = self.doc.bodies.last()
-                {
-                    self.select_body(last.id, false);
-                }
-            }
-            SketchSubmitAction::GcsBracket { depth, draft_deg, z } => {
-                if self.exec_cmd(
-                    &format!(
-                        r#"{{"op":"create_sketch_extrude","preset":"bracket","w":5.4,"h":3.8,"chamfer":1.15,"depth":{depth:.4},"draft_deg":{draft_deg:.2},"z":{z:.4}}}"#
-                    ),
-                    false,
-                ) && let Some(last) = self.doc.bodies.last()
-                {
-                    self.select_body(last.id, false);
-                }
-            }
-            SketchSubmitAction::SketchOnFace { body_id, face_index, points, depth, draft_deg, boss } => {
-                let flat: Vec<String> = points
-                    .iter()
-                    .flat_map(|[x, y]| [format!("{x:.4}"), format!("{y:.4}")])
-                    .collect();
-                let mode = if boss { "boss" } else { "cut" };
-                if self.exec_cmd(
-                    &format!(
-                        r#"{{"op":"sketch_on_face","id":{body_id},"face_index":{face_index},"points":[{}],"depth":{depth:.4},"draft_deg":{draft_deg:.2},"mode":"{mode}"}}"#,
-                        flat.join(",")
-                    ),
-                    false,
-                ) {
+        let res = match act {
+            SketchSubmitAction::ExtrudeProfiles {
+                plane,
+                profiles,
+                depth,
+                draft_deg,
+                symmetric,
+            } => self
+                .doc
+                .extrude_sketch_profiles(plane, &profiles, depth, draft_deg, symmetric),
+            SketchSubmitAction::SketchOnFace {
+                body_id,
+                face_index,
+                profiles,
+                depth,
+                draft_deg,
+                boss,
+            } => {
+                let r = self
+                    .doc
+                    .sketch_profiles_on_face(body_id, face_index, &profiles, depth, draft_deg, boss);
+                if r.is_ok() {
                     self.picked_face = None;
                 }
+                r
             }
+            SketchSubmitAction::RevolveProfile {
+                plane,
+                profile,
+                axis_origin_2d,
+                axis_dir_2d,
+                angle_deg,
+            } => self
+                .doc
+                .revolve_sketch_profile(plane, &profile, axis_origin_2d, axis_dir_2d, angle_deg),
+            SketchSubmitAction::CommitCurves {
+                plane,
+                closed_loops,
+                open_polylines,
+            } => self
+                .doc
+                .commit_sketch_curves(plane, &closed_loops, &open_polylines),
+        };
+        match res {
+            Ok(msg) => {
+                self.doc_rev += 1;
+                if let Some(last) = self.doc.bodies.last()
+                    && self.picked_face.is_none()
+                {
+                    self.select_body(last.id, false);
+                }
+                // Restore 3D perspective/isometric orientation so user immediately sees the new 3D solid!
+                if let Some(prev) = self.sketch.saved_cam.take() {
+                    self.cam = prev;
+                } else {
+                    self.cam.ortho = false;
+                    self.cam.snap_view("iso");
+                }
+                self.set_toast(msg, false);
+            }
+            Err(e) => self.set_toast(e, true),
         }
     }
 }
@@ -2077,37 +2128,78 @@ impl eframe::App for StudioApp {
             apply_studio_theme(&ctx, self.theme_mode);
             self.theme_dirty = false;
         }
-        self.handle_shortcuts(&ctx);
+        if self.sketch.open {
+            if self.sketch.request_look_at {
+                let dist = if self.sketch.target_face.is_some() {
+                    Some(self.cam.dist.clamp(6.0, 14.0))
+                } else {
+                    Some(13.5)
+                };
+                self.cam
+                    .look_at_plane(self.sketch.plane.origin, self.sketch.plane.z_axis, dist);
+                self.sketch.request_look_at = false;
+            }
+            self.sketch.handle_keyboard(&ctx);
+        } else {
+            self.handle_shortcuts(&ctx);
+        }
 
         // Full-bleed wgpu 3D CAD Viewport Canvas
+        let theme = self.theme();
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let rect = ui.max_rect();
             let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+            // Keep `last_vp` fresh before sketch ray-snapping so Look At snaps immediately on frame 0!
+            self.last_vp = self
+                .cam
+                .view_proj((rect.width() / rect.height().max(1.0)).max(0.05));
             self.handle_viewport_input(&ctx, rect, &resp);
 
             let vp_frame = self.build_viewport_frame(rect);
             ui.painter().add(viewport_paint_callback(rect, vp_frame));
+            if self.sketch.open {
+                self.sketch
+                    .paint_viewport_overlay(ui.painter(), &self.last_vp, rect, &theme);
+            }
         });
 
-        // Floating HUD Panels (all rendered cleanly above the wgpu 3D canvas!)
-        self.show_top_selection_bar(&ctx);
-        self.show_viewport_status_bar(&ctx);
-        self.show_left_tool_rail(&ctx);
-        self.show_outliner(&ctx);
-        self.show_top_right_rig(&ctx);
-        self.show_top_popovers(&ctx);
-        self.show_inspector(&ctx);
-        self.show_bottom_bar_and_toast(&ctx);
-
-        // Overlays: 2D Sketch/GCS Modal, Fuzzy Command Palette (F), Radial Pie Menu (Shift+Q)
-        if let Some(act) = show_sketch_modal(&ctx, &mut self.sketch) {
-            self.apply_sketch_submit(act);
+        // Floating HUD Panels (swap to dedicated Sketch Ribbon & Sketch Palette while Sketch Mode is active)
+        if self.sketch.open {
+            self.show_outliner(&ctx);
+            self.show_top_right_rig(&ctx);
+            self.show_top_popovers(&ctx);
+            self.show_bottom_bar_and_toast(&ctx);
+            let was_open = self.sketch.open;
+            let cp_axis = self.cplane.as_ref().map(|cp| Axis3 {
+                origin: cp.origin,
+                x_axis: cp.u,
+                y_axis: cp.v,
+                z_axis: cp.n,
+            });
+            if let Some(act) = show_sketch_hud(&ctx, &mut self.sketch, cp_axis) {
+                self.apply_sketch_submit(act);
+            } else if was_open && !self.sketch.open {
+                // User clicked Cancel Sketch -> restore previous 3D camera cleanly!
+                if let Some(prev) = self.sketch.saved_cam.take() {
+                    self.cam = prev;
+                }
+                self.set_toast("Canceled 2D sketch", false);
+            }
+        } else {
+            self.show_top_selection_bar(&ctx);
+            self.show_viewport_status_bar(&ctx);
+            self.show_left_tool_rail(&ctx);
+            self.show_outliner(&ctx);
+            self.show_top_right_rig(&ctx);
+            self.show_top_popovers(&ctx);
+            self.show_inspector(&ctx);
+            self.show_bottom_bar_and_toast(&ctx);
+            self.show_command_palette(&ctx);
+            self.show_pie_menu(&ctx);
         }
-        self.show_command_palette(&ctx);
-        self.show_pie_menu(&ctx);
 
-        // Keep pulsing red failure highlight animating smoothly while active
-        if self.fail_flash.is_some() || self.modal.is_some() {
+        // Keep pulsing red failure highlight or live sketch preview animating smoothly
+        if self.fail_flash.is_some() || self.modal.is_some() || self.sketch.open {
             ctx.request_repaint();
         }
     }
@@ -2233,5 +2325,89 @@ mod tests {
         assert!(app.picked_edges.is_none());
         assert!(app.picked_face.is_none());
         assert!(app.picked_cv.is_none());
+    }
+
+    #[test]
+    fn on_viewport_2d_sketcher_extrude_with_holes_revolve_and_headless_ui_pass() {
+        let mut app = StudioApp::new_headless();
+        app.doc.execute_command(r#"{"op":"preset","preset":"empty"}"#).unwrap();
+
+        // 1. Open on-viewport 2D sketch on World XY, load Plate + Bolt Hole preset (1 profile, 1 hole!)
+        app.open_sketch_context();
+        assert!(app.sketch.open);
+        assert!(app.sketch.request_look_at);
+        app.cam.look_at_plane(app.sketch.plane.origin, app.sketch.plane.z_axis, Some(13.5));
+        app.sketch.request_look_at = false;
+        app.sketch.load_preset_shape("plate_hole");
+        assert_eq!(app.sketch.profiles.len(), 1);
+        assert_eq!(app.sketch.profiles[0].holes.len(), 1);
+
+        // 2. Render full headless egui Sketch Ribbon + Sketch Palette + 3D Viewport Sketch Overlay!
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        app.last_vp = app.cam.view_proj(vp_rect.width() / vp_rect.height());
+        let ctx = egui::Context::default();
+        apply_studio_theme(&ctx, ThemeMode::Dark);
+        let theme = app.theme();
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            app.sketch.paint_viewport_overlay(ui.painter(), &app.last_vp, vp_rect, &theme);
+            let _ = show_sketch_hud(&c, &mut app.sketch, None);
+        });
+        assert!(!out.shapes.is_empty(), "sketch ribbon, palette & overlay must paint cleanly");
+        out.textures_delta.clear();
+
+        // 3. Commit Plate + Hole into 3D -> watertight genus-1 solid (χ = 0) with exact holed volume!
+        let profiles = app.sketch.profiles.clone();
+        let plane = app.sketch.plane;
+        app.apply_sketch_submit(SketchSubmitAction::ExtrudeProfiles {
+            plane,
+            profiles,
+            depth: 2.0,
+            draft_deg: 0.0,
+            symmetric: false,
+        });
+        assert!(!app.toast_err, "plate+hole extrude failed: {}", app.toast);
+        let plate_body = app.doc.bodies.last().expect("extruded plate with hole");
+        if let BodyKind::SolidBRep { brep, solid } = &plate_body.kind {
+            let rep = brep.validate_solid(*solid);
+            assert!(
+                rep.is_closed_manifold && rep.unmatched_half_edges == 0,
+                "holed plate must be watertight: {rep:?}"
+            );
+            assert_eq!(rep.euler_characteristic, 0, "plate with 1 through-hole must have χ = 0");
+            assert!(
+                !brep.contains_point(*solid, DVec3::new(0.0, 0.0, 1.0)),
+                "center bolt hole must be hollow!"
+            );
+        } else {
+            panic!("expected SolidBRep");
+        }
+
+        // 4. Commit a revolved 2D sketch profile directly into a watertight 3D solid!
+        app.sketch.load_preset_shape("rect");
+        for pt in app.sketch.sketch.points.iter_mut().skip(1) {
+            pt.pos.x += 4.0;
+        }
+        app.sketch.recompute();
+        let rev_prof = app.sketch.profiles[0].outer.clone();
+        app.apply_sketch_submit(SketchSubmitAction::RevolveProfile {
+            plane: Axis3::world(DVec3::ZERO),
+            profile: rev_prof,
+            axis_origin_2d: kernel_math::DVec2::ZERO,
+            axis_dir_2d: kernel_math::DVec2::new(0.0, 1.0),
+            angle_deg: 360.0,
+        });
+        assert!(!app.toast_err, "sketch revolve failed: {}", app.toast);
+        let rev_body = app.doc.bodies.last().expect("revolved sketch solid");
+        if let BodyKind::SolidBRep { brep, solid } = &rev_body.kind {
+            let rep = brep.validate_solid(*solid);
+            assert!(rep.is_closed_manifold && rep.unmatched_half_edges == 0);
+        } else {
+            panic!("expected SolidBRep from sketch revolve");
+        }
     }
 }

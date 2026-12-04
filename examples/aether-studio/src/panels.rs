@@ -1975,7 +1975,7 @@ impl StudioApp {
             }
             ui.horizontal(|ui| {
                 if icon_label_button(ui, theme, CadIcon::Sketch, "Sketch (K)", true, Some(GOLD)).clicked() {
-                    self.sketch.open_on_face(b.id, fm.face_index, b.name.clone(), fm.poly_2d.clone());
+                    self.open_sketch_context();
                 }
                 if soft_button(ui, "CPlane (␣)", TEAL).clicked() {
                     self.toggle_construction_plane();
