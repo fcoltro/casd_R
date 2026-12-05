@@ -21,5 +21,6 @@ pub use history::{
 };
 pub use sketch::{
     Arc2, Arc2Id, Circle2, Circle2Id, Constraint2D, Line2, Line2Id, Point2, Point2Id, Sketch2D,
-    SketchError, SolveReport, SolverConfig,
+    SketchDiagnostics, SketchError, SketchSolveStatus, SolveReport, SolverConfig, Spline2,
+    Spline2Id,
 };

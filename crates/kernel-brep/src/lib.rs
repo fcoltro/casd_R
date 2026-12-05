@@ -10,6 +10,7 @@ pub mod arena;
 pub mod boolean;
 pub mod cdt;
 pub mod curved_boolean;
+pub mod curved_ops;
 pub mod direct_edit;
 pub mod provenance;
 pub mod topology;
@@ -26,6 +27,7 @@ pub use curved_boolean::{
     mesh_signed_volume, mesh_surface_area, split_trimmed_face_by_pcurves,
     tessellate_trimmed_solid, validate_trimmed_solid,
 };
+pub use curved_ops::{offset_surface_geom, shell_trimmed_solid};
 pub use direct_edit::{delete_faces_and_heal, imprint_and_offset_face, imprint_polygon_on_face};
 pub use provenance::{PersistentTag, ProvenanceDag, ProvenanceOp, ProvenanceRecord};
 pub use topology::{BRep, Face, ManifoldReport, Solid, SolidEdge, SurfaceGeom, Vertex};

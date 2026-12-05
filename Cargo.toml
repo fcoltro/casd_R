@@ -13,6 +13,7 @@ members = [
     "crates/kernel-io",
     "crates/kernel-sdf",
     "crates/kernel-sketch",
+    "crates/kernel-assembly",
     "crates/kernel-sdk",
     "crates/kernel-cli",
     "examples/aether-studio",
@@ -36,6 +37,7 @@ kernel-fillet = { path = "crates/kernel-fillet" }
 kernel-io = { path = "crates/kernel-io" }
 kernel-sdf = { path = "crates/kernel-sdf" }
 kernel-sketch = { path = "crates/kernel-sketch" }
+kernel-assembly = { path = "crates/kernel-assembly" }
 kernel-sdk = { path = "crates/kernel-sdk" }
 
 [workspace.lints.rust]

@@ -12,28 +12,47 @@
 //! 9. Arbitrary Non-Convex B-Rep Bridged to Exact Analytic Cone/Torus Curved Booleans
 //! 10. Direct B-Rep Editing Pipeline: Imprint Boss + Pocket + Edge Chamfer + Delete-Face & Heal
 //! 11. Composable `ParametricPart` Feature Graph + TNP Edit/Replay + Pure-Rust `.aether` Serialization
+//! 12. Exact NURBS Split/Isocurve + 3D CCI/CSI + Steinmetz Equal-Radius Singular Saddle SSI
+//! 13. Curved Thin-Walled Shelling + Variable-Radius & Class-A G2 Curved Fillets + Analytic STEP Edges
+//! 14. Rank-Revealing QR Sketch Diagnostics, Cluster Decomposition, Splines & Patterns
+//! 15. Multi-Body `kernel-assembly` 360° 3D Crank-Slider Kinematics + BVH Collision + STEP Assembly Round-Trip
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
+use kernel_assembly::{
+    Assembly, Mate3D, RigidTransform, check_assembly_interference, export_assembly_step,
+    import_assembly_step,
+};
 use kernel_brep::{
     BRep, BooleanOp, FeatureId, SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid, boolean_op,
     brep_solid_to_trimmed_solid, constrained_delaunay_2d, create_trimmed_box, create_trimmed_cone,
     create_trimmed_cylinder, create_trimmed_torus, curved_boolean_op, delete_faces_and_heal,
-    imprint_and_offset_face, mesh_signed_volume, tessellate_trimmed_solid, validate_trimmed_solid,
+    imprint_and_offset_face, mesh_signed_volume, shell_trimmed_solid, tessellate_trimmed_solid,
+    validate_trimmed_solid,
 };
 use kernel_class_a::{
     Continuity, SurfaceAlignOptions, align_bezier_surface, measure_surface_seam,
 };
-use kernel_fillet::{apply_curved_fillet_to_trimmed_solid, chamfer_brep_edge};
-use kernel_geom::{BezierSurface, EdgeSide, Plane, Sphere};
+use kernel_fillet::{
+    apply_curved_fillet_to_trimmed_solid, chamfer_brep_edge, create_g2_curved_fillet,
+    create_variable_curved_fillet,
+};
+use kernel_geom::{
+    Axis3, BezierCurve, BezierSurface, Cylinder, EdgeSide, NurbsSurface, ParametricSurface, Plane,
+    Sphere, Torus,
+};
 use kernel_io::{export_brep_solid_step, export_trimmed_solid_step, import_step_ap242};
 use kernel_math::{DVec2, DVec3, IntervalBox3};
 use kernel_sdf::{
     SdfBox, SdfCylinder, SmoothSubtract, SparseDualContourConfig, extract_dual_contour_sparse,
 };
-use kernel_sketch::{FeatureOp, ParamExpr, ParametricPart};
-use kernel_ssi::{SsiConfig, intersect_surfaces};
+use kernel_sketch::{
+    Constraint2D, FeatureOp, ParamExpr, ParametricPart, Sketch2D, SketchSolveStatus, SolverConfig,
+};
+use kernel_ssi::{
+    SsiConfig, intersect_curve_surface, intersect_curves_3d, intersect_surfaces,
+};
 use kernel_subd::{
     SubdControlNet, measure_gregory_complex_continuity, measure_polynomial_complex_continuity,
     subd_to_gregory_patches, subd_to_polynomial_g2_patches,
@@ -761,4 +780,346 @@ fn torture_11_parametric_feature_graph_tnp_edit_replay_and_aether_serialization(
             && r2.manifold_report.euler_characteristic == 2
     );
     assert!(r2.brep.solid_volume(r2.final_solid) > r1.brep.solid_volume(r1.final_solid));
+}
+
+#[test]
+fn torture_12_nurbs_split_isocurves_cci_csi_and_steinmetz_singular_saddle_ssi() {
+    // 1. Rational cylindrical NURBS exact split_u + split_v + extract_iso_v + closest_point
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let pts = vec![
+        DVec3::new(2.0, 0.0, 0.0),
+        DVec3::new(2.0, 0.0, 4.0),
+        DVec3::new(2.0, 2.0, 0.0),
+        DVec3::new(2.0, 2.0, 4.0),
+        DVec3::new(0.0, 2.0, 0.0),
+        DVec3::new(0.0, 2.0, 4.0),
+    ];
+    let surf = NurbsSurface::new(
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+        3,
+        2,
+        &pts,
+        &[1.0, 1.0, w, w, 1.0, 1.0],
+    )
+    .unwrap();
+    let (s_left, s_right) = surf.split_u(0.35).unwrap();
+    let (s_bot, s_top) = s_right.split_v(0.5).unwrap();
+    assert!((surf.evaluate(0.2, 0.5).point - s_left.evaluate(0.2, 0.5).point).length() < 1e-12);
+    assert!((surf.evaluate(0.7, 0.25).point - s_bot.evaluate(0.7, 0.25).point).length() < 1e-12);
+    assert!((surf.evaluate(0.7, 0.75).point - s_top.evaluate(0.7, 0.75).point).length() < 1e-12);
+
+    // 2. CCI between extracted rational iso-curve and diagonal line
+    let iso = surf.extract_iso_v(0.5).unwrap();
+    let diag = BezierCurve::new(vec![DVec3::new(0.0, 0.0, 2.0), DVec3::new(3.0, 3.0, 2.0)]).unwrap();
+    let cci = intersect_curves_3d(&iso, &diag, 1e-9);
+    assert_eq!(cci.len(), 1);
+    assert!((cci[0].point - DVec3::new(std::f64::consts::SQRT_2, std::f64::consts::SQRT_2, 2.0)).length() < 1e-9);
+
+    // 3. CSI: 3D curve piercing a Torus 4 times
+    let torus = Torus::new(DVec3::ZERO, 3.0, 0.75).unwrap();
+    let probe = BezierCurve::new(vec![DVec3::new(-5.0, 0.0, 0.0), DVec3::new(5.0, 0.0, 0.0)]).unwrap();
+    let csi = intersect_curve_surface(&probe, &torus, 1e-9);
+    assert_eq!(csi.len(), 4);
+
+    // 4. Steinmetz equal-radius orthogonal cylinders (R = 1.2) marching through singular (0, ±1.2, 0) saddles
+    let r = 1.2;
+    let cyl_z = Cylinder::new(DVec3::new(0.0, 0.0, -2.5), r, 5.0).unwrap();
+    let cyl_x = Cylinder::with_frame(
+        Axis3 {
+            origin: DVec3::new(-2.5, 0.0, 0.0),
+            x_axis: DVec3::Y,
+            y_axis: DVec3::Z,
+            z_axis: DVec3::X,
+        },
+        r,
+        5.0,
+    )
+    .unwrap();
+    let ssi = intersect_surfaces(
+        &cyl_z,
+        &cyl_x,
+        SsiConfig {
+            step_size: 0.1,
+            ..SsiConfig::default()
+        },
+    );
+    assert_eq!(ssi.curves.len(), 2);
+    assert!(ssi.curves.iter().all(|c| c.is_closed));
+    assert!(ssi.max_residual < 1e-8);
+}
+
+#[test]
+fn torture_13_curved_shelling_variable_g2_fillets_and_analytic_circle_line_step() {
+    // 1. Curved thin-walled cylindrical cup + exact CIRCLE/LINE STEP export & round-trip
+    let mut tbrep = TrimmedBRep::new();
+    let cyl = create_trimmed_cylinder(&mut tbrep, DVec3::ZERO, 2.0, 4.0, FeatureId(1));
+    let cup = shell_trimmed_solid(
+        &mut tbrep,
+        &cyl,
+        &[cyl.faces[1]],
+        0.35,
+        SsiConfig::default(),
+        FeatureId(2),
+    )
+    .expect("curved cup shell succeeds");
+    let rep = validate_trimmed_solid(&mut tbrep, &cup, 24, 16, 0.08);
+    let exact_cup = PI * 4.0 * 4.0 - PI * (1.65_f64).powi(2) * 3.65;
+    assert!(
+        (rep.signed_volume - exact_cup).abs() / exact_cup < 0.025,
+        "Torture 13 cup volume mismatch: got {:.6}, exact {exact_cup:.6}",
+        rep.signed_volume
+    );
+    let step = export_trimmed_solid_step("shelled_cup", &tbrep, &cup);
+    assert!(step.contains("CIRCLE("));
+    assert!(step.contains("CYLINDRICAL_SURFACE"));
+    let imp = import_step_ap242(&step).expect("import shelled cup STEP");
+    assert_eq!(imp.cylinders.len(), 2);
+
+    // 2. Variable-radius curved fillet (0.20 -> 0.50 -> 0.20) + Class-A G2 curved Sphere-Plane fillet
+    let base_cyl = Cylinder::new(DVec3::ZERO, 1.5, 4.0).unwrap();
+    let base_pln = Plane::from_origin_normal(DVec3::ZERO, DVec3::Z)
+        .unwrap()
+        .with_bounds((-4.0, 4.0), (-4.0, 4.0));
+    let var_f = create_variable_curved_fillet(
+        &base_cyl,
+        1.0,
+        &base_pln,
+        1.0,
+        0.20,
+        0.50,
+        SsiConfig {
+            step_size: 0.2,
+            ..SsiConfig::default()
+        },
+    )
+    .expect("variable curved fillet");
+    assert!(var_f.is_closed && var_f.max_radius_error < 1e-8);
+
+    let sph = Sphere::new(DVec3::ZERO, 2.0).unwrap();
+    let cut_pln = Plane::from_origin_normal(DVec3::new(0.0, 0.0, 0.6), DVec3::Z)
+        .unwrap()
+        .with_bounds((-4.0, 4.0), (-4.0, 4.0));
+    let g2_f = create_g2_curved_fillet(
+        &sph,
+        1.0,
+        &cut_pln,
+        1.0,
+        0.3,
+        SsiConfig {
+            step_size: 0.25,
+            ..SsiConfig::default()
+        },
+    )
+    .expect("Class-A G2 curved fillet");
+    assert!(g2_f.is_closed && g2_f.surface.deg_u() == 5 && g2_f.max_g2_curvature_error < 1e-10);
+}
+
+#[test]
+fn torture_14_qr_sketch_diagnostics_clusters_splines_and_patterns() {
+    let mut sk = Sketch2D::new();
+    let o1 = sk.add_fixed_point(0.0, 0.0);
+    let p1 = sk.add_point(4.2, 0.6);
+    let l1 = sk.add_line(o1, p1);
+    sk.constrain(Constraint2D::Horizontal { line: l1 });
+    sk.constrain(Constraint2D::Distance {
+        a: o1,
+        b: p1,
+        dist: 5.0,
+    });
+
+    // Independent second cluster anchored at (12, 0)
+    let o2 = sk.add_fixed_point(12.0, 0.0);
+    let p2 = sk.add_point(12.4, 3.2);
+    let l2 = sk.add_line(o2, p2);
+    sk.constrain(Constraint2D::Vertical { line: l2 });
+    sk.constrain(Constraint2D::Distance {
+        a: o2,
+        b: p2,
+        dist: 4.0,
+    });
+
+    assert_eq!(sk.find_constraint_clusters().len(), 2);
+    let rep = sk.solve_decomposed(SolverConfig::default());
+    assert!(rep.converged && rep.max_residual < 1e-11);
+    assert_eq!(sk.analyze_diagnostics().status, SketchSolveStatus::FullyConstrained);
+
+    // Inject conflicting dimension -> QR diagnostics MUST isolate OverConstrained conflicts
+    sk.constrain(Constraint2D::Distance {
+        a: o1,
+        b: p1,
+        dist: 8.0,
+    });
+    sk.solve(SolverConfig::default());
+    let diag = sk.analyze_diagnostics();
+    assert!(matches!(diag.status, SketchSolveStatus::OverConstrained { .. }));
+    assert!(diag.conflicting_constraints.contains(&4));
+
+    // Smooth closed spline profile + circular pattern
+    let mut sp_sk = Sketch2D::new();
+    let c = sp_sk.add_fixed_point(0.0, 0.0);
+    let s0 = sp_sk.add_point(2.5, 0.0);
+    let ring = sp_sk.circular_pattern_points(&[s0], c, TAU, 6);
+    let ctrl: Vec<_> = ring.into_iter().map(|v| v[0]).collect();
+    sp_sk.add_spline(ctrl, true);
+    let (outer, holes) = sp_sk.extract_closed_profile(30).unwrap();
+    assert_eq!(outer.len(), 30);
+    assert!(holes.is_empty());
+}
+
+#[test]
+fn torture_15_3d_crank_slider_kinematic_sweep_bvh_collision_and_step_assembly_roundtrip() {
+    // Classic 3D Crank-Slider Mechanism:
+    // Grounded frame + Crank (length r = 2.0 rotating at origin around Z) +
+    // Connecting Rod (length L = 5.0 pinned to crank tip & piston wrist pin) +
+    // Piston sliding along +X rail! Exact analytical law: x(θ) = r*cos(θ) + sqrt(L^2 - r^2*sin^2(θ))!
+    let r = 2.0_f64;
+    let rod_len = 5.0_f64;
+
+    let mut b_frame = BRep::new();
+    let s_frame = b_frame.create_box(DVec3::new(-1.0, -1.0, -1.0), DVec3::new(9.0, 1.0, 0.0), FeatureId(1));
+    let mut b_crank = BRep::new();
+    let s_crank = b_crank.create_box(DVec3::new(0.0, -0.2, 0.2), DVec3::new(r, 0.2, 0.6), FeatureId(2));
+    let mut b_rod = BRep::new();
+    let s_rod = b_rod.create_box(DVec3::new(0.0, -0.15, 0.7), DVec3::new(rod_len, 0.15, 1.0), FeatureId(3));
+    let mut b_piston = BRep::new();
+    let s_piston = b_piston.create_box(DVec3::new(-0.5, -0.5, 0.2), DVec3::new(0.5, 0.5, 1.2), FeatureId(4));
+
+    let mut asm = Assembly::new("crank_slider_engine");
+    let p_frame = asm.add_part("engine_block", b_frame, s_frame);
+    let p_crank = asm.add_part("crank_arm", b_crank, s_crank);
+    let p_rod = asm.add_part("connecting_rod", b_rod, s_rod);
+    let p_piston = asm.add_part("piston", b_piston, s_piston);
+
+    let frame = asm.add_instance("block_1", p_frame, RigidTransform::IDENTITY, true);
+    let crank = asm.add_instance("crank_1", p_crank, RigidTransform::IDENTITY, false);
+    let rod = asm.add_instance(
+        "rod_1",
+        p_rod,
+        RigidTransform::from_translation(DVec3::new(r, 0.0, 0.0)),
+        false,
+    );
+    let piston = asm.add_instance(
+        "piston_1",
+        p_piston,
+        RigidTransform::from_translation(DVec3::new(r + rod_len, 0.0, 0.0)),
+        false,
+    );
+
+    // 1. Crank pivots coaxially around origin Z axis and stays at z = 0 plane
+    asm.add_mate(Mate3D::CoincidentPoints {
+        inst_a: frame,
+        pt_a: DVec3::ZERO,
+        inst_b: crank,
+        pt_b: DVec3::ZERO,
+    });
+    asm.add_mate(Mate3D::ConcentricAxes {
+        inst_a: frame,
+        origin_a: DVec3::ZERO,
+        axis_a: DVec3::Z,
+        inst_b: crank,
+        origin_b: DVec3::ZERO,
+        axis_b: DVec3::Z,
+        aligned: true,
+    });
+
+    // 2. Rod start (0,0,0) pinned to Crank tip (r,0,0), rod Z-axis parallel to world Z
+    asm.add_mate(Mate3D::CoincidentPoints {
+        inst_a: crank,
+        pt_a: DVec3::new(r, 0.0, 0.0),
+        inst_b: rod,
+        pt_b: DVec3::ZERO,
+    });
+    asm.add_mate(Mate3D::CoincidentPlanes {
+        inst_a: frame,
+        origin_a: DVec3::ZERO,
+        normal_a: DVec3::Z,
+        inst_b: rod,
+        origin_b: DVec3::ZERO,
+        normal_b: DVec3::Z,
+        anti_aligned: false,
+        offset: 0.0,
+    });
+
+    // 3. Piston pinned to Rod end (rod_len, 0, 0), constrained coaxially along world X rail + upright Z
+    asm.add_mate(Mate3D::CoincidentPoints {
+        inst_a: rod,
+        pt_a: DVec3::new(rod_len, 0.0, 0.0),
+        inst_b: piston,
+        pt_b: DVec3::ZERO,
+    });
+    asm.add_mate(Mate3D::ConcentricAxes {
+        inst_a: frame,
+        origin_a: DVec3::ZERO,
+        axis_a: DVec3::X,
+        inst_b: piston,
+        origin_b: DVec3::ZERO,
+        axis_b: DVec3::X,
+        aligned: true,
+    });
+    asm.add_mate(Mate3D::CoincidentPlanes {
+        inst_a: frame,
+        origin_a: DVec3::ZERO,
+        normal_a: DVec3::Z,
+        inst_b: piston,
+        origin_b: DVec3::ZERO,
+        normal_b: DVec3::Z,
+        anti_aligned: false,
+        offset: 0.0,
+    });
+
+    // 4. Rotary motor driving Crank across a full 360° kinematic sweep (8 stations!)
+    let drive_idx = asm.add_mate(Mate3D::DriveAngle {
+        inst: crank,
+        local_ref_dir: DVec3::X,
+        world_axis: DVec3::Z,
+        world_ref_dir: DVec3::X,
+        angle_rad: 0.0,
+    });
+
+    for step in 0..8 {
+        let theta = TAU * (step as f64) / 8.0;
+        if let Mate3D::DriveAngle { angle_rad, .. } = &mut asm.mates[drive_idx] {
+            *angle_rad = theta;
+        }
+        let rep = asm.solve(80, 1e-10);
+        assert!(
+            rep.converged && rep.max_residual < 1e-10,
+            "Crank-slider failed at θ={:.1}°: {rep:?}",
+            theta.to_degrees()
+        );
+        let expected_x = r * theta.cos() + (rod_len * rod_len - (r * theta.sin()).powi(2)).sqrt();
+        let piston_pos = asm.instances[piston.0].transform.translation;
+        assert!(
+            (piston_pos.x - expected_x).abs() < 1e-9
+                && piston_pos.y.abs() < 1e-9
+                && piston_pos.z.abs() < 1e-9,
+            "Slider position mismatch at θ={:.1}°: got {:?}, expected x={expected_x:.9}",
+            theta.to_degrees(),
+            piston_pos
+        );
+    }
+
+    // Verify BVH collision check on solved pose (crank/rod/piston have z-clearance >= 0.1 from block!)
+    let col = check_assembly_interference(&asm, 1e-4);
+    let block_crank = col
+        .iter()
+        .find(|c| c.inst_a == frame && c.inst_b == crank)
+        .unwrap();
+    assert!(!block_crank.interfering && (block_crank.min_clearance - 0.2).abs() < 1e-4);
+
+    // Export full 4-part STEP AP242 assembly and round-trip verify all 4 occurrences & transforms!
+    let step = export_assembly_step(&asm);
+    let imp = import_assembly_step(&step).expect("import crank-slider STEP assembly");
+    assert_eq!(imp.assembly_name, "crank_slider_engine");
+    assert_eq!(imp.occurrences.len(), 4);
+    for (occ, orig) in imp.occurrences.iter().zip(asm.instances.iter()) {
+        assert!(
+            occ.transform.approx_dist(&orig.transform) < 1e-9,
+            "STEP assembly transform mismatch for {}",
+            orig.name
+        );
+    }
 }

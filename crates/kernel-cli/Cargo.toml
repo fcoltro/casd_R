@@ -19,5 +19,8 @@ kernel-sdf.workspace = true
 kernel-sketch.workspace = true
 kernel-sdk.workspace = true
 
+[dev-dependencies]
+kernel-assembly.workspace = true
+
 [lints]
 workspace = true

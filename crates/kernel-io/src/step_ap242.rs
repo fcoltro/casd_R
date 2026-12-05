@@ -344,8 +344,9 @@ pub fn export_brep_solid_step(model_name: &str, brep: &BRep, solid_id: SolidId) 
     w.finish(model_name)
 }
 
-/// Emits a closed 3D polyline loop as a STEP `EDGE_LOOP` composed of a closed degree-1
-/// `B_SPLINE_CURVE_WITH_KNOTS` `EDGE_CURVE`.
+/// Emits a closed 3D boundary loop as an exact ISO 10303-21 STEP `EDGE_LOOP`, automatically
+/// recognizing exact analytic `CIRCLE` loops and straight polygonal `LINE` loops before falling
+/// back to a degree-1 `B_SPLINE_CURVE_WITH_KNOTS` for freeform 3D space curves!
 fn emit_polyline_edge_loop(w: &mut StepWriter, pts: &[DVec3]) -> Option<usize> {
     if pts.len() < 3 {
         return None;
@@ -356,12 +357,146 @@ fn emit_polyline_edge_loop(w: &mut StepWriter, pts: &[DVec3]) -> Option<usize> {
             ring.push(p);
         }
     }
+    while ring.len() >= 2 && (ring[0] - *ring.last().unwrap()).length() <= 1e-10 {
+        ring.pop();
+    }
     if ring.len() < 3 {
         return None;
     }
-    if (ring[0] - *ring.last().unwrap()).length() > 1e-10 {
-        ring.push(ring[0]);
+
+    // 1. Exact analytic CIRCLE recognition (coplanar, uniform radius around exact 3-pt circumcenter)
+    if ring.len() >= 12 {
+        let n = ring.len();
+        let pa = ring[0];
+        let pb = ring[n / 3];
+        let pc = ring[(2 * n) / 3];
+        let ab = pb - pa;
+        let ac = pc - pa;
+        let ab_x_ac = ab.cross(ac);
+        let denom = 2.0 * ab_x_ac.length_squared();
+        if denom > 1e-12 {
+            // Exact 3D circumcenter immune to uneven point spacing along SSI loops
+            let center = pa
+                + (ab_x_ac.cross(ab) * ac.length_squared()
+                    + ac.cross(ab_x_ac) * ab.length_squared())
+                    / denom;
+            let n_unit = ab_x_ac.normalize();
+            let radii: Vec<f64> = ring.iter().map(|&p| (p - center).length()).collect();
+            let r_avg = radii.iter().sum::<f64>() / (n as f64);
+            if r_avg > 1e-5 {
+                let max_plane_err = ring
+                    .iter()
+                    .map(|&p| (p - center).dot(n_unit).abs())
+                    .fold(0.0_f64, f64::max);
+                let max_rad_err = radii
+                    .iter()
+                    .map(|&r| (r - r_avg).abs())
+                    .fold(0.0_f64, f64::max);
+                let x_ax = (ring[0] - center - n_unit * (ring[0] - center).dot(n_unit)).normalize();
+                let y_ax = n_unit.cross(x_ax);
+                let mut total_ang = 0.0_f64;
+                let mut prev_a = 0.0_f64;
+                for i in 1..=n {
+                    let d = ring[i % n] - center;
+                    let a = d.dot(y_ax).atan2(d.dot(x_ax));
+                    let mut da = a - prev_a;
+                    while da > std::f64::consts::PI {
+                        da -= std::f64::consts::TAU;
+                    }
+                    while da < -std::f64::consts::PI {
+                        da += std::f64::consts::TAU;
+                    }
+                    total_ang += da;
+                    prev_a = a;
+                }
+                if max_plane_err < 5e-4 * r_avg.max(1.0)
+                    && max_rad_err < 1e-3 * r_avg
+                    && (total_ang.abs() - std::f64::consts::TAU).abs() < 0.15
+                {
+                    let orig_id = w.emit_cartesian_point("", center);
+                    let dir_z = w.emit_direction("", n_unit);
+                    let dir_x = w.emit_direction("", x_ax);
+                    let ax_id = w.emit(&format!("AXIS2_PLACEMENT_3D('', #{orig_id}, #{dir_z}, #{dir_x})"));
+                    let circ_id = w.emit(&format!("CIRCLE('', #{ax_id}, {r_avg:.12E})"));
+                    let p0_id = w.emit_cartesian_point("", center + x_ax * r_avg);
+                    let vp_id = w.emit(&format!("VERTEX_POINT('', #{p0_id})"));
+                    let ec_id = w.emit(&format!(
+                        "EDGE_CURVE('', #{vp_id}, #{vp_id}, #{circ_id}, .T.)"
+                    ));
+                    let oe_sense = if total_ang >= 0.0 { ".T." } else { ".F." };
+                    let oe_id = w.emit(&format!("ORIENTED_EDGE('', *, *, #{ec_id}, {oe_sense})"));
+                    return Some(w.emit(&format!("EDGE_LOOP('', (#{oe_id}))")));
+                }
+            }
+        }
     }
+
+    // 2. Exact straight polygonal LINE loop recognition (collinear-simplified polygons <= 12 corners)
+    let mut corners: Vec<DVec3> = Vec::with_capacity(ring.len());
+    let rn = ring.len();
+    for i in 0..rn {
+        let prev = ring[(i + rn - 1) % rn];
+        let curr = ring[i];
+        let next = ring[(i + 1) % rn];
+        let d1 = (curr - prev).normalize();
+        let d2 = (next - curr).normalize();
+        if d1.dot(d2) < 1.0 - 1e-7 {
+            corners.push(curr);
+        }
+    }
+    if corners.len() >= 3 && corners.len() <= 12 {
+        // Verify every original point lies right on the simplified straight edges
+        let cn = corners.len();
+        let mut max_dev = 0.0_f64;
+        for &p in &ring {
+            let mut best = f64::INFINITY;
+            for k in 0..cn {
+                let a = corners[k];
+                let b = corners[(k + 1) % cn];
+                let ab = b - a;
+                let l2 = ab.length_squared();
+                let d = if l2 < 1e-24 {
+                    (p - a).length()
+                } else {
+                    let t = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
+                    (p - (a + ab * t)).length()
+                };
+                best = best.min(d);
+            }
+            max_dev = max_dev.max(best);
+        }
+        if max_dev < 1e-5 {
+            let vp_ids: Vec<usize> = corners
+                .iter()
+                .map(|&p| {
+                    let cp = w.emit_cartesian_point("", p);
+                    w.emit(&format!("VERTEX_POINT('', #{cp})"))
+                })
+                .collect();
+            let mut oe_ids = Vec::with_capacity(cn);
+            for k in 0..cn {
+                let a = corners[k];
+                let b = corners[(k + 1) % cn];
+                let dir = b - a;
+                let len = dir.length().max(1e-12);
+                let p_id = w.emit_cartesian_point("", a);
+                let d_id = w.emit_direction("", dir / len);
+                let vec_id = w.emit(&format!("VECTOR('', #{d_id}, {len:.12E})"));
+                let line_id = w.emit(&format!("LINE('', #{p_id}, #{vec_id})"));
+                let ec_id = w.emit(&format!(
+                    "EDGE_CURVE('', #{}, #{}, #{line_id}, .T.)",
+                    vp_ids[k],
+                    vp_ids[(k + 1) % cn]
+                ));
+                oe_ids.push(w.emit(&format!("ORIENTED_EDGE('', *, *, #{ec_id}, .T.)")));
+            }
+            let oe_refs: Vec<String> = oe_ids.iter().map(|id| format!("#{id}")).collect();
+            return Some(w.emit(&format!("EDGE_LOOP('', ({}))", oe_refs.join(", "))));
+        }
+    }
+
+    // 3. Freeform 3D space curve fallback: closed degree-1 B_SPLINE_CURVE_WITH_KNOTS
+    ring.push(ring[0]);
     let m = ring.len();
     let mut cp_ids = Vec::with_capacity(m);
     for &p in &ring {

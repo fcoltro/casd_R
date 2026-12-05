@@ -1684,6 +1684,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernel-assembly"
+version = "0.1.0"
+dependencies = [
+ "kernel-brep",
+ "kernel-geom",
+ "kernel-io",
+ "kernel-math",
+]
+
+[[package]]
 name = "kernel-brep"
 version = "0.1.0"
 dependencies = [
@@ -1704,6 +1714,7 @@ dependencies = [
 name = "kernel-cli"
 version = "0.1.0"
 dependencies = [
+ "kernel-assembly",
  "kernel-brep",
  "kernel-class-a",
  "kernel-diag",

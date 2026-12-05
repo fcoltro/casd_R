@@ -276,18 +276,28 @@ fn march_direction<SA: ParametricSurface, SB: ParametricSurface>(
             break;
         };
         let mut tang = na.cross(nb);
-        if tang.length_squared() < 1e-18 {
-            break;
-        }
-        tang = tang.normalize() * sign;
-        if let Some(prev) = prev_tangent
-            && tang.dot(prev) < 0.0
-        {
-            tang = -tang;
+        let mut step_mult = 1.0_f64;
+        if tang.length_squared() < 1e-12 {
+            // Isolated singular / saddle crossing point (e.g. Steinmetz equal-radius orthogonal
+            // cylinders where na || nb right at the crossing): continue smoothly via previous
+            // tangent direction and step past the singularity!
+            if let Some(prev) = prev_tangent {
+                tang = prev;
+                step_mult = 1.5;
+            } else {
+                break;
+            }
+        } else {
+            tang = tang.normalize() * sign;
+            if let Some(prev) = prev_tangent
+                && tang.dot(prev) < 0.0
+            {
+                tang = -tang;
+            }
         }
         prev_tangent = Some(tang);
 
-        let step_vec = tang * config.step_size;
+        let step_vec = tang * (config.step_size * step_mult);
         let Some((dua, dva)) = tangent_to_param_step(ea.du, ea.dv, step_vec) else {
             break;
         };
@@ -544,5 +554,48 @@ mod tests {
         assert_eq!(res_torus.curves.len(), 2);
         assert!(res_torus.curves.iter().all(|c| c.is_closed));
         assert!(res_torus.max_residual < 1e-9);
+    }
+
+    #[test]
+    fn certified_ssi_steinmetz_equal_radius_cylinders_march_through_singular_saddle() {
+        use kernel_geom::Axis3;
+
+        // Equal-radius orthogonal cylinders (R = 1.0 along Z and X): singular tangent saddles at (0, ±1, 0)!
+        let cyl_z = Cylinder::new(DVec3::new(0.0, 0.0, -2.0), 1.0, 4.0).unwrap();
+        let cyl_x = Cylinder::with_frame(
+            Axis3 {
+                origin: DVec3::new(-2.0, 0.0, 0.0),
+                x_axis: DVec3::Y,
+                y_axis: DVec3::Z,
+                z_axis: DVec3::X,
+            },
+            1.0,
+            4.0,
+        )
+        .unwrap();
+        let res = intersect_surfaces(
+            &cyl_z,
+            &cyl_x,
+            SsiConfig {
+                step_size: 0.09,
+                ..SsiConfig::default()
+            },
+        );
+        // Must trace BOTH closed Steinmetz intersection ellipses (z = +x and z = -x) cleanly!
+        assert_eq!(
+            res.curves.len(),
+            2,
+            "Steinmetz equal-radius cylinders should yield 2 closed ellipses, got {}",
+            res.curves.len()
+        );
+        assert!(res.curves.iter().all(|c| c.is_closed));
+        assert!(res.max_residual < 1e-8);
+        for c in &res.curves {
+            for pt in &c.points {
+                // Every point on both Steinmetz ellipses satisfies |z| == |x| and x^2 + y^2 == 1!
+                assert!((pt.point.x.abs() - pt.point.z.abs()).abs() < 1e-6);
+                assert!((pt.point.x * pt.point.x + pt.point.y * pt.point.y - 1.0).abs() < 1e-6);
+            }
+        }
     }
 }

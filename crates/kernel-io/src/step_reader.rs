@@ -1772,6 +1772,8 @@ END-ISO-10303-21;"#;
         assert!(step_drilled.contains("MANIFOLD_SOLID_BREP"));
         assert!(step_drilled.contains("CLOSED_SHELL"));
         assert!(step_drilled.contains("CYLINDRICAL_SURFACE"));
+        assert!(step_drilled.contains("CIRCLE("), "Bore loops must emit exact analytic CIRCLE!");
+        assert!(step_drilled.contains("LINE("), "Box face edges must emit exact analytic LINE!");
 
         let imp_drilled = import_step_ap242(&step_drilled).expect("re-import drilled hybrid STEP");
         assert_eq!(imp_drilled.planes.len(), 6);

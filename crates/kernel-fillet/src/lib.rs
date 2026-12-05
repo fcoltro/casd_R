@@ -9,8 +9,9 @@ pub mod rolling_ball;
 pub mod setback;
 
 pub use curved_fillet::{
-    CurvedFilletResult, OffsetSurface, apply_curved_fillet_to_trimmed_solid,
+    CurvedFilletResult, G2CurvedFilletResult, OffsetSurface, apply_curved_fillet_to_trimmed_solid,
     create_curved_rolling_ball_fillet, create_curved_rolling_ball_fillet_geoms,
+    create_g2_curved_fillet, create_variable_curved_fillet,
 };
 pub use edge_ops::{
     EdgeChamferResult, EdgeFilletResult, chamfer_brep_edge, chamfer_brep_edge_asymmetric,

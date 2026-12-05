@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::fmt;
 
-use kernel_math::{DVec2, solve_spd_multi_rhs};
+use kernel_geom::{NurbsCurve, ParametricCurve};
+use kernel_math::{DVec2, DVec3, solve_spd_multi_rhs};
 
 /// Strongly-typed 2D sketch point handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,6 +20,10 @@ pub struct Circle2Id(pub usize);
 /// Strongly-typed 2D sketch circular arc handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Arc2Id(pub usize);
+
+/// Strongly-typed 2D sketch B-spline handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Spline2Id(pub usize);
 
 /// 2D parametric sketch point `(x, y)`.
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +56,14 @@ pub struct Arc2 {
     pub start: Point2Id,
     pub end: Point2Id,
     pub ccw: bool,
+}
+
+/// 2D cubic B-spline sketch curve referencing parametric `Point2Id` control points.
+#[derive(Debug, Clone)]
+pub struct Spline2 {
+    pub control_points: Vec<Point2Id>,
+    pub closed: bool,
+    pub construction: bool,
 }
 
 /// Industrial 2D geometric & dimensional sketch constraint vocabulary (GCS).
@@ -140,14 +153,41 @@ impl fmt::Display for SketchError {
 
 impl std::error::Error for SketchError {}
 
+/// High-level constraint-system classification produced by rank-revealing QR analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SketchSolveStatus {
+    UnderConstrained { remaining_dofs: usize },
+    FullyConstrained,
+    RedundantOnly { redundant_constraints: Vec<usize> },
+    OverConstrained {
+        conflicting_constraints: Vec<usize>,
+        redundant_constraints: Vec<usize>,
+    },
+}
+
+/// Complete numerical DOF, Jacobian rank, redundancy/conflict, and cluster report for a `Sketch2D`.
+#[derive(Debug, Clone)]
+pub struct SketchDiagnostics {
+    pub total_free_dofs: usize,
+    pub jacobian_rank: usize,
+    pub remaining_dofs: usize,
+    pub constraint_equations: usize,
+    pub redundant_constraints: Vec<usize>,
+    pub conflicting_constraints: Vec<usize>,
+    pub cluster_count: usize,
+    pub max_residual: f64,
+    pub status: SketchSolveStatus,
+}
+
 /// Complete 2D Parametric Sketch with entities, constraints, Levenberg–Marquardt GCS solver,
-/// and closed CCW loop extraction for 3D CAD feature operators.
+/// rank-revealing QR diagnostics, cluster decomposition, and closed CCW loop extraction.
 #[derive(Debug, Clone, Default)]
 pub struct Sketch2D {
     pub points: Vec<Point2>,
     pub lines: Vec<Line2>,
     pub circles: Vec<Circle2>,
     pub arcs: Vec<Arc2>,
+    pub splines: Vec<Spline2>,
     pub constraints: Vec<Constraint2D>,
 }
 
@@ -671,6 +711,17 @@ impl Sketch2D {
             loops.push(ring);
         }
 
+        // Also include closed non-construction 2D B-splines as smooth closed profile loops
+        for (sid, sp) in self.splines.iter().enumerate() {
+            if sp.construction || !sp.closed || sp.control_points.len() < 3 {
+                continue;
+            }
+            let sampled = self.sample_spline_2d(Spline2Id(sid), segs.max(24));
+            if sampled.len() >= 3 {
+                loops.push(sampled);
+            }
+        }
+
         if loops.is_empty() {
             return Err(SketchError::NoClosedLoop);
         }
@@ -704,6 +755,488 @@ impl Sketch2D {
             }
         }
         Ok((outer, loops))
+    }
+
+    /// Adds a 2D B-spline curve referencing parametric `control_points`.
+    pub fn add_spline(&mut self, control_points: Vec<Point2Id>, closed: bool) -> Spline2Id {
+        let id = Spline2Id(self.splines.len());
+        self.splines.push(Spline2 {
+            control_points,
+            closed,
+            construction: false,
+        });
+        id
+    }
+
+    /// Evaluates a 2D `Spline2` entity into `samples` ordered 2D points using `kernel_geom::NurbsCurve`.
+    pub fn sample_spline_2d(&self, id: Spline2Id, samples: usize) -> Vec<DVec2> {
+        let Some(sp) = self.splines.get(id.0) else {
+            return Vec::new();
+        };
+        let n = sp.control_points.len();
+        if n < 2 {
+            return Vec::new();
+        }
+        let mut pts3: Vec<DVec3> = sp
+            .control_points
+            .iter()
+            .map(|&pid| {
+                let p = self.points[pid.0].pos;
+                DVec3::new(p.x, p.y, 0.0)
+            })
+            .collect();
+        if sp.closed && n >= 3 {
+            // Smooth C2 periodic closed cubic spline via wrapping first 3 control points
+            let deg = 3.min(n - 1);
+            let mut ext = Vec::with_capacity(n + deg);
+            ext.extend_from_slice(&pts3);
+            ext.extend(pts3.iter().take(deg).copied());
+            let m = ext.len();
+            let knots: Vec<f64> = (0..(m + deg + 1)).map(|i| i as f64).collect();
+            let wts = vec![1.0; m];
+            if let Ok(curve) = NurbsCurve::new(deg, knots, &ext, &wts) {
+                let (t0, t1) = curve.domain();
+                let count = samples.max(12);
+                return (0..count)
+                    .map(|i| {
+                        let t = t0 + (t1 - t0) * (i as f64) / (count as f64);
+                        let p = curve.evaluate(t).point;
+                        DVec2::new(p.x, p.y)
+                    })
+                    .collect();
+            }
+        }
+        let deg = 3.min(n - 1);
+        let num_internal = n - deg - 1;
+        let mut knots = vec![0.0; deg + 1];
+        for i in 1..=num_internal {
+            knots.push((i as f64) / ((num_internal + 1) as f64));
+        }
+        knots.extend(std::iter::repeat_n(1.0, deg + 1));
+        let wts = vec![1.0; n];
+        if let Ok(curve) = NurbsCurve::new(deg, knots, &pts3, &wts) {
+            let (t0, t1) = curve.domain();
+            let count = samples.max(8);
+            (0..=count)
+                .map(|i| {
+                    let t = t0 + (t1 - t0) * (i as f64) / (count as f64);
+                    let p = curve.evaluate(t).point;
+                    DVec2::new(p.x, p.y)
+                })
+                .collect()
+        } else {
+            pts3.drain(..).map(|p| DVec2::new(p.x, p.y)).collect()
+        }
+    }
+
+    /// Mirrors `pts` across construction/sketch line `axis`, creating mirrored `Point2Id`s
+    /// and automatically attaching live parametric `Constraint2D::Symmetric` constraints.
+    pub fn mirror_points_across_line(&mut self, pts: &[Point2Id], axis: Line2Id) -> Vec<Point2Id> {
+        let l = self.lines[axis.0];
+        let a = self.points[l.start.0].pos;
+        let b = self.points[l.end.0].pos;
+        let dir = b - a;
+        let len = dir.length().max(1e-12);
+        let u = dir / len;
+        let mut out = Vec::with_capacity(pts.len());
+        for &pid in pts {
+            let p = self.points[pid.0].pos;
+            let d = p - a;
+            let proj = a + u * d.dot(u);
+            let mirrored = proj * 2.0 - p;
+            let mid = self.add_point(mirrored.x, mirrored.y);
+            self.constrain(Constraint2D::Symmetric {
+                a: pid,
+                b: mid,
+                axis,
+            });
+            out.push(mid);
+        }
+        out
+    }
+
+    /// Creates a parametric linear pattern of `pts` (`count` total instances including original)
+    /// offset by `step`, attaching `HorizontalDistance` and `VerticalDistance` constraints.
+    pub fn linear_pattern_points(
+        &mut self,
+        pts: &[Point2Id],
+        step: DVec2,
+        count: usize,
+    ) -> Vec<Vec<Point2Id>> {
+        let mut instances = Vec::with_capacity(count.max(1));
+        instances.push(pts.to_vec());
+        for k in 1..count {
+            let off = step * (k as f64);
+            let mut copy = Vec::with_capacity(pts.len());
+            for &pid in pts {
+                let p = self.points[pid.0].pos + off;
+                let np = self.add_point(p.x, p.y);
+                self.constrain(Constraint2D::HorizontalDistance {
+                    a: pid,
+                    b: np,
+                    dx: off.x,
+                });
+                self.constrain(Constraint2D::VerticalDistance {
+                    a: pid,
+                    b: np,
+                    dy: off.y,
+                });
+                copy.push(np);
+            }
+            instances.push(copy);
+        }
+        instances
+    }
+
+    /// Creates a circular pattern of `pts` around `center` over `total_angle_rad` (`count` total instances).
+    pub fn circular_pattern_points(
+        &mut self,
+        pts: &[Point2Id],
+        center: Point2Id,
+        total_angle_rad: f64,
+        count: usize,
+    ) -> Vec<Vec<Point2Id>> {
+        let c = self.points[center.0].pos;
+        let mut instances = Vec::with_capacity(count.max(1));
+        instances.push(pts.to_vec());
+        if count <= 1 {
+            return instances;
+        }
+        let step_ang = total_angle_rad / (count as f64);
+        for k in 1..count {
+            let ang = step_ang * (k as f64);
+            let (s, co) = ang.sin_cos();
+            let mut copy = Vec::with_capacity(pts.len());
+            for &pid in pts {
+                let d = self.points[pid.0].pos - c;
+                let rot = DVec2::new(c.x + d.x * co - d.y * s, c.y + d.x * s + d.y * co);
+                let np = self.add_point(rot.x, rot.y);
+                let dist = d.length();
+                if dist > 1e-8 {
+                    self.constrain(Constraint2D::Distance {
+                        a: center,
+                        b: np,
+                        dist,
+                    });
+                }
+                copy.push(np);
+            }
+            instances.push(copy);
+        }
+        instances
+    }
+
+    /// Lists all point IDs and circle IDs referenced by constraint `con`.
+    fn constraint_entities(&self, con: Constraint2D) -> (Vec<usize>, Vec<usize>) {
+        let mut pts = Vec::new();
+        let mut circs = Vec::new();
+        let push_line = |pts: &mut Vec<usize>, l: Line2Id| {
+            let ln = self.lines[l.0];
+            pts.push(ln.start.0);
+            pts.push(ln.end.0);
+        };
+        match con {
+            Constraint2D::FixPoint { pt, .. } => pts.push(pt.0),
+            Constraint2D::Coincident { a, b }
+            | Constraint2D::Distance { a, b, .. }
+            | Constraint2D::HorizontalDistance { a, b, .. }
+            | Constraint2D::VerticalDistance { a, b, .. } => {
+                pts.push(a.0);
+                pts.push(b.0);
+            }
+            Constraint2D::Horizontal { line } | Constraint2D::Vertical { line } => {
+                push_line(&mut pts, line);
+            }
+            Constraint2D::Parallel { l1, l2 }
+            | Constraint2D::Perpendicular { l1, l2 }
+            | Constraint2D::Angle { l1, l2, .. }
+            | Constraint2D::EqualLength { l1, l2 } => {
+                push_line(&mut pts, l1);
+                push_line(&mut pts, l2);
+            }
+            Constraint2D::Radius { circle, .. } => circs.push(circle.0),
+            Constraint2D::TangentLineCircle { line, circle } => {
+                push_line(&mut pts, line);
+                circs.push(circle.0);
+                pts.push(self.circles[circle.0].center.0);
+            }
+            Constraint2D::PointOnCircle { pt, circle } => {
+                pts.push(pt.0);
+                circs.push(circle.0);
+                pts.push(self.circles[circle.0].center.0);
+            }
+            Constraint2D::Symmetric { a, b, axis } => {
+                pts.push(a.0);
+                pts.push(b.0);
+                push_line(&mut pts, axis);
+            }
+        }
+        (pts, circs)
+    }
+
+    /// Partitions constraints into independent connected-component clusters sharing free DOFs.
+    pub fn find_constraint_clusters(&self) -> Vec<Vec<usize>> {
+        let n_con = self.constraints.len();
+        if n_con == 0 {
+            return Vec::new();
+        }
+        // Build entity -> constraint adjacency only through FREE entities (fixed entities decouple clusters!)
+        let mut pt_to_cons: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut circ_to_cons: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (ci, &con) in self.constraints.iter().enumerate() {
+            let (pts, circs) = self.constraint_entities(con);
+            for p in pts {
+                if !self.points[p].fixed {
+                    pt_to_cons.entry(p).or_default().push(ci);
+                }
+            }
+            for c in circs {
+                if !self.circles[c].radius_fixed {
+                    circ_to_cons.entry(c).or_default().push(ci);
+                }
+            }
+        }
+
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_con];
+        for list in pt_to_cons.values().chain(circ_to_cons.values()) {
+            for w in list.windows(2) {
+                adj[w[0]].push(w[1]);
+                adj[w[1]].push(w[0]);
+            }
+        }
+
+        let mut visited = vec![false; n_con];
+        let mut clusters = Vec::new();
+        for i in 0..n_con {
+            if visited[i] {
+                continue;
+            }
+            let mut stack = vec![i];
+            visited[i] = true;
+            let mut comp = Vec::new();
+            while let Some(u) = stack.pop() {
+                comp.push(u);
+                for &v in &adj[u] {
+                    if !visited[v] {
+                        visited[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+            comp.sort_unstable();
+            clusters.push(comp);
+        }
+        clusters
+    }
+
+    /// Solves the sketch by decomposing into independent connected-component constraint clusters
+    /// and solving each sub-sketch independently (isolating conflicts and speeding up large sketches).
+    pub fn solve_decomposed(&mut self, cfg: SolverConfig) -> SolveReport {
+        let clusters = self.find_constraint_clusters();
+        if clusters.len() <= 1 || !self.arcs.is_empty() {
+            return self.solve(cfg);
+        }
+
+        let mut total_iters = 0usize;
+        let mut worst_res = 0.0_f64;
+        let mut all_conv = true;
+        let mut total_dofs = 0usize;
+        let mut total_eqs = 0usize;
+
+        for cluster in clusters {
+            // Collect points & circles referenced by this cluster
+            let mut active_pts: HashSet<usize> = HashSet::new();
+            let mut active_circs: HashSet<usize> = HashSet::new();
+            for &ci in &cluster {
+                let (pts, circs) = self.constraint_entities(self.constraints[ci]);
+                active_pts.extend(pts);
+                active_circs.extend(circs);
+            }
+
+            // Build isolated sub-sketch with only this cluster's constraints and free DOFs
+            let mut sub = Sketch2D {
+                points: self.points.clone(),
+                lines: self.lines.clone(),
+                circles: self.circles.clone(),
+                arcs: Vec::new(),
+                splines: Vec::new(),
+                constraints: cluster.iter().map(|&ci| self.constraints[ci]).collect(),
+            };
+            for (pi, p) in sub.points.iter_mut().enumerate() {
+                if !active_pts.contains(&pi) {
+                    p.fixed = true;
+                }
+            }
+            for (ci, c) in sub.circles.iter_mut().enumerate() {
+                if !active_circs.contains(&ci) {
+                    c.radius_fixed = true;
+                }
+            }
+            let rep = sub.solve(cfg);
+            total_iters = total_iters.max(rep.iterations);
+            worst_res = worst_res.max(rep.max_residual);
+            all_conv &= rep.converged;
+            total_dofs += rep.free_dofs;
+            total_eqs += rep.constraint_equations;
+
+            // Write solved positions/radii back to parent sketch
+            for &pi in &active_pts {
+                self.points[pi].pos = sub.points[pi].pos;
+            }
+            for &ci in &active_circs {
+                self.circles[ci].radius = sub.circles[ci].radius;
+            }
+        }
+
+        SolveReport {
+            converged: all_conv,
+            iterations: total_iters,
+            max_residual: worst_res,
+            free_dofs: total_dofs,
+            constraint_equations: total_eqs,
+            estimated_dof_remaining: total_dofs as isize - total_eqs as isize,
+        }
+    }
+
+    /// Performs **exact rank-revealing Modified Gram-Schmidt QR analysis** on the current
+    /// constraint Jacobian `J`, reporting true numerical rank, exact remaining DOFs,
+    /// redundant constraint indices, and over-constrained conflicting constraint indices!
+    pub fn analyze_diagnostics(&self) -> SketchDiagnostics {
+        let map = self.build_dof_map();
+        let n = map.total_dofs;
+        let mut q = self.pack_state(&map);
+        let mut r = Vec::new();
+        self.eval_residuals(&map, &q, &mut r);
+        let m = r.len();
+        let cluster_count = self.find_constraint_clusters().len();
+
+        // Map each equation row back to its owning Constraint2D index
+        let mut eq_to_con: Vec<Option<usize>> = Vec::with_capacity(m);
+        for (ci, &con) in self.constraints.iter().enumerate() {
+            let rows = match con {
+                Constraint2D::FixPoint { .. }
+                | Constraint2D::Coincident { .. }
+                | Constraint2D::Symmetric { .. } => 2,
+                _ => 1,
+            };
+            for _ in 0..rows {
+                eq_to_con.push(Some(ci));
+            }
+        }
+        while eq_to_con.len() < m {
+            eq_to_con.push(None);
+        }
+
+        let max_residual = r.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if n == 0 || m == 0 {
+            let status = if n == 0 {
+                SketchSolveStatus::FullyConstrained
+            } else {
+                SketchSolveStatus::UnderConstrained { remaining_dofs: n }
+            };
+            return SketchDiagnostics {
+                total_free_dofs: n,
+                jacobian_rank: 0,
+                remaining_dofs: n,
+                constraint_equations: m,
+                redundant_constraints: Vec::new(),
+                conflicting_constraints: Vec::new(),
+                cluster_count,
+                max_residual,
+                status,
+            };
+        }
+
+        // Compute exact central finite-difference Jacobian J (m x n)
+        let mut jac = vec![0.0; m * n];
+        let mut r_plus = Vec::with_capacity(m);
+        let mut r_minus = Vec::with_capacity(m);
+        let h = 1e-6;
+        let inv_2h = 0.5 / h;
+        for col in 0..n {
+            let saved = q[col];
+            q[col] = saved + h;
+            self.eval_residuals(&map, &q, &mut r_plus);
+            q[col] = saved - h;
+            self.eval_residuals(&map, &q, &mut r_minus);
+            q[col] = saved;
+            for row in 0..m {
+                jac[row * n + col] = (r_plus[row] - r_minus[row]) * inv_2h;
+            }
+        }
+
+        // Two-pass Modified Gram-Schmidt row-rank analysis to detect exact linear dependence
+        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(n.min(m));
+        let mut redundant_set: HashSet<usize> = HashSet::new();
+        let mut conflict_set: HashSet<usize> = HashSet::new();
+
+        for row in 0..m {
+            let mut v = jac[row * n..(row + 1) * n].to_vec();
+            let orig_norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            // Two orthogonalization passes for machine-precision rank accuracy
+            for _ in 0..2 {
+                for b in &basis {
+                    let dot: f64 = v.iter().zip(b.iter()).map(|(a, c)| a * c).sum();
+                    for (vi, &bi) in v.iter_mut().zip(b.iter()) {
+                        *vi -= dot * bi;
+                    }
+                }
+            }
+            let rem_norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if rem_norm > 1e-6 * orig_norm.max(1.0) {
+                for vi in &mut v {
+                    *vi /= rem_norm;
+                }
+                basis.push(v);
+            } else if let Some(ci) = eq_to_con[row] {
+                redundant_set.insert(ci);
+            }
+        }
+
+        // Only linearly dependent (over-determined) systems can have genuine constraint conflicts
+        if !redundant_set.is_empty() {
+            for (row, &rv) in r.iter().enumerate() {
+                if rv.abs() > 1e-6
+                    && let Some(ci) = eq_to_con[row]
+                {
+                    conflict_set.insert(ci);
+                }
+            }
+        }
+
+        let rank = basis.len();
+        let remaining_dofs = n.saturating_sub(rank);
+        let mut redundant_constraints: Vec<usize> = redundant_set.into_iter().collect();
+        redundant_constraints.sort_unstable();
+        let mut conflicting_constraints: Vec<usize> = conflict_set.into_iter().collect();
+        conflicting_constraints.sort_unstable();
+
+        let status = if !conflicting_constraints.is_empty() {
+            SketchSolveStatus::OverConstrained {
+                conflicting_constraints: conflicting_constraints.clone(),
+                redundant_constraints: redundant_constraints.clone(),
+            }
+        } else if !redundant_constraints.is_empty() {
+            SketchSolveStatus::RedundantOnly {
+                redundant_constraints: redundant_constraints.clone(),
+            }
+        } else if remaining_dofs == 0 {
+            SketchSolveStatus::FullyConstrained
+        } else {
+            SketchSolveStatus::UnderConstrained { remaining_dofs }
+        };
+
+        SketchDiagnostics {
+            total_free_dofs: n,
+            jacobian_rank: rank,
+            remaining_dofs,
+            constraint_equations: m,
+            redundant_constraints,
+            conflicting_constraints,
+            cluster_count,
+            max_residual,
+            status,
+        }
     }
 }
 
@@ -788,5 +1321,114 @@ mod tests {
         assert!(rep.converged && rep.max_residual < 1e-11, "{rep:?}");
         assert!((sk.point(c_left) - DVec2::new(-2.0, 2.0)).length() < 1e-10);
         assert!((sk.point(c_right) - DVec2::new(2.0, 2.0)).length() < 1e-10);
+    }
+
+    #[test]
+    fn qr_diagnostics_detects_underconstrained_full_redundant_overconstrained_and_clusters() {
+        // 1. Two independent clusters separated by fixed origin: Cluster A (bar 1) & Cluster B (bar 2)
+        let mut sk = Sketch2D::new();
+        let orig = sk.add_fixed_point(0.0, 0.0);
+        let p1 = sk.add_point(3.5, 0.4);
+        let l1 = sk.add_line(orig, p1);
+        sk.constrain(Constraint2D::Horizontal { line: l1 });
+        // Only 1 equation on 2 DOFs -> UnderConstrained(1)
+        let d_under = sk.analyze_diagnostics();
+        assert_eq!(d_under.remaining_dofs, 1);
+        assert_eq!(
+            d_under.status,
+            SketchSolveStatus::UnderConstrained { remaining_dofs: 1 }
+        );
+
+        // Add Distance = 4.0 -> FullyConstrained!
+        sk.constrain(Constraint2D::Distance {
+            a: orig,
+            b: p1,
+            dist: 4.0,
+        });
+        // Add second independent cluster anchored at fixed (10, 0)
+        let anchor2 = sk.add_fixed_point(10.0, 0.0);
+        let p2 = sk.add_point(10.2, 2.7);
+        let l2 = sk.add_line(anchor2, p2);
+        sk.constrain(Constraint2D::Vertical { line: l2 });
+        sk.constrain(Constraint2D::Distance {
+            a: anchor2,
+            b: p2,
+            dist: 3.0,
+        });
+
+        let clusters = sk.find_constraint_clusters();
+        assert_eq!(clusters.len(), 2, "Expected 2 decoupled constraint clusters");
+        let rep = sk.solve_decomposed(SolverConfig::default());
+        assert!(rep.converged && rep.max_residual < 1e-11);
+        assert!((sk.point(p1) - DVec2::new(4.0, 0.0)).length() < 1e-10);
+        assert!((sk.point(p2) - DVec2::new(10.0, 3.0)).length() < 1e-10);
+        let d_full = sk.analyze_diagnostics();
+        assert_eq!(d_full.status, SketchSolveStatus::FullyConstrained);
+        assert_eq!(d_full.jacobian_rank, 4);
+
+        // 2. Add compatible redundant constraint (HorizontalDistance(orig, p1, 4.0)) -> RedundantOnly!
+        let mut sk_red = sk.clone();
+        sk_red.constrain(Constraint2D::HorizontalDistance {
+            a: orig,
+            b: p1,
+            dx: 4.0,
+        });
+        sk_red.solve(SolverConfig::default());
+        let d_red = sk_red.analyze_diagnostics();
+        assert!(
+            matches!(d_red.status, SketchSolveStatus::RedundantOnly { .. }),
+            "Expected RedundantOnly, got {:?}",
+            d_red.status
+        );
+        assert_eq!(d_red.redundant_constraints, vec![4]);
+
+        // 3. Add CONFLICTING constraint (Distance(orig, p1) = 7.0 vs 4.0!) -> OverConstrained!
+        let mut sk_bad = sk.clone();
+        sk_bad.constrain(Constraint2D::Distance {
+            a: orig,
+            b: p1,
+            dist: 7.0,
+        });
+        sk_bad.solve(SolverConfig::default());
+        let d_bad = sk_bad.analyze_diagnostics();
+        assert!(
+            matches!(d_bad.status, SketchSolveStatus::OverConstrained { .. }),
+            "Expected OverConstrained, got {:?}",
+            d_bad.status
+        );
+        assert!(d_bad.conflicting_constraints.contains(&4));
+        assert!(d_bad.conflicting_constraints.contains(&1));
+    }
+
+    #[test]
+    fn sketch_splines_mirror_and_patterns_extract_clean_profiles() {
+        let mut sk = Sketch2D::new();
+        // Closed smooth 4-point spline loop
+        let s0 = sk.add_point(2.0, 0.0);
+        let s1 = sk.add_point(0.0, 2.0);
+        let s2 = sk.add_point(-2.0, 0.0);
+        let s3 = sk.add_point(0.0, -2.0);
+        let sp_id = sk.add_spline(vec![s0, s1, s2, s3], true);
+        let pts = sk.sample_spline_2d(sp_id, 32);
+        assert_eq!(pts.len(), 32);
+        let (outer, holes) = sk.extract_closed_profile(24).unwrap();
+        assert_eq!(outer.len(), 24);
+        assert!(holes.is_empty());
+
+        // Circular & linear pattern + live mirror symmetry
+        let mut sk2 = Sketch2D::new();
+        let c = sk2.add_fixed_point(0.0, 0.0);
+        let p = sk2.add_fixed_point(2.0, 0.0);
+        let ring = sk2.circular_pattern_points(&[p], c, TAU, 4);
+        assert_eq!(ring.len(), 4);
+        assert!((sk2.point(ring[1][0]) - DVec2::new(0.0, 2.0)).length() < 1e-10);
+        assert!((sk2.point(ring[2][0]) - DVec2::new(-2.0, 0.0)).length() < 1e-10);
+        assert!((sk2.point(ring[3][0]) - DVec2::new(0.0, -2.0)).length() < 1e-10);
+
+        let ax0 = sk2.add_fixed_point(0.0, -5.0);
+        let ax1 = sk2.add_fixed_point(0.0, 5.0);
+        let ax = sk2.add_construction_line(ax0, ax1);
+        let m_pts = sk2.mirror_points_across_line(&[p], ax);
+        assert!((sk2.point(m_pts[0]) - DVec2::new(-2.0, 0.0)).length() < 1e-10);
     }
 }
