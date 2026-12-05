@@ -1,3 +1,7 @@
+use kernel_brep::{
+    FeatureId, ProvenanceOp, SurfaceGeom, TrimmedBRep, TrimmedFaceId, TrimmedSolid,
+    split_trimmed_face_by_pcurves,
+};
 use kernel_geom::{NurbsSurface, ParametricSurface, SurfaceEval};
 use kernel_math::{DVec2, DVec3, IntervalBox3};
 use kernel_ssi::{SsiConfig, intersect_surfaces};
@@ -215,6 +219,225 @@ pub fn create_curved_rolling_ball_fillet<SA: ParametricSurface, SB: ParametricSu
     })
 }
 
+macro_rules! dispatch_curved_fillet_a {
+    ($a:expr, $sa:expr, $sb_surf:expr, $sb:expr, $r:expr, $cfg:expr) => {
+        match $a {
+            SurfaceGeom::Plane(fa) => create_curved_rolling_ball_fillet(fa, $sa, $sb_surf, $sb, $r, $cfg),
+            SurfaceGeom::Cylinder(fa) => create_curved_rolling_ball_fillet(fa, $sa, $sb_surf, $sb, $r, $cfg),
+            SurfaceGeom::Sphere(fa) => create_curved_rolling_ball_fillet(fa, $sa, $sb_surf, $sb, $r, $cfg),
+            SurfaceGeom::Cone(fa) => create_curved_rolling_ball_fillet(fa, $sa, $sb_surf, $sb, $r, $cfg),
+            SurfaceGeom::Torus(fa) => create_curved_rolling_ball_fillet(fa, $sa, $sb_surf, $sb, $r, $cfg),
+            SurfaceGeom::Bezier(fa) => create_curved_rolling_ball_fillet(fa, $sa, $sb_surf, $sb, $r, $cfg),
+            SurfaceGeom::Nurbs(fa) => create_curved_rolling_ball_fillet(fa, $sa, $sb_surf, $sb, $r, $cfg),
+        }
+    };
+}
+
+/// Dispatches `create_curved_rolling_ball_fillet` for any two `SurfaceGeom` variants.
+pub fn create_curved_rolling_ball_fillet_geoms(
+    surf_a: &SurfaceGeom,
+    sign_a: f64,
+    surf_b: &SurfaceGeom,
+    sign_b: f64,
+    radius: f64,
+    ssi_cfg: SsiConfig,
+) -> Result<CurvedFilletResult, FilletError> {
+    match surf_b {
+        SurfaceGeom::Plane(fb) => dispatch_curved_fillet_a!(surf_a, sign_a, fb, sign_b, radius, ssi_cfg),
+        SurfaceGeom::Cylinder(fb) => dispatch_curved_fillet_a!(surf_a, sign_a, fb, sign_b, radius, ssi_cfg),
+        SurfaceGeom::Sphere(fb) => dispatch_curved_fillet_a!(surf_a, sign_a, fb, sign_b, radius, ssi_cfg),
+        SurfaceGeom::Cone(fb) => dispatch_curved_fillet_a!(surf_a, sign_a, fb, sign_b, radius, ssi_cfg),
+        SurfaceGeom::Torus(fb) => dispatch_curved_fillet_a!(surf_a, sign_a, fb, sign_b, radius, ssi_cfg),
+        SurfaceGeom::Bezier(fb) => dispatch_curved_fillet_a!(surf_a, sign_a, fb, sign_b, radius, ssi_cfg),
+        SurfaceGeom::Nurbs(fb) => dispatch_curved_fillet_a!(surf_a, sign_a, fb, sign_b, radius, ssi_cfg),
+    }
+}
+
+/// Applies an exact Choi & Ju (1989) rolling-ball curved fillet directly onto two adjacent
+/// faces `(face_a, face_b)` of a `TrimmedSolid`, automatically:
+/// 1. Computing the exact rational NURBS rolling-ball blend surface `O_A ∩ O_B`,
+/// 2. Trimming BOTH `face_a` and `face_b` cleanly back to `contact_uv_a` and `contact_uv_b`
+///    (discarding the sharp-edge corner strips while keeping all remaining face domains),
+/// 3. Inserting the oriented rational NURBS fillet face into `TrimmedBRep` with `ProvenanceDag`
+///    TNP lineage referencing both parent faces!
+///
+/// Set `convex = true` to round an outer/bore edge (rolling ball inside solid material), or
+/// `convex = false` for an internal concave fillet (rolling ball outside solid material, e.g. boss root).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_curved_fillet_to_trimmed_solid(
+    tbrep: &mut TrimmedBRep,
+    solid: &TrimmedSolid,
+    face_a: TrimmedFaceId,
+    face_b: TrimmedFaceId,
+    radius: f64,
+    convex: bool,
+    ssi_cfg: SsiConfig,
+    feature: FeatureId,
+) -> Result<(TrimmedSolid, CurvedFilletResult), FilletError> {
+    let fa = tbrep
+        .faces
+        .get(face_a)
+        .ok_or(FilletError::DegenerateCorner)?
+        .clone();
+    let fb = tbrep
+        .faces
+        .get(face_b)
+        .ok_or(FilletError::DegenerateCorner)?
+        .clone();
+
+    let sign_a = match (fa.orientation, convex) {
+        (true, true) | (false, false) => -1.0,
+        (true, false) | (false, true) => 1.0,
+    };
+    let sign_b = match (fb.orientation, convex) {
+        (true, true) | (false, false) => -1.0,
+        (true, false) | (false, true) => 1.0,
+    };
+
+    let fillet = create_curved_rolling_ball_fillet_geoms(
+        &fa.surface,
+        sign_a,
+        &fb.surface,
+        sign_b,
+        radius,
+        ssi_cfg,
+    )?;
+
+    // Helper: trim one parent face along its contact pcurve, discarding the strip on the fillet side
+    let trim_parent = |tbrep: &mut TrimmedBRep,
+                       fid: TrimmedFaceId,
+                       face: &kernel_brep::TrimmedFace,
+                       contact_uv_raw: &[DVec2],
+                       contact_self: &[DVec3],
+                       contact_partner: &[DVec3],
+                       label: &'static str|
+     -> Vec<TrimmedFaceId> {
+        let mut pcurve_uv = contact_uv_raw.to_vec();
+        if fillet.is_closed
+            && pcurve_uv.len() >= 4
+            && (pcurve_uv[0] - *pcurve_uv.last().unwrap()).length() < 1e-6
+        {
+            pcurve_uv.pop();
+        }
+        let orig_outer = tbrep.loop_uv_polygon(face.outer_loop);
+        let orig_inners: Vec<Vec<DVec2>> = face
+            .inner_loops
+            .iter()
+            .map(|&lid| tbrep.loop_uv_polygon(lid))
+            .collect();
+        let regions = split_trimmed_face_by_pcurves(
+            &face.surface,
+            &orig_outer,
+            &orig_inners,
+            &[(pcurve_uv, fillet.is_closed)],
+        );
+
+        let mut kept = Vec::new();
+        for reg in regions {
+            if !tbrep.point_in_trimmed_face(fid, reg.sample_uv) {
+                continue;
+            }
+            let sample_pt = face.surface.eval(reg.sample_uv.x, reg.sample_uv.y).point;
+            // Find closest station on contact_self; keep region iff sample lies AWAY from partner contact
+            let mut best_idx = 0usize;
+            let mut best_d2 = f64::INFINITY;
+            for (k, &qs) in contact_self.iter().enumerate() {
+                let d2 = (sample_pt - qs).length_squared();
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_idx = k;
+                }
+            }
+            let qs = contact_self[best_idx];
+            let qp = contact_partner[best_idx];
+            let toward_fillet = qp - qs;
+            if (sample_pt - qs).dot(toward_fillet) < 0.0 {
+                let new_fid = tbrep.add_trimmed_face_with_loops(
+                    face.surface.clone(),
+                    reg.outer_uv,
+                    reg.inner_uvs,
+                    face.orientation,
+                    feature,
+                    ProvenanceOp::Split,
+                    vec![face.tag],
+                    label,
+                );
+                kept.push(new_fid);
+            }
+        }
+        kept
+    };
+
+    let trimmed_a = trim_parent(
+        tbrep,
+        face_a,
+        &fa,
+        &fillet.contact_uv_a,
+        &fillet.contact_a,
+        &fillet.contact_b,
+        "curved_fillet_trimmed_a",
+    );
+    let trimmed_b = trim_parent(
+        tbrep,
+        face_b,
+        &fb,
+        &fillet.contact_uv_b,
+        &fillet.contact_b,
+        &fillet.contact_a,
+        "curved_fillet_trimmed_b",
+    );
+    if trimmed_a.is_empty() || trimmed_b.is_empty() {
+        return Err(FilletError::DegenerateCorner);
+    }
+
+    // Match fillet surface normal orientation to face_a's outward normal at u = 0
+    let mid_v = 0.5;
+    let f_eval = fillet.surface.evaluate(0.05, mid_v);
+    let f_n = f_eval.normal().unwrap_or(DVec3::Z);
+    let mid_station = fillet.contact_uv_a.len() / 2;
+    let uv_a0 = fillet.contact_uv_a[mid_station];
+    let na_nat = fa.surface.eval(uv_a0.x, uv_a0.y).normal().unwrap_or(DVec3::Z);
+    let na_out = na_nat * if fa.orientation { 1.0 } else { -1.0 };
+    let fillet_orientation = f_n.dot(na_out) >= 0.0;
+
+    let (fu0, fu1) = fillet.surface.domain_u();
+    let (fv0, fv1) = fillet.surface.domain_v();
+    let fillet_outer = vec![
+        DVec2::new(fu0, fv0),
+        DVec2::new(fu1, fv0),
+        DVec2::new(fu1, fv1),
+        DVec2::new(fu0, fv1),
+    ];
+    let fillet_fid = tbrep.add_trimmed_face_with_loops(
+        SurfaceGeom::Nurbs(fillet.surface.clone()),
+        fillet_outer,
+        Vec::new(),
+        fillet_orientation,
+        feature,
+        ProvenanceOp::Created,
+        vec![fa.tag, fb.tag],
+        "curved_rolling_ball_fillet",
+    );
+
+    let mut out_faces = Vec::with_capacity(solid.faces.len() + 2);
+    for &fid in &solid.faces {
+        if fid == face_a {
+            out_faces.extend_from_slice(&trimmed_a);
+        } else if fid == face_b {
+            out_faces.extend_from_slice(&trimmed_b);
+        } else {
+            out_faces.push(fid);
+        }
+    }
+    out_faces.push(fillet_fid);
+
+    let out_solid = TrimmedSolid {
+        faces: out_faces,
+        oracle: solid.oracle.clone(),
+    };
+    Ok((out_solid, fillet))
+}
+
 #[cfg(test)]
 mod tests {
     use kernel_geom::{Cylinder, Plane};
@@ -255,5 +478,94 @@ mod tests {
             let rho = (c.x * c.x + c.y * c.y).sqrt();
             assert!((rho - (1.5 + r_fillet)).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn apply_curved_fillet_directly_to_drilled_box_bore_matches_pappus_volume() {
+        use std::f64::consts::PI;
+
+        use kernel_brep::{
+            BooleanOp, create_trimmed_box, create_trimmed_cylinder, curved_boolean_op,
+            validate_trimmed_solid,
+        };
+
+        let mut tbrep = TrimmedBRep::new();
+        let bx = create_trimmed_box(
+            &mut tbrep,
+            DVec3::new(-2.0, -2.0, 0.0),
+            DVec3::new(2.0, 2.0, 2.0),
+            FeatureId(1),
+        );
+        let r_bore = 0.9;
+        let cyl = create_trimmed_cylinder(
+            &mut tbrep,
+            DVec3::new(0.0, 0.0, -1.0),
+            r_bore,
+            4.0,
+            FeatureId(2),
+        );
+        let drilled = curved_boolean_op(
+            &mut tbrep,
+            &bx,
+            &cyl,
+            BooleanOp::Difference,
+            SsiConfig::default(),
+            FeatureId(3),
+        );
+        assert_eq!(drilled.faces.len(), 7);
+
+        // Locate box top face (+Z plane with bore hole) and cylindrical bore face
+        let top_fid = drilled
+            .faces
+            .iter()
+            .copied()
+            .find(|&fid| {
+                let f = tbrep.faces.get(fid).unwrap();
+                matches!(f.surface, SurfaceGeom::Plane(_))
+                    && f.surface.eval(0.5, 0.5).point.z > 1.9
+            })
+            .expect("top face found");
+        let bore_fid = drilled
+            .faces
+            .iter()
+            .copied()
+            .find(|&fid| matches!(tbrep.faces.get(fid).unwrap().surface, SurfaceGeom::Cylinder(_)))
+            .expect("bore face found");
+
+        let r_fil = 0.25;
+        let (filleted, fillet_res) = apply_curved_fillet_to_trimmed_solid(
+            &mut tbrep,
+            &drilled,
+            top_fid,
+            bore_fid,
+            r_fil,
+            true,
+            SsiConfig {
+                step_size: 0.12,
+                ..SsiConfig::default()
+            },
+            FeatureId(4),
+        )
+        .expect("applied curved fillet succeeds");
+
+        assert!(fillet_res.is_closed);
+        assert!(fillet_res.max_radius_error < 1e-10);
+        // 7 original faces + 1 exact rational NURBS toroidal blend face = 8 faces
+        assert_eq!(filleted.faces.len(), 8);
+
+        let rep = validate_trimmed_solid(&mut tbrep, &filleted, 20, 20, 0.08);
+        // Exact analytical volume via Pappus's Centroid Theorem
+        let v_drilled = 4.0 * 4.0 * 2.0 - PI * r_bore * r_bore * 2.0;
+        let v_sq = 2.0 * PI * (r_fil * r_fil) * (r_bore + 0.5 * r_fil);
+        let v_qcirc = 2.0 * PI * (0.25 * PI * r_fil * r_fil) * (r_bore + r_fil - (4.0 * r_fil) / (3.0 * PI));
+        let v_removed = v_sq - v_qcirc;
+        let exact_vol = v_drilled - v_removed;
+
+        assert!(
+            (rep.signed_volume - exact_vol).abs() / exact_vol < 0.015,
+            "Filleted bore volume mismatch: got {:.6}, exact {exact_vol:.6} (drilled={v_drilled:.6}, gap={:.4})",
+            rep.signed_volume,
+            rep.max_seam_gap
+        );
     }
 }

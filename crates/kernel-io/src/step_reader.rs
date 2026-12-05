@@ -2,10 +2,13 @@ use std::collections::HashMap;
 use std::fmt;
 
 use kernel_brep::{
-    BRep, Face, FeatureId, ProvenanceOp, Solid, SolidId, SurfaceGeom, Vertex, VertexId,
-    constrained_delaunay_2d,
+    BRep, Face, FeatureId, ProvenanceOp, Solid, SolidId, SurfaceGeom, TrimmedBRep, TrimmedFaceId,
+    Vertex, VertexId, constrained_delaunay_2d,
 };
-use kernel_geom::{Axis3, Cylinder, NurbsSurface, Plane, Sphere};
+use kernel_geom::{
+    Axis3, Cone, Cylinder, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, Plane,
+    Sphere, Torus,
+};
 use kernel_math::{DVec2, DVec3};
 
 /// Error returned while parsing or reconstructing an ISO 10303-21 STEP AP242 file.
@@ -37,8 +40,14 @@ pub struct StepImportResult {
     pub planes: Vec<Plane>,
     pub cylinders: Vec<Cylinder>,
     pub spheres: Vec<Sphere>,
+    pub cones: Vec<Cone>,
+    pub tori: Vec<Torus>,
     pub brep: BRep,
     pub solids: Vec<SolidId>,
+    /// Reconstructed exact hybrid analytic/NURBS trimmed B-Rep arena (including curved faces and holes).
+    pub trimmed_brep: TrimmedBRep,
+    /// All reconstructed hybrid `TrimmedFaceId`s from `CLOSED_SHELL` and `OPEN_SHELL` entities.
+    pub trimmed_faces: Vec<TrimmedFaceId>,
 }
 
 /// Recursive STEP Part 21 argument value.
@@ -531,6 +540,593 @@ fn resolve_vertex_point(entities: &HashMap<usize, StepEntity>, id: usize) -> Opt
     resolve_point(entities, args.get(1)?.as_ref()?)
 }
 
+/// Resolves a STEP `B_SPLINE_CURVE_WITH_KNOTS` (or complex rational B-spline curve) into sampled 3D points.
+fn resolve_bspline_curve_points(
+    entities: &HashMap<usize, StepEntity>,
+    entity: &StepEntity,
+) -> Option<Vec<DVec3>> {
+    let (deg, cp_list, knots, weights_opt) = match entity {
+        StepEntity::Simple { name, args } if name == "B_SPLINE_CURVE_WITH_KNOTS" => {
+            // (name, degree, cp_list, curve_form, closed, self_int, mults, knots, knot_spec)
+            let deg = args.get(1)?.as_usize()?;
+            let cps = args.get(2)?.as_list()?;
+            let knots = expand_knots(args.get(6)?, args.get(7)?)?;
+            (deg, cps, knots, None)
+        }
+        StepEntity::Complex(_) => {
+            let bsc = entity.find_part("B_SPLINE_CURVE")?;
+            let bsck = entity.find_part("B_SPLINE_CURVE_WITH_KNOTS")?;
+            let deg = bsc.first()?.as_usize()?;
+            let cps = bsc.get(1)?.as_list()?;
+            let knots = expand_knots(bsck.first()?, bsck.get(1)?)?;
+            let wts = entity.find_part("RATIONAL_B_SPLINE_CURVE").and_then(|rat| {
+                rat.first()?
+                    .as_list()?
+                    .iter()
+                    .map(StepVal::as_f64)
+                    .collect::<Option<Vec<f64>>>()
+            });
+            (deg, cps, knots, wts)
+        }
+        _ => return None,
+    };
+
+    let mut pts = Vec::with_capacity(cp_list.len());
+    for v in cp_list {
+        pts.push(resolve_point(entities, v.as_ref()?)?);
+    }
+    if pts.len() < 2 {
+        return None;
+    }
+    if deg == 1 {
+        return Some(pts);
+    }
+    let weights = weights_opt.unwrap_or_else(|| vec![1.0; pts.len()]);
+    if let Ok(curve) = NurbsCurve::new(deg, knots, &pts, &weights) {
+        let (t0, t1) = curve.domain();
+        let n_samp = (pts.len() * 4).clamp(16, 64);
+        let sampled = (0..=n_samp)
+            .map(|i| {
+                let t = t0 + (t1 - t0) * (i as f64) / (n_samp as f64);
+                curve.evaluate(t).point
+            })
+            .collect();
+        Some(sampled)
+    } else {
+        Some(pts)
+    }
+}
+
+/// Resolves a STEP `CONICAL_SURFACE` (shifting apex cleanly when ISO `radius_at_origin > 0`).
+fn resolve_conical_surface(
+    entities: &HashMap<usize, StepEntity>,
+    entity: &StepEntity,
+) -> Option<Cone> {
+    let args = entity.find_part("CONICAL_SURFACE")?;
+    let ax_id = args.get(1)?.as_ref()?;
+    let r0 = args.get(2)?.as_f64()?;
+    let half_angle = args.get(3)?.as_f64()?;
+    let mut ax = resolve_axis3(entities, ax_id)?;
+    if r0 > 0.0 && half_angle.tan().abs() > 1e-9 {
+        ax.origin -= ax.z_axis * (r0 / half_angle.tan());
+    }
+    Cone::with_frame(ax, half_angle, 1.0).ok()
+}
+
+/// Resolves a STEP `TOROIDAL_SURFACE`.
+fn resolve_toroidal_surface(
+    entities: &HashMap<usize, StepEntity>,
+    entity: &StepEntity,
+) -> Option<Torus> {
+    let args = entity.find_part("TOROIDAL_SURFACE")?;
+    let ax_id = args.get(1)?.as_ref()?;
+    let major_r = args.get(2)?.as_f64()?;
+    let minor_r = args.get(3)?.as_f64()?;
+    let ax = resolve_axis3(entities, ax_id)?;
+    Torus::with_frame(ax, major_r, minor_r).ok()
+}
+
+/// Extracts ordered 3D boundary points of an `EDGE_LOOP` (supporting `LINE`, `CIRCLE`,
+/// `B_SPLINE_CURVE_WITH_KNOTS`, and `POLYLINE`).
+fn extract_edge_loop_3d(
+    entities: &HashMap<usize, StepEntity>,
+    loop_id: usize,
+    bound_sense: bool,
+) -> Option<Vec<DVec3>> {
+    let el_args = entities.get(&loop_id)?.find_part("EDGE_LOOP")?;
+    let oe_list = el_args.get(1)?.as_list()?;
+    let mut pts: Vec<DVec3> = Vec::new();
+
+    for oe_ref in oe_list {
+        let Some(oe_id) = oe_ref.as_ref() else {
+            continue;
+        };
+        let Some(oe_args) = entities.get(&oe_id).and_then(|e| e.find_part("ORIENTED_EDGE")) else {
+            continue;
+        };
+        let Some(ec_id) = oe_args.get(3).and_then(StepVal::as_ref) else {
+            continue;
+        };
+        let oe_sense = oe_args.get(4).and_then(StepVal::as_bool).unwrap_or(true);
+        let Some(ec_args) = entities.get(&ec_id).and_then(|e| e.find_part("EDGE_CURVE")) else {
+            continue;
+        };
+        let start_vp = ec_args.get(1).and_then(StepVal::as_ref);
+        let end_vp = ec_args.get(2).and_then(StepVal::as_ref);
+        let geom_id = ec_args.get(3).and_then(StepVal::as_ref);
+        let ec_same_sense = ec_args.get(4).and_then(StepVal::as_bool).unwrap_or(true);
+
+        // Try curve geometry first (`B_SPLINE_CURVE_WITH_KNOTS`, `CIRCLE`, `POLYLINE`)
+        let mut edge_pts: Option<Vec<DVec3>> = None;
+        if let Some(gid) = geom_id
+            && let Some(g_ent) = entities.get(&gid)
+        {
+            if let Some(mut bsp_pts) = resolve_bspline_curve_points(entities, g_ent) {
+                if !ec_same_sense {
+                    bsp_pts.reverse();
+                }
+                if !oe_sense {
+                    bsp_pts.reverse();
+                }
+                edge_pts = Some(bsp_pts);
+            } else if let Some(circ_args) = g_ent.find_part("CIRCLE")
+                && let Some(ax_id) = circ_args.get(1).and_then(StepVal::as_ref)
+                && let Some(radius) = circ_args.get(2).and_then(StepVal::as_f64)
+                && radius > 1e-7
+                && let Some(ax) = resolve_axis3(entities, ax_id)
+            {
+                let p_s = start_vp
+                    .and_then(|vp| resolve_vertex_point(entities, vp))
+                    .unwrap_or(ax.origin + ax.x_axis * radius);
+                let p_e = end_vp
+                    .and_then(|vp| resolve_vertex_point(entities, vp))
+                    .unwrap_or(p_s);
+                let ds = p_s - ax.origin;
+                let a0 = ds.dot(ax.y_axis).atan2(ds.dot(ax.x_axis));
+                let sweep = if start_vp == end_vp || (p_s - p_e).length() < 1e-6 {
+                    if ec_same_sense {
+                        std::f64::consts::TAU
+                    } else {
+                        -std::f64::consts::TAU
+                    }
+                } else {
+                    let de = p_e - ax.origin;
+                    let a1 = de.dot(ax.y_axis).atan2(de.dot(ax.x_axis));
+                    let mut d = a1 - a0;
+                    if ec_same_sense {
+                        while d <= 1e-6 {
+                            d += std::f64::consts::TAU;
+                        }
+                    } else {
+                        while d >= -1e-6 {
+                            d -= std::f64::consts::TAU;
+                        }
+                    }
+                    d
+                };
+                let n_div = ((sweep.abs() / std::f64::consts::TAU * 24.0).round() as usize).clamp(4, 32);
+                let mut cpts = Vec::with_capacity(n_div + 1);
+                for k in 0..=n_div {
+                    let ang = a0 + sweep * (k as f64) / (n_div as f64);
+                    cpts.push(ax.origin + (ax.x_axis * ang.cos() + ax.y_axis * ang.sin()) * radius);
+                }
+                if !oe_sense {
+                    cpts.reverse();
+                }
+                edge_pts = Some(cpts);
+            }
+        }
+
+        if let Some(ep) = edge_pts {
+            for p in ep {
+                if pts.last().is_none_or(|&q| (p - q).length() > 1e-9) {
+                    pts.push(p);
+                }
+            }
+        } else {
+            let chosen_vp = if oe_sense { start_vp } else { end_vp };
+            if let Some(pt) = chosen_vp.and_then(|vp| resolve_vertex_point(entities, vp))
+                && pts.last().is_none_or(|&q| (pt - q).length() > 1e-9)
+            {
+                pts.push(pt);
+            }
+        }
+    }
+
+    while pts.len() >= 2 && (pts[0] - *pts.last().unwrap()).length() < 1e-8 {
+        pts.pop();
+    }
+    if !bound_sense {
+        pts.reverse();
+    }
+    if pts.len() >= 3 { Some(pts) } else { None }
+}
+
+/// Continuously unwraps a periodic angle sequence `angles` so consecutive jumps stay within `[-π, π]`.
+fn unwrap_angles(angles: &mut [f64]) {
+    let tau = std::f64::consts::TAU;
+    for i in 1..angles.len() {
+        let mut d = angles[i] - angles[i - 1];
+        while d > std::f64::consts::PI {
+            d -= tau;
+        }
+        while d < -std::f64::consts::PI {
+            d += tau;
+        }
+        angles[i] = angles[i - 1] + d;
+    }
+}
+
+/// Warm-started 2D Gauss-Newton closest-point projection of `target` onto a `NurbsSurface`.
+fn project_point_onto_nurbs(nurbs: &NurbsSurface, target: DVec3, hint: Option<DVec2>) -> DVec2 {
+    let (u0, u1) = nurbs.domain_u();
+    let (v0, v1) = nurbs.domain_v();
+
+    let newton_from = |mut u: f64, mut v: f64| -> (DVec2, f64) {
+        for _ in 0..14 {
+            let e = nurbs.evaluate(u, v);
+            let r = e.point - target;
+            if r.length_squared() < 1e-22 {
+                break;
+            }
+            let a = e.du.dot(e.du) + 1e-12;
+            let b = e.du.dot(e.dv);
+            let c = e.dv.dot(e.dv) + 1e-12;
+            let det = a * c - b * b;
+            if det.abs() < 1e-24 {
+                break;
+            }
+            let ru = -e.du.dot(r);
+            let rv = -e.dv.dot(r);
+            let du = (c * ru - b * rv) / det;
+            let dv = (-b * ru + a * rv) / det;
+            u = (u + du.clamp(-0.2 * (u1 - u0), 0.2 * (u1 - u0))).clamp(u0, u1);
+            v = (v + dv.clamp(-0.2 * (v1 - v0), 0.2 * (v1 - v0))).clamp(v0, v1);
+        }
+        let err = (nurbs.evaluate(u, v).point - target).length_squared();
+        (DVec2::new(u, v), err)
+    };
+
+    // Prefer continuous warm start first (preserves closed-seam v=0 vs v=1 continuity!)
+    if let Some(h) = hint {
+        let (uv, err2) = newton_from(h.x, h.y);
+        if err2 < 1e-8 {
+            return uv;
+        }
+    }
+
+    // Global 10x10 coarse grid search fallback
+    let mut best_uv = DVec2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    let mut best_d2 = f64::INFINITY;
+    for iu in 0..=10 {
+        let u = u0 + (u1 - u0) * (iu as f64) / 10.0;
+        for iv in 0..=10 {
+            let v = v0 + (v1 - v0) * (iv as f64) / 10.0;
+            let d2 = (nurbs.evaluate(u, v).point - target).length_squared();
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_uv = DVec2::new(u, v);
+            }
+        }
+    }
+    newton_from(best_uv.x, best_uv.y).0
+}
+
+/// Reconstructs a single STEP `ADVANCED_FACE` (planar, analytic curved, or rational NURBS,
+/// with outer AND inner hole loops) into `TrimmedBRep`.
+fn reconstruct_trimmed_face(
+    entities: &HashMap<usize, StepEntity>,
+    af_id: usize,
+    tbrep: &mut TrimmedBRep,
+) -> Option<TrimmedFaceId> {
+    let af_args = entities.get(&af_id)?.find_part("ADVANCED_FACE")?;
+    let bounds = af_args.get(1)?.as_list()?;
+    let surf_id = af_args.get(2)?.as_ref()?;
+    let same_sense = af_args.get(3).and_then(StepVal::as_bool).unwrap_or(true);
+    let surf_ent = entities.get(&surf_id)?;
+
+    // Extract outer and inner 3D loops
+    let mut explicit_outer: Option<Vec<DVec3>> = None;
+    let mut other_loops: Vec<Vec<DVec3>> = Vec::new();
+    for b_ref in bounds {
+        let Some(bid) = b_ref.as_ref() else {
+            continue;
+        };
+        let Some(b_ent) = entities.get(&bid) else {
+            continue;
+        };
+        let (is_outer, b_args) = if let Some(a) = b_ent.find_part("FACE_OUTER_BOUND") {
+            (true, a)
+        } else if let Some(a) = b_ent.find_part("FACE_BOUND") {
+            (false, a)
+        } else {
+            continue;
+        };
+        let Some(loop_id) = b_args.get(1).and_then(StepVal::as_ref) else {
+            continue;
+        };
+        let bound_sense = b_args.get(2).and_then(StepVal::as_bool).unwrap_or(true);
+        if let Some(pts) = extract_edge_loop_3d(entities, loop_id, bound_sense) {
+            if is_outer && explicit_outer.is_none() {
+                explicit_outer = Some(pts);
+            } else {
+                other_loops.push(pts);
+            }
+        }
+    }
+
+    let (outer_3d, inners_3d) = if let Some(outer) = explicit_outer {
+        (outer, other_loops)
+    } else if !other_loops.is_empty() {
+        let mut best_i = 0usize;
+        let mut best_span = -1.0_f64;
+        for (i, lp) in other_loops.iter().enumerate() {
+            let mut mn = DVec3::splat(f64::INFINITY);
+            let mut mx = DVec3::splat(f64::NEG_INFINITY);
+            for &p in lp {
+                mn = mn.min(p);
+                mx = mx.max(p);
+            }
+            let span = (mx - mn).length_squared();
+            if span > best_span {
+                best_span = span;
+                best_i = i;
+            }
+        }
+        let outer = other_loops.remove(best_i);
+        (outer, other_loops)
+    } else {
+        return None;
+    };
+
+    let rotate_axis_xy = |ax: Axis3, theta: f64| -> Axis3 {
+        let (s, c) = theta.sin_cos();
+        Axis3 {
+            origin: ax.origin,
+            x_axis: c * ax.x_axis + s * ax.y_axis,
+            y_axis: -s * ax.x_axis + c * ax.y_axis,
+            z_axis: ax.z_axis,
+        }
+    };
+
+    // Match underlying surface geometry and project 3D loops cleanly into surface UV space
+    let (surf_geom, outer_uv, inners_uv) = if let Some(p_args) = surf_ent.find_part("PLANE") {
+        let ax_id = p_args.get(1)?.as_ref()?;
+        let ax = resolve_axis3(entities, ax_id)?;
+        let proj = |pts: &[DVec3]| -> Vec<DVec2> {
+            pts.iter()
+                .map(|&p| {
+                    let d = p - ax.origin;
+                    DVec2::new(d.dot(ax.x_axis), d.dot(ax.y_axis))
+                })
+                .collect()
+        };
+        let o_uv = proj(&outer_3d);
+        let i_uvs: Vec<Vec<DVec2>> = inners_3d.iter().map(|l| proj(l)).collect();
+        let u_min = o_uv.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let u_max = o_uv.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+        let v_min = o_uv.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        let v_max = o_uv.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+        let plane = Plane {
+            origin: ax.origin,
+            x_axis: ax.x_axis,
+            y_axis: ax.y_axis,
+            u_range: (u_min, u_max),
+            v_range: (v_min, v_max),
+        };
+        (SurfaceGeom::Plane(plane), o_uv, i_uvs)
+    } else if let Some(c_args) = surf_ent.find_part("CYLINDRICAL_SURFACE") {
+        let ax_id = c_args.get(1)?.as_ref()?;
+        let radius = c_args.get(2)?.as_f64()?;
+        let ax0 = resolve_axis3(entities, ax_id)?;
+        let mut us: Vec<f64> = outer_3d
+            .iter()
+            .map(|&p| {
+                let d = p - ax0.origin;
+                d.dot(ax0.y_axis)
+                    .atan2(d.dot(ax0.x_axis))
+                    .rem_euclid(std::f64::consts::TAU)
+            })
+            .collect();
+        unwrap_angles(&mut us);
+        let u_min = us.iter().copied().fold(f64::INFINITY, f64::min);
+        let vs: Vec<f64> = outer_3d
+            .iter()
+            .map(|&p| (p - ax0.origin).dot(ax0.z_axis))
+            .collect();
+        let v_min = vs.iter().copied().fold(f64::INFINITY, f64::min);
+        let v_max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+        let mut ax = rotate_axis_xy(ax0, u_min);
+        ax.origin += ax.z_axis * v_min;
+        let height = (v_max - v_min).max(1e-3);
+        let cyl = Cylinder::with_frame(ax, radius, height).ok()?;
+
+        let o_uv: Vec<DVec2> = us
+            .iter()
+            .zip(vs.iter())
+            .map(|(&u, &v)| DVec2::new(u - u_min, v - v_min))
+            .collect();
+        let i_uvs: Vec<Vec<DVec2>> = inners_3d
+            .iter()
+            .map(|lp| {
+                let mut iu: Vec<f64> = lp
+                    .iter()
+                    .map(|&p| {
+                        let d = p - ax.origin;
+                        d.dot(ax.y_axis)
+                            .atan2(d.dot(ax.x_axis))
+                            .rem_euclid(std::f64::consts::TAU)
+                    })
+                    .collect();
+                unwrap_angles(&mut iu);
+                lp.iter()
+                    .enumerate()
+                    .map(|(k, &p)| DVec2::new(iu[k], (p - ax.origin).dot(ax.z_axis)))
+                    .collect()
+            })
+            .collect();
+        (SurfaceGeom::Cylinder(cyl), o_uv, i_uvs)
+    } else if let Some(cone0) = resolve_conical_surface(entities, surf_ent) {
+        let ax0 = cone0.frame;
+        let mut us: Vec<f64> = outer_3d
+            .iter()
+            .map(|&p| {
+                let d = p - ax0.origin;
+                d.dot(ax0.y_axis)
+                    .atan2(d.dot(ax0.x_axis))
+                    .rem_euclid(std::f64::consts::TAU)
+            })
+            .collect();
+        unwrap_angles(&mut us);
+        let u_min = us.iter().copied().fold(f64::INFINITY, f64::min);
+        let vs: Vec<f64> = outer_3d
+            .iter()
+            .map(|&p| (p - ax0.origin).dot(ax0.z_axis))
+            .collect();
+        let v_max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max).max(1e-3);
+        let ax = rotate_axis_xy(ax0, u_min);
+        let cone = Cone::with_frame(ax, cone0.half_angle, v_max).ok()?;
+        let o_uv: Vec<DVec2> = us
+            .iter()
+            .zip(vs.iter())
+            .map(|(&u, &v)| DVec2::new(u - u_min, v))
+            .collect();
+        let i_uvs: Vec<Vec<DVec2>> = inners_3d
+            .iter()
+            .map(|lp| {
+                let mut iu: Vec<f64> = lp
+                    .iter()
+                    .map(|&p| {
+                        let d = p - ax.origin;
+                        d.dot(ax.y_axis)
+                            .atan2(d.dot(ax.x_axis))
+                            .rem_euclid(std::f64::consts::TAU)
+                    })
+                    .collect();
+                unwrap_angles(&mut iu);
+                lp.iter()
+                    .enumerate()
+                    .map(|(k, &p)| DVec2::new(iu[k], (p - ax.origin).dot(ax.z_axis)))
+                    .collect()
+            })
+            .collect();
+        (SurfaceGeom::Cone(cone), o_uv, i_uvs)
+    } else if let Some(s_args) = surf_ent.find_part("SPHERICAL_SURFACE") {
+        let ax_id = s_args.get(1)?.as_ref()?;
+        let radius = s_args.get(2)?.as_f64()?;
+        let ax0 = resolve_axis3(entities, ax_id)?;
+        let mut us: Vec<f64> = outer_3d
+            .iter()
+            .map(|&p| {
+                let d = p - ax0.origin;
+                d.dot(ax0.y_axis)
+                    .atan2(d.dot(ax0.x_axis))
+                    .rem_euclid(std::f64::consts::TAU)
+            })
+            .collect();
+        unwrap_angles(&mut us);
+        let u_min = us.iter().copied().fold(f64::INFINITY, f64::min);
+        let ax = rotate_axis_xy(ax0, u_min);
+        let sph = Sphere::with_frame(ax, radius).ok()?;
+        let o_uv: Vec<DVec2> = outer_3d
+            .iter()
+            .enumerate()
+            .map(|(k, &p)| {
+                let lz = (p - ax.origin).dot(ax.z_axis);
+                DVec2::new(us[k] - u_min, (lz / radius).clamp(-1.0, 1.0).asin())
+            })
+            .collect();
+        let i_uvs: Vec<Vec<DVec2>> = inners_3d
+            .iter()
+            .map(|lp| {
+                let mut iu: Vec<f64> = lp
+                    .iter()
+                    .map(|&p| {
+                        let d = p - ax.origin;
+                        d.dot(ax.y_axis)
+                            .atan2(d.dot(ax.x_axis))
+                            .rem_euclid(std::f64::consts::TAU)
+                    })
+                    .collect();
+                unwrap_angles(&mut iu);
+                lp.iter()
+                    .enumerate()
+                    .map(|(k, &p)| {
+                        let lz = (p - ax.origin).dot(ax.z_axis);
+                        DVec2::new(iu[k], (lz / radius).clamp(-1.0, 1.0).asin())
+                    })
+                    .collect()
+            })
+            .collect();
+        (SurfaceGeom::Sphere(sph), o_uv, i_uvs)
+    } else if let Some(tor0) = resolve_toroidal_surface(entities, surf_ent) {
+        let ax0 = tor0.frame;
+        let big_r = tor0.major_radius;
+        let mut us: Vec<f64> = outer_3d
+            .iter()
+            .map(|&p| {
+                let d = p - ax0.origin;
+                d.dot(ax0.y_axis)
+                    .atan2(d.dot(ax0.x_axis))
+                    .rem_euclid(std::f64::consts::TAU)
+            })
+            .collect();
+        let mut vs: Vec<f64> = outer_3d
+            .iter()
+            .map(|&p| {
+                let d = p - ax0.origin;
+                let r_xy = d.dot(ax0.x_axis).hypot(d.dot(ax0.y_axis));
+                let lz = d.dot(ax0.z_axis);
+                lz.atan2(r_xy - big_r).rem_euclid(std::f64::consts::TAU)
+            })
+            .collect();
+        unwrap_angles(&mut us);
+        unwrap_angles(&mut vs);
+        let u_min = us.iter().copied().fold(f64::INFINITY, f64::min);
+        let ax = rotate_axis_xy(ax0, u_min);
+        let tor = Torus::with_frame(ax, tor0.major_radius, tor0.minor_radius).ok()?;
+        let v_min = vs.iter().copied().fold(f64::INFINITY, f64::min);
+        let v_shift = if v_min < 0.0 {
+            (-v_min / std::f64::consts::TAU).ceil() * std::f64::consts::TAU
+        } else {
+            0.0
+        };
+        let o_uv: Vec<DVec2> = us
+            .iter()
+            .zip(vs.iter())
+            .map(|(&u, &v)| DVec2::new(u - u_min, v + v_shift))
+            .collect();
+        (SurfaceGeom::Torus(tor), o_uv, Vec::new())
+    } else {
+        let nurbs = resolve_bspline_surface(entities, surf_ent)?;
+        let proj_loop = |pts: &[DVec3]| -> Vec<DVec2> {
+            let mut out = Vec::with_capacity(pts.len());
+            let mut prev = None;
+            for &p in pts {
+                let uv = project_point_onto_nurbs(&nurbs, p, prev);
+                out.push(uv);
+                prev = Some(uv);
+            }
+            out
+        };
+        let o_uv = proj_loop(&outer_3d);
+        let i_uvs: Vec<Vec<DVec2>> = inners_3d.iter().map(|l| proj_loop(l)).collect();
+        (SurfaceGeom::Nurbs(nurbs), o_uv, i_uvs)
+    };
+
+    Some(tbrep.add_trimmed_face_with_loops(
+        surf_geom,
+        outer_uv,
+        inners_uv,
+        same_sense,
+        FeatureId(0),
+        ProvenanceOp::Created,
+        Vec::new(),
+        "step_imported_trimmed_face",
+    ))
+}
+
 /// Parses and reconstructs geometry and manifold solids from an ISO 10303-21 STEP AP242 string.
 pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImportError> {
     let data_pos = step_text
@@ -548,6 +1144,8 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
     let mut planes = Vec::new();
     let mut cylinders = Vec::new();
     let mut spheres = Vec::new();
+    let mut cones = Vec::new();
+    let mut tori = Vec::new();
 
     for &id in &sorted_ids {
         let ent = &entities[&id];
@@ -588,6 +1186,36 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
             && let Ok(sph) = Sphere::with_frame(ax, r)
         {
             spheres.push(sph);
+        }
+        if let Some(cone) = resolve_conical_surface(&entities, ent) {
+            cones.push(cone);
+        }
+        if let Some(tor) = resolve_toroidal_surface(&entities, ent) {
+            tori.push(tor);
+        }
+    }
+
+    // Reconstruct ALL hybrid analytic/NURBS `ADVANCED_FACE` entities from `CLOSED_SHELL`
+    // and `OPEN_SHELL` shells into exact `TrimmedBRep`!
+    let mut trimmed_brep = TrimmedBRep::new();
+    let mut trimmed_faces = Vec::new();
+    let mut seen_af = std::collections::HashSet::new();
+    for &id in &sorted_ids {
+        let ent = &entities[&id];
+        let af_list = ent
+            .find_part("CLOSED_SHELL")
+            .or_else(|| ent.find_part("OPEN_SHELL"))
+            .and_then(|args| args.get(1))
+            .and_then(StepVal::as_list);
+        if let Some(list) = af_list {
+            for af_ref in list {
+                if let Some(af_id) = af_ref.as_ref()
+                    && seen_af.insert(af_id)
+                    && let Some(tfid) = reconstruct_trimmed_face(&entities, af_id, &mut trimmed_brep)
+                {
+                    trimmed_faces.push(tfid);
+                }
+            }
         }
     }
 
@@ -941,8 +1569,12 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
         planes,
         cylinders,
         spheres,
+        cones,
+        tori,
         brep,
         solids,
+        trimmed_brep,
+        trimmed_faces,
     })
 }
 
@@ -1098,5 +1730,122 @@ END-ISO-10303-21;"#;
             (area - expected_area).abs() < 0.35,
             "STEP holed face area mismatch: got {area:.3}, expected {expected_area:.3}"
         );
+    }
+
+    #[test]
+    fn step_ap242_roundtrip_hybrid_curved_solids_preserves_exact_surfaces_holes_and_volume() {
+        use std::f64::consts::PI;
+
+        use kernel_brep::{
+            SolidOracle, TrimmedSolid, create_trimmed_box, create_trimmed_cone,
+            create_trimmed_cylinder, create_trimmed_torus, curved_boolean_op, mesh_signed_volume,
+            tessellate_trimmed_solid,
+        };
+        use kernel_ssi::SsiConfig;
+
+        use crate::step_ap242::export_trimmed_solid_step;
+
+        // 1. Hybrid Box \ Cylinder drilled solid (6 planes with 2 circular holes + 1 inward cylinder bore)
+        let mut tbrep = TrimmedBRep::new();
+        let bx = create_trimmed_box(
+            &mut tbrep,
+            DVec3::new(-2.0, -2.0, 0.0),
+            DVec3::new(2.0, 2.0, 2.0),
+            FeatureId(1),
+        );
+        let cyl = create_trimmed_cylinder(
+            &mut tbrep,
+            DVec3::new(0.0, 0.0, -1.0),
+            0.9,
+            4.0,
+            FeatureId(2),
+        );
+        let drilled = curved_boolean_op(
+            &mut tbrep,
+            &bx,
+            &cyl,
+            BooleanOp::Difference,
+            SsiConfig::default(),
+            FeatureId(3),
+        );
+        let step_drilled = export_trimmed_solid_step("drilled_block", &tbrep, &drilled);
+        assert!(step_drilled.contains("MANIFOLD_SOLID_BREP"));
+        assert!(step_drilled.contains("CLOSED_SHELL"));
+        assert!(step_drilled.contains("CYLINDRICAL_SURFACE"));
+
+        let imp_drilled = import_step_ap242(&step_drilled).expect("re-import drilled hybrid STEP");
+        assert_eq!(imp_drilled.planes.len(), 6);
+        assert_eq!(imp_drilled.cylinders.len(), 1);
+        assert_eq!(imp_drilled.trimmed_faces.len(), 7);
+        let re_solid = TrimmedSolid {
+            faces: imp_drilled.trimmed_faces.clone(),
+            oracle: SolidOracle::Box {
+                min: DVec3::ZERO,
+                max: DVec3::splat(1.0),
+            },
+        };
+        let mesh = tessellate_trimmed_solid(&imp_drilled.trimmed_brep, &re_solid, 18, 18);
+        let vol = mesh_signed_volume(&mesh);
+        let exact_vol = 4.0 * 4.0 * 2.0 - PI * 0.9 * 0.9 * 2.0;
+        assert!(
+            (vol - exact_vol).abs() / exact_vol < 0.02,
+            "Hybrid STEP round-trip Box\\Cyl volume mismatch: got {vol:.6}, exact {exact_vol:.6}"
+        );
+
+        // 2. Hybrid Box \ Cone + standalone Torus STEP round-trip (CONICAL_SURFACE & TOROIDAL_SURFACE)
+        let mut tbrep2 = TrimmedBRep::new();
+        let bx2 = create_trimmed_box(
+            &mut tbrep2,
+            DVec3::new(-2.0, -2.0, 0.0),
+            DVec3::new(2.0, 2.0, 2.0),
+            FeatureId(10),
+        );
+        let half_ang = 0.35;
+        let cone = create_trimmed_cone(
+            &mut tbrep2,
+            DVec3::new(0.0, 0.0, -1.0),
+            half_ang,
+            4.0,
+            FeatureId(11),
+        );
+        let tapered = curved_boolean_op(
+            &mut tbrep2,
+            &bx2,
+            &cone,
+            BooleanOp::Difference,
+            SsiConfig::default(),
+            FeatureId(12),
+        );
+        let step_cone = export_trimmed_solid_step("tapered_bore", &tbrep2, &tapered);
+        assert!(step_cone.contains("CONICAL_SURFACE"));
+        let imp_cone = import_step_ap242(&step_cone).expect("re-import cone hybrid STEP");
+        assert_eq!(imp_cone.cones.len(), 1);
+        assert_eq!(imp_cone.trimmed_faces.len(), 7);
+        let re_cone = TrimmedSolid {
+            faces: imp_cone.trimmed_faces.clone(),
+            oracle: SolidOracle::Box {
+                min: DVec3::ZERO,
+                max: DVec3::splat(1.0),
+            },
+        };
+        let mesh_c = tessellate_trimmed_solid(&imp_cone.trimmed_brep, &re_cone, 20, 20);
+        let vol_c = mesh_signed_volume(&mesh_c);
+        let r_bot = 1.0 * half_ang.tan();
+        let r_top = 3.0 * half_ang.tan();
+        let exact_c = 32.0 - (PI * 2.0 / 3.0) * (r_bot * r_bot + r_bot * r_top + r_top * r_top);
+        assert!(
+            (vol_c - exact_c).abs() / exact_c < 0.025,
+            "Hybrid STEP round-trip Box\\Cone volume mismatch: got {vol_c:.6}, exact {exact_c:.6}"
+        );
+
+        let mut tbrep3 = TrimmedBRep::new();
+        let torus = create_trimmed_torus(&mut tbrep3, DVec3::ZERO, 2.0, 0.6, FeatureId(20));
+        let step_tor = export_trimmed_solid_step("torus_rt", &tbrep3, &torus);
+        assert!(step_tor.contains("TOROIDAL_SURFACE"));
+        let imp_tor = import_step_ap242(&step_tor).expect("re-import torus STEP");
+        assert_eq!(imp_tor.tori.len(), 1);
+        assert_eq!(imp_tor.trimmed_faces.len(), 1);
+        assert!((imp_tor.tori[0].major_radius - 2.0).abs() < 1e-9);
+        assert!((imp_tor.tori[0].minor_radius - 0.6).abs() < 1e-9);
     }
 }

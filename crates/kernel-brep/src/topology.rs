@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use kernel_geom::{BezierSurface, Cylinder, NurbsSurface, Plane, Sphere};
+use kernel_geom::{BezierSurface, Cone, Cylinder, NurbsSurface, Plane, Sphere, Torus};
 use kernel_math::DVec3;
 
 use crate::arena::{Arena, FaceId, FeatureId, SolidId, VertexId};
@@ -13,6 +13,8 @@ pub enum SurfaceGeom {
     Plane(Plane),
     Cylinder(Cylinder),
     Sphere(Sphere),
+    Cone(Cone),
+    Torus(Torus),
     Bezier(BezierSurface),
     Nurbs(NurbsSurface),
 }

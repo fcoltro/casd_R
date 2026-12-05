@@ -8,23 +8,31 @@
 //! 5. Near-tangential / grazing SSI & strictly disjoint non-intersecting surfaces
 //! 6. Large-scale `24x24` (1,728 coupled X/Y/Z DOFs) sparse multi-span XNurbs B-spline
 //! 7. High-resolution `64^3` Lipschitz-pruned Sparse Octree Dual Contouring (closed manifold + sharp corners)
-//! 8. Multi-face trimmed & Boolean STEP AP242 stress round-trip
+//! 8. End-to-end Hybrid Curved Boolean + Applied Choi & Ju NURBS Fillet + STEP AP242 Solid Round-Trip
+//! 9. Arbitrary Non-Convex B-Rep Bridged to Exact Analytic Cone/Torus Curved Booleans
+//! 10. Direct B-Rep Editing Pipeline: Imprint Boss + Pocket + Edge Chamfer + Delete-Face & Heal
+//! 11. Composable `ParametricPart` Feature Graph + TNP Edit/Replay + Pure-Rust `.aether` Serialization
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
 use kernel_brep::{
-    BRep, BooleanOp, FeatureId, boolean_op, constrained_delaunay_2d,
+    BRep, BooleanOp, FeatureId, SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid, boolean_op,
+    brep_solid_to_trimmed_solid, constrained_delaunay_2d, create_trimmed_box, create_trimmed_cone,
+    create_trimmed_cylinder, create_trimmed_torus, curved_boolean_op, delete_faces_and_heal,
+    imprint_and_offset_face, mesh_signed_volume, tessellate_trimmed_solid, validate_trimmed_solid,
 };
 use kernel_class_a::{
     Continuity, SurfaceAlignOptions, align_bezier_surface, measure_surface_seam,
 };
+use kernel_fillet::{apply_curved_fillet_to_trimmed_solid, chamfer_brep_edge};
 use kernel_geom::{BezierSurface, EdgeSide, Plane, Sphere};
-use kernel_io::{export_brep_solid_step, import_step_ap242};
+use kernel_io::{export_brep_solid_step, export_trimmed_solid_step, import_step_ap242};
 use kernel_math::{DVec2, DVec3, IntervalBox3};
 use kernel_sdf::{
     SdfBox, SdfCylinder, SmoothSubtract, SparseDualContourConfig, extract_dual_contour_sparse,
 };
+use kernel_sketch::{FeatureOp, ParamExpr, ParametricPart};
 use kernel_ssi::{SsiConfig, intersect_surfaces};
 use kernel_subd::{
     SubdControlNet, measure_gregory_complex_continuity, measure_polynomial_complex_continuity,
@@ -423,4 +431,334 @@ fn torture_7_high_res_64_cubed_sparse_octree_dual_contouring_closed_manifold() {
         (vol - exact_vol).abs() / exact_vol < 0.005,
         "64^3 sharp DC volume mismatch: got {vol:.5}, exact {exact_vol:.5}"
     );
+}
+
+#[test]
+fn torture_8_hybrid_curved_boolean_chain_applied_nurbs_fillet_and_step_roundtrip() {
+    let mut tbrep = TrimmedBRep::new();
+    let bx = create_trimmed_box(
+        &mut tbrep,
+        DVec3::new(-2.0, -2.0, 0.0),
+        DVec3::new(2.0, 2.0, 2.0),
+        FeatureId(1),
+    );
+    // 1. Center through-bore (closed SSI loop)
+    let r_bore = 0.85;
+    let bore_cyl = create_trimmed_cylinder(
+        &mut tbrep,
+        DVec3::new(0.0, 0.0, -1.0),
+        r_bore,
+        4.0,
+        FeatureId(2),
+    );
+    let drilled = curved_boolean_op(
+        &mut tbrep,
+        &bx,
+        &bore_cyl,
+        BooleanOp::Difference,
+        SsiConfig::default(),
+        FeatureId(3),
+    );
+
+    // 2. Open-SSI semicircular notch on +X side wall
+    let r_notch = 0.65;
+    let notch_cyl = create_trimmed_cylinder(
+        &mut tbrep,
+        DVec3::new(2.0, 0.0, -1.0),
+        r_notch,
+        4.0,
+        FeatureId(4),
+    );
+    let notched = curved_boolean_op(
+        &mut tbrep,
+        &drilled,
+        &notch_cyl,
+        BooleanOp::Difference,
+        SsiConfig::default(),
+        FeatureId(5),
+    );
+
+    // 3. Apply exact Choi & Ju rational NURBS rolling-ball fillet onto the center bore top edge
+    let top_fid = notched
+        .faces
+        .iter()
+        .copied()
+        .find(|&fid| {
+            let f = tbrep.faces.get(fid).unwrap();
+            matches!(f.surface, SurfaceGeom::Plane(_))
+                && f.surface.eval(0.5, 0.5).point.z > 1.9
+                && !f.inner_loops.is_empty()
+        })
+        .expect("top plane face with bore hole");
+    let bore_fid = notched
+        .faces
+        .iter()
+        .copied()
+        .find(|&fid| {
+            let f = tbrep.faces.get(fid).unwrap();
+            matches!(&f.surface, SurfaceGeom::Cylinder(c) if (c.radius - r_bore).abs() < 1e-6)
+        })
+        .expect("center bore cylinder face");
+
+    let r_fil = 0.22;
+    let (filleted, fillet_res) = apply_curved_fillet_to_trimmed_solid(
+        &mut tbrep,
+        &notched,
+        top_fid,
+        bore_fid,
+        r_fil,
+        true,
+        SsiConfig {
+            step_size: 0.12,
+            ..SsiConfig::default()
+        },
+        FeatureId(6),
+    )
+    .expect("applied curved bore fillet succeeds");
+    assert!(fillet_res.is_closed && fillet_res.max_radius_error < 1e-10);
+
+    // Analytical volume: V_box - V_bore - 0.5*V_notch - V_pappus_fillet
+    let v_pappus = 2.0 * PI * (r_fil * r_fil) * (r_bore + 0.5 * r_fil)
+        - 2.0 * PI * (0.25 * PI * r_fil * r_fil) * (r_bore + r_fil - (4.0 * r_fil) / (3.0 * PI));
+    let exact_vol = 32.0 - PI * r_bore * r_bore * 2.0 - 0.5 * PI * r_notch * r_notch * 2.0 - v_pappus;
+
+    let rep = validate_trimmed_solid(&mut tbrep, &filleted, 20, 20, 0.1);
+    assert!(
+        (rep.signed_volume - exact_vol).abs() / exact_vol < 0.02,
+        "Torture 8 hybrid volume mismatch: got {:.6}, exact {exact_vol:.6}",
+        rep.signed_volume
+    );
+
+    // 4. Lossless Hybrid STEP AP242 MANIFOLD_SOLID_BREP export -> import -> volume check!
+    let step = export_trimmed_solid_step("torture8_hybrid", &tbrep, &filleted);
+    assert!(step.contains("MANIFOLD_SOLID_BREP"));
+    assert!(step.contains("CYLINDRICAL_SURFACE"));
+    assert!(step.contains("RATIONAL_B_SPLINE_SURFACE"));
+
+    let imp = import_step_ap242(&step).expect("import hybrid filleted STEP");
+    assert_eq!(imp.cylinders.len(), 2);
+    assert_eq!(imp.nurbs_surfaces.len(), 1);
+    assert_eq!(imp.trimmed_faces.len(), filleted.faces.len());
+    let re_solid = TrimmedSolid {
+        faces: imp.trimmed_faces.clone(),
+        oracle: SolidOracle::Box {
+            min: DVec3::ZERO,
+            max: DVec3::splat(1.0),
+        },
+    };
+    let re_mesh = tessellate_trimmed_solid(&imp.trimmed_brep, &re_solid, 20, 20);
+    let re_vol = mesh_signed_volume(&re_mesh);
+    assert!(
+        (re_vol - exact_vol).abs() / exact_vol < 0.025,
+        "Torture 8 STEP round-trip volume mismatch: got {re_vol:.6}, exact {exact_vol:.6}"
+    );
+}
+
+#[test]
+fn torture_9_arbitrary_non_convex_brep_bridged_to_exact_cone_and_torus_booleans() {
+    // Build a non-convex notched L-bracket in BRep (volume = 24.0)
+    let mut brep = BRep::new();
+    let a = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 2.0, 2.0), FeatureId(1));
+    let b = brep.create_box(DVec3::ZERO, DVec3::new(2.0, 4.0, 2.0), FeatureId(2));
+    let l_solid = boolean_op(&mut brep, a, b, BooleanOp::Union, FeatureId(3)).unwrap();
+
+    // Bridge into TrimmedBRep with exact Polyhedron winding oracle and subtract a conical bore!
+    let mut tbrep = TrimmedBRep::new();
+    let l_trim = brep_solid_to_trimmed_solid(&brep, l_solid, &mut tbrep, FeatureId(4)).unwrap();
+    let half_ang = 0.25;
+    let cone = create_trimmed_cone(
+        &mut tbrep,
+        DVec3::new(1.0, 1.0, -1.0),
+        half_ang,
+        4.0,
+        FeatureId(5),
+    );
+    let countersunk = curved_boolean_op(
+        &mut tbrep,
+        &l_trim,
+        &cone,
+        BooleanOp::Difference,
+        SsiConfig::default(),
+        FeatureId(6),
+    );
+    let rep = validate_trimmed_solid(&mut tbrep, &countersunk, 20, 20, 0.08);
+    let r_bot = 1.0 * half_ang.tan();
+    let r_top = 3.0 * half_ang.tan();
+    let frustum_v = (PI * 2.0 / 3.0) * (r_bot * r_bot + r_bot * r_top + r_top * r_top);
+    let exact_v = 24.0 - frustum_v;
+    assert!(
+        (rep.signed_volume - exact_v).abs() / exact_v < 0.025,
+        "L-bracket\\Cone volume mismatch: got {:.6}, exact {exact_v:.6}",
+        rep.signed_volume
+    );
+
+    // Torus half-slice check
+    let mut tbrep2 = TrimmedBRep::new();
+    let tor = create_trimmed_torus(&mut tbrep2, DVec3::ZERO, 2.2, 0.55, FeatureId(7));
+    let cut = create_trimmed_box(
+        &mut tbrep2,
+        DVec3::new(-4.0, -4.0, 0.0),
+        DVec3::new(4.0, 4.0, 2.0),
+        FeatureId(8),
+    );
+    let half = curved_boolean_op(
+        &mut tbrep2,
+        &tor,
+        &cut,
+        BooleanOp::Difference,
+        SsiConfig::default(),
+        FeatureId(9),
+    );
+    let rep_t = validate_trimmed_solid(&mut tbrep2, &half, 36, 28, 0.08);
+    let exact_half = PI * PI * 2.2 * 0.55 * 0.55;
+    assert!(
+        (rep_t.signed_volume - exact_half).abs() / exact_half < 0.03,
+        "Half-torus volume mismatch: got {:.6}, exact {exact_half:.6}",
+        rep_t.signed_volume
+    );
+}
+
+#[test]
+fn torture_10_direct_edit_imprint_boss_pocket_chamfer_and_delete_face_heal() {
+    let mut brep = BRep::new();
+    let bx = brep.create_box(DVec3::ZERO, DVec3::new(6.0, 6.0, 2.0), FeatureId(1));
+    let top_fid = brep
+        .solids
+        .get(bx)
+        .unwrap()
+        .faces
+        .iter()
+        .copied()
+        .find(|&fid| brep.faces.get(fid).unwrap().normal.z > 0.9)
+        .unwrap();
+
+    // 1. Imprint + extrude 3x3 boss by +2.0 (V = 72 + 18 = 90.0)
+    let boss_poly = [
+        DVec3::new(1.5, 1.5, 2.0),
+        DVec3::new(4.5, 1.5, 2.0),
+        DVec3::new(4.5, 4.5, 2.0),
+        DVec3::new(1.5, 4.5, 2.0),
+    ];
+    let (with_boss, boss_cap) =
+        imprint_and_offset_face(&mut brep, bx, top_fid, &boss_poly, 2.0, FeatureId(2)).unwrap();
+    assert!((brep.solid_volume(with_boss) - 90.0).abs() < 1e-6);
+
+    // 2. Imprint + cut 1.6x1.6 recessed pocket of depth -1.0 into the boss cap (V = 90 - 2.56 = 87.44)
+    let pocket_poly = [
+        DVec3::new(2.2, 2.2, 4.0),
+        DVec3::new(3.8, 2.2, 4.0),
+        DVec3::new(3.8, 3.8, 4.0),
+        DVec3::new(2.2, 3.8, 4.0),
+    ];
+    let (with_pocket, _) =
+        imprint_and_offset_face(&mut brep, with_boss, boss_cap, &pocket_poly, -1.0, FeatureId(3))
+            .unwrap();
+    let rep_p = brep.validate_solid(with_pocket);
+    assert!(rep_p.is_closed_manifold && rep_p.unmatched_half_edges == 0 && rep_p.euler_characteristic == 2);
+    assert!((brep.solid_volume(with_pocket) - 87.44).abs() < 1e-5);
+
+    // 3. Chamfer an outer bottom edge of the base block (edge along y=0, z=0) by 0.4
+    let edges = brep.extract_sharp_edges(with_pocket, 0.2);
+    let target_edge = edges
+        .iter()
+        .find(|e| {
+            e.is_convex
+                && e.start.z.abs() < 1e-4
+                && e.end.z.abs() < 1e-4
+                && e.start.y.abs() < 1e-4
+                && e.end.y.abs() < 1e-4
+        })
+        .expect("bottom y=0 edge found")
+        .clone();
+    let chamf = chamfer_brep_edge(&mut brep, with_pocket, &target_edge, 0.4, FeatureId(4))
+        .expect("chamfer succeeds");
+    // Expected volume removed = 0.5 * 0.4 * 0.4 * 6.0 = 0.48 -> 86.96
+    assert!((brep.solid_volume(chamf.solid) - 86.96).abs() < 1e-4);
+
+    // 4. Delete the chamfer bevel face and HEAL the solid back to exact 87.44!!
+    let bevel_fids: Vec<_> = brep
+        .solids
+        .get(chamf.solid)
+        .unwrap()
+        .faces
+        .iter()
+        .copied()
+        .filter(|&fid| {
+            let n = brep.faces.get(fid).unwrap().normal;
+            n.y < -0.5 && n.z < -0.5
+        })
+        .collect();
+    assert!(!bevel_fids.is_empty());
+
+    let healed = delete_faces_and_heal(&mut brep, chamf.solid, &bevel_fids, FeatureId(5))
+        .expect("delete_faces_and_heal restores base edge cleanly");
+    let rep_h = brep.validate_solid(healed);
+    assert!(rep_h.is_closed_manifold && rep_h.unmatched_half_edges == 0 && rep_h.euler_characteristic == 2);
+    assert!(
+        (brep.solid_volume(healed) - 87.44).abs() < 1e-4,
+        "Healed volume should be 87.44, got {:.6}",
+        brep.solid_volume(healed)
+    );
+}
+
+#[test]
+fn torture_11_parametric_feature_graph_tnp_edit_replay_and_aether_serialization() {
+    let mut part = ParametricPart::new("motor_housing");
+    part.set_param("w", 8.0);
+    part.set_param("h", 6.0);
+    part.set_param("d", 3.0);
+    part.set_param("draft", 3.0);
+    part.set_param("wall", 0.4);
+
+    part.push_feature(
+        "body",
+        FeatureOp::ExtrudeRect {
+            origin: [ParamExpr::Const(0.0), ParamExpr::Const(0.0), ParamExpr::Const(0.0)],
+            width: ParamExpr::Param("w".into()),
+            height: ParamExpr::Param("h".into()),
+            depth: ParamExpr::Param("d".into()),
+            draft_deg: ParamExpr::Param("draft".into()),
+        },
+    );
+    part.push_feature(
+        "hollow_shell",
+        FeatureOp::ShellByTag {
+            open_tags: vec!["sketch_top".into()],
+            thickness: ParamExpr::Param("wall".into()),
+        },
+    );
+    part.push_feature(
+        "cable_notch",
+        FeatureOp::BooleanBox {
+            op: BooleanOp::Difference,
+            min: [ParamExpr::Const(-0.5), ParamExpr::Const(2.2), ParamExpr::Const(1.5)],
+            max: [ParamExpr::Const(1.5), ParamExpr::Const(3.8), ParamExpr::Const(4.0)],
+        },
+    );
+
+    let r1 = part.rebuild().expect("motor_housing rebuild 1");
+    assert!(
+        r1.manifold_report.is_closed_manifold
+            && r1.manifold_report.unmatched_half_edges == 0
+            && r1.manifold_report.euler_characteristic == 2
+    );
+
+    // Round-trip through pure-Rust .aether serialization format
+    let encoded = part.to_aether_text();
+    let mut decoded = ParametricPart::from_aether_text(&encoded).expect(".aether decode");
+    assert_eq!(decoded, part);
+
+    // Mutate upstream sketch dimensions + draft + shell thickness and replay cleanly!
+    decoded.set_param("w", 10.0);
+    decoded.set_param("h", 7.5);
+    decoded.set_param("d", 4.0);
+    decoded.set_param("draft", 5.0);
+    decoded.set_param("wall", 0.55);
+    let r2 = decoded.rebuild().expect("motor_housing rebuild 2");
+    assert!(
+        r2.manifold_report.is_closed_manifold
+            && r2.manifold_report.unmatched_half_edges == 0
+            && r2.manifold_report.euler_characteristic == 2
+    );
+    assert!(r2.brep.solid_volume(r2.final_solid) > r1.brep.solid_volume(r1.final_solid));
 }

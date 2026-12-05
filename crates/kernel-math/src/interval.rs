@@ -146,6 +146,11 @@ impl IntervalBox3 {
     }
 
     #[inline]
+    pub fn contains_point(&self, p: DVec3) -> bool {
+        self.x.contains(p.x) && self.y.contains(p.y) && self.z.contains(p.z)
+    }
+
+    #[inline]
     pub fn union(&self, other: &Self) -> Self {
         Self {
             x: self.x.union(other.x),

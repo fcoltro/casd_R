@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use kernel_geom::ParametricSurface;
-use kernel_math::{DVec2, DVec3};
+use kernel_math::{DVec2, DVec3, IntervalBox3};
 use kernel_ssi::{SsiConfig, intersect_surfaces};
 
 use crate::arena::{
@@ -76,6 +76,21 @@ impl TrimmedFaceMesh {
     }
 }
 
+/// Topological & geometric validation report for a closed or open `TrimmedSolid`.
+#[derive(Debug, Clone)]
+pub struct TrimmedSolidReport {
+    pub face_count: usize,
+    pub coedge_count: usize,
+    pub stitched_coedges: usize,
+    pub unmatched_coedges: usize,
+    pub max_seam_gap: f64,
+    pub signed_volume: f64,
+    pub surface_area: f64,
+    pub centroid: DVec3,
+    pub bounding_box: IntervalBox3,
+    pub is_watertight: bool,
+}
+
 /// True Half-Edge / Radial-Edge Trimmed Curved B-Rep Arena wired to `kernel-ssi` and `ProvenanceDag`.
 #[derive(Debug, Clone, Default)]
 pub struct TrimmedBRep {
@@ -93,6 +108,8 @@ impl SurfaceGeom {
             Self::Plane(s) => s.domain_u(),
             Self::Cylinder(s) => s.domain_u(),
             Self::Sphere(s) => s.domain_u(),
+            Self::Cone(s) => s.domain_u(),
+            Self::Torus(s) => s.domain_u(),
             Self::Bezier(s) => s.domain_u(),
             Self::Nurbs(s) => s.domain_u(),
         }
@@ -103,8 +120,46 @@ impl SurfaceGeom {
             Self::Plane(s) => s.domain_v(),
             Self::Cylinder(s) => s.domain_v(),
             Self::Sphere(s) => s.domain_v(),
+            Self::Cone(s) => s.domain_v(),
+            Self::Torus(s) => s.domain_v(),
             Self::Bezier(s) => s.domain_v(),
             Self::Nurbs(s) => s.domain_v(),
+        }
+    }
+
+    pub fn is_periodic_u(&self) -> bool {
+        match self {
+            Self::Plane(s) => s.is_periodic_u(),
+            Self::Cylinder(s) => s.is_periodic_u(),
+            Self::Sphere(s) => s.is_periodic_u(),
+            Self::Cone(s) => s.is_periodic_u(),
+            Self::Torus(s) => s.is_periodic_u(),
+            Self::Bezier(s) => s.is_periodic_u(),
+            Self::Nurbs(s) => s.is_periodic_u(),
+        }
+    }
+
+    pub fn is_periodic_v(&self) -> bool {
+        match self {
+            Self::Plane(s) => s.is_periodic_v(),
+            Self::Cylinder(s) => s.is_periodic_v(),
+            Self::Sphere(s) => s.is_periodic_v(),
+            Self::Cone(s) => s.is_periodic_v(),
+            Self::Torus(s) => s.is_periodic_v(),
+            Self::Bezier(s) => s.is_periodic_v(),
+            Self::Nurbs(s) => s.is_periodic_v(),
+        }
+    }
+
+    pub fn bounding_box(&self) -> IntervalBox3 {
+        match self {
+            Self::Plane(s) => s.bounding_box(),
+            Self::Cylinder(s) => s.bounding_box(),
+            Self::Sphere(s) => s.bounding_box(),
+            Self::Cone(s) => s.bounding_box(),
+            Self::Torus(s) => s.bounding_box(),
+            Self::Bezier(s) => s.bounding_box(),
+            Self::Nurbs(s) => s.bounding_box(),
         }
     }
 
@@ -113,6 +168,8 @@ impl SurfaceGeom {
             Self::Plane(s) => s.evaluate(u, v),
             Self::Cylinder(s) => s.evaluate(u, v),
             Self::Sphere(s) => s.evaluate(u, v),
+            Self::Cone(s) => s.evaluate(u, v),
+            Self::Torus(s) => s.evaluate(u, v),
             Self::Bezier(s) => s.evaluate(u, v),
             Self::Nurbs(s) => s.evaluate(u, v),
         }
@@ -360,6 +417,8 @@ impl TrimmedBRep {
             SurfaceGeom::Plane(s) => intersect_surfaces(s, cutter, ssi_cfg),
             SurfaceGeom::Cylinder(s) => intersect_surfaces(s, cutter, ssi_cfg),
             SurfaceGeom::Sphere(s) => intersect_surfaces(s, cutter, ssi_cfg),
+            SurfaceGeom::Cone(s) => intersect_surfaces(s, cutter, ssi_cfg),
+            SurfaceGeom::Torus(s) => intersect_surfaces(s, cutter, ssi_cfg),
             SurfaceGeom::Bezier(s) => intersect_surfaces(s, cutter, ssi_cfg),
             SurfaceGeom::Nurbs(s) => intersect_surfaces(s, cutter, ssi_cfg),
         };
@@ -535,6 +594,283 @@ impl TrimmedBRep {
             triangles,
         }
     }
+
+    /// Stitches topological twin `CoEdge`s across a set of `TrimmedFaceId`s (including periodic
+    /// `u = 0 / 2π` seam co-edges on the same surface) by matching 3D edge polylines within `tol`.
+    /// Returns `(total_coedges, stitched_coedges, max_matched_gap)`.
+    pub fn stitch_twins(&mut self, faces: &[TrimmedFaceId], tol: f64) -> (usize, usize, f64) {
+        struct CeSample {
+            cid: CoEdgeId,
+            face_idx: usize,
+            pts: Vec<DVec3>,
+            bbox: IntervalBox3,
+            is_3d_closed: bool,
+        }
+
+        let mut list: Vec<CeSample> = Vec::new();
+        for (face_idx, &fid) in faces.iter().enumerate() {
+            let Some(face) = self.faces.get(fid).cloned() else {
+                continue;
+            };
+            let mut loop_ids = vec![face.outer_loop];
+            loop_ids.extend_from_slice(&face.inner_loops);
+            for lid in loop_ids {
+                let Some(lp) = self.loops.get(lid) else {
+                    continue;
+                };
+                for &cid in &lp.coedges {
+                    let Some(ce) = self.coedges.get(cid) else {
+                        continue;
+                    };
+                    let pts: Vec<DVec3> = if let Some(edge) = self.edges.get(ce.edge)
+                        && !edge.curve_3d.is_empty()
+                    {
+                        edge.curve_3d.clone()
+                    } else {
+                        ce.pcurve_uv
+                            .iter()
+                            .map(|uv| face.surface.eval(uv.x, uv.y).point)
+                            .collect()
+                    };
+                    if pts.len() < 2 {
+                        continue;
+                    }
+                    let is_3d_closed =
+                        (pts[0] - *pts.last().unwrap()).length() <= tol.max(1e-6) && pts.len() >= 3;
+                    let bbox = IntervalBox3::from_points(&pts).inflate(tol);
+                    list.push(CeSample {
+                        cid,
+                        face_idx,
+                        pts,
+                        bbox,
+                        is_3d_closed,
+                    });
+                }
+            }
+        }
+
+        // Reset prior twin links on these co-edges before stitching
+        for s in &list {
+            if let Some(ce) = self.coedges.get_mut(s.cid) {
+                ce.twin = None;
+            }
+        }
+
+        let n = list.len();
+        let mut matched = vec![false; n];
+        let mut stitched = 0usize;
+        let mut max_gap = 0.0_f64;
+
+        for i in 0..n {
+            if matched[i] {
+                continue;
+            }
+            let mut best: Option<(usize, f64)> = None;
+            for j in (i + 1)..n {
+                if matched[j] {
+                    continue;
+                }
+                if !list[i].bbox.overlaps(&list[j].bbox) {
+                    continue;
+                }
+                // Check if same-face periodic seam or cross-face matching co-edge
+                if list[i].face_idx == list[j].face_idx && list[i].is_3d_closed {
+                    continue;
+                }
+                let gap = polyline_hausdorff_3d(
+                    &list[i].pts,
+                    list[i].is_3d_closed,
+                    &list[j].pts,
+                    list[j].is_3d_closed,
+                );
+                if gap <= tol && best.is_none_or(|(_, bg)| gap < bg) {
+                    best = Some((j, gap));
+                }
+            }
+            if let Some((j, gap)) = best {
+                matched[i] = true;
+                matched[j] = true;
+                let ci = list[i].cid;
+                let cj = list[j].cid;
+                if let Some(ce) = self.coedges.get_mut(ci) {
+                    ce.twin = Some(cj);
+                }
+                if let Some(ce) = self.coedges.get_mut(cj) {
+                    ce.twin = Some(ci);
+                }
+                stitched += 2;
+                max_gap = max_gap.max(gap);
+            }
+        }
+
+        (n, stitched, max_gap)
+    }
+
+    /// Computes maximum 3D boundary gap across a collection of trimmed faces: for every sampled
+    /// boundary point on face `i`, measures its distance to the closest boundary segment of any
+    /// other face `j != i` (or opposite periodic seam on the same periodic face).
+    pub fn max_boundary_seam_gap(&self, faces: &[TrimmedFaceId]) -> f64 {
+        struct FaceBoundary {
+            is_periodic: bool,
+            /// Segments grouped by loop/chain: `(p0, p1)`
+            segs: Vec<(DVec3, DVec3)>,
+            /// Sampled test midpoints on each segment
+            mids: Vec<DVec3>,
+            bbox: IntervalBox3,
+        }
+
+        let mut bnds: Vec<FaceBoundary> = Vec::with_capacity(faces.len());
+        for &fid in faces {
+            let Some(face) = self.faces.get(fid) else {
+                continue;
+            };
+            let is_periodic = face.surface.is_periodic_u() || face.surface.is_periodic_v();
+            let mut segs = Vec::new();
+            let mut mids = Vec::new();
+            let mut pts_all = Vec::new();
+
+            let mut loop_ids = vec![face.outer_loop];
+            loop_ids.extend_from_slice(&face.inner_loops);
+            for lid in loop_ids {
+                let poly = self.loop_3d_polygon(fid, lid);
+                let m = poly.len();
+                if m < 2 {
+                    continue;
+                }
+                for k in 0..m {
+                    let a = poly[k];
+                    let b = poly[(k + 1) % m];
+                    if (b - a).length_squared() < 1e-16 {
+                        continue;
+                    }
+                    segs.push((a, b));
+                    mids.push(0.5 * (a + b));
+                    pts_all.push(a);
+                }
+            }
+            if segs.is_empty() {
+                continue;
+            }
+            bnds.push(FaceBoundary {
+                is_periodic,
+                segs,
+                mids,
+                bbox: IntervalBox3::from_points(&pts_all),
+            });
+        }
+
+        let mut worst = 0.0_f64;
+        for i in 0..bnds.len() {
+            for (seg_idx, &mid) in bnds[i].mids.iter().enumerate() {
+                let mut best_d2 = f64::INFINITY;
+                // Check against all other faces
+                for (j, other) in bnds.iter().enumerate() {
+                    if j == i {
+                        continue;
+                    }
+                    // Fast AABB lower bound
+                    let clamped = DVec3::new(
+                        mid.x.clamp(other.bbox.min().x, other.bbox.max().x),
+                        mid.y.clamp(other.bbox.min().y, other.bbox.max().y),
+                        mid.z.clamp(other.bbox.min().z, other.bbox.max().z),
+                    );
+                    if (mid - clamped).length_squared() >= best_d2 {
+                        continue;
+                    }
+                    for &(a, b) in &other.segs {
+                        let d2 = point_to_segment_dist_sq(mid, a, b);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                        }
+                    }
+                }
+                // For periodic surfaces (cylinder, sphere, cone, torus), allow matching the
+                // opposite seam segment on the same face (same 3D position, distant segment index).
+                if bnds[i].is_periodic && best_d2 > 1e-10 {
+                    for (k, &(a, b)) in bnds[i].segs.iter().enumerate() {
+                        if k == seg_idx {
+                            continue;
+                        }
+                        let (sa, sb) = bnds[i].segs[seg_idx];
+                        // Ignore immediately adjacent segments sharing an endpoint
+                        if (a - sa).length_squared() < 1e-12
+                            || (a - sb).length_squared() < 1e-12
+                            || (b - sa).length_squared() < 1e-12
+                            || (b - sb).length_squared() < 1e-12
+                        {
+                            continue;
+                        }
+                        let d2 = point_to_segment_dist_sq(mid, a, b);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                        }
+                    }
+                }
+                if best_d2.is_finite() {
+                    worst = worst.max(best_d2.sqrt());
+                }
+            }
+        }
+        worst
+    }
+}
+
+#[inline]
+fn point_to_segment_dist_sq(p: DVec3, a: DVec3, b: DVec3) -> f64 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    if len2 < 1e-24 {
+        return (p - a).length_squared();
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    let q = a + ab * t;
+    (p - q).length_squared()
+}
+
+fn polyline_hausdorff_3d(a: &[DVec3], a_closed: bool, b: &[DVec3], b_closed: bool) -> f64 {
+    if a.len() < 2 || b.len() < 2 {
+        return f64::INFINITY;
+    }
+    if !a_closed && !b_closed {
+        let a0 = a[0];
+        let a1 = *a.last().unwrap();
+        let b0 = b[0];
+        let b1 = *b.last().unwrap();
+        let rev_match = (a0 - b1).length().max((a1 - b0).length());
+        let fwd_match = (a0 - b0).length().max((a1 - b1).length());
+        let end_gap = rev_match.min(fwd_match);
+        // Quick reject on endpoints
+        if end_gap > 1.0 {
+            return end_gap;
+        }
+    }
+    let one_way = |src: &[DVec3], dst: &[DVec3], dst_closed: bool| -> f64 {
+        let step = (src.len() / 16).max(1);
+        let mut worst = 0.0_f64;
+        let dst_segs = if dst_closed { dst.len() } else { dst.len() - 1 };
+        for i in (0..src.len()).step_by(step) {
+            let p = src[i];
+            let mut best2 = f64::INFINITY;
+            for j in 0..dst_segs {
+                let d2 = point_to_segment_dist_sq(p, dst[j], dst[(j + 1) % dst.len()]);
+                if d2 < best2 {
+                    best2 = d2;
+                }
+            }
+            worst = worst.max(best2.sqrt());
+        }
+        // Always include last point
+        let p = *src.last().unwrap();
+        let mut best2 = f64::INFINITY;
+        for j in 0..dst_segs {
+            let d2 = point_to_segment_dist_sq(p, dst[j], dst[(j + 1) % dst.len()]);
+            if d2 < best2 {
+                best2 = d2;
+            }
+        }
+        worst.max(best2.sqrt())
+    };
+    one_way(a, b, b_closed).max(one_way(b, a, a_closed))
 }
 
 /// Subdivides any segment of a closed 2D polygon longer than `max_seg` for clean CDT aspect ratios.

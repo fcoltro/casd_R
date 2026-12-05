@@ -4040,13 +4040,7 @@ fn push_surface_boundary_edges<S: ParametricSurface>(surf: &S, out: &mut Vec<[DV
 }
 
 fn eval_surface_geom(s: &SurfaceGeom, u: f64, v: f64) -> DVec3 {
-    match s {
-        SurfaceGeom::Plane(p) => p.evaluate(u, v).point,
-        SurfaceGeom::Cylinder(c) => c.evaluate(u, v).point,
-        SurfaceGeom::Sphere(sp) => sp.evaluate(u, v).point,
-        SurfaceGeom::Bezier(b) => b.evaluate(u, v).point,
-        SurfaceGeom::Nurbs(n) => n.evaluate(u, v).point,
-    }
+    s.eval(u, v).point
 }
 
 /// Promotes any solid-capable `BodyKind` (`SolidBRep`, `CurvedTrimmed`, `SdfField`, or closed
@@ -4642,6 +4636,8 @@ fn translate_surface_geom(s: &mut SurfaceGeom, delta: DVec3) {
         SurfaceGeom::Plane(p) => p.origin += delta,
         SurfaceGeom::Cylinder(c) => c.frame.origin += delta,
         SurfaceGeom::Sphere(sp) => sp.frame.origin += delta,
+        SurfaceGeom::Cone(c) => c.frame.origin += delta,
+        SurfaceGeom::Torus(t) => t.frame.origin += delta,
         SurfaceGeom::Bezier(b) => {
             for i in 0..=b.deg_u() {
                 for j in 0..=b.deg_v() {
@@ -4688,6 +4684,21 @@ fn translate_oracle(o: &mut SolidOracle, delta: DVec3) {
         SolidOracle::Sphere { center, .. } => {
             *center += delta;
         }
+        SolidOracle::Cone { frame, .. } | SolidOracle::Torus { frame, .. } => {
+            frame.origin += delta;
+        }
+        SolidOracle::Polyhedron { triangles, bbox } => {
+            let mut pts = Vec::with_capacity(triangles.len() * 3);
+            for tri in triangles.iter_mut() {
+                for p in tri.iter_mut() {
+                    *p += delta;
+                    pts.push(*p);
+                }
+            }
+            if !pts.is_empty() {
+                *bbox = kernel_math::IntervalBox3::from_points(&pts);
+            }
+        }
         SolidOracle::Union(a, b)
         | SolidOracle::Difference(a, b)
         | SolidOracle::Intersection(a, b) => {
@@ -4729,6 +4740,8 @@ fn rotate_surface_geom(s: &mut SurfaceGeom, pivot: DVec3, axis: DVec3, angle_rad
         }
         SurfaceGeom::Cylinder(c) => rot_axis3(&mut c.frame, pivot, axis, angle_rad),
         SurfaceGeom::Sphere(sp) => rot_axis3(&mut sp.frame, pivot, axis, angle_rad),
+        SurfaceGeom::Cone(c) => rot_axis3(&mut c.frame, pivot, axis, angle_rad),
+        SurfaceGeom::Torus(t) => rot_axis3(&mut t.frame, pivot, axis, angle_rad),
         SurfaceGeom::Bezier(b) => {
             for i in 0..=b.deg_u() {
                 for j in 0..=b.deg_v() {
@@ -4762,8 +4775,22 @@ fn rotate_surface_geom(s: &mut SurfaceGeom, pivot: DVec3, axis: DVec3, angle_rad
 
 fn rotate_oracle(o: &mut SolidOracle, pivot: DVec3, axis: DVec3, angle_rad: f64) {
     match o {
-        SolidOracle::Cylinder { frame, .. } => rot_axis3(frame, pivot, axis, angle_rad),
+        SolidOracle::Cylinder { frame, .. }
+        | SolidOracle::Cone { frame, .. }
+        | SolidOracle::Torus { frame, .. } => rot_axis3(frame, pivot, axis, angle_rad),
         SolidOracle::Sphere { center, .. } => *center = rot_pt(*center, pivot, axis, angle_rad),
+        SolidOracle::Polyhedron { triangles, bbox } => {
+            let mut pts = Vec::with_capacity(triangles.len() * 3);
+            for tri in triangles.iter_mut() {
+                for p in tri.iter_mut() {
+                    *p = rot_pt(*p, pivot, axis, angle_rad);
+                    pts.push(*p);
+                }
+            }
+            if !pts.is_empty() {
+                *bbox = kernel_math::IntervalBox3::from_points(&pts);
+            }
+        }
         SolidOracle::Box { min, max } => {
             // Recompute rotated axis-aligned bounding extents for 90°-multiples
             let corners = [

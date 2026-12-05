@@ -309,8 +309,8 @@ fn march_direction<SA: ParametricSurface, SB: ParametricSurface>(
             pts.push(next);
             cur = next;
 
-            // Loop closure detection
-            if step_idx > 4 && (cur.point - start.point).length() < config.step_size * 0.9 {
+            // Loop closure detection (supports both large and tight-radius closed intersections)
+            if step_idx >= 3 && (cur.point - start.point).length() < config.step_size * 0.9 {
                 return (pts, true, max_err);
             }
         } else {
@@ -345,7 +345,38 @@ pub fn intersect_surfaces<SA: ParametricSurface, SB: ParametricSurface>(
 
     let mut curves: Vec<IntersectionCurve> = Vec::new();
     let mut max_residual = 0.0_f64;
-    let dedup_radius = config.step_size * 1.1;
+    let dedup_radius_sq = (config.step_size * 0.6).powi(2);
+
+    let pt_near_curve = |p: DVec3, curve: &IntersectionCurve| -> bool {
+        let pts = &curve.points;
+        if pts.is_empty() {
+            return false;
+        }
+        if pts.len() == 1 {
+            return (p - pts[0].point).length_squared() < dedup_radius_sq;
+        }
+        let segs = if curve.is_closed {
+            pts.len()
+        } else {
+            pts.len() - 1
+        };
+        for i in 0..segs {
+            let a = pts[i].point;
+            let b = pts[(i + 1) % pts.len()].point;
+            let ab = b - a;
+            let l2 = ab.length_squared();
+            let d2 = if l2 < 1e-24 {
+                (p - a).length_squared()
+            } else {
+                let t = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
+                (p - (a + ab * t)).length_squared()
+            };
+            if d2 < dedup_radius_sq {
+                return true;
+            }
+        }
+        false
+    };
 
     for seed in seeds {
         let Some((start, err0)) = newton_project(
@@ -361,11 +392,7 @@ pub fn intersect_surfaces<SA: ParametricSurface, SB: ParametricSurface>(
             continue;
         };
 
-        let already_covered = curves.iter().any(|c| {
-            c.points
-                .iter()
-                .any(|p| (p.point - start.point).length() < dedup_radius)
-        });
+        let already_covered = curves.iter().any(|c| pt_near_curve(start.point, c));
         if already_covered {
             continue;
         }
@@ -488,5 +515,34 @@ mod tests {
         assert_eq!(res.curves.len(), 1);
         assert!(res.curves[0].is_closed);
         assert!(res.max_residual < 1e-10);
+    }
+
+    #[test]
+    fn certified_ssi_cone_and_torus_with_plane_hit_exact_curves() {
+        use kernel_geom::{Cone, Torus};
+
+        let cone = Cone::new(DVec3::ZERO, 0.4, 4.0).unwrap();
+        let plane_z = Plane::from_origin_normal(DVec3::new(0.0, 0.0, 2.0), DVec3::Z)
+            .unwrap()
+            .with_bounds((-4.0, 4.0), (-4.0, 4.0));
+        let res_cone = intersect_surfaces(&cone, &plane_z, SsiConfig::default());
+        assert_eq!(res_cone.curves.len(), 1);
+        assert!(res_cone.curves[0].is_closed);
+        assert!(res_cone.max_residual < 1e-9);
+        let expected_r = 2.0 * 0.4_f64.tan();
+        for pt in &res_cone.curves[0].points {
+            assert!((pt.point.z - 2.0).abs() < 1e-8);
+            assert!((pt.point.x.hypot(pt.point.y) - expected_r).abs() < 1e-8);
+        }
+
+        // Torus intersected by horizontal plane z = 0 produces 2 concentric circles (R - r and R + r)
+        let torus = Torus::new(DVec3::ZERO, 3.0, 0.8).unwrap();
+        let plane_mid = Plane::from_origin_normal(DVec3::ZERO, DVec3::Z)
+            .unwrap()
+            .with_bounds((-5.0, 5.0), (-5.0, 5.0));
+        let res_torus = intersect_surfaces(&torus, &plane_mid, SsiConfig::default());
+        assert_eq!(res_torus.curves.len(), 2);
+        assert!(res_torus.curves.iter().all(|c| c.is_closed));
+        assert!(res_torus.max_residual < 1e-9);
     }
 }

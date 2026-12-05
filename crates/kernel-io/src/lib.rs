@@ -12,7 +12,7 @@ pub mod stl;
 pub use gltf::export_mesh_glb;
 pub use step_ap242::{
     StepWriter, export_bezier_surfaces_step, export_brep_solid_step, export_nurbs_surfaces_step,
-    export_trimmed_brep_step,
+    export_trimmed_brep_step, export_trimmed_solid_step,
 };
 pub use step_reader::{StepImportError, StepImportResult, import_step_ap242};
 pub use stl::export_mesh_stl_binary;

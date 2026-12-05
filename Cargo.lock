@@ -1753,6 +1753,7 @@ dependencies = [
  "kernel-brep",
  "kernel-geom",
  "kernel-math",
+ "kernel-ssi",
 ]
 
 [[package]]

@@ -8,7 +8,10 @@ pub mod edge_ops;
 pub mod rolling_ball;
 pub mod setback;
 
-pub use curved_fillet::{CurvedFilletResult, OffsetSurface, create_curved_rolling_ball_fillet};
+pub use curved_fillet::{
+    CurvedFilletResult, OffsetSurface, apply_curved_fillet_to_trimmed_solid,
+    create_curved_rolling_ball_fillet, create_curved_rolling_ball_fillet_geoms,
+};
 pub use edge_ops::{
     EdgeChamferResult, EdgeFilletResult, chamfer_brep_edge, chamfer_brep_edge_asymmetric,
     chamfer_brep_edges, chamfer_brep_edges_asymmetric, expand_tangent_edge_chain,

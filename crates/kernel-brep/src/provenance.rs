@@ -84,6 +84,11 @@ impl ProvenanceDag {
         self.records.get(&tag)
     }
 
+    /// Iterates over all provenance records currently stored in the DAG.
+    pub fn all_records(&self) -> impl Iterator<Item = &ProvenanceRecord> {
+        self.records.values()
+    }
+
     /// Binds a newly allocated `FaceId` directly onto an existing provenance record.
     pub fn bind_face(&mut self, tag: PersistentTag, face_id: FaceId) {
         if let Some(rec) = self.records.get_mut(&tag) {

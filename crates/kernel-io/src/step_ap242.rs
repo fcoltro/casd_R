@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use kernel_brep::{BRep, SolidId, SurfaceGeom, TrimmedBRep, TrimmedFaceId};
+use kernel_brep::{BRep, SolidId, SurfaceGeom, TrimmedBRep, TrimmedFaceId, TrimmedSolid};
 use kernel_geom::{BezierSurface, NurbsSurface};
 use kernel_math::DVec3;
 
@@ -418,9 +418,110 @@ fn emit_surface_geom(w: &mut StepWriter, name: &str, geom: &SurfaceGeom) -> usiz
                 s.radius
             ))
         }
+        SurfaceGeom::Cone(c) => {
+            let orig = w.emit_cartesian_point("", c.frame.origin);
+            let z = w.emit_direction("", c.frame.z_axis);
+            let x = w.emit_direction("", c.frame.x_axis);
+            let ax = w.emit(&format!("AXIS2_PLACEMENT_3D('', #{orig}, #{z}, #{x})"));
+            // ISO 10303-42 CONICAL_SURFACE(name, position, radius_at_origin, semi_angle_rad)
+            w.emit(&format!(
+                "CONICAL_SURFACE('{name}', #{ax}, 0.000000000000E+00, {:.12E})",
+                c.half_angle
+            ))
+        }
+        SurfaceGeom::Torus(t) => {
+            let orig = w.emit_cartesian_point("", t.frame.origin);
+            let z = w.emit_direction("", t.frame.z_axis);
+            let x = w.emit_direction("", t.frame.x_axis);
+            let ax = w.emit(&format!("AXIS2_PLACEMENT_3D('', #{orig}, #{z}, #{x})"));
+            w.emit(&format!(
+                "TOROIDAL_SURFACE('{name}', #{ax}, {:.12E}, {:.12E})",
+                t.major_radius, t.minor_radius
+            ))
+        }
         SurfaceGeom::Bezier(b) => w.emit_bezier_surface(name, b),
         SurfaceGeom::Nurbs(n) => w.emit_nurbs_surface(name, n),
     }
+}
+
+/// Samples a `TrimmedFace`'s `TrimLoop` finely along curved UV segments into an accurate 3D polyline
+/// (preventing periodic seam collapse where `(0, v)` and `(2π, v)` evaluate to the same 3D point!).
+fn sample_trimmed_loop_3d(
+    tbrep: &TrimmedBRep,
+    fid: TrimmedFaceId,
+    lid: kernel_brep::LoopId,
+) -> Vec<DVec3> {
+    let Some(face) = tbrep.faces.get(fid) else {
+        return Vec::new();
+    };
+    let uv_poly = tbrep.loop_uv_polygon(lid);
+    let n = uv_poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let is_curved = !matches!(face.surface, SurfaceGeom::Plane(_));
+    if !is_curved {
+        return uv_poly
+            .iter()
+            .map(|uv| face.surface.eval(uv.x, uv.y).point)
+            .collect();
+    }
+
+    let (u0, u1) = face.surface.domain_u();
+    let (v0, v1) = face.surface.domain_v();
+    let max_du = ((u1 - u0).abs() / 24.0).max(1e-4);
+    let max_dv = ((v1 - v0).abs() / 16.0).max(1e-4);
+
+    let mut out = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let a = uv_poly[i];
+        let b = uv_poly[(i + 1) % n];
+        let su = ((b.x - a.x).abs() / max_du).ceil() as usize;
+        let sv = ((b.y - a.y).abs() / max_dv).ceil() as usize;
+        let steps = su.max(sv).clamp(1, 32);
+        for s in 0..steps {
+            let t = (s as f64) / (steps as f64);
+            let uv = a + (b - a) * t;
+            out.push(face.surface.eval(uv.x, uv.y).point);
+        }
+    }
+    out
+}
+
+/// Emits `ADVANCED_FACE` entities for every `TrimmedFaceId` in `faces` (preserving exact analytic
+/// planes/cylinders/spheres/cones/tori, Bézier/NURBS surfaces, outer loops, and inner hole loops).
+fn emit_trimmed_advanced_faces(
+    w: &mut StepWriter,
+    tbrep: &TrimmedBRep,
+    faces: &[TrimmedFaceId],
+) -> Vec<usize> {
+    let mut af_ids = Vec::with_capacity(faces.len());
+    for (idx, &fid) in faces.iter().enumerate() {
+        let Some(face) = tbrep.faces.get(fid) else {
+            continue;
+        };
+        let surf_id = emit_surface_geom(w, &format!("trimmed_surf_{idx}"), &face.surface);
+
+        let mut bound_ids = Vec::new();
+        let outer_3d = sample_trimmed_loop_3d(tbrep, fid, face.outer_loop);
+        if let Some(loop_id) = emit_polyline_edge_loop(w, &outer_3d) {
+            bound_ids.push(w.emit(&format!("FACE_OUTER_BOUND('', #{loop_id}, .T.)")));
+        }
+        for &inner_lid in &face.inner_loops {
+            let inner_3d = sample_trimmed_loop_3d(tbrep, fid, inner_lid);
+            if let Some(loop_id) = emit_polyline_edge_loop(w, &inner_3d) {
+                bound_ids.push(w.emit(&format!("FACE_BOUND('', #{loop_id}, .F.)")));
+            }
+        }
+        let b_refs: Vec<String> = bound_ids.iter().map(|id| format!("#{id}")).collect();
+        let sense = if face.orientation { ".T." } else { ".F." };
+        let af_id = w.emit(&format!(
+            "ADVANCED_FACE('trimmed_face_{idx}', ({}), #{surf_id}, {sense})",
+            b_refs.join(", ")
+        ));
+        af_ids.push(af_id);
+    }
+    af_ids
 }
 
 /// Exports arbitrary curved `TrimmedFace`s (including outer boundaries AND inner SSI hole `FACE_BOUND`s)
@@ -433,33 +534,7 @@ pub fn export_trimmed_brep_step(
     let mut w = StepWriter::new();
     let (pds, geom_ctx) = w.emit_ap242_product_context(model_name);
 
-    let mut af_ids = Vec::with_capacity(faces.len());
-    for (idx, &fid) in faces.iter().enumerate() {
-        let Some(face) = tbrep.faces.get(fid) else {
-            continue;
-        };
-        let surf_id = emit_surface_geom(&mut w, &format!("trimmed_surf_{idx}"), &face.surface);
-
-        let mut bound_ids = Vec::new();
-        let outer_3d = tbrep.loop_3d_polygon(fid, face.outer_loop);
-        if let Some(loop_id) = emit_polyline_edge_loop(&mut w, &outer_3d) {
-            bound_ids.push(w.emit(&format!("FACE_OUTER_BOUND('', #{loop_id}, .T.)")));
-        }
-        for &inner_lid in &face.inner_loops {
-            let inner_3d = tbrep.loop_3d_polygon(fid, inner_lid);
-            if let Some(loop_id) = emit_polyline_edge_loop(&mut w, &inner_3d) {
-                bound_ids.push(w.emit(&format!("FACE_BOUND('', #{loop_id}, .F.)")));
-            }
-        }
-        let b_refs: Vec<String> = bound_ids.iter().map(|id| format!("#{id}")).collect();
-        let sense = if face.orientation { ".T." } else { ".F." };
-        let af_id = w.emit(&format!(
-            "ADVANCED_FACE('trimmed_face_{idx}', ({}), #{surf_id}, {sense})",
-            b_refs.join(", ")
-        ));
-        af_ids.push(af_id);
-    }
-
+    let af_ids = emit_trimmed_advanced_faces(&mut w, tbrep, faces);
     let af_refs: Vec<String> = af_ids.iter().map(|id| format!("#{id}")).collect();
     let shell_id = w.emit(&format!("OPEN_SHELL('', ({}))", af_refs.join(", ")));
     let sbsm_id = w.emit(&format!(
@@ -467,6 +542,31 @@ pub fn export_trimmed_brep_step(
     ));
     let shape_rep = w.emit(&format!(
         "MANIFOLD_SURFACE_SHAPE_REPRESENTATION('{model_name}', (#{sbsm_id}), #{geom_ctx})"
+    ));
+    w.emit(&format!(
+        "SHAPE_DEFINITION_REPRESENTATION(#{pds}, #{shape_rep})"
+    ));
+    w.finish(model_name)
+}
+
+/// Exports a closed hybrid analytic/NURBS `TrimmedSolid` as a complete ISO 10303-21 AP242
+/// `ADVANCED_BREP_SHAPE_REPRESENTATION` (`MANIFOLD_SOLID_BREP` -> `CLOSED_SHELL` -> `ADVANCED_FACE`),
+/// preserving exact `PLANE`, `CYLINDRICAL_SURFACE`, `SPHERICAL_SURFACE`, `CONICAL_SURFACE`,
+/// `TOROIDAL_SURFACE`, and rational `B_SPLINE_SURFACE` geometry along with outer & inner hole loops.
+pub fn export_trimmed_solid_step(
+    model_name: &str,
+    tbrep: &TrimmedBRep,
+    solid: &TrimmedSolid,
+) -> String {
+    let mut w = StepWriter::new();
+    let (pds, geom_ctx) = w.emit_ap242_product_context(model_name);
+
+    let af_ids = emit_trimmed_advanced_faces(&mut w, tbrep, &solid.faces);
+    let af_refs: Vec<String> = af_ids.iter().map(|id| format!("#{id}")).collect();
+    let shell_id = w.emit(&format!("CLOSED_SHELL('', ({}))", af_refs.join(", ")));
+    let msb_id = w.emit(&format!("MANIFOLD_SOLID_BREP('{model_name}', #{shell_id})"));
+    let shape_rep = w.emit(&format!(
+        "ADVANCED_BREP_SHAPE_REPRESENTATION('{model_name}', (#{msb_id}), #{geom_ctx})"
     ));
     w.emit(&format!(
         "SHAPE_DEFINITION_REPRESENTATION(#{pds}, #{shape_rep})"
