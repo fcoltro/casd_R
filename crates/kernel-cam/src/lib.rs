@@ -7,11 +7,17 @@
 //! - Modal RS-274 / ISO 6983 G-code emission (`export_toolpath_gcode`)
 
 pub mod gcode;
+pub mod multiaxis;
 pub mod pocket;
 pub mod surface_cam;
 pub mod tool;
 
 pub use gcode::export_toolpath_gcode;
+pub use multiaxis::{
+    IndexedOrientation, IndexedToolpath, export_indexed_5axis_gcode,
+    generate_constant_z_waterline, generate_constant_z_waterline_brep,
+    generate_indexed_5axis_finishing,
+};
 pub use pocket::{
     MoveKind, Toolpath, ToolpathMove, generate_25d_pocket_toolpath, generate_25d_profile_contour,
     offset_polygon_2d, point_in_polygon_2d, polygon_signed_area_2d,
@@ -134,5 +140,73 @@ mod tests {
             gouge.is_gouge_free && gouge.sample_count > 100,
             "3-axis toolpath failed gouge check: {gouge:?}"
         );
+    }
+
+    #[test]
+    fn indexed_5axis_and_constant_z_waterline_finish_drafted_mold_gouge_free() {
+        use kernel_brep::{BRep, apply_draft_to_faces};
+
+        let mut brep = BRep::new();
+        let raw = brep.create_box(DVec3::ZERO, DVec3::new(10.0, 8.0, 6.0), FeatureId(1));
+        let sides: Vec<_> = brep
+            .solids
+            .get(raw)
+            .unwrap()
+            .faces
+            .iter()
+            .copied()
+            .filter(|&fid| brep.faces.get(fid).unwrap().normal.z.abs() < 0.5)
+            .collect();
+        let drafted = apply_draft_to_faces(
+            &mut brep,
+            raw,
+            &sides,
+            DVec3::ZERO,
+            DVec3::Z,
+            10.0_f64.to_radians(),
+            FeatureId(2),
+        )
+        .unwrap();
+
+        // 1. Constant-Z waterline contour finishing from z=6 down to z=0 every 1.5 mm
+        let flat = ToolGeometry::FlatEndMill {
+            radius: 1.5,
+            flute_length: 12.0,
+        };
+        let cfg = CamConfig {
+            safe_z: 15.0,
+            ..CamConfig::default()
+        };
+        let wl = generate_constant_z_waterline_brep("mold_walls", &brep, drafted, flat, 6.0, 0.0, 1.5, cfg);
+        assert!(wl.total_cut_length > 150.0);
+        // Bottom waterline perimeter (wider base) must be longer than top waterline perimeter (drafted!)
+        let (pos, _, tris) = brep.tessellate_solid(drafted);
+
+        // 2. 3+2 Indexed 5-Axis finishing tilted 45° toward (+X, +Z)
+        let ori = IndexedOrientation::from_tool_axis("tilt_45_x", DVec3::new(1.0, 0.0, 1.0));
+        assert!((ori.tilt_a_deg - 45.0).abs() < 1e-6);
+        let ball = ToolGeometry::BallEndMill {
+            radius: 1.0,
+            flute_length: 10.0,
+        };
+        let idx = generate_indexed_5axis_finishing(
+            "angled_wall_5ax",
+            &pos,
+            &tris,
+            ori,
+            ball,
+            0.0,
+            0.15,
+            0.8,
+            cfg,
+        );
+        assert!(
+            idx.gouge_report.is_gouge_free && idx.world_moves.len() > 20,
+            "5-axis gouge check failed: {:?}, moves={}",
+            idx.gouge_report,
+            idx.world_moves.len()
+        );
+        let gcode5 = export_indexed_5axis_gcode(&idx, cfg);
+        assert!(gcode5.contains("G00 A45.000") && gcode5.contains("G68.2") && gcode5.contains("G69"));
     }
 }

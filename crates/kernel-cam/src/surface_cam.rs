@@ -215,8 +215,8 @@ impl DropCutterBvh {
         }
     }
     /// Recursively inserts intermediate lifted points along a linear cut `(a -> b)` whenever
-    /// the straight chord would dip below the convex surface by more than `chord_tol` (eliminates
-    /// chordal gouging on steep walls & domes while keeping flat regions sparse!).
+    /// any interior point `(t = 0.25, 0.5, 0.75)` dips below the surface by more than `chord_tol`
+    /// (eliminates chordal gouging on both curved domes AND asymmetric sharp 90° tilted ridges!).
     #[allow(clippy::too_many_arguments)]
     fn push_chord_safe_cut(
         &self,
@@ -229,11 +229,24 @@ impl DropCutterBvh {
         feed: f64,
         depth: u8,
     ) {
-        if depth > 0 {
-            let mid = (a + b) * 0.5;
-            let z_req = self.drop_z(tool, mid.x, mid.y, floor_z);
-            if z_req > mid.z + chord_tol {
-                let lifted = DVec3::new(mid.x, mid.y, z_req);
+        if depth > 0 && (b - a).length_squared() > 1e-8 {
+            let seg_len = (b - a).length();
+            let probes = (seg_len / (tool.radius() * 0.25).max(0.1))
+                .ceil()
+                .clamp(4.0, 12.0) as usize;
+            let mut worst_excess = chord_tol;
+            let mut worst_pt: Option<DVec3> = None;
+            for k in 1..probes {
+                let t = k as f64 / probes as f64;
+                let p = a + (b - a) * t;
+                let z_req = self.drop_z(tool, p.x, p.y, floor_z);
+                let excess = z_req - p.z;
+                if excess > worst_excess {
+                    worst_excess = excess;
+                    worst_pt = Some(DVec3::new(p.x, p.y, z_req));
+                }
+            }
+            if let Some(lifted) = worst_pt {
                 self.push_chord_safe_cut(moves, tool, a, lifted, floor_z, chord_tol, feed, depth - 1);
                 self.push_chord_safe_cut(moves, tool, lifted, b, floor_z, chord_tol, feed, depth - 1);
                 return;
@@ -319,7 +332,7 @@ pub fn generate_3axis_parallel_finishing(
                     stock_z_floor,
                     chord_tol,
                     cfg.feed_rate_mm_min,
-                    6,
+                    8,
                 );
                 prev_pt = next_pt;
             }

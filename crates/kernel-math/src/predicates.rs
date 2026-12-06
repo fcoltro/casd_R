@@ -300,6 +300,139 @@ pub fn incircle_2d(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> f64 {
     expansion_sign_estimate(&total)
 }
 
+/// Adaptive exact 3D insphere predicate (Shewchuk):
+/// given positively oriented tetrahedron `(a, b, c, d)` (`orient_3d(a, b, c, d) > 0`),
+/// returns `> 0` if `e` lies strictly INSIDE the circumsphere of `(a, b, c, d)`,
+/// `< 0` if strictly OUTSIDE, and `0.0` if strictly cospherical.
+pub fn insphere_3d(a: DVec3, b: DVec3, c: DVec3, d: DVec3, e: DVec3) -> f64 {
+    let aex = a.x - e.x;
+    let bex = b.x - e.x;
+    let cex = c.x - e.x;
+    let dex = d.x - e.x;
+    let aey = a.y - e.y;
+    let bey = b.y - e.y;
+    let cey = c.y - e.y;
+    let dey = d.y - e.y;
+    let aez = a.z - e.z;
+    let bez = b.z - e.z;
+    let cez = c.z - e.z;
+    let dez = d.z - e.z;
+
+    let ab = aex * bey - bex * aey;
+    let bc = bex * cey - cex * bey;
+    let cd = cex * dey - dex * cey;
+    let da = dex * aey - aex * dey;
+    let ac = aex * cey - cex * aey;
+    let bd = bex * dey - dex * bey;
+
+    let alift = aex * aex + aey * aey + aez * aez;
+    let blift = bex * bex + bey * bey + bez * bez;
+    let clift = cex * cex + cey * cey + cez * cez;
+    let dlift = dex * dex + dey * dey + dez * dez;
+
+    let cd_zl = cez * dlift - clift * dez;
+    let bd_zl = bez * dlift - blift * dez;
+    let bc_zl = bez * clift - blift * cez;
+    let ad_zl = aez * dlift - alift * dez;
+    let ac_zl = aez * clift - alift * cez;
+    let ab_zl = aez * blift - alift * bez;
+
+    let det = ab * cd_zl - ac * bd_zl - da * bc_zl + bc * ad_zl - bd * ac_zl + cd * ab_zl;
+
+    // Conservative Shewchuk fast-filter error bound (falls back to exact expansion whenever close to 0)
+    let ab_p = (aex * bey).abs() + (bex * aey).abs();
+    let bc_p = (bex * cey).abs() + (cex * bey).abs();
+    let cd_p = (cex * dey).abs() + (dex * cey).abs();
+    let da_p = (dex * aey).abs() + (aex * dey).abs();
+    let ac_p = (aex * cey).abs() + (cex * aey).abs();
+    let bd_p = (bex * dey).abs() + (dex * bey).abs();
+
+    let permanent = ab_p * ((cez * dlift).abs() + (clift * dez).abs())
+        + ac_p * ((bez * dlift).abs() + (blift * dez).abs())
+        + da_p * ((bez * clift).abs() + (blift * cez).abs())
+        + bc_p * ((aez * dlift).abs() + (alift * dez).abs())
+        + bd_p * ((aez * clift).abs() + (alift * cez).abs())
+        + cd_p * ((aez * blift).abs() + (alift * bez).abs());
+    let err_bound = 1.8e-14 * permanent;
+    if det.abs() >= err_bound {
+        return det;
+    }
+
+    // Full exact Shewchuk expansion Laplace expansion (zero rounding error!)
+    let diff = |u: f64, v: f64| {
+        let (h, l) = two_diff(u, v);
+        pair_expansion(h, l)
+    };
+    let eax = diff(a.x, e.x);
+    let ebx = diff(b.x, e.x);
+    let ecx = diff(c.x, e.x);
+    let edx = diff(d.x, e.x);
+    let eay = diff(a.y, e.y);
+    let eby = diff(b.y, e.y);
+    let ecy = diff(c.y, e.y);
+    let edy = diff(d.y, e.y);
+    let eaz = diff(a.z, e.z);
+    let ebz = diff(b.z, e.z);
+    let ecz = diff(c.z, e.z);
+    let edz = diff(d.z, e.z);
+
+    let lift3 = |x: &[f64], y: &[f64], z: &[f64]| {
+        expansion_sum(
+            &expansion_sum(&expansion_mul(x, x), &expansion_mul(y, y)),
+            &expansion_mul(z, z),
+        )
+    };
+    let eal = lift3(&eax, &eay, &eaz);
+    let ebl = lift3(&ebx, &eby, &ebz);
+    let ecl = lift3(&ecx, &ecy, &ecz);
+    let edl = lift3(&edx, &edy, &edz);
+
+    let minor = |u1: &[f64], v2: &[f64], u2: &[f64], v1: &[f64]| {
+        let p1 = expansion_mul(u1, v2);
+        let mut p2 = expansion_mul(u2, v1);
+        negate_expansion(&mut p2);
+        expansion_sum(&p1, &p2)
+    };
+
+    let t1 = expansion_mul(&minor(&eax, &eby, &ebx, &eay), &minor(&ecz, &edl, &ecl, &edz));
+    let mut t2 = expansion_mul(&minor(&eax, &ecy, &ecx, &eay), &minor(&ebz, &edl, &ebl, &edz));
+    negate_expansion(&mut t2);
+    let t3 = expansion_mul(&minor(&eax, &edy, &edx, &eay), &minor(&ebz, &ecl, &ebl, &ecz));
+    let t4 = expansion_mul(&minor(&ebx, &ecy, &ecx, &eby), &minor(&eaz, &edl, &eal, &edz));
+    let mut t5 = expansion_mul(&minor(&ebx, &edy, &edx, &eby), &minor(&eaz, &ecl, &eal, &ecz));
+    negate_expansion(&mut t5);
+    let t6 = expansion_mul(&minor(&ecx, &edy, &edx, &ecy), &minor(&eaz, &ebl, &eal, &ebz));
+
+    let s1 = expansion_sum(&t1, &t2);
+    let s2 = expansion_sum(&t3, &t4);
+    let s3 = expansion_sum(&t5, &t6);
+    let total = expansion_sum(&expansion_sum(&s1, &s2), &s3);
+    expansion_sign_estimate(&total)
+}
+
+/// Exact point-in-tetrahedron predicate using adaptive [`orient_3d`]: returns `true` iff `p` lies
+/// inside or on the boundary of tetrahedron `(a, b, c, d)` (independent of vertex orientation).
+pub fn point_in_tet_exact(p: DVec3, a: DVec3, b: DVec3, c: DVec3, d: DVec3) -> bool {
+    let base = orient_3d(a, b, c, d);
+    if base == 0.0 {
+        return false;
+    }
+    let s = base.signum();
+    orient_3d(p, b, c, d) * s >= 0.0
+        && orient_3d(a, p, c, d) * s >= 0.0
+        && orient_3d(a, b, p, d) * s >= 0.0
+        && orient_3d(a, b, c, p) * s >= 0.0
+}
+
+/// Exact 2D proper segment intersection test using adaptive [`orient_2d`].
+pub fn segments_intersect_2d_exact(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
+    let o1 = orient_2d(a, b, c);
+    let o2 = orient_2d(a, b, d);
+    let o3 = orient_2d(c, d, a);
+    let o4 = orient_2d(c, d, b);
+    (o1 * o2 < 0.0) && (o3 * o4 < 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +478,23 @@ mod tests {
         assert_eq!(incircle_2d(a, b, c, DVec2::new(0.0, -1.0)), 0.0);
         assert!(incircle_2d(a, b, c, DVec2::new(0.0, -1.0 + 1e-15)) > 0.0);
         assert!(incircle_2d(a, b, c, DVec2::new(0.0, -1.0 - 1e-15)) < 0.0);
+    }
+
+    #[test]
+    fn exact_insphere_3d_resolves_cospherical_and_1e14_perturbations() {
+        let a = DVec3::new(1.0, 0.0, 0.0);
+        let b = DVec3::new(0.0, 1.0, 0.0);
+        let c = DVec3::new(0.0, 0.0, 1.0);
+        let d = DVec3::new(0.0, 0.0, -1.0);
+        assert!(orient_3d(a, b, c, d) > 0.0);
+
+        // Exact point on unit sphere (-1, 0, 0) -> strictly 0.0
+        assert_eq!(insphere_3d(a, b, c, d, DVec3::new(-1.0, 0.0, 0.0)), 0.0);
+        // Perturbed 1e-14 inside vs outside
+        assert!(insphere_3d(a, b, c, d, DVec3::new(-1.0 + 1e-14, 0.0, 0.0)) > 0.0);
+        assert!(insphere_3d(a, b, c, d, DVec3::new(-1.0 - 1e-14, 0.0, 0.0)) < 0.0);
+        // Point inside tetrahedron
+        assert!(point_in_tet_exact(DVec3::new(0.1, 0.1, 0.0), a, b, c, d));
+        assert!(!point_in_tet_exact(DVec3::new(2.0, 0.0, 0.0), a, b, c, d));
     }
 }

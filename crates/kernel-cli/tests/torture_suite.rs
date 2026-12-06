@@ -24,6 +24,10 @@
 //! 21. G1/G2 Constrained Loft + Variable RMF Sweep + Helical Springs/ISO Threads + Solid Draft & Ribs
 //! 22. Pure-Rust 2.5D Island Pocketing + 3-Axis Ball-Mill Finishing + BVH Gouge Check + RS-274 G-Code
 //! 23. STEP AP242 GD&T PMI/Colors/P-Curves + Full Binary `.aetherb` (`TrimmedSolid` + `Assembly`)
+//! 24. Shewchuk Exact `insphere_3d` + Multi-Core `parallel_map` + Exact 3D Bowyer–Watson Delaunay
+//! 25. CAD Feature Recognition + Polyhedral/Curved Defeaturing + Mold Undercut & Core/Cavity Split
+//! 26. Pure-Rust 3D FEA (`TET4` `IC(0)`-PCG Hooke/von Mises + Inverse-Power-Iteration Modal Analysis)
+//! 27. 3+2 Indexed 5-Axis Tilted Finishing (`G68.2`) + Constant-Z Waterline Mold Finishing
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
@@ -33,9 +37,14 @@ use kernel_assembly::{
     import_assembly_step,
 };
 use kernel_cam::{
-    CamConfig, MoveKind, ToolGeometry, export_toolpath_gcode, generate_25d_pocket_toolpath,
-    generate_25d_profile_contour, generate_3axis_finishing_trimmed, point_in_polygon_2d,
-    verify_toolpath_gouge_free,
+    CamConfig, IndexedOrientation, MoveKind, ToolGeometry, export_indexed_5axis_gcode,
+    export_toolpath_gcode, generate_25d_pocket_toolpath, generate_25d_profile_contour,
+    generate_3axis_finishing_trimmed, generate_constant_z_waterline_brep,
+    generate_indexed_5axis_finishing, point_in_polygon_2d, verify_toolpath_gouge_free,
+};
+use kernel_fea::{
+    FixedSupport, IsotropicMaterial, compute_fundamental_frequency_hz, consistent_traction_forces,
+    delaunay_tetrahedralize_3d, generate_box_tet_mesh, generate_brep_tet_mesh, solve_linear_static,
 };
 use kernel_hlr::{
     EdgeKind, EdgeVisibility, OrthoCamera, ProjectionView, compute_hlr_brep, compute_hlr_trimmed,
@@ -57,11 +66,12 @@ use kernel_sheetmetal::{
 };
 use kernel_brep::{
     BRep, BooleanOp, FeatureId, SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid,
-    add_rib_feature, apply_draft_to_faces, boolean_op, brep_solid_to_trimmed_solid,
-    constrained_delaunay_2d, create_trimmed_box, create_trimmed_cone, create_trimmed_cylinder,
-    create_trimmed_sphere, create_trimmed_torus, curved_boolean_op, delete_faces_and_heal,
-    imprint_and_offset_face, mesh_signed_volume, shell_trimmed_solid, tessellate_trimmed_solid,
-    validate_trimmed_solid,
+    add_rib_feature, analyze_moldability, apply_draft_to_faces, boolean_op,
+    brep_solid_to_trimmed_solid, constrained_delaunay_2d, create_trimmed_box, create_trimmed_cone,
+    create_trimmed_cylinder, create_trimmed_sphere, create_trimmed_torus, curved_boolean_op,
+    defeature_brep_solid, defeature_trimmed_holes, delete_faces_and_heal, imprint_and_offset_face,
+    mesh_signed_volume, recognize_brep_features, recognize_trimmed_features, shell_trimmed_solid,
+    split_mold_core_cavity, tessellate_trimmed_solid, validate_trimmed_solid,
 };
 use kernel_class_a::{
     Continuity, SurfaceAlignOptions, align_bezier_surface, measure_surface_seam,
@@ -83,7 +93,10 @@ use kernel_io::{
     export_brep_solid_step, export_trimmed_solid_step, export_trimmed_solid_step_with_pmi,
     extract_step_pmi, import_step_ap242,
 };
-use kernel_math::{DVec2, DVec3, IntervalBox3};
+use kernel_math::{
+    DVec2, DVec3, IntervalBox3, insphere_3d, orient_3d, parallel_map, point_in_tet_exact,
+    segments_intersect_2d_exact,
+};
 use kernel_sdf::{
     SdfBox, SdfCylinder, SmoothSubtract, SparseDualContourConfig, extract_dual_contour_sparse,
 };
@@ -1849,4 +1862,205 @@ fn torture_23_step_ap242_pmi_gdt_colors_pcurves_and_full_binary_aetherb_ecosyste
         decode_assembly_binary(&abytes),
         Err(BinaryIoError::ChecksumMismatch { .. })
     ));
+}
+
+#[test]
+fn torture_24_shewchuk_exact_insphere_parallel_map_and_3d_delaunay() {
+    // 1. Exact adaptive Shewchuk `insphere_3d` at 1e-14 perturbation on unit circumsphere
+    let a = DVec3::new(1.0, 0.0, 0.0);
+    let b = DVec3::new(0.0, 1.0, 0.0);
+    let c = DVec3::new(0.0, 0.0, 1.0);
+    let d = DVec3::new(0.0, 0.0, -1.0);
+    assert!(orient_3d(a, b, c, d) > 0.0);
+    assert_eq!(insphere_3d(a, b, c, d, DVec3::new(-1.0, 0.0, 0.0)), 0.0);
+    assert!(insphere_3d(a, b, c, d, DVec3::new(-1.0 + 1e-14, 0.0, 0.0)) > 0.0);
+    assert!(insphere_3d(a, b, c, d, DVec3::new(-1.0 - 1e-14, 0.0, 0.0)) < 0.0);
+    assert!(point_in_tet_exact(DVec3::new(0.1, 0.1, 0.0), a, b, c, d));
+    assert!(segments_intersect_2d_exact(
+        DVec2::new(0.0, 0.0),
+        DVec2::new(2.0, 2.0),
+        DVec2::new(0.0, 2.0),
+        DVec2::new(2.0, 0.0),
+    ));
+
+    // 2. Zero-dependency multi-core `parallel_map` deterministic order check
+    let nums: Vec<u64> = (0..512).collect();
+    let par = parallel_map(&nums, 16, |&v| v * v + 7 * v + 3);
+    assert_eq!(par.len(), 512);
+    assert_eq!(par[333], 333 * 333 + 7 * 333 + 3);
+
+    // 3. Exact 3D Bowyer-Watson Delaunay tetrahedralization on 27-point cube lattice
+    let mut pts = Vec::new();
+    for ix in 0..=2 {
+        for iy in 0..=2 {
+            for iz in 0..=2 {
+                pts.push(DVec3::new(ix as f64, iy as f64, iz as f64));
+            }
+        }
+    }
+    let del = delaunay_tetrahedralize_3d(&pts);
+    assert!(del.tets.len() >= 40 && del.min_signed_volume() > 0.0);
+    assert!((del.total_volume() - 8.0).abs() < 1e-10);
+}
+
+#[test]
+fn torture_25_feature_recognition_defeaturing_mold_undercuts_and_core_cavity_split() {
+    // 1. Chamfer recognition + automated B-Rep defeaturing healing back to exact 64.0 cube!
+    let mut brep = BRep::new();
+    let cube = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 4.0), FeatureId(1));
+    let e0 = brep.extract_sharp_edges(cube, 0.2)[0].clone();
+    let chamf = chamfer_brep_edge(&mut brep, cube, &e0, 0.4, FeatureId(2)).expect("chamfer");
+    let rec_c = recognize_brep_features(&brep, chamf.solid);
+    assert_eq!(rec_c.chamfer_count, 1);
+
+    let (healed, n_removed) =
+        defeature_brep_solid(&mut brep, chamf.solid, true, false, 1.5, FeatureId(3))
+            .expect("defeature chamfer");
+    assert_eq!(n_removed, 1);
+    let hrep = brep.validate_solid(healed);
+    assert!(hrep.is_closed_manifold && hrep.unmatched_half_edges == 0 && hrep.euler_characteristic == 2);
+    assert!((brep.solid_volume(healed) - 64.0).abs() < 1e-4);
+
+    // 2. Curved TrimmedSolid hole recognition + hole defeaturing back to exact 32.0!
+    let mut tbrep = TrimmedBRep::new();
+    let tbx = create_trimmed_box(&mut tbrep, DVec3::new(-2.0, -2.0, 0.0), DVec3::new(2.0, 2.0, 2.0), FeatureId(10));
+    let tcyl = create_trimmed_cylinder(&mut tbrep, DVec3::new(0.0, 0.0, -1.0), 0.7, 4.0, FeatureId(11));
+    let drilled = curved_boolean_op(&mut tbrep, &tbx, &tcyl, BooleanOp::Difference, SsiConfig::default(), FeatureId(12));
+    assert_eq!(recognize_trimmed_features(&tbrep, &drilled).hole_count, 1);
+    let (defeat_curved, h_rem) = defeature_trimmed_holes(&mut tbrep, &drilled, 1.0, FeatureId(13));
+    assert_eq!(h_rem, 1);
+    assert!((mesh_signed_volume(&tessellate_trimmed_solid(&tbrep, &defeat_curved, 12, 12)) - 32.0).abs() < 1e-6);
+
+    // 3. Moldability analysis (drafted part + overhang undercut) & Core/Cavity split
+    let raw = brep.create_box(DVec3::ZERO, DVec3::new(6.0, 4.0, 2.0), FeatureId(20));
+    let sides: Vec<_> = brep
+        .solids
+        .get(raw)
+        .unwrap()
+        .faces
+        .iter()
+        .copied()
+        .filter(|&fid| brep.faces.get(fid).unwrap().normal.z.abs() < 0.5)
+        .collect();
+    let drafted = apply_draft_to_faces(&mut brep, raw, &sides, DVec3::ZERO, DVec3::Z, 8.0_f64.to_radians(), FeatureId(21))
+        .unwrap();
+    let mrep = analyze_moldability(&brep, drafted, DVec3::Z, 3.0);
+    assert!(!mrep.has_undercuts && mrep.parting_edges.len() == 4);
+
+    let (cavity, core) = split_mold_core_cavity(&mut brep, drafted, 2.0, 0.5, FeatureId(22)).expect("mold split");
+    let v_sum = brep.solid_volume(cavity) + brep.solid_volume(core) + brep.solid_volume(drafted);
+    assert!((v_sum - 480.0).abs() < 1e-4);
+
+    let c_outer = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 4.0), FeatureId(30));
+    let c_slot = brep.create_box(DVec3::new(1.5, -1.0, 1.0), DVec3::new(5.0, 5.0, 3.0), FeatureId(31));
+    let overhang = boolean_op(&mut brep, c_outer, c_slot, BooleanOp::Difference, FeatureId(32)).unwrap();
+    assert!(analyze_moldability(&brep, overhang, DVec3::Z, 1.0).has_undercuts);
+}
+
+#[test]
+fn torture_26_fea_linear_static_hooke_von_mises_and_modal_natural_frequencies() {
+    // 1. Uniaxial steel bar: exact Hooke's law ΔL = σ*L/E (< 1e-10) & von Mises stress (< 1e-9)
+    let mat = IsotropicMaterial {
+        name: "Hooke Steel",
+        youngs_modulus_pa: 200.0e9,
+        poissons_ratio: 0.0,
+        density_kg_m3: 7850.0,
+    };
+    let (l, w, sigma) = (1.0, 0.1, 10.0e6);
+    let mesh = generate_box_tet_mesh(DVec3::ZERO, DVec3::new(l, w, w), 8, 2, 2);
+    let supports: Vec<_> = mesh
+        .nodes_where(|p| p.x < 1e-9)
+        .into_iter()
+        .map(FixedSupport::clamp_all)
+        .collect();
+    let forces = consistent_traction_forces(&mesh, |p| (p.x - l).abs() < 1e-9, DVec3::new(sigma, 0.0, 0.0));
+    let stat = solve_linear_static(&mesh, mat, &supports, &forces).expect("static FEA");
+    assert!(stat.converged);
+    let exact_dl = sigma * l / mat.youngs_modulus_pa;
+    assert!((stat.max_displacement - exact_dl).abs() / exact_dl < 1e-10);
+    assert!((stat.max_von_mises - sigma).abs() / sigma < 1e-9);
+
+    // 2. BRep volumetric tet mesher + 3D Cantilever bending & 1D Axial wave modal resonance!
+    let mut brep = BRep::new();
+    let beam = brep.create_box(DVec3::ZERO, DVec3::new(1.0, 0.12, 0.12), FeatureId(1));
+    let bmesh = generate_brep_tet_mesh(&brep, beam, 0.04).expect("brep tet mesh");
+    let bsup: Vec<_> = bmesh
+        .nodes_where(|p| p.x < 1e-9)
+        .into_iter()
+        .map(FixedSupport::clamp_all)
+        .collect();
+    let bend_modal = compute_fundamental_frequency_hz(&bmesh, IsotropicMaterial::STRUCTURAL_STEEL, &bsup, 30)
+        .expect("cantilever modal");
+    assert!(bend_modal.fundamental_freq_hz > 85.0 && bend_modal.fundamental_freq_hz < 130.0);
+
+    let amesh = generate_box_tet_mesh(DVec3::ZERO, DVec3::new(1.0, 0.1, 0.1), 16, 1, 1);
+    let asup: Vec<_> = (0..amesh.nodes.len())
+        .map(|i| FixedSupport {
+            node: i,
+            fix_x: amesh.nodes[i].x < 1e-9,
+            fix_y: true,
+            fix_z: true,
+        })
+        .collect();
+    let axial_modal = compute_fundamental_frequency_hz(&amesh, mat, &asup, 30).expect("axial modal");
+    let f1_exact = (mat.youngs_modulus_pa / mat.density_kg_m3).sqrt() / 4.0;
+    assert!((axial_modal.fundamental_freq_hz - f1_exact).abs() / f1_exact < 0.005);
+}
+
+#[test]
+fn torture_27_cam_indexed_5axis_tilted_finishing_and_constant_z_waterline() {
+    let mut brep = BRep::new();
+    let raw = brep.create_box(DVec3::ZERO, DVec3::new(10.0, 8.0, 6.0), FeatureId(1));
+    let sides: Vec<_> = brep
+        .solids
+        .get(raw)
+        .unwrap()
+        .faces
+        .iter()
+        .copied()
+        .filter(|&fid| brep.faces.get(fid).unwrap().normal.z.abs() < 0.5)
+        .collect();
+    let drafted = apply_draft_to_faces(&mut brep, raw, &sides, DVec3::ZERO, DVec3::Z, 10.0_f64.to_radians(), FeatureId(2))
+        .unwrap();
+    let cfg = CamConfig {
+        safe_z: 15.0,
+        ..CamConfig::default()
+    };
+
+    // 1. Constant-Z waterline finishing on drafted mold walls
+    let wl = generate_constant_z_waterline_brep(
+        "waterline_walls",
+        &brep,
+        drafted,
+        ToolGeometry::FlatEndMill {
+            radius: 1.5,
+            flute_length: 12.0,
+        },
+        6.0,
+        0.0,
+        1.5,
+        cfg,
+    );
+    assert!(wl.total_cut_length > 150.0);
+
+    // 2. 3+2 Indexed 5-Axis 45°-tilted ball-mill finishing certified gouge-free + G68.2 G-code
+    let (pos, _, tris) = brep.tessellate_solid(drafted);
+    let ori = IndexedOrientation::from_tool_axis("tilt_45", DVec3::new(1.0, 0.0, 1.0));
+    let idx = generate_indexed_5axis_finishing(
+        "angled_5ax",
+        &pos,
+        &tris,
+        ori,
+        ToolGeometry::BallEndMill {
+            radius: 1.0,
+            flute_length: 10.0,
+        },
+        0.0,
+        0.15,
+        0.8,
+        cfg,
+    );
+    assert!(idx.gouge_report.is_gouge_free && idx.world_moves.len() > 20);
+    let gcode5 = export_indexed_5axis_gcode(&idx, cfg);
+    assert!(gcode5.contains("G00 A45.000") && gcode5.contains("G68.2") && gcode5.contains("G69"));
 }

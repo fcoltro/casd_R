@@ -12,6 +12,7 @@ pub mod bvh;
 pub mod frame;
 pub mod interval;
 pub mod linalg;
+pub mod parallel;
 pub mod predicates;
 pub mod sparse;
 pub mod vec;
@@ -24,6 +25,10 @@ pub use bvh::Bvh3;
 pub use frame::LocalFrame;
 pub use interval::{Interval, IntervalBox3};
 pub use linalg::solve_spd_multi_rhs;
-pub use predicates::{Tolerances, incircle_2d, orient_2d, orient_3d};
+pub use parallel::parallel_map;
+pub use predicates::{
+    Tolerances, incircle_2d, insphere_3d, orient_2d, orient_3d, point_in_tet_exact,
+    segments_intersect_2d_exact,
+};
 pub use sparse::{CsrMatrix, PcgResult, SparseTripletBuilder};
 pub use vec::{DVec2, DVec3, DVec4};

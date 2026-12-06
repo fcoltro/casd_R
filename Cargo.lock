@@ -1727,6 +1727,7 @@ dependencies = [
  "kernel-cam",
  "kernel-class-a",
  "kernel-diag",
+ "kernel-fea",
  "kernel-fillet",
  "kernel-geom",
  "kernel-hlr",
@@ -1747,6 +1748,14 @@ name = "kernel-diag"
 version = "0.1.0"
 dependencies = [
  "kernel-geom",
+ "kernel-math",
+]
+
+[[package]]
+name = "kernel-fea"
+version = "0.1.0"
+dependencies = [
+ "kernel-brep",
  "kernel-math",
 ]
 
