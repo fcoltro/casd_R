@@ -32,6 +32,10 @@
 //! 29. GD&T Tolerance Stack-Up (RSS + 10k Xoshiro256++ Monte-Carlo) + 3D Kinematic Velocity/Acceleration
 //! 30. True-Shape Concave 2D Sheet Metal Nesting + 3D Additive Slicer (Gyroid Infill + Overhang Supports)
 //! 31. Lossless IGES 5.3 NURBS + Pure-Rust PKZIP `.3mf` + Headless `.aether`→FEA→CAM Batch Pipeline
+//! 32. 3D SIMP Generative Topology Optimization & Smooth Watertight SDF Organic Mesh Extraction
+//! 33. Garland–Heckbert QEM Decimation, 4-Stage Isotropic Remeshing & Wavefront OBJ / Stanford PLY I/O
+//! 34. Symbolic Algebraic Formula Engine (`ParamSheet`), Rotated Ellipses, Slots & Filleted Offsets
+//! 35. Unified Phase 1–10 `AetherSession::execute_json` JSON-RPC Bridge & C99/C++17 `aether_kernel.h`
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
@@ -49,11 +53,11 @@ use kernel_cam::{
     slice_brep_for_3d_printing, verify_toolpath_gouge_free,
 };
 use kernel_fea::{
-    FixedSupport, FixedTemperature, IsotropicMaterial, Tet10Mesh, ThermalMaterial,
+    FixedSupport, FixedTemperature, IsotropicMaterial, SimpConfig, Tet10Mesh, ThermalMaterial,
     compute_fundamental_frequency_hz, compute_tet10_modal_modes, consistent_traction_forces,
     consistent_traction_forces_tet10, delaunay_tetrahedralize_3d, generate_box_tet_mesh,
-    generate_brep_tet_mesh, solve_linear_static, solve_steady_state_thermal, solve_tet10_static,
-    solve_thermo_mechanical_static,
+    generate_brep_tet_mesh, run_simp_topology_optimization, solve_linear_static,
+    solve_steady_state_thermal, solve_tet10_static, solve_thermo_mechanical_static,
 };
 use kernel_hlr::{
     EdgeKind, EdgeVisibility, OrthoCamera, ProjectionView, compute_hlr_brep, compute_hlr_trimmed,
@@ -61,14 +65,15 @@ use kernel_hlr::{
 };
 use kernel_mesh::{
     AdaptiveMeshConfig, compute_brep_mass_properties, compute_mass_properties, inspect_mesh,
-    repair_mesh, tessellate_trimmed_solid_adaptive,
+    min_triangle_angle_deg, remesh_isotropic, repair_mesh, simplify_mesh_qem,
+    tessellate_trimmed_solid_adaptive,
 };
 use kernel_sdk::{
-    BRepSnapshot, BinaryIoError, HeadlessPipelineConfig, KernelDocumentLog,
-    decode_assembly_binary, decode_brep_solid_binary, decode_trimmed_solid_binary,
-    encode_assembly_binary, encode_brep_solid_binary, encode_trimmed_solid_binary, ray_cast_brep,
-    ray_cast_trimmed, run_headless_cad_pipeline, section_slice_brep,
-    shortest_distance_brep_solids,
+    AETHER_C_ABI_VERSION_MAJOR, AetherSession, BRepSnapshot, BinaryIoError,
+    HeadlessPipelineConfig, KernelDocumentLog, decode_assembly_binary, decode_brep_solid_binary,
+    decode_trimmed_solid_binary, encode_assembly_binary, encode_brep_solid_binary,
+    encode_trimmed_solid_binary, generate_aether_c_header, ray_cast_brep, ray_cast_trimmed,
+    run_headless_cad_pipeline, section_slice_brep, shortest_distance_brep_solids,
 };
 use kernel_sheetmetal::{
     BendDirection, EdgeFlangeSpec, FlangeEdge, NestPart2D, SheetMetalParams, SheetMetalPart,
@@ -101,9 +106,10 @@ use kernel_geom::{
 };
 use kernel_io::{
     GdtKind, StepColorRgb, StepDatum, StepGeometricTolerance, StepLayerStyle, StepPmiData,
-    export_brep_solid_step, export_mesh_3mf_zip, export_nurbs_iges, export_trimmed_solid_step,
+    export_brep_solid_step, export_mesh_3mf_zip, export_mesh_obj, export_mesh_ply_ascii,
+    export_mesh_ply_binary, export_nurbs_iges, export_trimmed_solid_step,
     export_trimmed_solid_step_with_pmi, extract_3mf_zip_entries, extract_step_pmi,
-    import_iges_file, import_step_ap242,
+    import_iges_file, import_mesh_obj, import_mesh_ply, import_step_ap242,
 };
 use kernel_math::{
     DVec2, DVec3, IntervalBox3, insphere_3d, orient_3d, parallel_map, point_in_tet_exact,
@@ -113,7 +119,9 @@ use kernel_sdf::{
     SdfBox, SdfCylinder, SmoothSubtract, SparseDualContourConfig, extract_dual_contour_sparse,
 };
 use kernel_sketch::{
-    Constraint2D, FeatureOp, ParamExpr, ParametricPart, Sketch2D, SketchSolveStatus, SolverConfig,
+    Constraint2D, EllipseArc2D, FeatureOp, FormulaError, ParamExpr, ParamSheet, ParametricPart,
+    Sketch2D, SketchSolveStatus, SolverConfig, create_arc_slot_2d, create_straight_slot_2d,
+    eval_formula, extrude_profile_brep, offset_polygon_filleted_2d, polygon_signed_area_2d,
 };
 use kernel_ssi::{
     SsiConfig, intersect_curve_surface, intersect_curves_3d, intersect_surfaces,
@@ -2326,4 +2334,181 @@ fn torture_31_iges_53_threemf_zip_and_headless_aether_fea_cam_pipeline() {
     assert_eq!(&out.threemf_zip[0..4], b"PK\x03\x04");
     assert_eq!(&out.aetherb_binary[0..4], b"AETH");
     assert!(out.additive_gcode.contains(";LAYER:0"));
+}
+
+#[test]
+fn torture_32_simp_3d_topology_optimization_and_sdf_organic_mesh() {
+    // 3D SIMP cantilever bracket: clamped at x=0, downward tip shear at x=nx, z=0
+    let (nx, ny, nz) = (10, 4, 4);
+    let cfg = SimpConfig {
+        volume_fraction: 0.40,
+        iterations: 12,
+        ..SimpConfig::default()
+    };
+    let top = run_simp_topology_optimization(
+        nx,
+        ny,
+        nz,
+        DVec3::ZERO,
+        DVec3::new(10.0, 4.0, 4.0),
+        |ix, _, _| ix == 0,
+        |ix, _, iz| {
+            if ix == nx && iz == 0 {
+                Some(DVec3::new(0.0, 0.0, -1.0))
+            } else {
+                None
+            }
+        },
+        cfg,
+    )
+    .expect("SIMP 3D topology optimization");
+
+    assert!(
+        (top.realized_volume_fraction - 0.40).abs() < 1e-3,
+        "Volume fraction drift: {}",
+        top.realized_volume_fraction
+    );
+    assert!(
+        top.final_compliance < top.initial_compliance * 0.45,
+        "Expected >55% compliance drop: init={:.3}, final={:.3}",
+        top.initial_compliance,
+        top.final_compliance
+    );
+
+    // Smooth organic mesh extraction through kernel-sdf & Wavefront OBJ / Binary PLY export
+    let mesh = top.extract_smooth_mesh(0.5, 22, 10, 10);
+    assert!(mesh.positions.len() > 100 && mesh.triangles.len() > 200);
+    let obj = export_mesh_obj("simp_bracket", &mesh.positions, None, &mesh.triangles);
+    let obj_back = import_mesh_obj(&obj);
+    assert_eq!(obj_back.positions.len(), mesh.positions.len());
+    assert_eq!(obj_back.triangles.len(), mesh.triangles.len());
+}
+
+#[test]
+fn torture_33_qem_decimation_isotropic_remeshing_and_obj_ply_roundtrip() {
+    // 1. Garland-Heckbert QEM decimation on dense sphere (>65% reduction, <2.5% volume drift)
+    let mut brep = BRep::new();
+    let sph = brep.create_sphere(DVec3::ZERO, 3.0, 28, 18, FeatureId(1)).unwrap();
+    let (pos, _, tris) = brep.tessellate_solid(sph);
+    let (w_pos, w_tris, _) = repair_mesh(&pos, &tris, 1e-5);
+    let orig_mp = compute_mass_properties(&w_pos, &w_tris, 1.0);
+    assert!(w_tris.len() >= 800);
+
+    let (q_pos, q_tris) = simplify_mesh_qem(&w_pos, &w_tris, 240);
+    assert!(q_tris.len() <= 250 && q_tris.len() >= 200);
+    let q_mp = compute_mass_properties(&q_pos, &q_tris, 1.0);
+    assert!((q_mp.volume - orig_mp.volume).abs() / orig_mp.volume < 0.025);
+
+    // 2. 4-stage Botsch-Kobbelt isotropic remeshing on elongated 8x2x2 bar (exact volume, 0 T-junctions, improved min angle)
+    let bar = brep.create_box(DVec3::ZERO, DVec3::new(8.0, 2.0, 2.0), FeatureId(2));
+    let (bp, _, bt) = brep.tessellate_solid(bar);
+    let (wbp, wbt, _) = repair_mesh(&bp, &bt, 1e-5);
+    let (r_pos, r_tris) = remesh_isotropic(&wbp, &wbt, 2.0, 2);
+    let r_diag = inspect_mesh(&r_pos, &r_tris);
+    assert!(r_diag.is_watertight_manifold && r_diag.open_boundary_edges == 0);
+    assert!((r_diag.signed_volume - 32.0).abs() < 1e-5);
+    assert!(min_triangle_angle_deg(&r_pos, &r_tris) > 15.0);
+
+    // 3. Wavefront OBJ + ASCII & Binary Stanford PLY round-trip with RGB vertex colors
+    let colors: Vec<[u8; 3]> = (0..r_pos.len())
+        .map(|i| [(i * 37 % 256) as u8, (i * 73 % 256) as u8, 200])
+        .collect();
+    let obj_txt = export_mesh_obj("remeshed_bar", &r_pos, None, &r_tris);
+    let imp_obj = import_mesh_obj(&obj_txt);
+    assert_eq!(imp_obj.triangles, r_tris);
+
+    let ply_ascii = export_mesh_ply_ascii(&r_pos, Some(&colors), &r_tris);
+    let imp_ascii = import_mesh_ply(ply_ascii.as_bytes()).expect("ASCII PLY import");
+    assert_eq!(imp_ascii.triangles, r_tris);
+    assert_eq!(imp_ascii.colors_rgb.as_deref(), Some(colors.as_slice()));
+
+    let ply_bin = export_mesh_ply_binary(&r_pos, Some(&colors), &r_tris);
+    let imp_bin = import_mesh_ply(&ply_bin).expect("Binary PLY import");
+    assert_eq!(imp_bin.positions.len(), r_pos.len());
+    assert_eq!(imp_bin.triangles, r_tris);
+    assert_eq!(imp_bin.colors_rgb.as_deref(), Some(colors.as_slice()));
+}
+
+#[test]
+fn torture_34_symbolic_formula_param_sheet_and_2d_ellipses_slots_filleted_offsets() {
+    // 1. Symbolic algebraic formula engine + ParamSheet topological evaluation & cycle rejection
+    let mut vars = HashMap::new();
+    vars.insert("r".to_string(), 5.0);
+    let v = eval_formula("2 * pi * r + hypot(3, 4) - 2^3^2 / 128", &vars).unwrap();
+    assert!((v - (TAU * 5.0 + 5.0 - 4.0)).abs() < 1e-11);
+
+    let mut sheet = ParamSheet::new();
+    sheet
+        .set_formula("total_w", "base_w + 2 * flange")
+        .set_formula("flange", "base_w * sin(rad(30))")
+        .set_value("base_w", 20.0);
+    let resolved = sheet.evaluate_all().unwrap();
+    assert!((resolved["total_w"] - 40.0).abs() < 1e-11);
+
+    sheet.set_formula("x", "y + 1").set_formula("y", "x + 1");
+    assert!(matches!(
+        sheet.evaluate_all(),
+        Err(FormulaError::CyclicDependency(_))
+    ));
+
+    // 2. Rotated EllipseArc2D exact circumference + straight & curved arc stadium slots
+    let ell = EllipseArc2D::full(DVec2::new(2.0, 3.0), 5.0, 3.0, 0.4);
+    assert!((ell.arc_length_approx(32) - 25.526_998_863).abs() < 1e-5);
+
+    let slot = create_straight_slot_2d(DVec2::ZERO, DVec2::new(10.0, 0.0), 4.0, 32);
+    let exact_slot = 10.0 * 4.0 + PI * 4.0;
+    assert!((polygon_signed_area_2d(&slot) - exact_slot).abs() / exact_slot < 0.005);
+
+    let arc_slot = create_arc_slot_2d(DVec2::ZERO, 10.0, 0.0, FRAC_PI_2, 2.0, 32);
+    let exact_arc = 10.0 * FRAC_PI_2 * 2.0 + PI;
+    assert!((polygon_signed_area_2d(&arc_slot) - exact_arc).abs() / exact_arc < 0.005);
+
+    // 3. Exact tangent-arc filleted offset polygon extruded into a watertight 3D B-Rep solid
+    let rect = vec![
+        DVec2::new(0.0, 0.0),
+        DVec2::new(20.0, 0.0),
+        DVec2::new(20.0, 12.0),
+        DVec2::new(0.0, 12.0),
+    ];
+    let filleted = offset_polygon_filleted_2d(&rect, 1.0, 2.0, 20).unwrap();
+    let exact_area = 18.0 * 10.0 - (4.0 - PI) * 4.0;
+    assert!((polygon_signed_area_2d(&filleted) - exact_area).abs() / exact_area < 0.002);
+
+    let mut brep = BRep::new();
+    let ext = extrude_profile_brep(&mut brep, Axis3::world(DVec3::ZERO), &filleted, 5.0, 0.0, FeatureId(1))
+        .expect("extrude filleted profile");
+    let rep = brep.validate_solid(ext.solid);
+    assert!(rep.is_closed_manifold && rep.unmatched_half_edges == 0 && rep.euler_characteristic == 2);
+    assert!((brep.solid_volume(ext.solid) - exact_area * 5.0).abs() / (exact_area * 5.0) < 0.002);
+}
+
+#[test]
+fn torture_35_unified_sdk_json_rpc_across_all_subsystems_and_c_abi_header() {
+    let mut sess = AetherSession::new();
+
+    // Geometry + Booleans + Mass Properties + HLR SVG
+    assert!(sess.execute_json(r#"{"op":"create_box","min":[0,0,0],"max":[4,2,6]}"#).unwrap().contains(r#""solid":1"#));
+    assert!(sess.execute_json(r#"{"op":"create_box","min":[2,0,0],"max":[4,2,3]}"#).unwrap().contains(r#""solid":2"#));
+    assert!(sess.execute_json(r#"{"op":"boolean_diff","a":1,"b":2}"#).unwrap().contains(r#""manifold":true"#));
+    let mp = sess.execute_json(r#"{"op":"mass_properties","solid":3,"density":2.0}"#).unwrap();
+    // 4*2*6 - 2*2*3 = 36.0 volume -> 72.0 mass
+    assert!(mp.contains(r#""volume":36.000000"#) && mp.contains(r#""mass":72.000000"#));
+    assert!(sess.execute_json(r#"{"op":"hlr_svg","solid":3,"view":"iso"}"#).unwrap().contains(r#""ok":true"#));
+
+    // Sheet Metal + FEA + CAM + Tolerance Stack + Symbolic Formula + SIMP TopOpt + Class-A G3
+    assert!(sess.execute_json(r#"{"op":"sheet_metal_unfold","width":40,"length":25,"thickness":2,"flange_len":14}"#).unwrap().contains(r#""bend_count":1"#));
+    assert!(sess.execute_json(r#"{"op":"fea_static_bar","length":1.0,"width":0.1,"traction_pa":1e7}"#).unwrap().contains(r#""converged":true"#));
+    assert!(sess.execute_json(r#"{"op":"cam_pocket_gcode","width":30,"height":20,"depth":4,"tool_r":2}"#).unwrap().contains(r#""ok":true"#));
+    assert!(sess.execute_json(r#"{"op":"tolerance_stack","samples":2000}"#).unwrap().contains(r#""nominal_gap":0.500000"#));
+    assert!(sess.execute_json(r#"{"op":"eval_formula","expr":"2^10 + sin(rad(90)) * 24"}"#).unwrap().contains(r#""value":1048.000000000000"#));
+    assert!(sess.execute_json(r#"{"op":"topopt_cantilever","vol_frac":0.40,"iters":8}"#).unwrap().contains(r#""ok":true"#));
+    let fp = sess.execute_json(r#"{"op":"create_fender_pair"}"#).unwrap();
+    assert!(fp.contains(r#""ok":true"#));
+    assert!(sess.execute_json(r#"{"op":"stats"}"#).unwrap().contains(r#""solids":3"#));
+
+    // Companion C99 / C++17 C-ABI header verification
+    let header = generate_aether_c_header();
+    assert_eq!(AETHER_C_ABI_VERSION_MAJOR, 1);
+    assert!(header.contains("#ifndef AETHER_KERNEL_H") && header.contains(r#"extern "C""#));
+    assert!(header.contains("aether_session_execute_json") && header.contains("aether_run_simp_topopt_cantilever"));
 }

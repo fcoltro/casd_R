@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 kernel-math.workspace = true
 kernel-brep.workspace = true
+kernel-sdf.workspace = true
 
 [lints]
 workspace = true

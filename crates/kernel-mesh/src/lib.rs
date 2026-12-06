@@ -7,6 +7,7 @@
 //!   degeneracy removal, BFS winding harmonization, and ear-clipping hole filling)
 
 pub mod adaptive;
+pub mod decimate;
 pub mod inertia;
 pub mod repair;
 
@@ -14,6 +15,7 @@ pub use adaptive::{
     AdaptiveMeshConfig, AdaptiveMeshOutput, estimate_adaptive_uv_steps,
     tessellate_trimmed_solid_adaptive,
 };
+pub use decimate::{min_triangle_angle_deg, remesh_isotropic, simplify_mesh_qem};
 pub use inertia::{
     MassProperties, compute_brep_mass_properties, compute_mass_properties, jacobi_eig_3x3,
 };
@@ -159,6 +161,47 @@ mod tests {
             (fixed.signed_volume - 64.0).abs() < 1e-5,
             "Repaired box volume expected 64.0, got {}",
             fixed.signed_volume
+        );
+    }
+
+    #[test]
+    fn qem_decimation_preserves_sphere_volume_and_isotropic_remesh_refines_long_edges() {
+        let mut brep = BRep::new();
+        let sph = brep.create_sphere(DVec3::ZERO, 3.0, 28, 18, FeatureId(1)).unwrap();
+        let (pos, _, tris) = brep.tessellate_solid(sph);
+        let (w_pos, w_tris, _) = repair_mesh(&pos, &tris, 1e-5);
+        let orig_mp = compute_mass_properties(&w_pos, &w_tris, 1.0);
+        assert!(w_tris.len() >= 800);
+
+        // 1. Garland-Heckbert QEM: decimate by > 65% down to 240 triangles while keeping volume < 2.5%!
+        let (q_pos, q_tris) = simplify_mesh_qem(&w_pos, &w_tris, 240);
+        assert!(q_tris.len() <= 250 && q_tris.len() >= 200);
+        let q_mp = compute_mass_properties(&q_pos, &q_tris, 1.0);
+        assert!(
+            (q_mp.volume - orig_mp.volume).abs() / orig_mp.volume < 0.025,
+            "QEM decimated sphere volume drift too high: orig={:.3}, qem={:.3}",
+            orig_mp.volume,
+            q_mp.volume
+        );
+
+        // 2. Isotropic remeshing on elongated box splits all edges cleanly with zero T-junctions!
+        let bx = brep.create_box(DVec3::ZERO, DVec3::new(8.0, 2.0, 2.0), FeatureId(2));
+        let (bp, _, bt) = brep.tessellate_solid(bx);
+        let (wbp, wbt, _) = repair_mesh(&bp, &bt, 1e-5);
+        let (r_pos, r_tris) = remesh_isotropic(&wbp, &wbt, 2.0, 2);
+        assert!(r_tris.len() > wbt.len() * 2);
+        let r_diag = inspect_mesh(&r_pos, &r_tris);
+        assert!(
+            r_diag.is_watertight_manifold && r_diag.open_boundary_edges == 0,
+            "Isotropic remeshed box must remain strictly watertight (0 T-junctions): {r_diag:?}"
+        );
+        let orig_min_ang = min_triangle_angle_deg(&wbp, &wbt);
+        let remesh_min_ang = min_triangle_angle_deg(&r_pos, &r_tris);
+        assert!(
+            remesh_min_ang > 15.0,
+            "min_angle too small: orig={orig_min_ang:.2} deg, remeshed={remesh_min_ang:.2} deg, tris={} -> {}",
+            wbt.len(),
+            r_tris.len()
         );
     }
 }

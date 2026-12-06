@@ -11,6 +11,7 @@ pub mod solver;
 pub mod tet10;
 pub mod tetmesh;
 pub mod thermal;
+pub mod topopt;
 
 pub use material::IsotropicMaterial;
 pub use solver::{
@@ -27,6 +28,7 @@ pub use thermal::{
     FixedTemperature, ThermalMaterial, ThermalResult, solve_steady_state_thermal,
     solve_thermo_mechanical_static,
 };
+pub use topopt::{DensityFieldSdf, SimpConfig, TopOptResult, run_simp_topology_optimization};
 
 #[cfg(test)]
 mod tests {
@@ -285,5 +287,46 @@ mod tests {
                 .expect("clamped thermal stress");
         let exact_stress = mat.youngs_modulus_pa * tmat.thermal_expansion_per_k * 100.0; // 240 MPa
         assert!((clamp_res.max_von_mises - exact_stress).abs() / exact_stress < 1e-8);
+    }
+
+    #[test]
+    fn simp_3d_topology_optimization_reduces_compliance_and_extracts_smooth_sdf_mesh() {
+        // Classic 3D cantilever bracket: clamped at x=0, downward tip load at x=nx, z=0
+        let (nx, ny, nz) = (10, 4, 4);
+        let cfg = SimpConfig {
+            volume_fraction: 0.40,
+            iterations: 12,
+            ..SimpConfig::default()
+        };
+        let top = run_simp_topology_optimization(
+            nx,
+            ny,
+            nz,
+            DVec3::ZERO,
+            DVec3::new(10.0, 4.0, 4.0),
+            |ix, _, _| ix == 0,
+            |ix, _, iz| {
+                if ix == nx && iz == 0 {
+                    Some(DVec3::new(0.0, 0.0, -1.0))
+                } else {
+                    None
+                }
+            },
+            cfg,
+        )
+        .expect("SIMP 3D topopt succeeds");
+
+        // Exact volume fraction conservation + drastic compliance drop (> 60% stiffer than uniform 0.40!)
+        assert!((top.realized_volume_fraction - 0.40).abs() < 1e-3);
+        assert!(
+            top.final_compliance < top.initial_compliance * 0.45,
+            "SIMP should dramatically reduce compliance: init={:.3}, final={:.3}",
+            top.initial_compliance,
+            top.final_compliance
+        );
+
+        // Smooth watertight CAD mesh extraction via kernel-sdf!
+        let mesh = top.extract_smooth_mesh(0.5, 22, 10, 10);
+        assert!(mesh.positions.len() > 100 && mesh.triangles.len() > 200);
     }
 }

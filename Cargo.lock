@@ -1757,6 +1757,7 @@ version = "0.1.0"
 dependencies = [
  "kernel-brep",
  "kernel-math",
+ "kernel-sdf",
 ]
 
 [[package]]
@@ -1831,9 +1832,12 @@ dependencies = [
  "kernel-fea",
  "kernel-fillet",
  "kernel-geom",
+ "kernel-hlr",
  "kernel-io",
  "kernel-math",
+ "kernel-mesh",
  "kernel-sdf",
+ "kernel-sheetmetal",
  "kernel-sketch",
  "kernel-ssi",
  "kernel-subd",

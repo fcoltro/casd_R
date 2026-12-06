@@ -17,6 +17,9 @@ kernel-io.workspace = true
 kernel-sdf.workspace = true
 kernel-sketch.workspace = true
 kernel-assembly.workspace = true
+kernel-sheetmetal.workspace = true
+kernel-hlr.workspace = true
+kernel-mesh.workspace = true
 kernel-cam.workspace = true
 kernel-fea.workspace = true
 
