@@ -11,10 +11,13 @@ use kernel_sketch::{
 
 use crate::camera::{Camera, Mat4, project_to_screen};
 use crate::document::solve_gcs_preview;
+use crate::ribbon::{APP_BAR_H, HISTORY_BAR_H, RIBBON_H, TOP_CHROME_H, flat_svg_btn, ribbon_group_divider, ribbon_tool_btn};
+use crate::svg_icons::{IconAccent, StudioIcon, paint_studio_icon};
 use crate::theme::{
     ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, VIOLET, accent_button,
-    card_header_band, hairline, section_header, soft_button, toggle_button,
+    card_header_band, hairline, prop_row, section_header, soft_button, toggle_button, unit_slider,
 };
+use crate::workbenches::LengthUnit;
 
 /// Active 2D sketch plane preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2595,115 +2598,298 @@ impl SketchModalState {
 
 // ===================== Top Sketch Ribbon & Right Sketch Palette UI =====================
 
-/// Draws the top CAD Sketch Toolbar + right-docked Sketch Palette + inline dimension editor.
-/// Returns `Some(SketchSubmitAction)` when the user commits the sketch into 3D modeling!
+/// Renders the unified full-width `86px` HiDPI 2D Sketch Ribbon + right-docked Sketch Palette
+/// + inline dimension editor. Returns `Some(SketchSubmitAction)` when the user commits into 3D.
 pub fn show_sketch_hud(
     ctx: &egui::Context,
     st: &mut SketchModalState,
     cplane: Option<Axis3>,
+    theme: &StudioTheme,
+    unit: LengthUnit,
 ) -> Option<SketchSubmitAction> {
     if !st.open {
         return None;
     }
-    let theme = StudioTheme::from_ctx(ctx);
+    let is_dark = theme.mode == ThemeMode::Dark;
+    let screen = ctx.content_rect();
     let mut action: Option<SketchSubmitAction> = None;
+    let mut close_cancel = false;
+    let mut finish_clicked = false;
 
-    // 1. Top-Center Floating Sketch Ribbon (Tools + Modify + Constraints)
+    // 1. Unified Full-Width Docked `86px` HiDPI 2D Sketch Ribbon (matches Modeling Ribbon geometry)
+    let rib_frame = egui::Frame::NONE
+        .fill(theme.ribbon_bg)
+        .stroke(Stroke::new(1.0, theme.border))
+        .inner_margin(egui::Margin::symmetric(8, 4));
+    let (dof_txt, dof_col) = st.dof_badge();
+    let hole_count: usize = st.profiles.iter().map(|p| p.holes.len()).sum();
+
     egui::Area::new(egui::Id::unique("aether_sketch_ribbon"))
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, crate::ribbon::APP_BAR_H + 8.0))
+        .fixed_pos(Pos2::new(screen.left(), screen.top() + APP_BAR_H))
+        .order(egui::Order::Middle)
         .show(ctx, |ui| {
-            theme.panel_frame(10).show(ui, |ui| {
-                ui.vertical(|ui| {
-                    // Row 1: Drawing & Modify Tools
-                    ui.horizontal(|ui| {
-                        let tools = [
-                            (SketchTool::Select, "Select (V)"),
-                            (SketchTool::Line, "Line (L)"),
-                            (SketchTool::RectCorner, "Rect (R)"),
-                            (SketchTool::Circle, "Circle (C)"),
-                            (SketchTool::Arc3Pt, "Arc (A)"),
-                            (SketchTool::Slot, "Slot (S)"),
-                            (SketchTool::Polygon, "Poly (P)"),
-                        ];
-                        for (t, lbl) in tools {
-                            let active = st.tool == t
-                                || (t == SketchTool::RectCorner && st.tool == SketchTool::RectCenter);
-                            if toggle_button(ui, &theme, lbl, active, theme.accent).clicked() {
-                                st.set_tool(t);
-                            }
-                        }
-                        ui.separator();
-                        for (t, lbl) in [
-                            (SketchTool::Fillet, "Fillet (F)"),
-                            (SketchTool::Trim, "Trim (T)"),
-                            (SketchTool::Offset, "Offset (O)"),
-                            (SketchTool::Dimension, "Dim (D)"),
-                        ] {
-                            if toggle_button(ui, &theme, lbl, st.tool == t, GOLD).clicked() {
-                                st.set_tool(t);
-                            }
-                        }
-                        if ui.button("Mirror (M)").on_hover_text("Mirror across centerline / Y axis").clicked() {
-                            st.apply_mirror_entities();
-                        }
-                        if toggle_button(ui, &theme, "Constr (X)", st.construction_mode, ORANGE)
-                            .on_hover_text("Toggle construction / centerline geometry (X)")
-                            .clicked()
-                        {
-                            st.apply_constraint_kind("constr");
-                        }
-                    });
+            rib_frame.show(ui, |ui| {
+                ui.set_width((screen.width() - 16.0).max(320.0));
+                ui.set_height(RIBBON_H - 8.0);
 
-                    // Row 2: Explicit GCS Constraints + Undo/Redo + Status hint
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Constraints:").size(10.0).color(theme.muted));
-                        for (k, lbl, tip) in [
-                            ("H", "H", "Horizontal line"),
-                            ("V", "V", "Vertical line"),
-                            ("perp", "⊥", "Perpendicular (2 lines)"),
-                            ("par", "∥", "Parallel (2 lines)"),
-                            ("eq", "=", "Equal length (2 lines)"),
-                            ("tan", "Tan", "Tangent (1 line + 1 circle)"),
-                            ("coinc", "Coinc", "Coincident (2 points)"),
-                            ("sym", "Sym", "Symmetric (2 pts + axis line)"),
-                            ("fix", "⚓ Fix", "Fix / unfix point"),
-                        ] {
-                            if ui.small_button(lbl).on_hover_text(tip).clicked() {
-                                st.apply_constraint_kind(k);
-                            }
-                        }
-                        ui.separator();
-                        if ui.small_button("↶ Undo").clicked() {
-                            st.undo();
-                        }
-                        if ui.small_button("↷ Redo").clicked() {
-                            st.redo();
-                        }
-                        if !st.selection.is_empty()
-                            && ui.small_button(egui::RichText::new("Del").color(RED)).clicked()
-                        {
-                            st.delete_selected();
-                        }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    // Left Sketch Mode Tile (74 × 76 — matches Workspace Switcher Tile)
+                    let (tile_r, _) = ui.allocate_exact_size(Vec2::new(74.0, 76.0), egui::Sense::hover());
+                    ui.painter().rect(
+                        tile_r,
+                        CornerRadius::same(7),
+                        Color32::from_rgba_unmultiplied(GREEN.r(), GREEN.g(), GREEN.b(), 26),
+                        Stroke::new(1.0, GREEN),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(tile_r.min + Vec2::new(8.0, 2.0), Vec2::new(tile_r.width() - 16.0, 2.5)),
+                        CornerRadius::same(2),
+                        GREEN,
+                    );
+                    let ico_r = Rect::from_center_size(
+                        Pos2::new(tile_r.center().x, tile_r.top() + 30.0),
+                        Vec2::splat(30.0),
+                    );
+                    paint_studio_icon(ui, ico_r, StudioIcon::NewSketch, Some(IconAccent::Green), is_dark, Color32::WHITE);
+                    ui.painter().text(
+                        Pos2::new(tile_r.center().x, tile_r.bottom() - 14.0),
+                        Align2::CENTER_CENTER,
+                        "2D Sketch",
+                        egui::FontId::proportional(10.4),
+                        theme.text,
+                    );
+
+                    // Right of Mode Tile: Top Context Strip + Grouped HiDPI Tools Row
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+
+                        // Top Row: Active SKETCH tab, live DOF badge, profile summary & Undo/Redo/LookAt
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let (tr, _) = ui.allocate_exact_size(Vec2::new(56.0, 20.0), egui::Sense::hover());
+                            ui.painter().text(
+                                tr.center(),
+                                Align2::CENTER_CENTER,
+                                "Sketch",
+                                egui::FontId::proportional(10.8),
+                                theme.text,
+                            );
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(tr.left() + 4.0, tr.bottom() - 2.2),
+                                    Pos2::new(tr.right() - 4.0, tr.bottom()),
+                                ),
+                                CornerRadius::same(1),
+                                GREEN,
+                            );
+                            ui.label(egui::RichText::new(&dof_txt).strong().size(10.2).color(dof_col));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · {} profile(s), {} hole(s)",
+                                    st.plane_label,
+                                    st.profiles.len(),
+                                    hole_count
+                                ))
+                                .size(9.8)
+                                .color(theme.muted),
+                            );
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if soft_button(ui, "Look At (N)", TEAL).clicked() {
+                                    st.request_look_at = true;
+                                }
+                                if !st.selection.is_empty()
+                                    && ui
+                                        .small_button(egui::RichText::new("Delete").color(RED))
+                                        .on_hover_text("Delete selected sketch entities (Del)")
+                                        .clicked()
+                                {
+                                    st.delete_selected();
+                                }
+                                if flat_svg_btn(ui, StudioIcon::FlatRedo, 20.0, false, is_dark, theme.accent, "Sketch Redo (Ctrl+Y)").clicked() {
+                                    st.redo();
+                                }
+                                if flat_svg_btn(ui, StudioIcon::FlatUndo, 20.0, false, is_dark, theme.accent, "Sketch Undo (Ctrl+Z)").clicked() {
+                                    st.undo();
+                                }
+                            });
+                        });
+
+                        let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(100.0), 1.0), egui::Sense::hover());
+                        ui.painter().line_segment([hr.left_center(), hr.right_center()], Stroke::new(1.0, theme.divider));
+
+                        // Bottom Row: Grouped HiDPI Sketch Tools + Constraints Matrix + Finish Sketch CTA
+                        egui::ScrollArea::horizontal()
+                            .id_salt("aether_sc_sketch_ribbon_scroll")
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+
+                                    // Group 1: Create 2D Geometry
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        let row = ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            let create_tools: [(SketchTool, StudioIcon, Option<IconAccent>, &str, &str); 7] = [
+                                                (SketchTool::Select,     StudioIcon::Move,        Some(IconAccent::Blue),  "Select",  "Select / Drag Entities (V)"),
+                                                (SketchTool::Line,       StudioIcon::LinePoly,    Some(IconAccent::Green), "Line",    "2-Point Line Chain (L)"),
+                                                (SketchTool::RectCorner, StudioIcon::Box,         Some(IconAccent::Green), "Rect",    "2-Point / Center Rectangle (R)"),
+                                                (SketchTool::Circle,     StudioIcon::Circle,      Some(IconAccent::Green), "Circle",  "Center-Radius Circle (C)"),
+                                                (SketchTool::Arc3Pt,     StudioIcon::Spline,      Some(IconAccent::Teal),  "Arc",     "3-Point Circular Arc (A)"),
+                                                (SketchTool::Slot,       StudioIcon::Slot,        Some(IconAccent::Teal),  "Slot",    "Center-to-Center Slot (S)"),
+                                                (SketchTool::Polygon,    StudioIcon::CoonsSquare, Some(IconAccent::Teal),  "Polygon", "Regular N-Sided Polygon (P)"),
+                                            ];
+                                            for (t, ico, acc, lbl, tip) in create_tools {
+                                                let active = st.tool == t
+                                                    || (t == SketchTool::RectCorner && st.tool == SketchTool::RectCenter);
+                                                if ribbon_tool_btn(ui, theme, ico, acc, lbl, active, tip).clicked() {
+                                                    st.set_tool(t);
+                                                }
+                                            }
+                                        });
+                                        let (fr, _) = ui.allocate_exact_size(Vec2::new(row.response.rect.width().max(56.0), 14.0), egui::Sense::hover());
+                                        ui.painter().text(fr.center(), Align2::CENTER_CENTER, "Create", egui::FontId::proportional(9.2), theme.muted);
+                                    });
+
+                                    ribbon_group_divider(ui, theme);
+
+                                    // Group 2: Modify & Dimensions
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        let row = ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::Fillet, Some(IconAccent::Gold), "Fillet", st.tool == SketchTool::Fillet, "2D Corner Fillet (F)").clicked() {
+                                                st.set_tool(SketchTool::Fillet);
+                                            }
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::PlaneCut, Some(IconAccent::Orange), "Trim", st.tool == SketchTool::Trim, "Trim Segment (T)").clicked() {
+                                                st.set_tool(SketchTool::Trim);
+                                            }
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::Shell, Some(IconAccent::Teal), "Offset", st.tool == SketchTool::Offset, "Offset Closed Profile (O)").clicked() {
+                                                st.set_tool(SketchTool::Offset);
+                                            }
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::Mirror, Some(IconAccent::Teal), "Mirror", false, "Mirror Across Centerline / Y Axis (M)").clicked() {
+                                                st.apply_mirror_entities();
+                                            }
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::MeasureDist, Some(IconAccent::Gold), "Dim", st.tool == SketchTool::Dimension, "Smart Driving Dimension (D)").clicked() {
+                                                st.set_tool(SketchTool::Dimension);
+                                            }
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::CurvatureComb, Some(IconAccent::Orange), "Constr", st.construction_mode, "Toggle Construction / Centerline Geometry (X)").clicked() {
+                                                st.apply_constraint_kind("constr");
+                                            }
+                                        });
+                                        let (fr, _) = ui.allocate_exact_size(Vec2::new(row.response.rect.width().max(56.0), 14.0), egui::Sense::hover());
+                                        ui.painter().text(fr.center(), Align2::CENTER_CENTER, "Modify", egui::FontId::proportional(9.2), theme.muted);
+                                    });
+
+                                    ribbon_group_divider(ui, theme);
+
+                                    // Group 3: Compact 2-Row GCS Constraints Matrix
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        let r1 = ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            for (k, lbl, tip) in [
+                                                ("H", "H", "Horizontal line"),
+                                                ("V", "V", "Vertical line"),
+                                                ("perp", "⊥", "Perpendicular (2 lines)"),
+                                                ("par", "∥", "Parallel (2 lines)"),
+                                                ("eq", "=", "Equal length (2 lines)"),
+                                            ] {
+                                                if ui.add_sized(Vec2::new(26.0, 20.0), egui::Button::new(egui::RichText::new(lbl).monospace().size(10.0)).corner_radius(CornerRadius::same(4))).on_hover_text(tip).clicked() {
+                                                    st.apply_constraint_kind(k);
+                                                }
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            for (k, lbl, tip) in [
+                                                ("tan", "Tan", "Tangent (1 line + 1 circle)"),
+                                                ("coinc", "Coinc", "Coincident (2 points)"),
+                                                ("sym", "Sym", "Symmetric (2 pts + axis line)"),
+                                                ("fix", "Fix", "Fix / unfix point"),
+                                            ] {
+                                                if ui.add_sized(Vec2::new(33.0, 20.0), egui::Button::new(egui::RichText::new(lbl).size(9.4)).corner_radius(CornerRadius::same(4))).on_hover_text(tip).clicked() {
+                                                    st.apply_constraint_kind(k);
+                                                }
+                                            }
+                                        });
+                                        let (fr, _) = ui.allocate_exact_size(Vec2::new(r1.response.rect.width().max(110.0), 14.0), egui::Sense::hover());
+                                        ui.painter().text(fr.center(), Align2::CENTER_CENTER, "Constraints", egui::FontId::proportional(9.2), theme.muted);
+                                    });
+
+                                    ribbon_group_divider(ui, theme);
+
+                                    // Group 4: Prominent Finish Sketch & Cancel CTA
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        let row = ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let can_finish = !st.profiles.is_empty() || st.has_geometry();
+                                            ui.add_enabled_ui(can_finish, |ui| {
+                                                let btn = egui::Button::new(
+                                                    egui::RichText::new("✓ Finish Sketch")
+                                                        .strong()
+                                                        .size(10.6)
+                                                        .color(StudioTheme::contrast_ink(GREEN)),
+                                                )
+                                                .fill(GREEN)
+                                                .stroke(Stroke::new(1.0, GREEN))
+                                                .corner_radius(CornerRadius::same(6));
+                                                if ui
+                                                    .add_sized(Vec2::new(104.0, 42.0), btn)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text("Finish 2D Sketch and commit profiles/curves to 3D")
+                                                    .clicked()
+                                                {
+                                                    finish_clicked = true;
+                                                }
+                                            });
+                                            let cbtn = egui::Button::new(
+                                                egui::RichText::new("✕ Cancel")
+                                                    .strong()
+                                                    .size(10.2)
+                                                    .color(RED),
+                                            )
+                                            .fill(Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 28))
+                                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 120)))
+                                            .corner_radius(CornerRadius::same(6));
+                                            if ui
+                                                .add_sized(Vec2::new(66.0, 42.0), cbtn)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Cancel 2D Sketch and return to 3D")
+                                                .clicked()
+                                            {
+                                                close_cancel = true;
+                                            }
+                                        });
+                                        let (fr, _) = ui.allocate_exact_size(Vec2::new(row.response.rect.width().max(110.0), 14.0), egui::Sense::hover());
+                                        ui.painter().text(fr.center(), Align2::CENTER_CENTER, "Finish", egui::FontId::proportional(9.2), GREEN);
+                                    });
+                                });
+                            });
                     });
                 });
             });
         });
 
-    // 2. Right-Docked "Sketch Palette" (replaces normal Inspector during sketch editing)
-    let mut close_cancel = false;
+    // 2. Right-Docked "Sketch Palette" (strictly clamped below View Cube & above History Bar!)
+    let palette_top = TOP_CHROME_H + 124.0;
     egui::Area::new(egui::Id::unique("aether_sketch_palette"))
-        .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, crate::ribbon::APP_BAR_H + 124.0))
+        .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, palette_top))
         .show(ctx, |ui| {
             theme.modal_frame(10).show(ui, |ui| {
                 ui.set_width(284.0);
                 egui::ScrollArea::vertical()
-                    .max_height((ctx.content_rect().height() - 180.0).max(240.0))
+                    .max_height((screen.height() - palette_top - HISTORY_BAR_H - 16.0).max(160.0))
                     .show(ui, |ui| {
-                        card_header_band(ui, &theme, "Sketch Palette", Some((&st.plane_label, TEAL)));
+                        card_header_band(ui, theme, "Sketch Palette", Some((&st.plane_label, TEAL)));
 
-                        // DOF Status + Profile Counter + Look At button
-                        let (dof_txt, dof_col) = st.dof_badge();
-                        let hole_count: usize = st.profiles.iter().map(|p| p.holes.len()).sum();
+                        // DOF Status + Profile Counter
                         theme.metric_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(&dof_txt).strong().size(10.8).color(dof_col));
@@ -2742,37 +2928,37 @@ pub fn show_sketch_hud(
                                 .into_iter()
                                 .enumerate()
                                 {
-                                    if toggle_button(&mut c[i], &theme, lbl, st.plane_preset == pr, TEAL).clicked() {
+                                    if toggle_button(&mut c[i], theme, lbl, st.plane_preset == pr, TEAL).clicked() {
                                         st.set_plane_preset(pr, cplane);
                                     }
                                 }
                             });
                         }
 
-                        // Active Tool Options
+                        // Active Tool Options (Unit-Scaled 2-Column CAD Rows)
                         match st.tool {
                             SketchTool::RectCorner | SketchTool::RectCenter => {
                                 section_header(ui, "Rectangle Mode", None);
                                 ui.columns(2, |c| {
-                                    if toggle_button(&mut c[0], &theme, "2-Point Corner", st.tool == SketchTool::RectCorner, theme.accent).clicked() {
+                                    if toggle_button(&mut c[0], theme, "2-Point Corner", st.tool == SketchTool::RectCorner, theme.accent).clicked() {
                                         st.set_tool(SketchTool::RectCorner);
                                     }
-                                    if toggle_button(&mut c[1], &theme, "Center Rect", st.tool == SketchTool::RectCenter, theme.accent).clicked() {
+                                    if toggle_button(&mut c[1], theme, "Center Rect", st.tool == SketchTool::RectCenter, theme.accent).clicked() {
                                         st.set_tool(SketchTool::RectCenter);
                                     }
                                 });
                             }
                             SketchTool::Polygon => {
                                 section_header(ui, "Polygon Options", None);
-                                ui.add(egui::Slider::new(&mut st.poly_sides, 3..=12).text("Sides"));
+                                prop_row(ui, theme, "Sides", |ui| ui.add(egui::Slider::new(&mut st.poly_sides, 3..=12)));
                             }
                             SketchTool::Fillet => {
                                 section_header(ui, "Corner Fillet Options", None);
-                                ui.add(egui::Slider::new(&mut st.fillet_r, 0.05..=2.0).text("Radius"));
+                                prop_row(ui, theme, "Radius", |ui| unit_slider(ui, &mut st.fillet_r, 0.05..=2.0, unit));
                             }
                             SketchTool::Offset => {
                                 section_header(ui, "Offset Profile Options", None);
-                                ui.add(egui::Slider::new(&mut st.offset_dist, -2.0..=2.0).text("Offset"));
+                                prop_row(ui, theme, "Offset", |ui| unit_slider(ui, &mut st.offset_dist, -2.0..=2.0, unit));
                                 if soft_button(ui, "Offset Closed Profile Now", TEAL).clicked() {
                                     st.apply_offset_profile(None);
                                 }
@@ -2795,10 +2981,12 @@ pub fn show_sketch_hud(
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Grid Step:").size(10.0).color(theme.muted));
                             for step in [0.1, 0.25, 0.5, 1.0] {
-                                if ui.selectable_label((st.grid_step - step).abs() < 1e-4, format!("{step}")).clicked() {
+                                let step_lbl = format!("{:.2}", step * unit.factor());
+                                if ui.selectable_label((st.grid_step - step).abs() < 1e-4, step_lbl).clicked() {
                                     st.grid_step = step;
                                 }
                             }
+                            ui.label(egui::RichText::new(unit.suffix()).monospace().size(9.4).color(theme.muted));
                         });
 
                         // Collapsible Quick Templates & Parametric GCS Presets
@@ -2834,29 +3022,29 @@ pub fn show_sketch_hud(
                                     }
                                 }
                             });
-                            changed |= ui.add(egui::Slider::new(&mut st.gcs_w, 1.6..=8.0).text("W")).changed();
-                            changed |= ui.add(egui::Slider::new(&mut st.gcs_h, 1.4..=8.0).text("H")).changed();
+                            changed |= prop_row(ui, theme, "Template W", |ui| unit_slider(ui, &mut st.gcs_w, 1.6..=8.0, unit)).changed();
+                            changed |= prop_row(ui, theme, "Template H", |ui| unit_slider(ui, &mut st.gcs_h, 1.4..=8.0, unit)).changed();
                             if changed || soft_button(ui, "Load Solved GCS Into Sketch", GOLD).clicked() {
                                 st.solve_gcs_live();
                             }
                         }
 
-                        hairline(ui, &theme);
+                        hairline(ui, theme);
 
                         // 3D Finish Controls
                         section_header(ui, "Finish Sketch -> 3D Feature", None);
                         if st.target_face.is_some() {
                             ui.columns(2, |c| {
-                                if toggle_button(&mut c[0], &theme, "Cut Pocket (−)", !st.face_boss, ORANGE).clicked() {
+                                if toggle_button(&mut c[0], theme, "Cut Pocket (−)", !st.face_boss, ORANGE).clicked() {
                                     st.face_boss = false;
                                 }
-                                if toggle_button(&mut c[1], &theme, "Extrude Boss (+)", st.face_boss, theme.accent).clicked() {
+                                if toggle_button(&mut c[1], theme, "Extrude Boss (+)", st.face_boss, theme.accent).clicked() {
                                     st.face_boss = true;
                                 }
                             });
                         }
-                        ui.add(egui::Slider::new(&mut st.depth, 0.1..=12.0).text("Extrude Depth"));
-                        ui.add(egui::Slider::new(&mut st.draft_deg, 0.0..=15.0).text("Draft°"));
+                        prop_row(ui, theme, "Extrude Depth", |ui| unit_slider(ui, &mut st.depth, 0.1..=12.0, unit));
+                        prop_row(ui, theme, "Draft Angle", |ui| ui.add(egui::Slider::new(&mut st.draft_deg, 0.0..=15.0).suffix("°")));
                         if st.target_face.is_none() {
                             ui.checkbox(&mut st.symmetric, "Symmetric Both Sides");
                         }
@@ -2869,24 +3057,7 @@ pub fn show_sketch_hud(
                         };
                         ui.add_enabled_ui(has_profiles, |ui| {
                             if accent_button(ui, finish_lbl, GREEN, StudioTheme::contrast_ink(GREEN)).clicked() {
-                                action = if let Some(tf) = &st.target_face {
-                                    Some(SketchSubmitAction::SketchOnFace {
-                                        body_id: tf.body_id,
-                                        face_index: tf.face_index,
-                                        profiles: st.profiles.clone(),
-                                        depth: st.depth,
-                                        draft_deg: st.draft_deg,
-                                        boss: st.face_boss,
-                                    })
-                                } else {
-                                    Some(SketchSubmitAction::ExtrudeProfiles {
-                                        plane: st.plane,
-                                        profiles: st.profiles.clone(),
-                                        depth: st.depth,
-                                        draft_deg: st.draft_deg,
-                                        symmetric: st.symmetric,
-                                    })
-                                };
+                                finish_clicked = true;
                             }
                         });
 
@@ -2929,18 +3100,6 @@ pub fn show_sketch_hud(
                         });
 
                         ui.add_space(4.0);
-                        if accent_button(
-                            ui,
-                            "Cancel Sketch",
-                            Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 34),
-                            RED,
-                        )
-                        .clicked()
-                        {
-                            close_cancel = true;
-                        }
-
-                        ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(format!("[{}] {}", st.tool.label(), st.status_msg))
                                 .size(9.5)
@@ -2950,12 +3109,42 @@ pub fn show_sketch_hud(
             });
         });
 
-    // 3. Inline Smart Dimension Value Editor Modal (small crisp floating box when editing a dim)
+    if finish_clicked && action.is_none() {
+        if !st.profiles.is_empty() {
+            action = if let Some(tf) = &st.target_face {
+                Some(SketchSubmitAction::SketchOnFace {
+                    body_id: tf.body_id,
+                    face_index: tf.face_index,
+                    profiles: st.profiles.clone(),
+                    depth: st.depth,
+                    draft_deg: st.draft_deg,
+                    boss: st.face_boss,
+                })
+            } else {
+                Some(SketchSubmitAction::ExtrudeProfiles {
+                    plane: st.plane,
+                    profiles: st.profiles.clone(),
+                    depth: st.depth,
+                    draft_deg: st.draft_deg,
+                    symmetric: st.symmetric,
+                })
+            };
+        } else if st.has_geometry() {
+            let open_polylines = extract_open_polylines(&st.sketch);
+            action = Some(SketchSubmitAction::CommitCurves {
+                plane: st.plane,
+                closed_loops: Vec::new(),
+                open_polylines,
+            });
+        }
+    }
+
+    // 3. Inline Smart Dimension Value Editor Modal (crisp floating box below Sketch Ribbon)
     if let Some(ci) = st.editing_constraint {
         let mut commit = false;
         let mut cancel = false;
         egui::Area::new(egui::Id::unique("aether_sketch_dim_edit"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, crate::ribbon::APP_BAR_H + 92.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, TOP_CHROME_H + 10.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme.modal_frame(8).show(ui, |ui| {

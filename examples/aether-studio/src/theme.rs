@@ -7,6 +7,11 @@ use eframe::egui::{
 
 use crate::document::RepInfo;
 use crate::icons::{CadIcon, icon_button};
+use crate::workbenches::LengthUnit;
+
+/// Temporary `egui::Context` key caching the active `ThemePreset` so helper widgets
+/// (`StudioTheme::from_ctx`) stay faithful in Dark Slate, Daylight, Graphite & Blueprint.
+const THEME_PRESET_CTX_KEY: &str = "aether_studio_theme_preset";
 
 /// Embedded IBM Plex Sans Variable font (SIL Open Font License 1.1).
 const IBM_PLEX_SANS: &[u8] = include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Variable.ttf");
@@ -273,6 +278,9 @@ impl StudioTheme {
     }
 
     pub fn from_ctx(ctx: &egui::Context) -> Self {
+        if let Some(preset) = ctx.data(|d| d.get_temp::<ThemePreset>(egui::Id::unique(THEME_PRESET_CTX_KEY))) {
+            return Self::for_preset(preset);
+        }
         let mode = if ctx.global_style().visuals.dark_mode {
             ThemeMode::Dark
         } else {
@@ -334,6 +342,7 @@ pub fn apply_studio_theme(ctx: &egui::Context, mode: ThemeMode) {
 
 /// Installs any named `ThemePreset` onto `egui::Context`.
 pub fn apply_studio_preset(ctx: &egui::Context, preset: ThemePreset) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(THEME_PRESET_CTX_KEY), preset));
     let t = StudioTheme::for_preset(preset);
     let mut style = (*ctx.global_style()).clone();
     style.text_styles.insert(TextStyle::Body, FontId::proportional(12.0));
@@ -641,4 +650,63 @@ pub fn dialog_footer(
         }
     });
     (cancel, apply)
+}
+
+/// Unit-aware CAD slider: displays `kernel_val * unit.factor()` with the active `LengthUnit`
+/// suffix (`mm`, `cm`, `m`, `in`) and converts user edits cleanly back into kernel units.
+pub fn unit_slider(
+    ui: &mut egui::Ui,
+    kernel_val: &mut f64,
+    kernel_range: std::ops::RangeInclusive<f64>,
+    unit: LengthUnit,
+) -> egui::Response {
+    let f = unit.factor().max(1e-9);
+    let mut disp = *kernel_val * f;
+    let lo = *kernel_range.start() * f;
+    let hi = *kernel_range.end() * f;
+    let resp = ui.add(
+        egui::Slider::new(&mut disp, lo..=hi)
+            .suffix(format!(" {}", unit.suffix()))
+            .max_decimals(3),
+    );
+    if resp.changed() {
+        *kernel_val = (disp / f).clamp(*kernel_range.start(), *kernel_range.end());
+    }
+    resp
+}
+
+/// Unit-aware CAD `DragValue`: displays `kernel_val * unit.factor()` with optional prefix & unit
+/// suffix, writing edits cleanly back into kernel units.
+pub fn unit_drag(
+    ui: &mut egui::Ui,
+    kernel_val: &mut f64,
+    speed_kernel: f64,
+    kernel_range: Option<std::ops::RangeInclusive<f64>>,
+    prefix: &str,
+    unit: LengthUnit,
+    show_suffix: bool,
+) -> egui::Response {
+    let f = unit.factor().max(1e-9);
+    let mut disp = *kernel_val * f;
+    let mut dv = egui::DragValue::new(&mut disp)
+        .speed((speed_kernel * f).max(1e-4))
+        .max_decimals(3);
+    if !prefix.is_empty() {
+        dv = dv.prefix(prefix);
+    }
+    if show_suffix {
+        dv = dv.suffix(format!(" {}", unit.suffix()));
+    }
+    if let Some(ref r) = kernel_range {
+        dv = dv.range((*r.start() * f)..=(*r.end() * f));
+    }
+    let resp = ui.add(dv);
+    if resp.changed() {
+        let mut next = disp / f;
+        if let Some(ref r) = kernel_range {
+            next = next.clamp(*r.start(), *r.end());
+        }
+        *kernel_val = next;
+    }
+    resp
 }

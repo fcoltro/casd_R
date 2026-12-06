@@ -350,7 +350,10 @@ pub struct StudioApp {
     pub collapsed_groups: HashSet<String>,
     pub ol_collapsed: bool,
     pub insp_collapsed: bool,
+    pub browser_doc_nodes_open: bool,
     pub open_popover: Option<TopPopover>,
+    pub popover_opened_this_frame: bool,
+    pub context_menu_opened_this_frame: bool,
     pub create_tool: Option<CreateTool>,
     pub params: ToolParams,
 
@@ -374,6 +377,7 @@ pub struct StudioApp {
     pub fail_flash: Option<FailFlash>,
     pub toast: String,
     pub toast_err: bool,
+    pub toast_until: Option<Instant>,
 
     // Overlays
     pub palette_open: bool,
@@ -458,7 +462,10 @@ impl StudioApp {
             collapsed_groups: HashSet::new(),
             ol_collapsed: false,
             insp_collapsed: false,
+            browser_doc_nodes_open: false,
             open_popover: None,
+            popover_opened_this_frame: false,
+            context_menu_opened_this_frame: false,
             create_tool: None,
             params: ToolParams::default(),
             shader_mode: 0,
@@ -478,6 +485,7 @@ impl StudioApp {
             fail_flash: None,
             toast: msg,
             toast_err: false,
+            toast_until: Some(Instant::now() + Duration::from_secs(4)),
             palette_open: false,
             palette_query: String::new(),
             palette_sel: 0,
@@ -611,6 +619,36 @@ impl StudioApp {
     pub fn set_toast(&mut self, msg: impl Into<String>, err: bool) {
         self.toast = msg.into();
         self.toast_err = err;
+        let ttl = if err { 8 } else { 4 };
+        self.toast_until = if self.toast.is_empty() {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_secs(ttl))
+        };
+    }
+
+    /// Clears expired floating status toasts so the 3D canvas stays unobstructed.
+    pub fn clear_expired_toast(&mut self) {
+        if let Some(until) = self.toast_until
+            && Instant::now() >= until
+        {
+            self.toast.clear();
+            self.toast_err = false;
+            self.toast_until = None;
+        }
+    }
+
+    /// Returns smooth opacity `[0.0..=1.0]` for the active floating status toast (fades in final 0.6s).
+    pub fn toast_opacity(&self) -> f32 {
+        let Some(until) = self.toast_until else {
+            return if self.toast.is_empty() { 0.0 } else { 1.0 };
+        };
+        let now = Instant::now();
+        if now >= until {
+            return 0.0;
+        }
+        let rem = (until - now).as_secs_f32();
+        (rem / 0.6).clamp(0.0, 1.0)
     }
 
     /// Executes any `StudioDoc` command inside a panic-safe snapshot so kernel edge cases never crash the UI.
@@ -2291,13 +2329,22 @@ impl StudioApp {
                 let raw = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
                 let snap = if mods.shift { 0.02 } else { 0.1 };
                 gd.value = (raw / snap).round() * snap;
+                let u_scale = self.eng.unit.factor();
+                let u_lbl = self.eng.unit.suffix();
                 let msg = if gd.handle.is_push_pull {
-                    format!("Drag Push/Pull Face #{}: {:+.2}", gd.handle.face_index, gd.value)
+                    format!(
+                        "Drag Push/Pull Face #{}: {:+.2} {u_lbl}",
+                        gd.handle.face_index,
+                        gd.value * u_scale
+                    )
                 } else {
-                    format!("Drag Move {}: {:+.2}", gd.handle.axis_name, gd.value)
+                    format!(
+                        "Drag Move {}: {:+.2} {u_lbl}",
+                        gd.handle.axis_name,
+                        gd.value * u_scale
+                    )
                 };
-                self.toast = msg;
-                self.toast_err = false;
+                self.set_toast(msg, false);
             }
             if resp.drag_stopped() {
                 let gd = self.gizmo_drag.take().unwrap();
@@ -2370,6 +2417,7 @@ impl StudioApp {
             self.open_popover = None;
             self.open_ribbon_group = None;
             self.context_menu_pos = Some(pos);
+            self.context_menu_opened_this_frame = true;
         }
 
         // Primary Click Selection (`1` CV, `2` Edge, `3` Face, `4` Body, `5` Smart All)
@@ -2613,10 +2661,10 @@ impl StudioApp {
                 self.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true);
                 continue;
             }
-            if mods.ctrl && mods.shift && key == egui::Key::O { self.open_project_dialog(); continue; }
+            if mods.ctrl && mods.shift && key == egui::Key::O { self.import_aetherb_dialog(); continue; }
             if mods.ctrl && mods.shift && key == egui::Key::S { self.save_project_dialog(); continue; }
-            if mods.ctrl && key == egui::Key::O { self.import_aetherb_dialog(); continue; }
-            if mods.ctrl && key == egui::Key::S { self.export_file_dialog("aetherb"); continue; }
+            if mods.ctrl && key == egui::Key::O { self.open_project_dialog(); continue; }
+            if mods.ctrl && key == egui::Key::S { self.save_project_quick(); continue; }
             if mods.ctrl && key == egui::Key::K {
                 self.pie_open = false;
                 self.open_popover = None;
@@ -2933,6 +2981,9 @@ impl StudioApp {
 impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.popover_opened_this_frame = false;
+        self.context_menu_opened_this_frame = false;
+        self.clear_expired_toast();
         if self.theme_dirty {
             apply_studio_preset(&ctx, self.theme_preset);
             self.theme_dirty = false;
@@ -3006,7 +3057,7 @@ impl eframe::App for StudioApp {
                 y_axis: cp.v,
                 z_axis: cp.n,
             });
-            if let Some(act) = show_sketch_hud(&ctx, &mut self.sketch, cp_axis) {
+            if let Some(act) = show_sketch_hud(&ctx, &mut self.sketch, cp_axis, &theme, self.eng.unit) {
                 self.apply_sketch_submit(act);
             } else if was_open && !self.sketch.open {
                 // User clicked Cancel Sketch -> restore previous 3D camera cleanly!
@@ -3033,6 +3084,8 @@ impl eframe::App for StudioApp {
         // Keep camera easing, pulsing failure highlight, live modals & sketch preview smooth
         if cam_animating || self.cam.is_animating() || self.fail_flash.is_some() || self.modal.is_some() || self.sketch.open {
             ctx.request_repaint();
+        } else if self.toast_until.is_some() && !self.toast.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
 }
@@ -3190,7 +3243,7 @@ mod tests {
         let mut out = ctx.run_ui(input, |ui| {
             let c = ui.ctx().clone();
             app.sketch.paint_viewport_overlay(ui.painter(), &app.last_vp, vp_rect, &theme);
-            let _ = show_sketch_hud(&c, &mut app.sketch, None);
+            let _ = show_sketch_hud(&c, &mut app.sketch, None, &theme, app.eng.unit);
         });
         assert!(!out.shapes.is_empty(), "sketch ribbon, palette & overlay must paint cleanly");
         out.textures_delta.clear();
@@ -3670,6 +3723,125 @@ mod tests {
             app.show_viewport_nav_bar(&c);
         });
         assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn ui_polish_p0_p1_theme_fidelity_units_toast_narrow_window_sketch_ribbon_and_all_2col_dialogs() {
+        use crate::workbenches::LengthUnit;
+
+        // 1. ThemePreset context fidelity: StudioTheme::from_ctx preserves Graphite & Blueprint!
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        for preset in ThemePreset::ALL {
+            apply_studio_preset(&ctx, preset);
+            let expected = StudioTheme::for_preset(preset);
+            let resolved = StudioTheme::from_ctx(&ctx);
+            assert_eq!(resolved.accent, expected.accent, "from_ctx accent mismatch for {preset:?}");
+            assert_eq!(resolved.ribbon_bg, expected.ribbon_bg, "from_ctx ribbon_bg mismatch for {preset:?}");
+            assert_eq!(resolved.app_bar_bg, expected.app_bar_bg, "from_ctx app_bar_bg mismatch for {preset:?}");
+        }
+
+        // 2. Auto-expiring toast lifecycle
+        let mut app = StudioApp::new_headless();
+        app.set_toast("Saved part", false);
+        assert!(app.toast_opacity() > 0.9);
+        app.toast_until = Some(Instant::now() - Duration::from_secs(1));
+        app.clear_expired_toast();
+        assert!(app.toast.is_empty());
+        assert_eq!(app.toast_opacity(), 0.0);
+
+        // 3. Quick .aetherproj save directly to active_file_path
+        let tmp_proj = std::env::temp_dir().join("aether_studio_quick_save_test.aetherproj");
+        app.active_file_path = Some(tmp_proj.to_string_lossy().to_string());
+        app.save_project_quick();
+        assert!(!app.toast_err, "quick project save failed: {}", app.toast);
+        let saved_bytes = std::fs::read(&tmp_proj).expect("quick-saved .aetherproj exists");
+        let _ = std::fs::remove_file(&tmp_proj);
+        assert!(crate::project_io::decode_project_bytes(&saved_bytes).is_ok());
+
+        // 4. Narrow 1024x720 window stress pass: 6 open tabs, Blueprint & Daylight themes,
+        //    unified HiDPI Sketch Ribbon, collapsed/expanded Browser nodes, and ALL 20 2-col CreateTool dialogs!
+        for _ in 0..5 {
+            app.new_document_tab("empty");
+        }
+        assert_eq!(app.tab_summaries().len(), 6);
+        app.eng.unit = LengthUnit::Inch;
+        app.section_axis = 1;
+        app.section_pos = 2.0;
+
+        let narrow_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 720.0));
+        app.last_viewport_rect = narrow_rect;
+        app.last_vp = app.cam.view_proj(narrow_rect.width() / narrow_rect.height());
+
+        let all_tools = [
+            CreateTool::CurveSpline,
+            CreateTool::CurveCircle,
+            CreateTool::CurveSlot,
+            CreateTool::CurveLine,
+            CreateTool::Box,
+            CreateTool::Cylinder,
+            CreateTool::Sphere,
+            CreateTool::Loft,
+            CreateTool::Sweep,
+            CreateTool::Square,
+            CreateTool::Xnurbs,
+            CreateTool::G2Fillet,
+            CreateTool::Revolve,
+            CreateTool::ClassA,
+            CreateTool::Subd,
+            CreateTool::Sdf,
+            CreateTool::Mirror,
+            CreateTool::Array,
+            CreateTool::PlaneCut,
+            CreateTool::Thicken,
+        ];
+        for (idx, tool) in all_tools.into_iter().enumerate() {
+            let preset = ThemePreset::ALL[idx % ThemePreset::ALL.len()];
+            app.set_theme_preset(preset);
+            apply_studio_preset(&ctx, preset);
+            app.browser_doc_nodes_open = idx % 2 == 1;
+            app.create_tool = Some(tool);
+            let input = egui::RawInput {
+                screen_rect: Some(narrow_rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let c = ui.ctx().clone();
+                app.show_solidcraft_app_bar(&c);
+                app.show_solidcraft_ribbon(&c);
+                app.show_viewport_status_bar(&c);
+                app.show_outliner(&c);
+                app.show_top_right_rig(&c);
+                app.show_inspector(&c);
+                app.show_viewport_nav_bar(&c);
+                app.show_history_timeline_bar(&c);
+            });
+            assert!(!out.shapes.is_empty(), "empty frame for narrow window / {tool:?}");
+            out.textures_delta.clear();
+        }
+        app.create_tool = None;
+
+        // 5. Unified Full-Width HiDPI 2D Sketch Ribbon + Sketch Palette on 1024x720 in Blueprint theme
+        app.set_theme_preset(ThemePreset::Blueprint);
+        apply_studio_preset(&ctx, ThemePreset::Blueprint);
+        app.open_sketch_context();
+        app.sketch.load_preset_shape("plate_hole");
+        let theme = app.theme();
+        let input = egui::RawInput {
+            screen_rect: Some(narrow_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            app.show_solidcraft_app_bar(&c);
+            app.show_outliner(&c);
+            app.show_top_right_rig(&c);
+            app.show_viewport_nav_bar(&c);
+            let _ = show_sketch_hud(&c, &mut app.sketch, None, &theme, app.eng.unit);
+            app.show_history_timeline_bar(&c);
+        });
+        assert!(!out.shapes.is_empty(), "unified HiDPI Sketch Ribbon must render cleanly on 1024x720");
         out.textures_delta.clear();
     }
 }

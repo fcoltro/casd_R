@@ -483,8 +483,8 @@ pub fn show_radial_pie_menu(
     ctx: &egui::Context,
     center: Pos2,
     items: &[PieItem],
+    theme: &StudioTheme,
 ) -> Option<&'static str> {
-    let theme = StudioTheme::from_ctx(ctx);
     let mut chosen: Option<&'static str> = None;
     let screen = ctx.content_rect();
     let r_in = 34.0_f32;

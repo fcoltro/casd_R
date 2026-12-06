@@ -180,7 +180,7 @@ fn icon_for_history_op(op: &str) -> StudioIcon {
 }
 
 /// Flat monochrome `StudioIcon` square button for the App Bar & Floating Viewport Nav Bar.
-fn flat_svg_btn(
+pub(crate) fn flat_svg_btn(
     ui: &mut egui::Ui,
     icon: StudioIcon,
     size: f32,
@@ -222,7 +222,7 @@ fn flat_svg_btn(
 }
 
 /// Large `26px` HiDPI CAD icon centered above a concise `9.8px` label inside a Ribbon group.
-fn ribbon_tool_btn(
+pub(crate) fn ribbon_tool_btn(
     ui: &mut egui::Ui,
     theme: &StudioTheme,
     icon: StudioIcon,
@@ -279,7 +279,7 @@ fn ribbon_tool_btn(
 }
 
 /// Subtle `1px` vertical divider between Ribbon groups.
-fn ribbon_group_divider(ui: &mut egui::Ui, theme: &StudioTheme) {
+pub(crate) fn ribbon_group_divider(ui: &mut egui::Ui, theme: &StudioTheme) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 56.0), Sense::hover());
     ui.painter().line_segment(
         [
@@ -452,11 +452,27 @@ impl StudioApp {
                                     self.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true);
                                     ui.close();
                                 }
-                                if ui.button("Load Starter Mechanical Scene").clicked() {
-                                    self.preset_name = "starter".into();
-                                    self.exec_cmd(r#"{"op":"preset","preset":"starter"}"#, true);
-                                    ui.close();
-                                }
+                                ui.menu_button("Load Sample Scene ▸", |ui| {
+                                    ui.set_min_width(216.0);
+                                    for (key, lbl) in [
+                                        ("starter", "Starter Mechanical"),
+                                        ("surfacing", "Studio Surfacing & xNURBS"),
+                                        ("archimedes", "Archimedes Sphere \\ Cyl"),
+                                        ("class_a", "Class-A G3 Fender"),
+                                        ("subd_sculpture", "SubD Valence-5 Sculpture"),
+                                        ("empty", "Empty Canvas"),
+                                    ] {
+                                        let active = self.preset_name == key;
+                                        let txt = if active { format!("● {lbl}") } else { format!("○ {lbl}") };
+                                        if ui.button(txt).clicked() {
+                                            self.preset_name = key.into();
+                                            self.cancel_modal(true);
+                                            self.rep_filter = crate::app::RepFilter::All;
+                                            self.exec_cmd(&format!(r#"{{"op":"preset","preset":"{key}"}}"#), true);
+                                            ui.close();
+                                        }
+                                    }
+                                });
                                 if !self.prefs.recent_files.is_empty() {
                                     ui.separator();
                                     ui.label(RichText::new("RECENT FILES").size(9.4).color(theme.muted));
@@ -472,19 +488,23 @@ impl StudioApp {
                                     }
                                 }
                                 ui.separator();
-                                if ui.button("Open Full Project (.aetherproj) Ctrl+⇧O").clicked() {
+                                if ui.button("Open Project (.aetherproj)      Ctrl+O").clicked() {
                                     self.open_project_dialog();
                                     ui.close();
                                 }
-                                if ui.button("Save Full Project (.aetherproj) Ctrl+⇧S").clicked() {
+                                if ui.button("Save Project (.aetherproj)      Ctrl+S").clicked() {
+                                    self.save_project_quick();
+                                    ui.close();
+                                }
+                                if ui.button("Save Project As...              Ctrl+⇧S").clicked() {
                                     self.save_project_dialog();
                                     ui.close();
                                 }
-                                if ui.button("Open Native Binary (.aetherb)   Ctrl+O").clicked() {
+                                if ui.button("Open Solid Binary (.aetherb)    Ctrl+⇧O").clicked() {
                                     self.import_aetherb_dialog();
                                     ui.close();
                                 }
-                                if ui.button("Save Solid Binary (.aetherb)    Ctrl+S").clicked() {
+                                if ui.button("Export Solid Binary (.aetherb)").clicked() {
                                     self.export_file_dialog("aetherb");
                                     ui.close();
                                 }
@@ -541,6 +561,9 @@ impl StudioApp {
                         .clicked()
                         {
                             self.open_popover = if file_pop_open { None } else { Some(TopPopover::File) };
+                            if self.open_popover.is_some() {
+                                self.popover_opened_this_frame = true;
+                            }
                         }
                         if flat_svg_btn(
                             ui,
@@ -549,11 +572,11 @@ impl StudioApp {
                             false,
                             true,
                             theme.accent,
-                            "Save Native Binary Solid (.aetherb, Ctrl+S)",
+                            "Save Project (.aetherproj, Ctrl+S)",
                         )
                         .clicked()
                         {
-                            self.export_file_dialog("aetherb");
+                            self.save_project_quick();
                         }
                         if flat_svg_btn(
                             ui,
@@ -589,71 +612,84 @@ impl StudioApp {
                             Stroke::new(1.0, bar_stroke),
                         );
 
-                        // Multi-Document Tab Strip (switchable tabs + close × + '+' new tab)
-                        for tab in &tabs {
-                            let tab_bg = if tab.active {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 20)
-                            } else {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 6)
-                            };
-                            let tab_stroke = if tab.active {
-                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 150))
-                            } else {
-                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16))
-                            };
-                            Frame::NONE
-                                .fill(tab_bg)
-                                .stroke(tab_stroke)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(8, 2))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                                        ui.painter().circle_filled(
-                                            dr.center(),
-                                            3.0,
-                                            if tab.dirty { GOLD } else { GREEN },
-                                        );
-                                        let title_resp = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(&tab.title)
-                                                        .size(10.8)
-                                                        .strong()
-                                                        .color(if tab.active { bar_fg } else { bar_muted }),
-                                                )
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_cursor(CursorIcon::PointingHand)
-                                            .on_hover_text(format!("{} ({} bodies) — Click to switch", tab.title, tab.body_count));
-                                        if title_resp.clicked() && !tab.active {
-                                            switch_tab = Some(tab.id);
-                                        }
-                                        if tab.active {
-                                            ui.label(
-                                                RichText::new(format!("· {}", tab.body_count))
-                                                    .size(9.4)
-                                                    .color(bar_muted),
-                                            );
-                                        }
-                                        if tabs.len() > 1 {
-                                            let x_resp = ui
-                                                .add(
-                                                    egui::Label::new(
-                                                        RichText::new("×").size(11.0).color(bar_muted),
-                                                    )
-                                                    .sense(Sense::click()),
-                                                )
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .on_hover_text("Close Document Tab");
-                                            if x_resp.clicked() {
-                                                close_tab_id = Some(tab.id);
-                                            }
-                                        }
-                                    });
+                        // Bounded scrollable Multi-Document Tab Strip (prevents narrow-window overflow)
+                        let max_tabs_w = (screen.width() - 560.0).clamp(120.0, 620.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("aether_sc_tabs_scroll")
+                            .max_width(max_tabs_w)
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for tab in &tabs {
+                                        let tab_bg = if tab.active {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 6)
+                                        };
+                                        let tab_stroke = if tab.active {
+                                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 150))
+                                        } else {
+                                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16))
+                                        };
+                                        Frame::NONE
+                                            .fill(tab_bg)
+                                            .stroke(tab_stroke)
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::symmetric(8, 2))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                                    ui.painter().circle_filled(
+                                                        dr.center(),
+                                                        3.0,
+                                                        if tab.dirty { GOLD } else { GREEN },
+                                                    );
+                                                    let title_w = (tab.title.len() as f32 * 6.4).clamp(44.0, 128.0);
+                                                    let title_resp = ui
+                                                        .add_sized(
+                                                            Vec2::new(title_w, 16.0),
+                                                            egui::Label::new(
+                                                                RichText::new(&tab.title)
+                                                                    .size(10.8)
+                                                                    .strong()
+                                                                    .color(if tab.active { bar_fg } else { bar_muted }),
+                                                            )
+                                                            .truncate()
+                                                            .sense(Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .on_hover_text(format!("{} ({} bodies) — Click to switch", tab.title, tab.body_count));
+                                                    if title_resp.clicked() && !tab.active {
+                                                        switch_tab = Some(tab.id);
+                                                    }
+                                                    if tab.active {
+                                                        ui.label(
+                                                            RichText::new(format!("· {}", tab.body_count))
+                                                                .size(9.4)
+                                                                .color(bar_muted),
+                                                        );
+                                                    }
+                                                    if tabs.len() > 1 {
+                                                        let x_resp = ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    RichText::new("×").size(11.0).color(bar_muted),
+                                                                )
+                                                                .sense(Sense::click()),
+                                                            )
+                                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                                            .on_hover_text("Close Document Tab");
+                                                        if x_resp.clicked() {
+                                                            close_tab_id = Some(tab.id);
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                    }
                                 });
-                        }
+                            });
 
                         // "+" New Document Tab button (Ctrl+T)
                         let plus_btn = egui::Button::new(RichText::new("+").size(12.5).strong().color(bar_muted))
@@ -722,20 +758,29 @@ impl StudioApp {
                                 },
                             );
 
-                            // Units ComboBox
-                            let mut cur_unit = self.eng.unit;
-                            egui::ComboBox::from_id_salt("aether_sc_units")
-                                .width(46.0)
-                                .selected_text(RichText::new(cur_unit.suffix()).monospace().size(10.2))
-                                .show_ui(ui, |ui| {
+                            // Units Menu (styled seamlessly for the dark App Bar across all 4 presets)
+                            ui.menu_button(
+                                RichText::new(format!("{} ▾", self.eng.unit.suffix()))
+                                    .monospace()
+                                    .size(10.4)
+                                    .color(bar_fg),
+                                |ui| {
+                                    ui.set_min_width(126.0);
+                                    ui.label(RichText::new("DISPLAY UNITS").size(9.2).color(theme.muted));
                                     for u in LengthUnit::ALL {
-                                        ui.selectable_value(&mut cur_unit, u, u.suffix());
+                                        let active = self.eng.unit == u;
+                                        let lbl = format!("{} {}", if active { "●" } else { "○" }, u.suffix());
+                                        if ui
+                                            .button(RichText::new(lbl).monospace().color(if active { theme.accent } else { theme.text }))
+                                            .clicked()
+                                        {
+                                            self.eng.unit = u;
+                                            self.persist_prefs();
+                                            ui.close();
+                                        }
                                     }
-                                });
-                            if cur_unit != self.eng.unit {
-                                self.eng.unit = cur_unit;
-                                self.persist_prefs();
-                            }
+                                },
+                            );
 
                             // fx Parameters pill
                             let fx_open = self.eng.formulas.open;
@@ -825,6 +870,7 @@ impl StudioApp {
             .stroke(Stroke::new(1.0, theme.border))
             .inner_margin(Margin::symmetric(8, 4));
 
+        let prev_open_group = self.open_ribbon_group;
         let mut open_group = self.open_ribbon_group;
         let mut open_x = self.ribbon_dropdown_x;
         let mut pending_action: Option<&'static str> = None;
@@ -1239,7 +1285,13 @@ impl StudioApp {
         self.ribbon_dropdown_x = open_x;
 
         // Render active Ribbon dropdown menu (Workspace Switcher or Group footer dropdown)
-        self.show_ribbon_dropdown(ctx, &theme, &mut pending_action, &mut pending_tool);
+        self.show_ribbon_dropdown(
+            ctx,
+            &theme,
+            prev_open_group == self.open_ribbon_group,
+            &mut pending_action,
+            &mut pending_tool,
+        );
 
         if let Some(tool) = pending_tool {
             self.open_ribbon_group = None;
@@ -1259,6 +1311,7 @@ impl StudioApp {
         &mut self,
         ctx: &egui::Context,
         theme: &StudioTheme,
+        can_dismiss_outside: bool,
         pending_action: &mut Option<&'static str>,
         pending_tool: &mut Option<CreateTool>,
     ) {
@@ -1270,7 +1323,7 @@ impl StudioApp {
         let mut close_now = false;
         let is_dark = theme.mode == ThemeMode::Dark;
 
-        egui::Area::new(egui::Id::unique("aether_sc_ribbon_dropdown"))
+        let area_resp = egui::Area::new(egui::Id::unique("aether_sc_ribbon_dropdown"))
             .fixed_pos(Pos2::new(x, screen.top() + TOP_CHROME_H + 2.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -1477,6 +1530,14 @@ impl StudioApp {
                 });
             });
 
+        if !close_now
+            && can_dismiss_outside
+            && ctx.input(|i| i.pointer.any_pressed())
+            && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+            && !area_resp.response.rect.contains(pos)
+        {
+            close_now = true;
+        }
         if close_now {
             self.open_ribbon_group = None;
         }
@@ -1654,38 +1715,73 @@ impl StudioApp {
                 });
         }
 
-        // Subtle floating status toast cleanly above the Viewport Nav Pill
-        if !self.toast.is_empty() {
+        // Subtle auto-fading status toast cleanly above the Viewport Nav Pill
+        // (automatically hidden while TopPopover::Shade is open so they never collide)
+        let toast_alpha = self.toast_opacity();
+        let mut dismiss_toast = false;
+        if !self.toast.is_empty()
+            && toast_alpha > 0.02
+            && self.open_popover != Some(TopPopover::Shade)
+        {
             egui::Area::new(egui::Id::unique("aether_toast"))
                 .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -(HISTORY_BAR_H + 48.0)))
-                .interactable(false)
+                .interactable(self.toast_err)
                 .show(ctx, |ui| {
                     let frame = if self.toast_err {
                         theme
                             .panel_frame(5)
-                            .fill(match theme.mode {
-                                ThemeMode::Dark => Color32::from_rgba_unmultiplied(54, 18, 24, 240),
-                                ThemeMode::Light => Color32::from_rgba_unmultiplied(254, 236, 238, 246),
-                            })
-                            .stroke(Stroke::new(1.0, RED))
+                            .fill(
+                                match theme.mode {
+                                    ThemeMode::Dark => Color32::from_rgba_unmultiplied(54, 18, 24, 240),
+                                    ThemeMode::Light => Color32::from_rgba_unmultiplied(254, 236, 238, 246),
+                                }
+                                .gamma_multiply(toast_alpha),
+                            )
+                            .stroke(Stroke::new(1.0, RED.gamma_multiply(toast_alpha)))
                     } else {
-                        theme.panel_frame(5)
+                        theme
+                            .panel_frame(5)
+                            .fill(theme.panel_bg.gamma_multiply(toast_alpha))
+                            .stroke(Stroke::new(1.0, theme.border.gamma_multiply(toast_alpha)))
                     };
                     frame.show(ui, |ui| {
-                        let msg_col = if self.toast_err {
-                            match theme.mode {
-                                ThemeMode::Dark => Color32::from_rgb(254, 202, 202),
-                                ThemeMode::Light => Color32::from_rgb(153, 27, 27),
+                        ui.horizontal(|ui| {
+                            let msg_col = if self.toast_err {
+                                match theme.mode {
+                                    ThemeMode::Dark => Color32::from_rgb(254, 202, 202),
+                                    ThemeMode::Light => Color32::from_rgb(153, 27, 27),
+                                }
+                            } else {
+                                theme.text
                             }
-                        } else {
-                            theme.text
-                        };
-                        ui.label(RichText::new(&self.toast).size(10.4).color(msg_col));
+                            .gamma_multiply(toast_alpha);
+                            ui.label(RichText::new(&self.toast).size(10.4).color(msg_col));
+                            if self.toast_err
+                                && ui
+                                    .add(
+                                        egui::Label::new(RichText::new("×").size(11.5).strong().color(msg_col))
+                                            .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Dismiss alert")
+                                    .clicked()
+                            {
+                                dismiss_toast = true;
+                            }
+                        });
                     });
                 });
         }
+        if dismiss_toast {
+            self.toast.clear();
+            self.toast_err = false;
+            self.toast_until = None;
+        }
 
-        // Floating Bottom-Center Viewport Nav Pill (or Live Modal Strip)
+        // Floating Bottom-Center Viewport Nav Pill (or Unit-Scaled Live Modal Strip)
+        let u_scale = self.eng.unit.factor();
+        let u_lbl = self.eng.unit.suffix();
+        let compact_nav = ctx.content_rect().width() < 1180.0;
         egui::Area::new(egui::Id::unique("aether_vp_nav_pill"))
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -(HISTORY_BAR_H + 6.0)))
             .show(ctx, |ui| {
@@ -1702,12 +1798,24 @@ impl StudioApp {
                             let (tag, val, hint) = match &m.kind {
                                 ModalKind::Move { axis, vec, .. } => (
                                     "MOVE (G)",
-                                    format!("{} · Δ ({:.2}, {:.2}, {:.2})", axis.label(), vec.x, vec.y, vec.z),
+                                    format!(
+                                        "{} · Δ ({:.2}, {:.2}, {:.2}) {u_lbl}",
+                                        axis.label(),
+                                        vec.x * u_scale,
+                                        vec.y * u_scale,
+                                        vec.z * u_scale
+                                    ),
                                     "X/Y/Z Axis · ⇧X/Y/Z Plane · Tab Type · RMB/Enter OK · Esc Cancel",
                                 ),
                                 ModalKind::MoveCv { cv_index, axis, vec, .. } => (
                                     "DRAG CV (G)",
-                                    format!("#{cv_index} · {} · Δ ({:.2}, {:.2}, {:.2})", axis.label(), vec.x, vec.y, vec.z),
+                                    format!(
+                                        "#{cv_index} · {} · Δ ({:.2}, {:.2}, {:.2}) {u_lbl}",
+                                        axis.label(),
+                                        vec.x * u_scale,
+                                        vec.y * u_scale,
+                                        vec.z * u_scale
+                                    ),
                                     "X/Y/Z Axis · Tab Type · RMB/Enter OK · Esc Cancel",
                                 ),
                                 ModalKind::Rotate { axis, deg, .. } => (
@@ -1722,32 +1830,32 @@ impl StudioApp {
                                 ),
                                 ModalKind::Bevel { value, segments, .. } => (
                                     if *value >= 0.0 { "FILLET (B+)" } else { "CHAMFER (B−)" },
-                                    format!("{:.2} ({segments} segs)", value.abs()),
+                                    format!("{:.2} {u_lbl} ({segments} segs)", value.abs() * u_scale),
                                     "Drag + Fillet / − Chamfer · D Segs · Tab Type · RMB/Enter OK",
                                 ),
                                 ModalKind::PushPull { face_index, value, .. } => (
                                     "PUSH / PULL (E)",
-                                    format!("Face #{face_index} · {:+.2}", value),
+                                    format!("Face #{face_index} · {:+.2} {u_lbl}", value * u_scale),
                                     "Drag Normal · Tab Type · RMB/Enter OK · Esc Cancel",
                                 ),
                                 ModalKind::Shell { face_index, thickness, .. } => (
                                     "SHELL (O)",
-                                    format!("Face #{face_index} · t={thickness:.2}"),
+                                    format!("Face #{face_index} · t={:.2} {u_lbl}", thickness * u_scale),
                                     "Drag Wall · Tab Type · RMB/Enter OK · Esc Cancel",
                                 ),
                                 ModalKind::ExtrudeCurve { depth, .. } => (
                                     "EXTRUDE CURVE (E)",
-                                    format!("depth={depth:.2}"),
+                                    format!("depth={:.2} {u_lbl}", depth * u_scale),
                                     "Drag Depth · Tab Type · RMB/Enter OK · Esc Cancel",
                                 ),
                                 ModalKind::Pipe { radius, .. } => (
                                     "PIPE (P)",
-                                    format!("R={radius:.2}"),
+                                    format!("R={:.2} {u_lbl}", radius * u_scale),
                                     "Drag Radius · Tab Type · RMB/Enter OK · Esc Cancel",
                                 ),
                                 ModalKind::OffsetCurve { distance, .. } => (
                                     "OFFSET CURVE (O)",
-                                    format!("{:+.2}", distance),
+                                    format!("{:+.2} {u_lbl}", distance * u_scale),
                                     "Drag Offset · Tab Type · RMB/Enter OK · Esc Cancel",
                                 ),
                             };
@@ -1757,16 +1865,18 @@ impl StudioApp {
                             return;
                         }
 
-                        // Compact Selection Mode Segmented Pills (`1 CV` .. `5 All`)
+                        // Responsive Selection Mode Segmented Pills (`1 CV`..`5 All`, compact `1`..`5` on <1180px)
                         let modes = [
-                            (SelectMode::Cv,   "1 CV",   VIOLET, "Control Vertex Mode (1) — Select CV + G to drag live in 3D"),
-                            (SelectMode::Edge, "2 Edge", GOLD,   "Edge Mode (2) — Tangent Propagation + Fillet/Chamfer (B)"),
-                            (SelectMode::Face, "3 Face", ORANGE, "Face Mode (3) — Push/Pull (E), Shell (O), Sketch (K), CPlane (Space)"),
-                            (SelectMode::Body, "4 Body", ACCENT, "Body Mode (4) — Move (G), Rotate (R), Scale (S), Boolean (Q)"),
-                            (SelectMode::All,  "5 All",  GREEN,  "Smart All Mode (5) — Auto-picks Edges, Curves, Faces & Bodies"),
+                            (SelectMode::Cv,   "1 CV",   "1", VIOLET, "Control Vertex Mode (1) — Select CV + G to drag live in 3D"),
+                            (SelectMode::Edge, "2 Edge", "2", GOLD,   "Edge Mode (2) — Tangent Propagation + Fillet/Chamfer (B)"),
+                            (SelectMode::Face, "3 Face", "3", ORANGE, "Face Mode (3) — Push/Pull (E), Shell (O), Sketch (K), CPlane (Space)"),
+                            (SelectMode::Body, "4 Body", "4", ACCENT, "Body Mode (4) — Move (G), Rotate (R), Scale (S), Boolean (Q)"),
+                            (SelectMode::All,  "5 All",  "5", GREEN,  "Smart All Mode (5) — Auto-picks Edges, Curves, Faces & Bodies"),
                         ];
-                        for (mode, lbl, col, tip) in modes {
+                        for (mode, lbl_full, lbl_short, col, tip) in modes {
                             let active = self.select_mode == mode;
+                            let lbl = if compact_nav { lbl_short } else { lbl_full };
+                            let pill_w = if compact_nav { 26.0 } else { 48.0 };
                             let btn = egui::Button::new(
                                 RichText::new(lbl)
                                     .size(10.0)
@@ -1780,7 +1890,7 @@ impl StudioApp {
                             ))
                             .corner_radius(CornerRadius::same(6));
                             if ui
-                                .add_sized(Vec2::new(48.0, 24.0), btn)
+                                .add_sized(Vec2::new(pill_w, 24.0), btn)
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .on_hover_text(tip)
                                 .clicked()
@@ -1802,7 +1912,7 @@ impl StudioApp {
                         ))
                         .corner_radius(CornerRadius::same(6));
                         if ui
-                            .add_sized(Vec2::new(36.0, 24.0), box_btn)
+                            .add_sized(Vec2::new(if compact_nav { 30.0 } else { 36.0 }, 24.0), box_btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text("Toggle Marquee Box Select (V) — L→R Window / R→L Crossing (or Ctrl+LMB anytime)")
                             .clicked()
@@ -1875,6 +1985,9 @@ impl StudioApp {
                         .clicked()
                         {
                             self.open_popover = if shade_open { None } else { Some(TopPopover::Shade) };
+                            if self.open_popover.is_some() {
+                                self.popover_opened_this_frame = true;
+                            }
                         }
                         if flat_svg_btn(
                             ui,
@@ -1958,7 +2071,7 @@ impl StudioApp {
         let mut open_shade = false;
         let mut close_now = false;
 
-        egui::Area::new(egui::Id::unique("aether_vp_ctx_menu"))
+        let area_resp = egui::Area::new(egui::Id::unique("aether_vp_ctx_menu"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -2041,12 +2154,21 @@ impl StudioApp {
                 });
             });
 
+        if !close_now
+            && !self.context_menu_opened_this_frame
+            && ctx.input(|i| i.pointer.any_pressed())
+            && let Some(p) = ctx.input(|i| i.pointer.interact_pos())
+            && !area_resp.response.rect.contains(p)
+        {
+            close_now = true;
+        }
         if close_now {
             self.context_menu_pos = None;
         }
         if open_shade {
             self.context_menu_pos = None;
             self.open_popover = Some(TopPopover::Shade);
+            self.popover_opened_this_frame = true;
         }
         if let Some(bid) = rename_id {
             self.context_menu_pos = None;

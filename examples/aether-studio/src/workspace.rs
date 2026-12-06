@@ -338,6 +338,40 @@ impl StudioApp {
         }
     }
 
+    /// Quick-saves directly to the active `.aetherproj` path (`Ctrl+S`), or prompts Save As if unsaved.
+    pub fn save_project_quick(&mut self) {
+        self.open_popover = None;
+        if let Some(path_str) = self.active_file_path.clone()
+            && path_str.to_ascii_lowercase().ends_with(".aetherproj")
+        {
+            match encode_project_bytes(
+                &self.doc,
+                &self.cam,
+                &self.named_views,
+                &self.eng.formulas.rows,
+            ) {
+                Ok(bytes) => match std::fs::write(&path_str, &bytes) {
+                    Ok(()) => {
+                        let short = Path::new(&path_str)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&path_str);
+                        self.prefs.record_recent(&path_str);
+                        self.persist_prefs();
+                        self.set_toast(
+                            format!("Saved '{short}' ({} KB)", bytes.len().div_ceil(1024)),
+                            false,
+                        );
+                    }
+                    Err(e) => self.set_toast(format!("Failed saving project: {e}"), true),
+                },
+                Err(e) => self.set_toast(e, true),
+            }
+            return;
+        }
+        self.save_project_dialog();
+    }
+
     /// Saves the complete multi-body workspace, formulas, camera & named views to `.aetherproj`.
     pub fn save_project_dialog(&mut self) {
         self.open_popover = None;

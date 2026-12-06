@@ -718,7 +718,7 @@ impl StudioApp {
             .open(&mut open)
             .resizable(true)
             .default_width(430.0)
-            .default_pos(Pos2::new(360.0, 90.0))
+            .default_pos(Pos2::new(290.0, crate::ribbon::TOP_CHROME_H + 14.0))
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new("Pure-Rust topological equation evaluator (+, -, *, /, ^, sin/cos/tan/sqrt/min/max/rad/deg/pi)")
@@ -819,6 +819,7 @@ impl StudioApp {
         egui::Window::new(format!("2D Technical Drawing — {title} (4-View HLR)"))
             .open(&mut open)
             .resizable(true)
+            .default_pos(Pos2::new(296.0, crate::ribbon::TOP_CHROME_H + 18.0))
             .default_size(Vec2::new(660.0, 480.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -881,6 +882,7 @@ impl StudioApp {
         egui::Window::new("Sheet Metal 2D Flat Pattern & Concave Nesting")
             .open(&mut open)
             .resizable(true)
+            .default_pos(Pos2::new(308.0, crate::ribbon::TOP_CHROME_H + 22.0))
             .default_size(Vec2::new(620.0, 420.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -932,6 +934,7 @@ impl StudioApp {
         egui::Window::new("GD&T Monte-Carlo Tolerance Stack-Up Distribution")
             .open(&mut open)
             .resizable(true)
+            .default_pos(Pos2::new(320.0, crate::ribbon::TOP_CHROME_H + 26.0))
             .default_size(Vec2::new(480.0, 270.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
