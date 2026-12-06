@@ -1703,6 +1703,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernel-cam"
+version = "0.1.0"
+dependencies = [
+ "kernel-brep",
+ "kernel-math",
+]
+
+[[package]]
 name = "kernel-class-a"
 version = "0.1.0"
 dependencies = [
@@ -1716,6 +1724,7 @@ version = "0.1.0"
 dependencies = [
  "kernel-assembly",
  "kernel-brep",
+ "kernel-cam",
  "kernel-class-a",
  "kernel-diag",
  "kernel-fillet",
@@ -1805,6 +1814,7 @@ dependencies = [
 name = "kernel-sdk"
 version = "0.1.0"
 dependencies = [
+ "kernel-assembly",
  "kernel-brep",
  "kernel-class-a",
  "kernel-diag",

@@ -1,11 +1,17 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use kernel_brep::{BRep, Face, FeatureId, ProvenanceOp, Solid, SolidId, SurfaceGeom, VertexId};
-use kernel_geom::Plane;
-use kernel_math::DVec3;
+use kernel_assembly::{Assembly, InstanceId, Mate3D, PartId, RigidTransform};
+use kernel_brep::{
+    BRep, Face, FeatureId, ProvenanceOp, Solid, SolidId, SolidOracle, SurfaceGeom, TrimmedBRep,
+    TrimmedSolid, VertexId,
+};
+use kernel_geom::{Axis3, BezierSurface, Cone, Cylinder, NurbsSurface, Plane, Sphere, Torus};
+use kernel_math::{DVec2, DVec3, IntervalBox3};
 
 const MAGIC: &[u8; 4] = b"AETH";
+const MAGIC_TRIMMED: &[u8; 4] = b"AETT";
+const MAGIC_ASSEMBLY: &[u8; 4] = b"AETA";
 const FORMAT_VERSION: u16 = 1;
 
 /// Error returned when encoding or decoding native binary `.aetherb` kernel snapshots.
@@ -322,6 +328,733 @@ pub fn decode_brep_solid_binary(bytes: &[u8]) -> Result<(BRep, SolidId), BinaryI
     Ok((decoded.brep, decoded.solid_id))
 }
 
+fn write_vec3(buf: &mut Vec<u8>, v: DVec3) {
+    buf.extend_from_slice(&v.x.to_le_bytes());
+    buf.extend_from_slice(&v.y.to_le_bytes());
+    buf.extend_from_slice(&v.z.to_le_bytes());
+}
+
+fn read_vec3(data: &[u8], cursor: &mut usize) -> Result<DVec3, BinaryIoError> {
+    Ok(DVec3::new(
+        read_f64(data, cursor)?,
+        read_f64(data, cursor)?,
+        read_f64(data, cursor)?,
+    ))
+}
+
+fn write_axis3(buf: &mut Vec<u8>, ax: Axis3) {
+    write_vec3(buf, ax.origin);
+    write_vec3(buf, ax.x_axis);
+    write_vec3(buf, ax.y_axis);
+    write_vec3(buf, ax.z_axis);
+}
+
+fn read_axis3(data: &[u8], cursor: &mut usize) -> Result<Axis3, BinaryIoError> {
+    Ok(Axis3 {
+        origin: read_vec3(data, cursor)?,
+        x_axis: read_vec3(data, cursor)?,
+        y_axis: read_vec3(data, cursor)?,
+        z_axis: read_vec3(data, cursor)?,
+    })
+}
+
+fn write_str(buf: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    let len = b.len().min(u32::MAX as usize) as u32;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&b[..len as usize]);
+}
+
+fn read_str(data: &[u8], cursor: &mut usize) -> Result<String, BinaryIoError> {
+    let len = read_u32(data, cursor)? as usize;
+    let raw = read_bytes(data, cursor, len)?;
+    std::str::from_utf8(raw)
+        .map(|s| s.to_string())
+        .map_err(|_| BinaryIoError::InvalidUtf8)
+}
+
+fn write_surface_geom(buf: &mut Vec<u8>, surf: &SurfaceGeom) {
+    match surf {
+        SurfaceGeom::Plane(p) => {
+            buf.push(0);
+            write_vec3(buf, p.origin);
+            write_vec3(buf, p.x_axis);
+            write_vec3(buf, p.y_axis);
+            buf.extend_from_slice(&p.u_range.0.to_le_bytes());
+            buf.extend_from_slice(&p.u_range.1.to_le_bytes());
+            buf.extend_from_slice(&p.v_range.0.to_le_bytes());
+            buf.extend_from_slice(&p.v_range.1.to_le_bytes());
+        }
+        SurfaceGeom::Cylinder(c) => {
+            buf.push(1);
+            write_axis3(buf, c.frame);
+            buf.extend_from_slice(&c.radius.to_le_bytes());
+            buf.extend_from_slice(&c.height.to_le_bytes());
+        }
+        SurfaceGeom::Sphere(s) => {
+            buf.push(2);
+            write_axis3(buf, s.frame);
+            buf.extend_from_slice(&s.radius.to_le_bytes());
+        }
+        SurfaceGeom::Cone(c) => {
+            buf.push(3);
+            write_axis3(buf, c.frame);
+            buf.extend_from_slice(&c.half_angle.to_le_bytes());
+            buf.extend_from_slice(&c.height.to_le_bytes());
+        }
+        SurfaceGeom::Torus(t) => {
+            buf.push(4);
+            write_axis3(buf, t.frame);
+            buf.extend_from_slice(&t.major_radius.to_le_bytes());
+            buf.extend_from_slice(&t.minor_radius.to_le_bytes());
+        }
+        SurfaceGeom::Bezier(b) => {
+            buf.push(5);
+            buf.extend_from_slice(&(b.deg_u() as u32).to_le_bytes());
+            buf.extend_from_slice(&(b.deg_v() as u32).to_le_bytes());
+            for &p in b.grid() {
+                write_vec3(buf, p);
+            }
+        }
+        SurfaceGeom::Nurbs(n) => {
+            buf.push(6);
+            buf.extend_from_slice(&(n.deg_u() as u32).to_le_bytes());
+            buf.extend_from_slice(&(n.deg_v() as u32).to_le_bytes());
+            buf.extend_from_slice(&(n.nu() as u32).to_le_bytes());
+            buf.extend_from_slice(&(n.nv() as u32).to_le_bytes());
+            buf.extend_from_slice(&(n.knots_u().len() as u32).to_le_bytes());
+            for &k in n.knots_u() {
+                buf.extend_from_slice(&k.to_le_bytes());
+            }
+            buf.extend_from_slice(&(n.knots_v().len() as u32).to_le_bytes());
+            for &k in n.knots_v() {
+                buf.extend_from_slice(&k.to_le_bytes());
+            }
+            for &h in n.control_points_hom() {
+                let p = h.truncate() / h.w;
+                write_vec3(buf, p);
+                buf.extend_from_slice(&h.w.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn read_surface_geom(data: &[u8], cursor: &mut usize) -> Result<SurfaceGeom, BinaryIoError> {
+    let kind = read_bytes(data, cursor, 1)?[0];
+    match kind {
+        0 => Ok(SurfaceGeom::Plane(Plane {
+            origin: read_vec3(data, cursor)?,
+            x_axis: read_vec3(data, cursor)?,
+            y_axis: read_vec3(data, cursor)?,
+            u_range: (read_f64(data, cursor)?, read_f64(data, cursor)?),
+            v_range: (read_f64(data, cursor)?, read_f64(data, cursor)?),
+        })),
+        1 => Ok(SurfaceGeom::Cylinder(Cylinder {
+            frame: read_axis3(data, cursor)?,
+            radius: read_f64(data, cursor)?,
+            height: read_f64(data, cursor)?,
+        })),
+        2 => Ok(SurfaceGeom::Sphere(Sphere {
+            frame: read_axis3(data, cursor)?,
+            radius: read_f64(data, cursor)?,
+        })),
+        3 => Ok(SurfaceGeom::Cone(Cone {
+            frame: read_axis3(data, cursor)?,
+            half_angle: read_f64(data, cursor)?,
+            height: read_f64(data, cursor)?,
+        })),
+        4 => Ok(SurfaceGeom::Torus(Torus {
+            frame: read_axis3(data, cursor)?,
+            major_radius: read_f64(data, cursor)?,
+            minor_radius: read_f64(data, cursor)?,
+        })),
+        5 => {
+            let du = read_u32(data, cursor)? as usize;
+            let dv = read_u32(data, cursor)? as usize;
+            let count = (du + 1) * (dv + 1);
+            let mut grid = Vec::with_capacity(count);
+            for _ in 0..count {
+                grid.push(read_vec3(data, cursor)?);
+            }
+            let b = BezierSurface::new(du, dv, grid).map_err(|_| BinaryIoError::Truncated)?;
+            Ok(SurfaceGeom::Bezier(b))
+        }
+        6 => {
+            let du = read_u32(data, cursor)? as usize;
+            let dv = read_u32(data, cursor)? as usize;
+            let nu = read_u32(data, cursor)? as usize;
+            let nv = read_u32(data, cursor)? as usize;
+            let nku = read_u32(data, cursor)? as usize;
+            let mut knots_u = Vec::with_capacity(nku);
+            for _ in 0..nku {
+                knots_u.push(read_f64(data, cursor)?);
+            }
+            let nkv = read_u32(data, cursor)? as usize;
+            let mut knots_v = Vec::with_capacity(nkv);
+            for _ in 0..nkv {
+                knots_v.push(read_f64(data, cursor)?);
+            }
+            let total = nu * nv;
+            let mut pts = Vec::with_capacity(total);
+            let mut wts = Vec::with_capacity(total);
+            for _ in 0..total {
+                pts.push(read_vec3(data, cursor)?);
+                wts.push(read_f64(data, cursor)?);
+            }
+            let n = NurbsSurface::new(du, dv, knots_u, knots_v, nu, nv, &pts, &wts)
+                .map_err(|_| BinaryIoError::Truncated)?;
+            Ok(SurfaceGeom::Nurbs(n))
+        }
+        _ => Err(BinaryIoError::InvalidMagic),
+    }
+}
+
+fn verify_header_and_crc<'a>(
+    bytes: &'a [u8],
+    expected_magic: &[u8; 4],
+) -> Result<(&'a [u8], usize), BinaryIoError> {
+    if bytes.len() < 12 {
+        return Err(BinaryIoError::Truncated);
+    }
+    let payload_len = bytes.len() - 4;
+    let expected_crc = u32::from_le_bytes([
+        bytes[payload_len],
+        bytes[payload_len + 1],
+        bytes[payload_len + 2],
+        bytes[payload_len + 3],
+    ]);
+    let actual_crc = crc32_ieee(&bytes[..payload_len]);
+    if expected_crc != actual_crc {
+        return Err(BinaryIoError::ChecksumMismatch {
+            expected: expected_crc,
+            actual: actual_crc,
+        });
+    }
+    let payload = &bytes[..payload_len];
+    let mut cursor = 0usize;
+    if read_bytes(payload, &mut cursor, 4)? != expected_magic {
+        return Err(BinaryIoError::InvalidMagic);
+    }
+    let ver = read_u16(payload, &mut cursor)?;
+    if ver != FORMAT_VERSION {
+        return Err(BinaryIoError::UnsupportedVersion(ver));
+    }
+    let _flags = read_u16(payload, &mut cursor)?;
+    Ok((payload, cursor))
+}
+
+fn write_solid_oracle(buf: &mut Vec<u8>, oracle: &SolidOracle) {
+    match oracle {
+        SolidOracle::Box { min, max } => {
+            buf.push(0);
+            write_vec3(buf, *min);
+            write_vec3(buf, *max);
+        }
+        SolidOracle::Cylinder {
+            frame,
+            radius,
+            height,
+        } => {
+            buf.push(1);
+            write_axis3(buf, *frame);
+            buf.extend_from_slice(&radius.to_le_bytes());
+            buf.extend_from_slice(&height.to_le_bytes());
+        }
+        SolidOracle::Sphere { center, radius } => {
+            buf.push(2);
+            write_vec3(buf, *center);
+            buf.extend_from_slice(&radius.to_le_bytes());
+        }
+        SolidOracle::Cone {
+            frame,
+            half_angle,
+            height,
+        } => {
+            buf.push(3);
+            write_axis3(buf, *frame);
+            buf.extend_from_slice(&half_angle.to_le_bytes());
+            buf.extend_from_slice(&height.to_le_bytes());
+        }
+        SolidOracle::Torus {
+            frame,
+            major_radius,
+            minor_radius,
+        } => {
+            buf.push(4);
+            write_axis3(buf, *frame);
+            buf.extend_from_slice(&major_radius.to_le_bytes());
+            buf.extend_from_slice(&minor_radius.to_le_bytes());
+        }
+        SolidOracle::Polyhedron { triangles, .. } => {
+            buf.push(5);
+            buf.extend_from_slice(&(triangles.len() as u32).to_le_bytes());
+            for tri in triangles {
+                write_vec3(buf, tri[0]);
+                write_vec3(buf, tri[1]);
+                write_vec3(buf, tri[2]);
+            }
+        }
+        SolidOracle::Union(a, b) => {
+            buf.push(6);
+            write_solid_oracle(buf, a);
+            write_solid_oracle(buf, b);
+        }
+        SolidOracle::Difference(a, b) => {
+            buf.push(7);
+            write_solid_oracle(buf, a);
+            write_solid_oracle(buf, b);
+        }
+        SolidOracle::Intersection(a, b) => {
+            buf.push(8);
+            write_solid_oracle(buf, a);
+            write_solid_oracle(buf, b);
+        }
+        SolidOracle::Mirrored {
+            inner,
+            plane_pt,
+            plane_n,
+        } => {
+            buf.push(9);
+            write_solid_oracle(buf, inner);
+            write_vec3(buf, *plane_pt);
+            write_vec3(buf, *plane_n);
+        }
+    }
+}
+
+fn read_solid_oracle(data: &[u8], cursor: &mut usize) -> Result<SolidOracle, BinaryIoError> {
+    let kind = read_bytes(data, cursor, 1)?[0];
+    match kind {
+        0 => Ok(SolidOracle::Box {
+            min: read_vec3(data, cursor)?,
+            max: read_vec3(data, cursor)?,
+        }),
+        1 => Ok(SolidOracle::Cylinder {
+            frame: read_axis3(data, cursor)?,
+            radius: read_f64(data, cursor)?,
+            height: read_f64(data, cursor)?,
+        }),
+        2 => Ok(SolidOracle::Sphere {
+            center: read_vec3(data, cursor)?,
+            radius: read_f64(data, cursor)?,
+        }),
+        3 => Ok(SolidOracle::Cone {
+            frame: read_axis3(data, cursor)?,
+            half_angle: read_f64(data, cursor)?,
+            height: read_f64(data, cursor)?,
+        }),
+        4 => Ok(SolidOracle::Torus {
+            frame: read_axis3(data, cursor)?,
+            major_radius: read_f64(data, cursor)?,
+            minor_radius: read_f64(data, cursor)?,
+        }),
+        5 => {
+            let n = read_u32(data, cursor)? as usize;
+            let mut triangles = Vec::with_capacity(n);
+            let mut pts = Vec::with_capacity(n * 3);
+            for _ in 0..n {
+                let a = read_vec3(data, cursor)?;
+                let b = read_vec3(data, cursor)?;
+                let c = read_vec3(data, cursor)?;
+                pts.push(a);
+                pts.push(b);
+                pts.push(c);
+                triangles.push([a, b, c]);
+            }
+            let bbox = if pts.is_empty() {
+                IntervalBox3::from_points(&[DVec3::ZERO])
+            } else {
+                IntervalBox3::from_points(&pts)
+            };
+            Ok(SolidOracle::Polyhedron { triangles, bbox })
+        }
+        6 => Ok(SolidOracle::Union(
+            Box::new(read_solid_oracle(data, cursor)?),
+            Box::new(read_solid_oracle(data, cursor)?),
+        )),
+        7 => Ok(SolidOracle::Difference(
+            Box::new(read_solid_oracle(data, cursor)?),
+            Box::new(read_solid_oracle(data, cursor)?),
+        )),
+        8 => Ok(SolidOracle::Intersection(
+            Box::new(read_solid_oracle(data, cursor)?),
+            Box::new(read_solid_oracle(data, cursor)?),
+        )),
+        9 => Ok(SolidOracle::Mirrored {
+            inner: Box::new(read_solid_oracle(data, cursor)?),
+            plane_pt: read_vec3(data, cursor)?,
+            plane_n: read_vec3(data, cursor)?,
+        }),
+        _ => Err(BinaryIoError::InvalidMagic),
+    }
+}
+
+/// Serializes a hybrid analytic/NURBS [`TrimmedSolid`] (all 7 `SurfaceGeom` variants, exact CSG
+/// `SolidOracle` tree, orientations, outer UV loops, and inner hole UV loops) into a
+/// CRC32-verified `.aetherb` (`AETT`) binary payload.
+pub fn encode_trimmed_solid_binary(
+    tbrep: &TrimmedBRep,
+    solid: &TrimmedSolid,
+) -> Result<Vec<u8>, BinaryIoError> {
+    let mut buf = Vec::with_capacity(256 + solid.faces.len() * 256);
+    buf.extend_from_slice(MAGIC_TRIMMED);
+    buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    write_solid_oracle(&mut buf, &solid.oracle);
+
+    buf.extend_from_slice(&(solid.faces.len() as u32).to_le_bytes());
+    for &fid in &solid.faces {
+        let face = tbrep.faces.get(fid).ok_or(BinaryIoError::SolidNotFound)?;
+        write_surface_geom(&mut buf, &face.surface);
+        buf.push(u8::from(face.orientation));
+
+        let outer = tbrep.loop_uv_polygon(face.outer_loop);
+        buf.extend_from_slice(&(outer.len() as u32).to_le_bytes());
+        for uv in &outer {
+            buf.extend_from_slice(&uv.x.to_le_bytes());
+            buf.extend_from_slice(&uv.y.to_le_bytes());
+        }
+        buf.extend_from_slice(&(face.inner_loops.len() as u32).to_le_bytes());
+        for &ilid in &face.inner_loops {
+            let inner = tbrep.loop_uv_polygon(ilid);
+            buf.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+            for uv in &inner {
+                buf.extend_from_slice(&uv.x.to_le_bytes());
+                buf.extend_from_slice(&uv.y.to_le_bytes());
+            }
+        }
+    }
+
+    let crc = crc32_ieee(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    Ok(buf)
+}
+
+/// Decodes a CRC32-verified hybrid [`TrimmedSolid`] binary payload (`AETT`) back into `(TrimmedBRep, TrimmedSolid)`.
+pub fn decode_trimmed_solid_binary(
+    bytes: &[u8],
+) -> Result<(TrimmedBRep, TrimmedSolid), BinaryIoError> {
+    let (payload, mut cursor) = verify_header_and_crc(bytes, MAGIC_TRIMMED)?;
+    let oracle = read_solid_oracle(payload, &mut cursor)?;
+    let face_count = read_u32(payload, &mut cursor)? as usize;
+
+    let mut tbrep = TrimmedBRep::new();
+    let mut face_ids = Vec::with_capacity(face_count);
+
+    for _ in 0..face_count {
+        let surface = read_surface_geom(payload, &mut cursor)?;
+        let orientation = read_bytes(payload, &mut cursor, 1)?[0] != 0;
+
+        let n_outer = read_u32(payload, &mut cursor)? as usize;
+        let mut outer_uv = Vec::with_capacity(n_outer);
+        for _ in 0..n_outer {
+            outer_uv.push(DVec2::new(
+                read_f64(payload, &mut cursor)?,
+                read_f64(payload, &mut cursor)?,
+            ));
+        }
+
+        let n_inners = read_u32(payload, &mut cursor)? as usize;
+        let mut inner_uvs = Vec::with_capacity(n_inners);
+        for _ in 0..n_inners {
+            let m = read_u32(payload, &mut cursor)? as usize;
+            let mut lp = Vec::with_capacity(m);
+            for _ in 0..m {
+                lp.push(DVec2::new(
+                    read_f64(payload, &mut cursor)?,
+                    read_f64(payload, &mut cursor)?,
+                ));
+            }
+            inner_uvs.push(lp);
+        }
+
+        let fid = tbrep.add_trimmed_face_with_loops(
+            surface,
+            outer_uv,
+            inner_uvs,
+            orientation,
+            FeatureId(1),
+            ProvenanceOp::Created,
+            Vec::new(),
+            "binary_trimmed_face",
+        );
+        face_ids.push(fid);
+    }
+
+    Ok((
+        tbrep,
+        TrimmedSolid {
+            faces: face_ids,
+            oracle,
+        },
+    ))
+}
+
+/// Serializes an entire multi-body kinematic [`Assembly`] (all reusable part B-Reps, all SE(3)
+/// rigid instance transforms + grounded flags, and all 7 `Mate3D` constraint types) into a
+/// CRC32-verified `.aetherb` (`AETA`) binary snapshot.
+pub fn encode_assembly_binary(asm: &Assembly) -> Result<Vec<u8>, BinaryIoError> {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(MAGIC_ASSEMBLY);
+    buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    write_str(&mut buf, &asm.name);
+
+    // 1. Parts (each embeds its own lossless B-Rep binary payload)
+    buf.extend_from_slice(&(asm.parts.len() as u32).to_le_bytes());
+    for part in &asm.parts {
+        write_str(&mut buf, &part.name);
+        let solid_bytes = encode_brep_solid_binary(&part.brep, part.solid)?;
+        buf.extend_from_slice(&(solid_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&solid_bytes);
+    }
+
+    // 2. Instances (name, PartId, SE(3) RigidTransform, grounded)
+    buf.extend_from_slice(&(asm.instances.len() as u32).to_le_bytes());
+    for inst in &asm.instances {
+        write_str(&mut buf, &inst.name);
+        buf.extend_from_slice(&(inst.part.0 as u32).to_le_bytes());
+        for col in inst.transform.rot {
+            write_vec3(&mut buf, col);
+        }
+        write_vec3(&mut buf, inst.transform.translation);
+        buf.push(u8::from(inst.grounded));
+    }
+
+    // 3. Mates (all 7 Mate3D variants)
+    buf.extend_from_slice(&(asm.mates.len() as u32).to_le_bytes());
+    for mate in &asm.mates {
+        match *mate {
+            Mate3D::CoincidentPoints {
+                inst_a,
+                pt_a,
+                inst_b,
+                pt_b,
+            } => {
+                buf.push(0);
+                buf.extend_from_slice(&(inst_a.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, pt_a);
+                buf.extend_from_slice(&(inst_b.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, pt_b);
+            }
+            Mate3D::CoincidentPlanes {
+                inst_a,
+                origin_a,
+                normal_a,
+                inst_b,
+                origin_b,
+                normal_b,
+                anti_aligned,
+                offset,
+            } => {
+                buf.push(1);
+                buf.extend_from_slice(&(inst_a.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, origin_a);
+                write_vec3(&mut buf, normal_a);
+                buf.extend_from_slice(&(inst_b.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, origin_b);
+                write_vec3(&mut buf, normal_b);
+                buf.push(u8::from(anti_aligned));
+                buf.extend_from_slice(&offset.to_le_bytes());
+            }
+            Mate3D::ConcentricAxes {
+                inst_a,
+                origin_a,
+                axis_a,
+                inst_b,
+                origin_b,
+                axis_b,
+                aligned,
+            } => {
+                buf.push(2);
+                buf.extend_from_slice(&(inst_a.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, origin_a);
+                write_vec3(&mut buf, axis_a);
+                buf.extend_from_slice(&(inst_b.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, origin_b);
+                write_vec3(&mut buf, axis_b);
+                buf.push(u8::from(aligned));
+            }
+            Mate3D::DistancePoints {
+                inst_a,
+                pt_a,
+                inst_b,
+                pt_b,
+                distance,
+            } => {
+                buf.push(3);
+                buf.extend_from_slice(&(inst_a.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, pt_a);
+                buf.extend_from_slice(&(inst_b.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, pt_b);
+                buf.extend_from_slice(&distance.to_le_bytes());
+            }
+            Mate3D::AngleAxes {
+                inst_a,
+                axis_a,
+                inst_b,
+                axis_b,
+                radians,
+            } => {
+                buf.push(4);
+                buf.extend_from_slice(&(inst_a.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, axis_a);
+                buf.extend_from_slice(&(inst_b.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, axis_b);
+                buf.extend_from_slice(&radians.to_le_bytes());
+            }
+            Mate3D::DriveAngle {
+                inst,
+                local_ref_dir,
+                world_axis,
+                world_ref_dir,
+                angle_rad,
+            } => {
+                buf.push(5);
+                buf.extend_from_slice(&(inst.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, local_ref_dir);
+                write_vec3(&mut buf, world_axis);
+                write_vec3(&mut buf, world_ref_dir);
+                buf.extend_from_slice(&angle_rad.to_le_bytes());
+            }
+            Mate3D::GearRatio {
+                inst_a,
+                local_ref_a,
+                world_axis_a,
+                world_ref_a,
+                inst_b,
+                local_ref_b,
+                world_axis_b,
+                world_ref_b,
+                ratio,
+                phase_offset,
+            } => {
+                buf.push(6);
+                buf.extend_from_slice(&(inst_a.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, local_ref_a);
+                write_vec3(&mut buf, world_axis_a);
+                write_vec3(&mut buf, world_ref_a);
+                buf.extend_from_slice(&(inst_b.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, local_ref_b);
+                write_vec3(&mut buf, world_axis_b);
+                write_vec3(&mut buf, world_ref_b);
+                buf.extend_from_slice(&ratio.to_le_bytes());
+                buf.extend_from_slice(&phase_offset.to_le_bytes());
+            }
+        }
+    }
+
+    let crc = crc32_ieee(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    Ok(buf)
+}
+
+/// Decodes a CRC32-verified binary [`Assembly`] snapshot (`AETA`) back into an executable `Assembly`.
+pub fn decode_assembly_binary(bytes: &[u8]) -> Result<Assembly, BinaryIoError> {
+    let (payload, mut cursor) = verify_header_and_crc(bytes, MAGIC_ASSEMBLY)?;
+    let name = read_str(payload, &mut cursor)?;
+    let mut asm = Assembly::new(name);
+
+    let part_count = read_u32(payload, &mut cursor)? as usize;
+    for _ in 0..part_count {
+        let pname = read_str(payload, &mut cursor)?;
+        let blen = read_u32(payload, &mut cursor)? as usize;
+        let bslice = read_bytes(payload, &mut cursor, blen)?;
+        let (brep, sid) = decode_brep_solid_binary(bslice)?;
+        asm.add_part(pname, brep, sid);
+    }
+
+    let inst_count = read_u32(payload, &mut cursor)? as usize;
+    for _ in 0..inst_count {
+        let iname = read_str(payload, &mut cursor)?;
+        let part_idx = read_u32(payload, &mut cursor)? as usize;
+        let rot = [
+            read_vec3(payload, &mut cursor)?,
+            read_vec3(payload, &mut cursor)?,
+            read_vec3(payload, &mut cursor)?,
+        ];
+        let translation = read_vec3(payload, &mut cursor)?;
+        let grounded = read_bytes(payload, &mut cursor, 1)?[0] != 0;
+        asm.add_instance(
+            iname,
+            PartId(part_idx),
+            RigidTransform { rot, translation },
+            grounded,
+        );
+    }
+
+    let mate_count = read_u32(payload, &mut cursor)? as usize;
+    for _ in 0..mate_count {
+        let tag = read_bytes(payload, &mut cursor, 1)?[0];
+        let mate = match tag {
+            0 => Mate3D::CoincidentPoints {
+                inst_a: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                pt_a: read_vec3(payload, &mut cursor)?,
+                inst_b: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                pt_b: read_vec3(payload, &mut cursor)?,
+            },
+            1 => Mate3D::CoincidentPlanes {
+                inst_a: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                origin_a: read_vec3(payload, &mut cursor)?,
+                normal_a: read_vec3(payload, &mut cursor)?,
+                inst_b: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                origin_b: read_vec3(payload, &mut cursor)?,
+                normal_b: read_vec3(payload, &mut cursor)?,
+                anti_aligned: read_bytes(payload, &mut cursor, 1)?[0] != 0,
+                offset: read_f64(payload, &mut cursor)?,
+            },
+            2 => Mate3D::ConcentricAxes {
+                inst_a: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                origin_a: read_vec3(payload, &mut cursor)?,
+                axis_a: read_vec3(payload, &mut cursor)?,
+                inst_b: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                origin_b: read_vec3(payload, &mut cursor)?,
+                axis_b: read_vec3(payload, &mut cursor)?,
+                aligned: read_bytes(payload, &mut cursor, 1)?[0] != 0,
+            },
+            3 => Mate3D::DistancePoints {
+                inst_a: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                pt_a: read_vec3(payload, &mut cursor)?,
+                inst_b: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                pt_b: read_vec3(payload, &mut cursor)?,
+                distance: read_f64(payload, &mut cursor)?,
+            },
+            4 => Mate3D::AngleAxes {
+                inst_a: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                axis_a: read_vec3(payload, &mut cursor)?,
+                inst_b: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                axis_b: read_vec3(payload, &mut cursor)?,
+                radians: read_f64(payload, &mut cursor)?,
+            },
+            5 => Mate3D::DriveAngle {
+                inst: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                local_ref_dir: read_vec3(payload, &mut cursor)?,
+                world_axis: read_vec3(payload, &mut cursor)?,
+                world_ref_dir: read_vec3(payload, &mut cursor)?,
+                angle_rad: read_f64(payload, &mut cursor)?,
+            },
+            6 => Mate3D::GearRatio {
+                inst_a: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                local_ref_a: read_vec3(payload, &mut cursor)?,
+                world_axis_a: read_vec3(payload, &mut cursor)?,
+                world_ref_a: read_vec3(payload, &mut cursor)?,
+                inst_b: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                local_ref_b: read_vec3(payload, &mut cursor)?,
+                world_axis_b: read_vec3(payload, &mut cursor)?,
+                world_ref_b: read_vec3(payload, &mut cursor)?,
+                ratio: read_f64(payload, &mut cursor)?,
+                phase_offset: read_f64(payload, &mut cursor)?,
+            },
+            _ => return Err(BinaryIoError::InvalidMagic),
+        };
+        asm.add_mate(mate);
+    }
+
+    Ok(asm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +1087,77 @@ mod tests {
             decode_brep_solid_binary(&corrupted),
             Err(BinaryIoError::ChecksumMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn binary_trimmed_solid_and_assembly_round_trip_bit_exact() {
+        use kernel_brep::{
+            create_trimmed_box, create_trimmed_cylinder, curved_boolean_op, mesh_signed_volume,
+            tessellate_trimmed_solid,
+        };
+        use kernel_ssi::SsiConfig;
+
+        // 1. Curved TrimmedSolid (Box \ Cylinder) binary round-trip
+        let mut tbrep = TrimmedBRep::new();
+        let bx = create_trimmed_box(
+            &mut tbrep,
+            DVec3::new(-2.0, -2.0, 0.0),
+            DVec3::new(2.0, 2.0, 2.0),
+            FeatureId(1),
+        );
+        let cyl = create_trimmed_cylinder(
+            &mut tbrep,
+            DVec3::new(0.0, 0.0, -1.0),
+            0.9,
+            4.0,
+            FeatureId(2),
+        );
+        let drilled = curved_boolean_op(
+            &mut tbrep,
+            &bx,
+            &cyl,
+            BooleanOp::Difference,
+            SsiConfig::default(),
+            FeatureId(3),
+        );
+        let orig_vol = mesh_signed_volume(&tessellate_trimmed_solid(&tbrep, &drilled, 18, 12));
+
+        let tbytes = encode_trimmed_solid_binary(&tbrep, &drilled).expect("encode trimmed");
+        let (tbrep2, drilled2) = decode_trimmed_solid_binary(&tbytes).expect("decode trimmed");
+        assert_eq!(drilled2.faces.len(), drilled.faces.len());
+        let new_vol = mesh_signed_volume(&tessellate_trimmed_solid(&tbrep2, &drilled2, 18, 12));
+        assert!((orig_vol - new_vol).abs() < 1e-10);
+
+        // 2. Multi-body kinematic Assembly binary round-trip + live re-solve
+        let mut b1 = BRep::new();
+        let s1 = b1.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 1.0), FeatureId(1));
+        let mut b2 = BRep::new();
+        let s2 = b2.create_box(DVec3::ZERO, DVec3::new(1.0, 1.0, 1.0), FeatureId(2));
+        let mut asm = Assembly::new("binary_assembly");
+        let p1 = asm.add_part("base", b1, s1);
+        let p2 = asm.add_part("block", b2, s2);
+        let i1 = asm.add_instance("base_1", p1, RigidTransform::IDENTITY, true);
+        let i2 = asm.add_instance(
+            "block_1",
+            p2,
+            RigidTransform::from_translation(DVec3::new(1.2, 2.3, 3.4)),
+            false,
+        );
+        asm.add_mate(Mate3D::CoincidentPoints {
+            inst_a: i1,
+            pt_a: DVec3::new(2.0, 2.0, 1.0),
+            inst_b: i2,
+            pt_b: DVec3::ZERO,
+        });
+
+        let abytes = encode_assembly_binary(&asm).expect("encode assembly");
+        let mut asm2 = decode_assembly_binary(&abytes).expect("decode assembly");
+        assert_eq!(asm2.name, "binary_assembly");
+        assert_eq!(asm2.parts.len(), 2);
+        assert_eq!(asm2.instances.len(), 2);
+        assert_eq!(asm2.mates.len(), 1);
+        let rep = asm2.solve(40, 1e-11);
+        assert!(rep.converged);
+        assert!((asm2.instances[1].transform.translation - DVec3::new(2.0, 2.0, 1.0)).length() < 1e-10);
     }
 }

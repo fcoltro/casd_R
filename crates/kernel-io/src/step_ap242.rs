@@ -625,7 +625,7 @@ fn sample_trimmed_loop_3d(
 
 /// Emits `ADVANCED_FACE` entities for every `TrimmedFaceId` in `faces` (preserving exact analytic
 /// planes/cylinders/spheres/cones/tori, Bézier/NURBS surfaces, outer loops, and inner hole loops).
-fn emit_trimmed_advanced_faces(
+pub(crate) fn emit_trimmed_advanced_faces(
     w: &mut StepWriter,
     tbrep: &TrimmedBRep,
     faces: &[TrimmedFaceId],

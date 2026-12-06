@@ -21,8 +21,9 @@ pub mod workbench;
 pub mod workbench_ui;
 
 pub use binary_io::{
-    BinaryIoError, DecodedBinarySolid, crc32_ieee, decode_brep_solid_binary,
-    decode_brep_solid_binary_with_labels, encode_brep_solid_binary,
+    BinaryIoError, DecodedBinarySolid, crc32_ieee, decode_assembly_binary,
+    decode_brep_solid_binary, decode_brep_solid_binary_with_labels, decode_trimmed_solid_binary,
+    encode_assembly_binary, encode_brep_solid_binary, encode_trimmed_solid_binary,
 };
 pub use queries::{
     DistanceQueryResult, RayHit, SectionSlice, ray_cast_brep, ray_cast_mesh, ray_cast_trimmed,

@@ -5,11 +5,16 @@
 //! - Binary **STL** exporter for additive SDF lattices & rapid prototyping
 
 pub mod gltf;
+pub mod pmi;
 pub mod step_ap242;
 pub mod step_reader;
 pub mod stl;
 
 pub use gltf::export_mesh_glb;
+pub use pmi::{
+    GdtKind, StepColorRgb, StepDatum, StepGeometricTolerance, StepLayerStyle, StepPmiData,
+    export_brep_solid_step_with_pmi, export_trimmed_solid_step_with_pmi, extract_step_pmi,
+};
 pub use step_ap242::{
     StepWriter, export_bezier_surfaces_step, export_brep_solid_step, export_nurbs_surfaces_step,
     export_trimmed_brep_step, export_trimmed_solid_step,

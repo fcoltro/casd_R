@@ -5,6 +5,7 @@
 
 pub mod curved_fillet;
 pub mod edge_ops;
+pub mod network;
 pub mod rolling_ball;
 pub mod setback;
 
@@ -17,6 +18,12 @@ pub use edge_ops::{
     EdgeChamferResult, EdgeFilletResult, chamfer_brep_edge, chamfer_brep_edge_asymmetric,
     chamfer_brep_edges, chamfer_brep_edges_asymmetric, expand_tangent_edge_chain,
     fillet_brep_edge, fillet_brep_edges,
+};
+pub use network::{
+    CornerEdgeSpec, CurvedChainFilletSpec, CurvedFilletChainResult, GeneralSetbackBlendResult,
+    MixedEdgeBlendOp, MixedEdgeBlendResult, apply_curved_fillet_chain_to_trimmed_solid,
+    apply_mixed_edge_operations, create_general_n_edge_setback_blend,
+    find_trimmed_solid_face_adjacencies,
 };
 pub use rolling_ball::{
     FilletError, FilletRadius, create_g1_rolling_ball_fillet, create_g2_class_a_fillet,

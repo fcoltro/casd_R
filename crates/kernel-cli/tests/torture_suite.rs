@@ -20,6 +20,10 @@
 //! 17. Technical Drawing HLR: Multi-View L-Bracket + Analytic Curved Bore Silhouettes + SVG/DXF
 //! 18. Exact Mass-Inertia Tensor + Curvature-Adaptive Curved Mesher + Automated Watertight Mesh Repair
 //! 19. Kernel SDK: Transactions/Checkpoints + BVH Ray-Cast & Distance + Section Slicing + Binary `.aetherb`
+//! 20. Multi-Edge Curved Fillet Chains + General N-Edge Setback Corners + Mixed Fillet/Chamfer Networks
+//! 21. G1/G2 Constrained Loft + Variable RMF Sweep + Helical Springs/ISO Threads + Solid Draft & Ribs
+//! 22. Pure-Rust 2.5D Island Pocketing + 3-Axis Ball-Mill Finishing + BVH Gouge Check + RS-274 G-Code
+//! 23. STEP AP242 GD&T PMI/Colors/P-Curves + Full Binary `.aetherb` (`TrimmedSolid` + `Assembly`)
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
@@ -27,6 +31,11 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
 use kernel_assembly::{
     Assembly, Mate3D, RigidTransform, check_assembly_interference, export_assembly_step,
     import_assembly_step,
+};
+use kernel_cam::{
+    CamConfig, MoveKind, ToolGeometry, export_toolpath_gcode, generate_25d_pocket_toolpath,
+    generate_25d_profile_contour, generate_3axis_finishing_trimmed, point_in_polygon_2d,
+    verify_toolpath_gouge_free,
 };
 use kernel_hlr::{
     EdgeKind, EdgeVisibility, OrthoCamera, ProjectionView, compute_hlr_brep, compute_hlr_trimmed,
@@ -37,18 +46,20 @@ use kernel_mesh::{
     repair_mesh, tessellate_trimmed_solid_adaptive,
 };
 use kernel_sdk::{
-    BRepSnapshot, BinaryIoError, KernelDocumentLog, decode_brep_solid_binary,
-    encode_brep_solid_binary, ray_cast_brep, ray_cast_trimmed, section_slice_brep,
-    shortest_distance_brep_solids,
+    BRepSnapshot, BinaryIoError, KernelDocumentLog, decode_assembly_binary,
+    decode_brep_solid_binary, decode_trimmed_solid_binary, encode_assembly_binary,
+    encode_brep_solid_binary, encode_trimmed_solid_binary, ray_cast_brep, ray_cast_trimmed,
+    section_slice_brep, shortest_distance_brep_solids,
 };
 use kernel_sheetmetal::{
     BendDirection, EdgeFlangeSpec, FlangeEdge, SheetMetalParams, SheetMetalPart, bend_allowance,
     din6935_k_factor, export_flat_pattern_dxf,
 };
 use kernel_brep::{
-    BRep, BooleanOp, FeatureId, SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid, boolean_op,
-    brep_solid_to_trimmed_solid, constrained_delaunay_2d, create_trimmed_box, create_trimmed_cone,
-    create_trimmed_cylinder, create_trimmed_torus, curved_boolean_op, delete_faces_and_heal,
+    BRep, BooleanOp, FeatureId, SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid,
+    add_rib_feature, apply_draft_to_faces, boolean_op, brep_solid_to_trimmed_solid,
+    constrained_delaunay_2d, create_trimmed_box, create_trimmed_cone, create_trimmed_cylinder,
+    create_trimmed_sphere, create_trimmed_torus, curved_boolean_op, delete_faces_and_heal,
     imprint_and_offset_face, mesh_signed_volume, shell_trimmed_solid, tessellate_trimmed_solid,
     validate_trimmed_solid,
 };
@@ -56,14 +67,22 @@ use kernel_class_a::{
     Continuity, SurfaceAlignOptions, align_bezier_surface, measure_surface_seam,
 };
 use kernel_fillet::{
-    apply_curved_fillet_to_trimmed_solid, chamfer_brep_edge, create_g2_curved_fillet,
-    create_variable_curved_fillet,
+    CornerEdgeSpec, CurvedChainFilletSpec, MixedEdgeBlendOp,
+    apply_curved_fillet_chain_to_trimmed_solid, apply_curved_fillet_to_trimmed_solid,
+    apply_mixed_edge_operations, chamfer_brep_edge, create_g2_curved_fillet,
+    create_general_n_edge_setback_blend, create_variable_curved_fillet,
 };
 use kernel_geom::{
-    Axis3, BezierCurve, BezierSurface, Cylinder, EdgeSide, NurbsSurface, ParametricSurface, Plane,
-    Sphere, Torus,
+    Axis3, BezierCurve, BezierSurface, Cylinder, EdgeSide, HelixSpec, LoftEndConstraint,
+    NurbsSurface, ParametricCurve, ParametricSurface, Plane, Sphere, Torus, create_helix_curve,
+    create_helical_spring_surface, create_helical_thread_surface, eval_helix_point,
+    loft_curves_g1_g2, sweep_variable_profile,
 };
-use kernel_io::{export_brep_solid_step, export_trimmed_solid_step, import_step_ap242};
+use kernel_io::{
+    GdtKind, StepColorRgb, StepDatum, StepGeometricTolerance, StepLayerStyle, StepPmiData,
+    export_brep_solid_step, export_trimmed_solid_step, export_trimmed_solid_step_with_pmi,
+    extract_step_pmi, import_step_ap242,
+};
 use kernel_math::{DVec2, DVec3, IntervalBox3};
 use kernel_sdf::{
     SdfBox, SdfCylinder, SmoothSubtract, SparseDualContourConfig, extract_dual_contour_sparse,
@@ -1468,4 +1487,366 @@ fn torture_19_sdk_transactions_raycast_distance_section_slice_and_binary_aetherb
     // Rollback to clean_cube checkpoint
     log.rollback_to_checkpoint("clean_cube").unwrap();
     assert_eq!(log.revision(), 1);
+}
+
+#[test]
+fn torture_20_multi_edge_fillet_network_n_edge_setback_and_mixed_blends() {
+    // 1. Non-orthogonal 4-edge pyramid apex setback corner -> exact 8-sided MultiSidedPatch
+    let apex = DVec3::new(0.0, 0.0, 4.0);
+    let base_pts = [
+        DVec3::new(3.0, 3.0, 0.0),
+        DVec3::new(-3.0, 3.0, 0.0),
+        DVec3::new(-3.0, -3.0, 0.0),
+        DVec3::new(3.0, -3.0, 0.0),
+    ];
+    let f_normals = [
+        DVec3::new(4.0, 0.0, 3.0).normalize(),
+        DVec3::new(0.0, 4.0, 3.0).normalize(),
+        DVec3::new(-4.0, 0.0, 3.0).normalize(),
+        DVec3::new(0.0, -4.0, 3.0).normalize(),
+    ];
+    let pyr_specs: Vec<_> = (0..4)
+        .map(|i| CornerEdgeSpec {
+            edge_dir: base_pts[i] - apex,
+            edge_length: (base_pts[i] - apex).length(),
+            face_normal_left: f_normals[i],
+            face_normal_right: f_normals[(i + 1) % 4],
+            radius: 0.45,
+            setback: 1.5,
+        })
+        .collect();
+    let blend4 = create_general_n_edge_setback_blend(apex, &pyr_specs).expect("4-edge setback");
+    assert_eq!(blend4.vertex_cap.sides(), 8);
+    assert!(blend4.max_loop_gap < 1e-12);
+
+    // 2. TNP-tracked multi-edge curved rolling-ball fillet chain (both top & bottom bore rims!)
+    let mut tbrep = TrimmedBRep::new();
+    let bx = create_trimmed_box(
+        &mut tbrep,
+        DVec3::new(-2.0, -2.0, 0.0),
+        DVec3::new(2.0, 2.0, 2.4),
+        FeatureId(1),
+    );
+    let cyl = create_trimmed_cylinder(&mut tbrep, DVec3::new(0.0, 0.0, -1.0), 0.8, 4.5, FeatureId(2));
+    let drilled = curved_boolean_op(
+        &mut tbrep,
+        &bx,
+        &cyl,
+        BooleanOp::Difference,
+        SsiConfig::default(),
+        FeatureId(3),
+    );
+    let bore_fid = *drilled.faces.last().unwrap();
+    let top_fid = drilled
+        .faces
+        .iter()
+        .copied()
+        .find(|&fid| matches!(tbrep.faces.get(fid).unwrap().surface, SurfaceGeom::Plane(p) if (p.origin.z - 2.4).abs() < 1e-4))
+        .unwrap();
+    let bot_fid = drilled
+        .faces
+        .iter()
+        .copied()
+        .find(|&fid| matches!(tbrep.faces.get(fid).unwrap().surface, SurfaceGeom::Plane(p) if p.origin.z.abs() < 1e-4))
+        .unwrap();
+
+    let chain = apply_curved_fillet_chain_to_trimmed_solid(
+        &mut tbrep,
+        &drilled,
+        &[
+            CurvedChainFilletSpec {
+                face_a: top_fid,
+                face_b: bore_fid,
+                radius: 0.25,
+                convex: true,
+            },
+            CurvedChainFilletSpec {
+                face_a: bot_fid,
+                face_b: bore_fid,
+                radius: 0.25,
+                convex: true,
+            },
+        ],
+        SsiConfig {
+            step_size: 0.2,
+            ..SsiConfig::default()
+        },
+        FeatureId(10),
+    )
+    .expect("dual-rim curved fillet chain");
+    assert_eq!(chain.fillets.len(), 2);
+    let rep = validate_trimmed_solid(&mut tbrep, &chain.solid, 18, 12, 0.08);
+    assert!(rep.signed_volume > 0.0);
+
+    // 3. Mixed asymmetric chamfer + rolling-ball fillet schedule on closed BRep solid
+    let mut brep = BRep::new();
+    let blk = brep.create_box(DVec3::ZERO, DVec3::new(6.0, 4.0, 3.0), FeatureId(20));
+    let edges = brep.extract_sharp_edges(blk, 0.2);
+    let e_f = edges
+        .iter()
+        .position(|e| (e.start.z - 3.0).abs() < 1e-4 && (e.end.z - 3.0).abs() < 1e-4 && (e.start.y - 4.0).abs() < 1e-4)
+        .unwrap();
+    let e_c = edges
+        .iter()
+        .position(|e| (e.start.z - 3.0).abs() < 1e-4 && (e.end.z - 3.0).abs() < 1e-4 && e.start.y.abs() < 1e-4)
+        .unwrap();
+    let mixed = apply_mixed_edge_operations(
+        &mut brep,
+        blk,
+        &[
+            MixedEdgeBlendOp::Chamfer {
+                edge_index: e_c,
+                dist_a: 0.4,
+                dist_b: 0.75,
+            },
+            MixedEdgeBlendOp::Fillet {
+                edge_index: e_f,
+                radius: 0.5,
+                segments: 8,
+            },
+        ],
+        FeatureId(21),
+    )
+    .expect("mixed edge schedule");
+    let mrep = brep.validate_solid(mixed.solid);
+    assert!(mrep.is_closed_manifold && mrep.unmatched_half_edges == 0 && mrep.euler_characteristic == 2);
+}
+
+#[test]
+fn torture_21_g2_constrained_loft_variable_rmf_sweep_helix_thread_draft_and_ribs() {
+    // 1. Exact G2 curvature-constrained loft
+    let c0 = BezierCurve::new(vec![DVec3::new(0.0, 0.0, 0.0), DVec3::new(2.0, 0.0, 0.6), DVec3::new(4.0, 0.0, 0.0)]).unwrap();
+    let c1 = BezierCurve::new(vec![DVec3::new(0.0, 3.0, 0.4), DVec3::new(2.0, 3.0, 1.3), DVec3::new(4.0, 3.0, 0.4)]).unwrap();
+    let c2 = BezierCurve::new(vec![DVec3::new(0.0, 6.0, 0.0), DVec3::new(2.0, 6.0, 0.5), DVec3::new(4.0, 6.0, 0.0)]).unwrap();
+    let t0 = DVec3::new(0.0, 5.0, 2.0);
+    let d0 = DVec3::new(0.0, 0.0, -3.0);
+    let t1 = DVec3::new(0.0, 5.0, -1.5);
+    let d1 = DVec3::new(0.0, 0.0, 2.5);
+    let loft = loft_curves_g1_g2(
+        &[&c0, &c1, &c2],
+        9,
+        2,
+        LoftEndConstraint::ConstantCurvature { tangent: t0, d2: d0 },
+        LoftEndConstraint::ConstantCurvature { tangent: t1, d2: d1 },
+    )
+    .expect("G2 loft");
+    let e0 = loft.evaluate(0.5, 0.0);
+    let e1 = loft.evaluate(0.5, 1.0);
+    assert!((e0.dv - t0).length() < 1e-10 && (e0.dvv - d0).length() < 1e-9);
+    assert!((e1.dv - t1).length() < 1e-10 && (e1.dvv - d1).length() < 1e-9);
+
+    // 2. Variable-profile twisted & tapered Bishop RMF sweep + helical spring + ISO metric thread
+    let rail = BezierCurve::new(vec![
+        DVec3::ZERO,
+        DVec3::new(0.0, 0.0, 4.0),
+        DVec3::new(2.0, 1.0, 8.0),
+        DVec3::new(4.0, 0.0, 12.0),
+    ])
+    .unwrap();
+    let p_a = BezierCurve::new(vec![DVec3::new(-1.0, 0.0, 0.0), DVec3::new(0.0, 0.5, 0.0), DVec3::new(1.0, 0.0, 0.0)]).unwrap();
+    let p_b = BezierCurve::new(vec![DVec3::new(-0.5, 0.0, 0.0), DVec3::new(0.0, 0.9, 0.0), DVec3::new(0.5, 0.0, 0.0)]).unwrap();
+    let blade = sweep_variable_profile(&rail, &[&p_a, &p_b], 9, 17, |s| 1.0 - 0.3 * s, |s| FRAC_PI_2 * s)
+        .expect("variable RMF sweep");
+    assert!((blade.evaluate(0.5, 1.0).point - rail.evaluate(1.0).point).length() < 1.0);
+
+    let hspec = HelixSpec {
+        axis: Axis3::world(DVec3::ZERO),
+        radius_start: 3.0,
+        radius_end: 3.0,
+        pitch: 1.5,
+        turns: 2.0,
+        right_handed: true,
+    };
+    let hcurve = create_helix_curve(hspec, 24).expect("helix");
+    assert!((hcurve.evaluate(1.0).point - DVec3::new(3.0, 0.0, 3.0)).length() < 1e-10);
+    let spring = create_helical_spring_surface(hspec, 0.35, 16, 20).expect("spring");
+    assert!(((spring.evaluate(0.0, 0.5).point - eval_helix_point(hspec, 0.5)).length() - 0.35).abs() < 0.02);
+    let thread = create_helical_thread_surface(hspec, 0.6, 0.15, 0.20, 20).expect("ISO thread");
+    let cr = thread.evaluate(0.5, 0.5).point;
+    assert!(((cr.x * cr.x + cr.y * cr.y).sqrt() - 3.6).abs() < 0.02);
+
+    // 3. Solid 10° molding draft + structural stiffener rib on manifold BRep
+    let mut brep = BRep::new();
+    let blk = brep.create_box(DVec3::ZERO, DVec3::new(6.0, 4.0, 3.0), FeatureId(1));
+    let sides: Vec<_> = brep
+        .solids
+        .get(blk)
+        .unwrap()
+        .faces
+        .iter()
+        .copied()
+        .filter(|&fid| brep.faces.get(fid).unwrap().normal.z.abs() < 0.5)
+        .collect();
+    let ang = 10.0_f64.to_radians();
+    let drafted = apply_draft_to_faces(&mut brep, blk, &sides, DVec3::ZERO, DVec3::Z, ang, FeatureId(2))
+        .expect("draft feature");
+    let dt = 3.0 * ang.tan();
+    let exact_prismoid = (3.0 / 6.0) * (24.0 + (6.0 - 2.0 * dt) * (4.0 - 2.0 * dt) + (12.0 - 2.0 * dt) * (8.0 - 2.0 * dt));
+    assert!((brep.solid_volume(drafted) - exact_prismoid).abs() < 1e-8);
+
+    let plate = brep.create_box(DVec3::ZERO, DVec3::new(6.0, 4.0, 1.0), FeatureId(3));
+    let ribbed = add_rib_feature(
+        &mut brep,
+        plate,
+        &[DVec3::new(0.5, 2.0, 1.0), DVec3::new(5.5, 2.0, 1.0)],
+        DVec3::Z,
+        0.5,
+        2.0,
+        0.25,
+        0.0,
+        FeatureId(4),
+    )
+    .expect("rib feature");
+    let rrep = brep.validate_solid(ribbed);
+    assert!(rrep.is_closed_manifold && rrep.unmatched_half_edges == 0 && rrep.euler_characteristic == 2);
+    assert!((brep.solid_volume(ribbed) - 29.0).abs() < 1e-5);
+}
+
+#[test]
+fn torture_22_cam_25d_island_pocket_3axis_ball_finishing_gouge_check_and_gcode() {
+    // 1. Multi-depth 2.5D pocket clearing with keep-out island + profile contour + RS-274 G-code
+    let pocket = vec![
+        DVec2::new(0.0, 0.0),
+        DVec2::new(40.0, 0.0),
+        DVec2::new(40.0, 30.0),
+        DVec2::new(0.0, 30.0),
+    ];
+    let island = vec![
+        DVec2::new(16.0, 11.0),
+        DVec2::new(24.0, 11.0),
+        DVec2::new(24.0, 19.0),
+        DVec2::new(16.0, 19.0),
+    ];
+    let flat_mill = ToolGeometry::FlatEndMill {
+        radius: 2.0,
+        flute_length: 12.0,
+    };
+    let cfg = CamConfig {
+        stepdown: 2.5,
+        stepover: 3.0,
+        ..CamConfig::default()
+    };
+    let p_tp = generate_25d_pocket_toolpath("cnc_pocket", &pocket, std::slice::from_ref(&island), 0.0, -5.0, flat_mill, cfg);
+    assert!(p_tp.total_cut_length > 200.0);
+    for m in &p_tp.moves {
+        if m.kind == MoveKind::LinearCut {
+            assert!(!point_in_polygon_2d(DVec2::new(m.target.x, m.target.y), &island));
+        }
+    }
+    let prof_tp = generate_25d_profile_contour("outer_profile", &pocket, 0.0, -5.0, true, flat_mill, cfg);
+    assert!(prof_tp.total_cut_length > 250.0);
+    let gcode = export_toolpath_gcode(&p_tp, cfg);
+    assert!(gcode.starts_with('%') && gcode.contains("G90 G21 G17") && gcode.contains("M30"));
+
+    // 2. 3-axis scallop-controlled ball-mill surface finishing over curved TrimmedSolid dome + BVH gouge check
+    let mut tbrep = TrimmedBRep::new();
+    let sph = create_trimmed_sphere(&mut tbrep, DVec3::ZERO, 4.0, FeatureId(1));
+    let mesh = tessellate_trimmed_solid(&tbrep, &sph, 24, 16);
+    let ball = ToolGeometry::BallEndMill {
+        radius: 1.0,
+        flute_length: 10.0,
+    };
+    let finish_tp = generate_3axis_finishing_trimmed(
+        "dome_finish",
+        &tbrep,
+        &sph,
+        24,
+        16,
+        ball,
+        0.0,
+        0.12,
+        0.5,
+        CamConfig {
+            safe_z: 10.0,
+            stepover: 1.2,
+            ..CamConfig::default()
+        },
+    );
+    let gouge = verify_toolpath_gouge_free(&mesh.positions, &mesh.triangles, &finish_tp, 0.05);
+    assert!(gouge.is_gouge_free && gouge.sample_count > 100);
+}
+
+#[test]
+fn torture_23_step_ap242_pmi_gdt_colors_pcurves_and_full_binary_aetherb_ecosystem() {
+    // 1. STEP AP242 PMI (RGB layers, 2D PCURVEs, GD&T Datums & Tolerances) round-trip
+    let mut tbrep = TrimmedBRep::new();
+    let bx = create_trimmed_box(&mut tbrep, DVec3::new(-2.0, -2.0, 0.0), DVec3::new(2.0, 2.0, 2.0), FeatureId(1));
+    let cyl = create_trimmed_cylinder(&mut tbrep, DVec3::new(0.0, 0.0, -1.0), 0.9, 4.0, FeatureId(2));
+    let drilled = curved_boolean_op(&mut tbrep, &bx, &cyl, BooleanOp::Difference, SsiConfig::default(), FeatureId(3));
+    let bore_idx = drilled.faces.len() - 1;
+
+    let pmi = StepPmiData {
+        layers: vec![StepLayerStyle {
+            layer_name: "PRECISION_BORE".into(),
+            color: StepColorRgb::new(0.1, 0.6, 0.9),
+            face_indices: vec![bore_idx],
+        }],
+        datums: vec![StepDatum {
+            label: "A".into(),
+            face_index: 0,
+        }],
+        tolerances: vec![
+            StepGeometricTolerance {
+                name: "datum_A_flatness".into(),
+                kind: GdtKind::Flatness,
+                tolerance_value: 0.01,
+                target_face_index: 0,
+                datum_refs: vec![],
+            },
+            StepGeometricTolerance {
+                name: "bore_perp_A".into(),
+                kind: GdtKind::Perpendicularity,
+                tolerance_value: 0.025,
+                target_face_index: bore_idx,
+                datum_refs: vec!["A".into()],
+            },
+        ],
+    };
+    let step = export_trimmed_solid_step_with_pmi("pmi_block", &tbrep, &drilled, &pmi);
+    assert!(step.contains("PCURVE(") && step.contains("COLOUR_RGB('PRECISION_BORE'"));
+    let parsed_pmi = extract_step_pmi(&step);
+    assert_eq!(parsed_pmi, pmi);
+    let imp_geom = import_step_ap242(&step).expect("import STEP geometry with PMI");
+    assert_eq!(imp_geom.cylinders.len(), 1);
+
+    // 2. Full binary .aetherb TrimmedSolid round-trip + live downstream curved Boolean after decode!
+    let tbytes = encode_trimmed_solid_binary(&tbrep, &drilled).expect("encode TrimmedSolid");
+    let (mut tbrep2, drilled2) = decode_trimmed_solid_binary(&tbytes).expect("decode TrimmedSolid");
+    let v_before = mesh_signed_volume(&tessellate_trimmed_solid(&tbrep, &drilled, 18, 12));
+    let v_after = mesh_signed_volume(&tessellate_trimmed_solid(&tbrep2, &drilled2, 18, 12));
+    assert!((v_before - v_after).abs() < 1e-10);
+
+    // Perform a SECOND curved Boolean directly on the binary-decoded TrimmedSolid!
+    let corner_cut = create_trimmed_box(&mut tbrep2, DVec3::new(1.2, 1.2, -1.0), DVec3::new(3.0, 3.0, 3.0), FeatureId(9));
+    let notched = curved_boolean_op(&mut tbrep2, &drilled2, &corner_cut, BooleanOp::Difference, SsiConfig::default(), FeatureId(10));
+    let v_notched = mesh_signed_volume(&tessellate_trimmed_solid(&tbrep2, &notched, 18, 12));
+    let expected_notched = v_after - (0.8 * 0.8 * 2.0);
+    assert!((v_notched - expected_notched).abs() < 0.12);
+
+    // 3. Full binary .aetherb Assembly round-trip + live SE(3) re-solve + CRC32 corruption check
+    let mut b1 = BRep::new();
+    let s1 = b1.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 1.0), FeatureId(1));
+    let mut b2 = BRep::new();
+    let s2 = b2.create_box(DVec3::ZERO, DVec3::new(1.0, 1.0, 1.0), FeatureId(2));
+    let mut asm = Assembly::new("binary_stage");
+    let p1 = asm.add_part("base", b1, s1);
+    let p2 = asm.add_part("slider", b2, s2);
+    let i1 = asm.add_instance("base_1", p1, RigidTransform::IDENTITY, true);
+    let i2 = asm.add_instance("slider_1", p2, RigidTransform::from_translation(DVec3::new(0.5, 0.5, 2.5)), false);
+    asm.add_mate(Mate3D::CoincidentPoints {
+        inst_a: i1,
+        pt_a: DVec3::new(2.0, 2.0, 1.0),
+        inst_b: i2,
+        pt_b: DVec3::ZERO,
+    });
+    let mut abytes = encode_assembly_binary(&asm).expect("encode Assembly");
+    let mut asm2 = decode_assembly_binary(&abytes).expect("decode Assembly");
+    assert!(asm2.solve(40, 1e-11).converged);
+    assert!((asm2.instances[1].transform.translation - DVec3::new(2.0, 2.0, 1.0)).length() < 1e-10);
+
+    abytes[18] ^= 0x40;
+    assert!(matches!(
+        decode_assembly_binary(&abytes),
+        Err(BinaryIoError::ChecksumMismatch { .. })
+    ));
 }

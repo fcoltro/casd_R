@@ -8,6 +8,7 @@
 pub mod analytic;
 pub mod bezier;
 pub mod construct;
+pub mod features;
 pub mod nurbs;
 pub mod traits;
 
@@ -17,6 +18,10 @@ pub use construct::{
     BishopFrame, CurveOnSurface, compute_bishop_frames, coons_patch, extrude_curve_to_nurbs,
     gordon_surface, interpolate_surface_grid, join_nurbs_curves, loft_curves,
     project_curve_onto_surface, sweep_one_rail, sweep_one_rail_positioned, sweep_two_rails,
+};
+pub use features::{
+    HelixSpec, LoftEndConstraint, create_helix_curve, create_helical_spring_surface,
+    create_helical_thread_surface, eval_helix_point, loft_curves_g1_g2, sweep_variable_profile,
 };
 pub use nurbs::{NurbsCurve, NurbsSurface};
 pub use traits::{CurveEval, GeomError, ParametricCurve, ParametricSurface, SurfaceEval};

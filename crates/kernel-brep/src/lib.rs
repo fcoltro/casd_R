@@ -12,6 +12,7 @@ pub mod cdt;
 pub mod curved_boolean;
 pub mod curved_ops;
 pub mod direct_edit;
+pub mod features;
 pub mod provenance;
 pub mod topology;
 pub mod trimmed;
@@ -29,6 +30,7 @@ pub use curved_boolean::{
 };
 pub use curved_ops::{offset_surface_geom, shell_trimmed_solid};
 pub use direct_edit::{delete_faces_and_heal, imprint_and_offset_face, imprint_polygon_on_face};
+pub use features::{add_rib_feature, apply_draft_to_faces};
 pub use provenance::{PersistentTag, ProvenanceDag, ProvenanceOp, ProvenanceRecord};
 pub use topology::{BRep, Face, ManifoldReport, Solid, SolidEdge, SurfaceGeom, Vertex};
 pub use trimmed::{

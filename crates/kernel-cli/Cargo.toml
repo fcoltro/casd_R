@@ -24,6 +24,7 @@ kernel-assembly.workspace = true
 kernel-sheetmetal.workspace = true
 kernel-hlr.workspace = true
 kernel-mesh.workspace = true
+kernel-cam.workspace = true
 
 [lints]
 workspace = true
