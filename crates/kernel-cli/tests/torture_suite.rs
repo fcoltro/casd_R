@@ -16,13 +16,34 @@
 //! 13. Curved Thin-Walled Shelling + Variable-Radius & Class-A G2 Curved Fillets + Analytic STEP Edges
 //! 14. Rank-Revealing QR Sketch Diagnostics, Cluster Decomposition, Splines & Patterns
 //! 15. Multi-Body `kernel-assembly` 360° 3D Crank-Slider Kinematics + BVH Collision + STEP Assembly Round-Trip
+//! 16. Sheet Metal Multi-Bend Z-Jog + 180° Hem + Reliefs + Dual Holes: Unfolding, Watertight Fold & DXF
+//! 17. Technical Drawing HLR: Multi-View L-Bracket + Analytic Curved Bore Silhouettes + SVG/DXF
+//! 18. Exact Mass-Inertia Tensor + Curvature-Adaptive Curved Mesher + Automated Watertight Mesh Repair
+//! 19. Kernel SDK: Transactions/Checkpoints + BVH Ray-Cast & Distance + Section Slicing + Binary `.aetherb`
 
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
 
 use kernel_assembly::{
     Assembly, Mate3D, RigidTransform, check_assembly_interference, export_assembly_step,
     import_assembly_step,
+};
+use kernel_hlr::{
+    EdgeKind, EdgeVisibility, OrthoCamera, ProjectionView, compute_hlr_brep, compute_hlr_trimmed,
+    export_hlr_dxf, export_hlr_svg, export_multiview_svg,
+};
+use kernel_mesh::{
+    AdaptiveMeshConfig, compute_brep_mass_properties, compute_mass_properties, inspect_mesh,
+    repair_mesh, tessellate_trimmed_solid_adaptive,
+};
+use kernel_sdk::{
+    BRepSnapshot, BinaryIoError, KernelDocumentLog, decode_brep_solid_binary,
+    encode_brep_solid_binary, ray_cast_brep, ray_cast_trimmed, section_slice_brep,
+    shortest_distance_brep_solids,
+};
+use kernel_sheetmetal::{
+    BendDirection, EdgeFlangeSpec, FlangeEdge, SheetMetalParams, SheetMetalPart, bend_allowance,
+    din6935_k_factor, export_flat_pattern_dxf,
 };
 use kernel_brep::{
     BRep, BooleanOp, FeatureId, SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid, boolean_op,
@@ -1122,4 +1143,329 @@ fn torture_15_3d_crank_slider_kinematic_sweep_bvh_collision_and_step_assembly_ro
             orig.name
         );
     }
+}
+
+#[test]
+fn torture_16_sheet_metal_jog_hem_relief_unfolding_watertight_fold_and_dxf() {
+    // Verify DIN 6935 empirical K-factor monotonicity
+    assert!(din6935_k_factor(1.0, 2.0) < din6935_k_factor(4.0, 2.0));
+
+    // K = 0.50 -> exact neutral-axis volume conservation V_3d == t * A_flat!
+    let params = SheetMetalParams {
+        thickness: 2.0,
+        default_bend_radius: 2.0,
+        k_factor: 0.5,
+        relief_width: 1.5,
+        relief_depth: 2.0,
+    };
+    let mut part = SheetMetalPart::new("industrial_chassis_bracket", 50.0, 30.0, params);
+    let base = part.base_tab();
+
+    // 1. 45° Z-Jog step on +X edge followed by a 180° safety hem
+    let (_jog_riser, jog_return) = part
+        .add_jog("step_jog", base, FlangeEdge::PosX, FRAC_PI_4, 10.0, 12.0, BendDirection::Up)
+        .expect("Z-jog succeeds");
+    part.add_hem("safety_hem", jog_return, FlangeEdge::PosX, 6.0, 1.0, BendDirection::Up)
+        .expect("180° hem succeeds");
+
+    // 2. Partial-width 90° DOWN tab on -X edge (automatically cuts 2 bend relief slots)
+    part.add_flange(EdgeFlangeSpec {
+        name: "mount_ear".into(),
+        parent: base,
+        edge: FlangeEdge::NegX,
+        angle_rad: FRAC_PI_2,
+        inner_radius: 2.0,
+        flat_leg_length: 12.0,
+        span_along_edge: Some((6.0, 24.0)),
+        direction: BendDirection::Down,
+    })
+    .expect("partial flange succeeds");
+
+    // 3. Two punched circular mounting holes on the base tab -> genus-2 solid (χ = -2)
+    part.add_circular_hole(base, DVec2::new(16.0, 15.0), 3.0, 16);
+    part.add_circular_hole(base, DVec2::new(34.0, 15.0), 3.0, 16);
+
+    // Exact 2D flat-pattern unfolding & layered DXF export
+    let flat = part.unfold_flat_pattern();
+    assert_eq!(flat.bend_lines.len(), 4);
+    assert_eq!(flat.reliefs.len(), 2);
+    assert_eq!(flat.cutouts.len(), 2);
+    let expected_riser_ba = bend_allowance(FRAC_PI_4, 2.0, 2.0, 0.5);
+    assert!((flat.bend_lines[0].bend_allowance - expected_riser_ba).abs() < 1e-12);
+
+    let dxf = export_flat_pattern_dxf(&flat);
+    assert!(dxf.contains("OUTER_CONTOUR") && dxf.contains("INNER_CUTOUTS"));
+    assert!(dxf.contains("BEND_UP") && dxf.contains("BEND_DOWN") && dxf.contains("BEND_NOTES"));
+
+    // Watertight 3D folded B-Rep solid synthesis + volume conservation
+    let mut brep = BRep::new();
+    let solid = part
+        .build_folded_brep(&mut brep, 10, FeatureId(1))
+        .expect("folded sheet metal B-Rep succeeds");
+    let rep = brep.validate_solid(solid);
+    assert!(
+        rep.is_closed_manifold && rep.unmatched_half_edges == 0 && rep.euler_characteristic == -2,
+        "Expected closed genus-2 manifold (χ=-2) for 2-hole bracket: {rep:?}"
+    );
+    let relief_area = 2.0 * params.relief_width * params.relief_depth;
+    let expected_vol = params.thickness * (flat.total_area + relief_area);
+    let vol_3d = brep.solid_volume(solid);
+    assert!(
+        (vol_3d - expected_vol).abs() / expected_vol < 0.01,
+        "Torture 16 sheet volume mismatch: got {vol_3d:.4}, expected {expected_vol:.4}"
+    );
+}
+
+#[test]
+fn torture_17_hlr_multiview_curved_silhouettes_occlusion_svg_and_dxf() {
+    // 1. Multi-view 4-panel orthographic + isometric HLR on L-bracket
+    let mut brep = BRep::new();
+    let a = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 2.0, 2.0), FeatureId(1));
+    let b = brep.create_box(DVec3::ZERO, DVec3::new(2.0, 4.0, 2.0), FeatureId(2));
+    let l_solid = boolean_op(&mut brep, a, b, BooleanOp::Union, FeatureId(3)).unwrap();
+
+    let top = compute_hlr_brep(&brep, l_solid, &OrthoCamera::preset(ProjectionView::Top));
+    let front = compute_hlr_brep(&brep, l_solid, &OrthoCamera::preset(ProjectionView::Front));
+    let right = compute_hlr_brep(&brep, l_solid, &OrthoCamera::preset(ProjectionView::Right));
+    let iso = compute_hlr_brep(&brep, l_solid, &OrthoCamera::preset(ProjectionView::Isometric));
+    assert!(iso.visible_count() >= 10 && iso.hidden_count() >= 3);
+
+    let multiview_svg = export_multiview_svg(&[top, front, right, iso.clone()], 1200.0, 900.0);
+    assert!(multiview_svg.contains("<svg") && multiview_svg.contains("ISOMETRIC"));
+    assert!(multiview_svg.contains("stroke-dasharray"));
+    let dxf = export_hlr_dxf(&iso);
+    assert!(dxf.contains("VISIBLE") && dxf.contains("HIDDEN"));
+
+    // 2. Curved TrimmedSolid (Box \ Cylinder): exact cylinder bore silhouettes classified as HIDDEN
+    let mut tbrep = TrimmedBRep::new();
+    let bx = create_trimmed_box(
+        &mut tbrep,
+        DVec3::new(-2.0, -2.0, 0.0),
+        DVec3::new(2.0, 2.0, 2.0),
+        FeatureId(10),
+    );
+    let cyl = create_trimmed_cylinder(
+        &mut tbrep,
+        DVec3::new(0.0, 0.0, -1.0),
+        0.9,
+        4.0,
+        FeatureId(11),
+    );
+    let drilled = curved_boolean_op(
+        &mut tbrep,
+        &bx,
+        &cyl,
+        BooleanOp::Difference,
+        SsiConfig::default(),
+        FeatureId(12),
+    );
+    let front_curved = compute_hlr_trimmed(
+        &tbrep,
+        &drilled,
+        &OrthoCamera::preset(ProjectionView::Front),
+        18,
+        16,
+    );
+    let hidden_sils = front_curved
+        .segments
+        .iter()
+        .filter(|s| s.kind == EdgeKind::Silhouette && s.visibility == EdgeVisibility::Hidden)
+        .count();
+    assert!(hidden_sils >= 2, "Expected >=2 hidden bore silhouettes, got {hidden_sils}");
+    let svg = export_hlr_svg(&front_curved, 640.0, 480.0);
+    assert!(svg.contains("<svg") && svg.contains("stroke-dasharray"));
+}
+
+#[test]
+fn torture_18_exact_inertia_tensor_adaptive_curved_mesher_and_watertight_repair() {
+    // 1. Exact Mass-Inertia Tensor + Jacobi Principal Axes invariance under 3D double rotation
+    let mut brep = BRep::new();
+    let prism = brep.create_box(
+        DVec3::new(8.0, -4.0, 2.0),
+        DVec3::new(12.0, -2.0, 8.0),
+        FeatureId(1),
+    );
+    let density = 2.5;
+    let mp = compute_brep_mass_properties(&brep, prism, density);
+    assert!((mp.volume - 48.0).abs() < 1e-10);
+    assert!((mp.principal_moments[0] - 200.0).abs() < 1e-8);
+    assert!((mp.principal_moments[1] - 400.0).abs() < 1e-8);
+    assert!((mp.principal_moments[2] - 520.0).abs() < 1e-8);
+
+    // Rotate 35° around Z then 25° around X -> off-diagonal products of inertia appear,
+    // yet cyclic Jacobi principal moments MUST remain invariant to < 1e-7!
+    let (pos, _, tris) = brep.tessellate_solid(prism);
+    let (sz, cz) = 35.0_f64.to_radians().sin_cos();
+    let (sx, cx) = 25.0_f64.to_radians().sin_cos();
+    let rot_pos: Vec<DVec3> = pos
+        .iter()
+        .map(|&p| {
+            let p1 = DVec3::new(p.x * cz - p.y * sz, p.x * sz + p.y * cz, p.z);
+            DVec3::new(p1.x, p1.y * cx - p1.z * sx, p1.y * sx + p1.z * cx)
+        })
+        .collect();
+    let mp_rot = compute_mass_properties(&rot_pos, &tris, density);
+    assert!(mp_rot.inertia_tensor[0][1].abs() > 1.0);
+    assert!((mp_rot.principal_moments[0] - 200.0).abs() < 1e-7);
+    assert!((mp_rot.principal_moments[1] - 400.0).abs() < 1e-7);
+    assert!((mp_rot.principal_moments[2] - 520.0).abs() < 1e-7);
+
+    // 2. Curvature-adaptive curved mesher on drilled TrimmedSolid (Box \ Cyl)
+    let mut tbrep = TrimmedBRep::new();
+    let bx = create_trimmed_box(
+        &mut tbrep,
+        DVec3::new(-2.0, -2.0, 0.0),
+        DVec3::new(2.0, 2.0, 2.0),
+        FeatureId(10),
+    );
+    let cyl = create_trimmed_cylinder(
+        &mut tbrep,
+        DVec3::new(0.0, 0.0, -1.0),
+        0.9,
+        4.0,
+        FeatureId(11),
+    );
+    let drilled = curved_boolean_op(
+        &mut tbrep,
+        &bx,
+        &cyl,
+        BooleanOp::Difference,
+        SsiConfig::default(),
+        FeatureId(12),
+    );
+    let adaptive = tessellate_trimmed_solid_adaptive(&tbrep, &drilled, AdaptiveMeshConfig::default());
+    assert!(adaptive.welded_vertex_count < adaptive.raw_vertex_count);
+    assert_eq!(adaptive.per_face_subdivisions[0], (4, 4));
+    assert!(adaptive.per_face_subdivisions.last().unwrap().0 >= 16);
+    let mp_curved = compute_mass_properties(&adaptive.mesh.positions, &adaptive.mesh.triangles, 1.0);
+    let exact_vol = 32.0 - PI * 0.9 * 0.9 * 2.0;
+    assert!((mp_curved.volume - exact_vol).abs() / exact_vol < 0.015);
+
+    // 3. Automated watertight mesh repair on corrupted unwelded soup with missing face + flipped tris
+    let cube = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 4.0), FeatureId(20));
+    let (cpos, _, mut ctris) = brep.tessellate_solid(cube);
+    ctris.pop();
+    ctris.pop();
+    for t in ctris.iter_mut().take(3) {
+        t.swap(1, 2);
+    }
+    let mut soup_p = Vec::new();
+    let mut soup_t = Vec::new();
+    for [a, b, c] in ctris {
+        let base = soup_p.len() as u32;
+        soup_p.push(cpos[a as usize]);
+        soup_p.push(cpos[b as usize]);
+        soup_p.push(cpos[c as usize]);
+        soup_t.push([base, base + 1, base + 2]);
+    }
+    assert!(!inspect_mesh(&soup_p, &soup_t).is_watertight_manifold);
+    let (_rp, _rt, fixed) = repair_mesh(&soup_p, &soup_t, 1e-5);
+    assert!(fixed.is_watertight_manifold && fixed.open_boundary_edges == 0);
+    assert!((fixed.signed_volume - 64.0).abs() < 1e-5);
+}
+
+#[test]
+fn torture_19_sdk_transactions_raycast_distance_section_slice_and_binary_aetherb() {
+    // 1. TransactionLog Undo/Redo + Named Checkpoints + Branching
+    let mut brep = BRep::new();
+    let base = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 4.0), FeatureId(1));
+    let mut log = KernelDocumentLog::new(
+        "base_cube",
+        BRepSnapshot {
+            brep: brep.clone(),
+            active_solid: Some(base),
+        },
+    );
+    log.set_checkpoint("clean_cube");
+
+    let mut step1 = log.current().clone();
+    let bore = step1.brep.create_box(
+        DVec3::new(1.0, 1.0, -1.0),
+        DVec3::new(3.0, 3.0, 5.0),
+        FeatureId(2),
+    );
+    let tube = boolean_op(
+        &mut step1.brep,
+        step1.active_solid.unwrap(),
+        bore,
+        BooleanOp::Difference,
+        FeatureId(3),
+    )
+    .unwrap();
+    step1.active_solid = Some(tube);
+    log.commit("square_bore", step1);
+
+    assert_eq!(log.revision(), 2);
+    log.undo().unwrap();
+    assert_eq!(log.current_label(), "base_cube");
+    log.redo().unwrap();
+    assert_eq!(log.current_label(), "square_bore");
+
+    // 2. BVH Ray-Cast on both BRep and curved TrimmedSolid
+    let hit = ray_cast_brep(
+        &log.current().brep,
+        tube,
+        DVec3::new(-5.0, 2.0, 2.0),
+        DVec3::X,
+    )
+    .expect("ray hits square tube outer wall");
+    assert!((hit.distance - 5.0).abs() < 1e-9);
+    // Ray shooting right through the central hole along Z misses completely!
+    assert!(
+        ray_cast_brep(&log.current().brep, tube, DVec3::new(2.0, 2.0, -5.0), DVec3::Z).is_none()
+    );
+
+    let mut tbrep = TrimmedBRep::new();
+    let cyl = create_trimmed_cylinder(&mut tbrep, DVec3::ZERO, 1.5, 4.0, FeatureId(10));
+    let cyl_hit = ray_cast_trimmed(&tbrep, &cyl, 32, 8, DVec3::new(-4.0, 0.0, 2.0), DVec3::X)
+        .expect("ray hits curved cylinder");
+    assert!((cyl_hit.distance - 2.5).abs() < 0.02);
+
+    // 3. Exact dual-BVH shortest distance between two separated B-Rep solids (3-4-5 gap = 5.0)
+    let mut other_brep = BRep::new();
+    let other_box = other_brep.create_box(
+        DVec3::new(7.0, 8.0, 0.0),
+        DVec3::new(9.0, 10.0, 4.0),
+        FeatureId(20),
+    );
+    let dist = shortest_distance_brep_solids(&brep, base, &other_brep, other_box)
+        .expect("shortest distance succeeds");
+    assert!((dist.distance - 5.0).abs() < 1e-9);
+
+    // 4. Exact arbitrary plane section slicing: 45° diagonal cube + holed square tube
+    let diag_slice = section_slice_brep(
+        &brep,
+        base,
+        DVec3::new(2.0, 2.0, 2.0),
+        DVec3::new(1.0, 1.0, 0.0),
+    );
+    assert_eq!(diag_slice.loops_3d.len(), 1);
+    assert!((diag_slice.total_area - 16.0 * SQRT_2).abs() < 1e-6);
+
+    let tube_slice = section_slice_brep(
+        &log.current().brep,
+        tube,
+        DVec3::new(2.0, 2.0, 2.0),
+        DVec3::Z,
+    );
+    assert_eq!(tube_slice.loops_3d.len(), 2);
+    assert!((tube_slice.total_area - 12.0).abs() < 1e-5);
+
+    // 5. Native pure-Rust binary .aetherb round-trip + CRC32 bit-flip corruption rejection
+    let encoded = encode_brep_solid_binary(&log.current().brep, tube).expect("encode .aetherb");
+    let (decoded_brep, decoded_sid) = decode_brep_solid_binary(&encoded).expect("decode .aetherb");
+    let d_rep = decoded_brep.validate_solid(decoded_sid);
+    assert!(d_rep.is_closed_manifold && d_rep.unmatched_half_edges == 0);
+    assert!((decoded_brep.solid_volume(decoded_sid) - 48.0).abs() < 1e-6);
+
+    let mut corrupted = encoded;
+    corrupted[16] ^= 0x80;
+    assert!(matches!(
+        decode_brep_solid_binary(&corrupted),
+        Err(BinaryIoError::ChecksumMismatch { .. })
+    ));
+
+    // Rollback to clean_cube checkpoint
+    log.rollback_to_checkpoint("clean_cube").unwrap();
+    assert_eq!(log.revision(), 1);
 }

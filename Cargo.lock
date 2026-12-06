@@ -1720,10 +1720,13 @@ dependencies = [
  "kernel-diag",
  "kernel-fillet",
  "kernel-geom",
+ "kernel-hlr",
  "kernel-io",
  "kernel-math",
+ "kernel-mesh",
  "kernel-sdf",
  "kernel-sdk",
+ "kernel-sheetmetal",
  "kernel-sketch",
  "kernel-ssi",
  "kernel-subd",
@@ -1758,6 +1761,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernel-hlr"
+version = "0.1.0"
+dependencies = [
+ "kernel-brep",
+ "kernel-geom",
+ "kernel-math",
+ "kernel-ssi",
+]
+
+[[package]]
 name = "kernel-io"
 version = "0.1.0"
 dependencies = [
@@ -1770,6 +1783,16 @@ dependencies = [
 [[package]]
 name = "kernel-math"
 version = "0.1.0"
+
+[[package]]
+name = "kernel-mesh"
+version = "0.1.0"
+dependencies = [
+ "kernel-brep",
+ "kernel-geom",
+ "kernel-math",
+ "kernel-ssi",
+]
 
 [[package]]
 name = "kernel-sdf"
@@ -1793,6 +1816,15 @@ dependencies = [
  "kernel-sketch",
  "kernel-ssi",
  "kernel-subd",
+]
+
+[[package]]
+name = "kernel-sheetmetal"
+version = "0.1.0"
+dependencies = [
+ "kernel-brep",
+ "kernel-geom",
+ "kernel-math",
 ]
 
 [[package]]
