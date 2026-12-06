@@ -335,6 +335,9 @@ pub struct SceneBody {
     pub cache: DisplayCache,
 }
 
+/// Serialized body record `(name, visible, locked, group, color, kind)` used by `.aetherproj`.
+pub type ProjectBodyRecord = (String, bool, bool, Option<String>, [f32; 3], BodyKind);
+
 /// Human-readable operation record stored in lockstep with `StudioDoc`'s undo/redo snapshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryOp {
@@ -409,6 +412,30 @@ impl StudioDoc {
         self.redo_stack.clear();
         self.undo_ops.clear();
         self.redo_ops.clear();
+    }
+
+    /// Replaces the entire scene body list from a decoded `.aetherproj` multi-body archive.
+    pub fn load_project_bodies(&mut self, items: Vec<ProjectBodyRecord>) {
+        let t0 = Instant::now();
+        self.bodies.clear();
+        self.next_id = 1;
+        for (name, visible, locked, group, color, kind) in items {
+            let id = self.alloc_id();
+            let cache = build_display_cache(&kind);
+            self.bodies.push(SceneBody {
+                id,
+                name,
+                visible,
+                locked,
+                group,
+                color,
+                kind,
+                cache,
+            });
+        }
+        self.clear_history();
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_message = format!("Opened project ({} bodies)", self.bodies.len());
     }
 
     /// Returns `(past_ops, future_redo_ops)` in chronological order for timeline scrubbing.

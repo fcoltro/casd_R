@@ -472,6 +472,14 @@ impl StudioApp {
                                     }
                                 }
                                 ui.separator();
+                                if ui.button("Open Full Project (.aetherproj) Ctrl+⇧O").clicked() {
+                                    self.open_project_dialog();
+                                    ui.close();
+                                }
+                                if ui.button("Save Full Project (.aetherproj) Ctrl+⇧S").clicked() {
+                                    self.save_project_dialog();
+                                    ui.close();
+                                }
                                 if ui.button("Open Native Binary (.aetherb)   Ctrl+O").clicked() {
                                     self.import_aetherb_dialog();
                                     ui.close();
@@ -1062,6 +1070,14 @@ impl StudioApp {
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Array, Some(IconAccent::Teal), "Pattern", self.create_tool == Some(CreateTool::Array), "Rectangular / Radial Pattern Array").clicked() {
                                                         pending_tool = Some(CreateTool::Array);
+                                                    }
+                                                });
+                                                ribbon_group_divider(ui, &theme);
+
+                                                // Group 5: Measure & Inspect
+                                                ribbon_group(ui, &theme, None, "Inspect", &mut open_group, &mut open_x, |ui| {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Gold), "Measure", self.measure.active, "3D Point-to-Point Caliper Measure (M)").clicked() {
+                                                        pending_action = Some("measure");
                                                     }
                                                 });
                                             }
@@ -1773,6 +1789,27 @@ impl StudioApp {
                             }
                         }
 
+                        let box_btn = egui::Button::new(
+                            RichText::new("Box")
+                                .size(10.0)
+                                .strong()
+                                .color(if self.box_select_mode { StudioTheme::contrast_ink(GREEN) } else { theme.muted }),
+                        )
+                        .fill(if self.box_select_mode { GREEN } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if self.box_select_mode { GREEN } else { Color32::TRANSPARENT },
+                        ))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui
+                            .add_sized(Vec2::new(36.0, 24.0), box_btn)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Toggle Marquee Box Select (V) — L→R Window / R→L Crossing (or Ctrl+LMB anytime)")
+                            .clicked()
+                        {
+                            self.run_action("box_select");
+                        }
+
                         // Hairline separator
                         let (dv, _) = ui.allocate_exact_size(Vec2::new(6.0, 18.0), Sense::hover());
                         ui.painter().line_segment(
@@ -1851,6 +1888,19 @@ impl StudioApp {
                         .clicked()
                         {
                             self.run_action("toggle_wire");
+                        }
+                        if flat_svg_btn(
+                            ui,
+                            StudioIcon::MeasureDist,
+                            24.0,
+                            self.measure.active,
+                            is_dark,
+                            GOLD,
+                            "3D Point-to-Point Caliper Measure (M)",
+                        )
+                        .clicked()
+                        {
+                            self.run_action("measure");
                         }
                         if flat_svg_btn(
                             ui,
@@ -1975,6 +2025,7 @@ impl StudioApp {
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Cylinder, "Create Analytic Cylinder", "") { act = Some("tool_cyl"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Sphere, "Create Analytic Sphere", "") { act = Some("tool_sph"); }
                         hairline(ui, &theme);
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::MeasureDist, "3D Caliper Measure", "M") { act = Some("measure"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::FlatFit, "Fit Entire Scene", "/") {
                             self.cam.frame_scene_animated(&self.doc, &[]);
                             close_now = true;

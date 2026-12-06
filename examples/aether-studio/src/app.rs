@@ -13,6 +13,10 @@ use crate::camera::{
     pick_surface, project_to_screen,
 };
 use crate::document::{BodyKind, StudioDoc};
+use crate::measure::{
+    MeasureToolState, paint_live_viewport_hud, select_bodies_in_marquee, snap_measure_point,
+};
+use crate::project_io::NamedCameraView;
 use crate::ribbon::RibbonTab;
 use crate::sketch_ui::{SketchModalState, SketchSubmitAction, show_sketch_hud};
 use crate::theme::{
@@ -329,13 +333,17 @@ pub struct StudioApp {
     pub prefs: StudioPrefs,
     pub persist_enabled: bool,
 
-    // Live 3D Hover Pre-Selection, Context Menu & Inline Rename
+    // Live 3D Hover Pre-Selection, Context Menu, Inline Rename, Caliper & Marquee Select
     pub hover_body_id: Option<u64>,
     pub hover_face: Option<(u64, usize)>,
     pub hover_edge: Option<(u64, usize)>,
     pub context_menu_pos: Option<Pos2>,
     pub renaming_body_id: Option<u64>,
     pub rename_buf: String,
+    pub measure: MeasureToolState,
+    pub box_select_mode: bool,
+    pub marquee_drag: Option<(Pos2, Pos2)>,
+    pub named_views: Vec<NamedCameraView>,
     pub ol_tab: OutlinerTab,
     pub rep_filter: RepFilter,
     pub search_query: String,
@@ -440,6 +448,10 @@ impl StudioApp {
             context_menu_pos: None,
             renaming_body_id: None,
             rename_buf: String::new(),
+            measure: MeasureToolState::default(),
+            box_select_mode: false,
+            marquee_drag: None,
+            named_views: Vec::new(),
             ol_tab: OutlinerTab::Scene,
             rep_filter: RepFilter::All,
             search_query: String::new(),
@@ -524,11 +536,21 @@ impl StudioApp {
             return false;
         }
         self.create_tool.is_some()
+            || self.measure.active
+            || !self.measure.pinned.is_empty()
             || !self.selected_ids.is_empty()
             || self.picked_face.is_some()
             || self.picked_edges.is_some()
             || self.picked_cv.is_some()
             || self.eng.workbench != ActiveWorkbench::Modeling
+    }
+
+    /// Saves the current 3D camera viewpoint as a named bookmark in the left Browser.
+    pub fn save_named_view(&mut self) {
+        let idx = self.named_views.len() + 1;
+        let label = format!("View {idx}");
+        self.named_views.push(NamedCameraView::from_camera(&label, &self.cam));
+        self.set_toast(format!("Saved camera bookmark '{label}'"), false);
     }
 
     pub fn theme(&self) -> StudioTheme {
@@ -1805,6 +1827,9 @@ impl StudioApp {
         // Assembly kinematic wireframe, Mass Principal Axes, Shortest Distance & Section Loops)
         self.eng.emit_3d_overlays(&mut dyn_lines, &mut dyn_points);
 
+        // Interactive 3D Measure / Caliper Tool beams, ΔX/ΔY/ΔZ legs & snap dots
+        self.measure.emit_3d_overlays(&mut dyn_lines, &mut dyn_points);
+
         // Live 3D Hover Pre-Selection Highlight (Edge / Face / Body)
         self.append_hover_preselect(&mut dyn_lines);
 
@@ -2144,6 +2169,96 @@ impl StudioApp {
                 || resp.clicked_by(egui::PointerButton::Secondary)
             {
                 self.confirm_modal();
+            }
+            return;
+        }
+
+        // Interactive 3D Measure / Caliper Mode (`M`): smart 3D snap + 2-click distance pin
+        if self.measure.active {
+            if resp.dragged() {
+                let d = resp.drag_delta();
+                if resp.dragged_by(egui::PointerButton::Secondary)
+                    || (resp.dragged_by(egui::PointerButton::Middle) && mods.shift)
+                    || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt)
+                {
+                    self.cam.pan(d.x, d.y);
+                } else if resp.dragged_by(egui::PointerButton::Middle) {
+                    self.cam.orbit(d.x, d.y);
+                }
+                return;
+            }
+            if resp.hovered()
+                && let Some(pos) = ptr_pos
+            {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                self.measure.hover = snap_measure_point(&self.doc, &self.cam, &self.last_vp, rect, pos);
+                if resp.clicked_by(egui::PointerButton::Primary)
+                    && let Some(pt) = self.measure.hover
+                {
+                    if let Some(entry) = self.measure.click_point(pt) {
+                        let u = self.eng.unit;
+                        self.set_toast(
+                            format!(
+                                "Measured {:.2} {} (ΔX {:+.2}, ΔY {:+.2}, ΔZ {:+.2})",
+                                entry.distance() * u.factor(),
+                                u.suffix(),
+                                entry.delta().x * u.factor(),
+                                entry.delta().y * u.factor(),
+                                entry.delta().z * u.factor()
+                            ),
+                            false,
+                        );
+                    } else {
+                        self.set_toast(
+                            format!("Caliper Point A snapped ({}) — click Point B", pt.kind.label()),
+                            false,
+                        );
+                    }
+                } else if resp.clicked_by(egui::PointerButton::Secondary) {
+                    if self.measure.first.is_some() {
+                        self.measure.first = None;
+                    } else {
+                        self.measure.active = false;
+                        self.measure.hover = None;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Window (L->R) / Crossing (R->L) Marquee Box Selection (`V` mode or `Ctrl+LMB Drag`)
+        if (self.box_select_mode || mods.ctrl)
+            && resp.drag_started_by(egui::PointerButton::Primary)
+            && !mods.alt
+            && let Some(pos) = ptr_pos
+        {
+            self.context_menu_pos = None;
+            self.marquee_drag = Some((pos, pos));
+        }
+        if let Some((_start, end)) = &mut self.marquee_drag {
+            if let Some(pos) = ptr_pos {
+                *end = pos;
+            }
+            if resp.drag_stopped() {
+                let (a, b) = self.marquee_drag.take().unwrap();
+                let hits = select_bodies_in_marquee(&self.doc, &self.last_vp, rect, a, b);
+                let mode_name = if b.x < a.x { "Crossing" } else { "Window" };
+                if mods.shift {
+                    for id in hits {
+                        if !self.selected_ids.contains(&id) {
+                            self.selected_ids.push(id);
+                        }
+                    }
+                } else {
+                    self.selected_ids = hits;
+                }
+                self.picked_face = None;
+                self.picked_edges = None;
+                self.picked_cv = None;
+                self.set_toast(
+                    format!("{mode_name} selected {} body(s)", self.selected_ids.len()),
+                    false,
+                );
             }
             return;
         }
@@ -2498,6 +2613,8 @@ impl StudioApp {
                 self.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true);
                 continue;
             }
+            if mods.ctrl && mods.shift && key == egui::Key::O { self.open_project_dialog(); continue; }
+            if mods.ctrl && mods.shift && key == egui::Key::S { self.save_project_dialog(); continue; }
             if mods.ctrl && key == egui::Key::O { self.import_aetherb_dialog(); continue; }
             if mods.ctrl && key == egui::Key::S { self.export_file_dialog("aetherb"); continue; }
             if mods.ctrl && key == egui::Key::K {
@@ -2581,11 +2698,42 @@ impl StudioApp {
                     self.open_ribbon_group = None;
                     self.context_menu_pos = None;
                     self.renaming_body_id = None;
+                    self.measure.active = false;
+                    self.measure.first = None;
+                    self.measure.hover = None;
+                    self.box_select_mode = false;
+                    self.marquee_drag = None;
                     self.create_tool = None;
                     self.selected_ids.clear();
                     self.picked_face = None;
                     self.picked_edges = None;
                     self.picked_cv = None;
+                }
+                egui::Key::M => {
+                    self.create_tool = None;
+                    self.modal = None;
+                    self.box_select_mode = false;
+                    self.measure.toggle();
+                    self.set_toast(
+                        if self.measure.active {
+                            "3D Caliper Measure ON (M) — Click 2 points to measure · Esc exits"
+                        } else {
+                            "3D Caliper Measure OFF"
+                        },
+                        false,
+                    );
+                }
+                egui::Key::V => {
+                    self.measure.active = false;
+                    self.box_select_mode = !self.box_select_mode;
+                    self.set_toast(
+                        if self.box_select_mode {
+                            "Box Select ON (V) — Drag L→R Window / R→L Crossing (or hold Ctrl+LMB anytime)"
+                        } else {
+                            "Box Select OFF (Orbit mode)"
+                        },
+                        false,
+                    );
                 }
                 egui::Key::Num1 => self.set_select_mode(SelectMode::Cv),
                 egui::Key::Num2 => self.set_select_mode(SelectMode::Edge),
@@ -2830,6 +2978,8 @@ impl eframe::App for StudioApp {
             if self.sketch.open {
                 self.sketch
                     .paint_viewport_overlay(ui.painter(), &self.last_vp, rect, &theme);
+            } else {
+                paint_live_viewport_hud(self, ui.painter(), &self.last_vp, rect, &theme);
             }
         });
 
@@ -3408,5 +3558,118 @@ mod tests {
         app.close_tab(tab2_id);
         assert_eq!(app.tab_summaries().len(), 1);
         assert_eq!(app.active_tab_id, tab1_id);
+    }
+
+    #[test]
+    fn measure_caliper_marquee_box_select_named_views_and_aetherproj_roundtrip() {
+        use crate::measure::{MeasurePoint, MeasureSnapKind};
+        use crate::project_io::{decode_project_bytes, encode_project_bytes};
+
+        let mut app = StudioApp::new_headless();
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 920.0));
+        app.last_vp = app.cam.view_proj(vp_rect.width() / vp_rect.height());
+
+        // 1. 3D Point-to-Point Caliper / Measure tool snapping + 2-click pin + 3D overlays
+        app.run_action("measure");
+        assert!(app.measure.active);
+        assert!(app.inspector_visible(), "Measure inspector must auto-open");
+        let p_a = MeasurePoint {
+            pos: DVec3::new(0.0, 0.0, 0.0),
+            kind: MeasureSnapKind::Vertex,
+            body_id: Some(1),
+        };
+        let p_b = MeasurePoint {
+            pos: DVec3::new(3.0, 4.0, 0.0),
+            kind: MeasureSnapKind::EdgeMidpoint,
+            body_id: Some(1),
+        };
+        assert!(app.measure.click_point(p_a).is_none());
+        let entry = app.measure.click_point(p_b).expect("2nd click pins caliper measurement");
+        assert!((entry.distance() - 5.0).abs() < 1e-12);
+        assert!(entry.elevation_angle_deg().abs() < 1e-12);
+        app.measure.hover = Some(p_b);
+        let frame = app.build_viewport_frame(vp_rect);
+        assert!(!frame.dyn_lines.is_empty() && !frame.dyn_points.is_empty());
+
+        // 2. Window (L->R) vs Crossing (R->L) Marquee Box Selection
+        let full_window = select_bodies_in_marquee(
+            &app.doc,
+            &app.last_vp,
+            vp_rect,
+            Pos2::new(10.0, 10.0),
+            Pos2::new(1470.0, 910.0),
+        );
+        assert_eq!(
+            full_window.len(),
+            app.doc.bodies.len(),
+            "Full-viewport L->R window marquee must select all visible unlocked bodies"
+        );
+        let center_cross = select_bodies_in_marquee(
+            &app.doc,
+            &app.last_vp,
+            vp_rect,
+            Pos2::new(920.0, 620.0),
+            Pos2::new(560.0, 300.0),
+        );
+        assert!(!center_cross.is_empty(), "R->L crossing marquee over scene center must select touched bodies");
+
+        // 3. Full Multi-Body .aetherproj round-trip (B-Rep, Curved, Curve, NURBS, Bézier, SubD, SDF + Named Views + Formulas)
+        assert!(app.exec_cmd(r#"{"op":"create_curve","kind":"circle","r":1.5}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_revolve","base_r":1.5,"neck_r":0.8,"h":3.0,"sweep_deg":180}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_class_a","crown_a":0.3,"crown_b":-0.5,"continuity":"G3","fair":true}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_subd","topo":"cube","valence":4,"levels":1,"polynomial":true}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_sdf","mode":"sharp","blend_k":0.0,"res":16}"#, false));
+        app.save_named_view();
+        app.cam.snap_view("top");
+        app.save_named_view();
+        assert_eq!(app.named_views.len(), 2);
+
+        let orig_count = app.doc.bodies.len();
+        let orig_names: Vec<String> = app.doc.bodies.iter().map(|b| b.name.clone()).collect();
+        let bytes = encode_project_bytes(
+            &app.doc,
+            &app.cam,
+            &app.named_views,
+            &app.eng.formulas.rows,
+        )
+        .expect("encode .aetherproj");
+
+        // Verify IEEE CRC-32 catches corruption cleanly
+        let mut corrupt = bytes.clone();
+        corrupt[10] ^= 0xFF;
+        assert!(decode_project_bytes(&corrupt).is_err(), "Corrupt .aetherproj must be rejected");
+
+        // Reload into a brand-new StudioApp and verify lossless preservation
+        let mut reloaded = StudioApp::new_headless();
+        reloaded
+            .load_project_bytes("ReloadedAssembly", &bytes)
+            .expect("decode .aetherproj");
+        assert_eq!(reloaded.doc.bodies.len(), orig_count);
+        let new_names: Vec<String> = reloaded.doc.bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(new_names, orig_names);
+        assert_eq!(reloaded.named_views.len(), 2);
+        assert_eq!(reloaded.active_tab_title, "ReloadedAssembly");
+
+        // 4. Headless egui pass exercising Measure Inspector, Live Viewport HUD, Marquee & 2-col Tool Dialog
+        app.marquee_drag = Some((Pos2::new(300.0, 200.0), Pos2::new(620.0, 480.0)));
+        app.create_tool = Some(CreateTool::Box);
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            let t = app.theme();
+            paint_live_viewport_hud(&app, ui.painter(), &app.last_vp, vp_rect, &t);
+            app.show_viewport_status_bar(&c);
+            app.show_outliner(&c);
+            app.show_inspector(&c);
+            app.show_viewport_nav_bar(&c);
+        });
+        assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
     }
 }

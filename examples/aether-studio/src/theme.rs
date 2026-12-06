@@ -597,3 +597,48 @@ pub fn section_header(ui: &mut egui::Ui, title: &str, right: Option<(&str, Color
         }
     });
 }
+
+/// Commercial CAD 2-column property row: fixed-width left label (`96 px`) + right-aligned control.
+pub fn prop_row<R>(
+    ui: &mut egui::Ui,
+    theme: &StudioTheme,
+    label: &str,
+    add_control: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            egui::Vec2::new(96.0, 20.0),
+            egui::Label::new(egui::RichText::new(label).size(10.6).color(theme.muted)),
+        );
+        add_control(ui)
+    })
+    .inner
+}
+
+/// Sticky CAD Tool Dialog footer (`Cancel | Apply`) matching SolidCraft / Fusion dialog layout.
+pub fn dialog_footer(
+    ui: &mut egui::Ui,
+    theme: &StudioTheme,
+    apply_label: &str,
+    apply_accent: Color32,
+) -> (bool, bool) {
+    hairline(ui, theme);
+    let mut cancel = false;
+    let mut apply = false;
+    ui.columns(2, |c| {
+        if accent_button(&mut c[0], "Cancel", theme.control_fill, theme.text).clicked() {
+            cancel = true;
+        }
+        if accent_button(
+            &mut c[1],
+            apply_label,
+            apply_accent,
+            StudioTheme::contrast_ink(apply_accent),
+        )
+        .clicked()
+        {
+            apply = true;
+        }
+    });
+    (cancel, apply)
+}

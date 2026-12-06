@@ -12,6 +12,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Frame, Margin, RichText,
 use crate::app::{ConstructionPlane, SelectMode, StudioApp};
 use crate::camera::Camera;
 use crate::document::StudioDoc;
+use crate::project_io::{NamedCameraView, decode_project_bytes, encode_project_bytes};
 use crate::ribbon::RibbonTab;
 use crate::theme::{StudioTheme, ThemePreset};
 use crate::widgets::NavWidgetMode;
@@ -29,6 +30,7 @@ pub struct DocumentTab {
     pub select_mode: SelectMode,
     pub selected_ids: Vec<u64>,
     pub cplane: Option<ConstructionPlane>,
+    pub named_views: Vec<NamedCameraView>,
     pub eng: EngineeringState,
     pub ribbon_tab: RibbonTab,
 }
@@ -212,6 +214,7 @@ impl StudioApp {
             select_mode: self.select_mode,
             selected_ids: std::mem::take(&mut self.selected_ids),
             cplane: self.cplane.take(),
+            named_views: std::mem::take(&mut self.named_views),
             eng: std::mem::take(&mut self.eng),
             ribbon_tab: self.ribbon_tab,
         }
@@ -227,6 +230,7 @@ impl StudioApp {
         self.select_mode = tab.select_mode;
         self.selected_ids = tab.selected_ids;
         self.cplane = tab.cplane;
+        self.named_views = tab.named_views;
         self.eng = tab.eng;
         self.ribbon_tab = tab.ribbon_tab;
         self.picked_cv = None;
@@ -272,6 +276,7 @@ impl StudioApp {
             select_mode: SelectMode::Body,
             selected_ids: Vec::new(),
             cplane: None,
+            named_views: Vec::new(),
             eng: EngineeringState::default(),
             ribbon_tab: RibbonTab::Model,
         };
@@ -333,7 +338,85 @@ impl StudioApp {
         }
     }
 
-    /// Imports any supported CAD/Mesh file by filesystem path (used by Drag-and-Drop & Recent Files).
+    /// Saves the complete multi-body workspace, formulas, camera & named views to `.aetherproj`.
+    pub fn save_project_dialog(&mut self) {
+        self.open_popover = None;
+        let bytes = match encode_project_bytes(
+            &self.doc,
+            &self.cam,
+            &self.named_views,
+            &self.eng.formulas.rows,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_toast(e, true);
+                return;
+            }
+        };
+        let default_name = format!(
+            "{}.aetherproj",
+            self.active_tab_title
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect::<String>()
+        );
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("Aether Studio Project (.aetherproj)", &["aetherproj"])
+            .save_file()
+        {
+            match std::fs::write(&path, &bytes) {
+                Ok(()) => {
+                    let p_str = path.to_string_lossy().to_string();
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        self.active_tab_title = stem.to_string();
+                    }
+                    self.active_file_path = Some(p_str.clone());
+                    self.prefs.record_recent(&p_str);
+                    self.persist_prefs();
+                    self.set_toast(
+                        format!("Saved project '{}' ({} KB)", path.display(), bytes.len().div_ceil(1024)),
+                        false,
+                    );
+                }
+                Err(e) => self.set_toast(format!("Failed saving project: {e}"), true),
+            }
+        }
+    }
+
+    /// Opens a full `.aetherproj` multi-body engineering workspace via OS file dialog.
+    pub fn open_project_dialog(&mut self) {
+        self.open_popover = None;
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Aether Studio Project (.aetherproj)", &["aetherproj"])
+            .pick_file()
+        {
+            self.import_file_by_path(&path);
+        }
+    }
+
+    /// Applies a decoded `.aetherproj` archive directly to the active document tab.
+    pub fn load_project_bytes(&mut self, title: &str, bytes: &[u8]) -> Result<String, String> {
+        let proj = decode_project_bytes(bytes)?;
+        let n_bodies = proj.bodies.len();
+        let n_views = proj.named_views.len();
+        self.doc.load_project_bodies(proj.bodies);
+        self.cam = proj.cam;
+        self.named_views = proj.named_views;
+        if !proj.formulas.is_empty() {
+            self.eng.formulas.rows = proj.formulas;
+            self.eng.formulas.recompute();
+        }
+        self.active_tab_title = title.to_string();
+        self.clear_selection();
+        self.measure.clear_all();
+        self.sync_doc_changed();
+        Ok(format!(
+            "Opened project '{title}' ({n_bodies} bodies, {n_views} saved views)"
+        ))
+    }
+
+    /// Imports any supported CAD/Mesh/Project file by path (used by Drag-and-Drop & Recent Files).
     pub fn import_file_by_path(&mut self, path: &Path) -> bool {
         let ext = path
             .extension()
@@ -345,6 +428,25 @@ impl StudioApp {
             .and_then(|s| s.to_str())
             .unwrap_or("imported");
         let path_str = path.to_string_lossy().to_string();
+
+        if ext == "aetherproj" {
+            match std::fs::read(path)
+                .map_err(|e| format!("Failed reading .aetherproj: {e}"))
+                .and_then(|b| self.load_project_bytes(stem, &b))
+            {
+                Ok(msg) => {
+                    self.active_file_path = Some(path_str.clone());
+                    self.prefs.record_recent(&path_str);
+                    self.persist_prefs();
+                    self.set_toast(msg, false);
+                    return true;
+                }
+                Err(e) => {
+                    self.set_toast(e, true);
+                    return false;
+                }
+            }
+        }
 
         let res: Result<String, String> = match ext.as_str() {
             "aetherb" => std::fs::read(path)
@@ -363,7 +465,7 @@ impl StudioApp {
                 .map_err(|e| format!("Failed reading PLY: {e}"))
                 .and_then(|b| self.doc.import_ply_bytes(stem, &b)),
             _ => Err(format!(
-                "Unsupported drop format '.{ext}' (supported: .aetherb, .step, .igs, .obj, .ply)"
+                "Unsupported drop format '.{ext}' (supported: .aetherproj, .aetherb, .step, .igs, .obj, .ply)"
             )),
         };
 
@@ -418,7 +520,7 @@ impl StudioApp {
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("Supports .aetherb · ISO STEP (.step/.stp) · IGES (.igs) · Wavefront OBJ (.obj) · Stanford PLY (.ply)")
+                                    RichText::new("Supports .aetherproj · .aetherb · ISO STEP (.step/.stp) · IGES (.igs) · Wavefront OBJ (.obj) · Stanford PLY (.ply)")
                                         .size(11.0)
                                         .color(theme.muted),
                                 );

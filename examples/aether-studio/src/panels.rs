@@ -12,8 +12,8 @@ use crate::ribbon::{APP_BAR_H, HISTORY_BAR_H, TOP_CHROME_H};
 use crate::svg_icons::{StudioIcon, icon_for_body_kind, paint_studio_icon};
 use crate::theme::{
     ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, ThemePreset, VIOLET,
-    accent_button, card_header_band, hairline, rep_colors, rep_pill, section_header,
-    selection_banner, soft_button, toggle_button,
+    accent_button, card_header_band, dialog_footer, hairline, prop_row, rep_colors, rep_pill,
+    section_header, selection_banner, soft_button, toggle_button,
 };
 use crate::widgets::{
     NavAction, PieItem, ViewportPill, show_radial_pie_menu, show_view_navigator,
@@ -104,6 +104,11 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "View", name: "Toggle 3D View Cube / 6-Axis Compass", kbd: "", action: "toggle_nav_mode" },
     PaletteCmd { cat: "View", name: "Turn Camera Around 180°", kbd: "", action: "turn_around" },
     PaletteCmd { cat: "View", name: "Frame Scene / Selection", kbd: "/", action: "frame" },
+    PaletteCmd { cat: "View", name: "Save Named Camera View Bookmark", kbd: "", action: "save_view" },
+    PaletteCmd { cat: "Inspect", name: "3D Point-to-Point Measure / Caliper", kbd: "M", action: "measure" },
+    PaletteCmd { cat: "Select", name: "Toggle Box / Marquee Select (L->R Window, R->L Crossing)", kbd: "V", action: "box_select" },
+    PaletteCmd { cat: "File", name: "Open Full Project (.aetherproj)", kbd: "^⇧O", action: "open_project" },
+    PaletteCmd { cat: "File", name: "Save Full Project (.aetherproj)", kbd: "^⇧S", action: "save_project" },
     PaletteCmd { cat: "File", name: "Import ISO STEP AP242 (.step)", kbd: "", action: "import_step" },
     PaletteCmd { cat: "File", name: "Import IGES 5.3 NURBS (.igs)", kbd: "", action: "import_iges" },
     PaletteCmd { cat: "File", name: "Import Wavefront OBJ (.obj)", kbd: "", action: "import_obj" },
@@ -364,7 +369,36 @@ impl StudioApp {
                 self.cam.yaw += std::f64::consts::PI;
                 self.set_toast("Camera rotated 180°", false);
             }
-            "frame" => self.cam.frame_scene(&self.doc, &self.selected_ids),
+            "save_view" => self.save_named_view(),
+            "measure" => {
+                self.create_tool = None;
+                self.modal = None;
+                self.box_select_mode = false;
+                self.measure.toggle();
+                self.set_toast(
+                    if self.measure.active {
+                        "3D Caliper Measure ON (M) — Click 2 points · Esc exits"
+                    } else {
+                        "3D Caliper Measure OFF"
+                    },
+                    false,
+                );
+            }
+            "box_select" => {
+                self.measure.active = false;
+                self.box_select_mode = !self.box_select_mode;
+                self.set_toast(
+                    if self.box_select_mode {
+                        "Box Select ON (V) — Drag L→R Window / R→L Crossing"
+                    } else {
+                        "Box Select OFF"
+                    },
+                    false,
+                );
+            }
+            "open_project" => self.open_project_dialog(),
+            "save_project" => self.save_project_dialog(),
+            "frame" => self.cam.frame_scene_animated(&self.doc, &self.selected_ids),
             "import_step" => self.import_step_dialog(),
             "import_iges" => self.import_iges_dialog(),
             "import_obj" => self.import_obj_dialog(),
@@ -512,8 +546,31 @@ impl StudioApp {
             });
         }
 
+        if self.measure.active {
+            pills.push(ViewportPill {
+                id: "measure",
+                label: "Measure Caliper (M)".into(),
+                accent: GOLD,
+                tooltip: "Exit 3D Point-to-Point Measure Tool (Esc)",
+            });
+        }
+        if self.box_select_mode {
+            pills.push(ViewportPill {
+                id: "box_sel",
+                label: "Box Select (V)".into(),
+                accent: GREEN,
+                tooltip: "Exit Marquee Box Selection Mode",
+            });
+        }
+
         if let Some(dismissed) = show_viewport_status_pills(ctx, &pills, &theme) {
             match dismissed {
+                "measure" => {
+                    self.measure.active = false;
+                    self.measure.first = None;
+                    self.measure.hover = None;
+                }
+                "box_sel" => self.box_select_mode = false,
                 "section" => self.section_axis = 0,
                 "cplane" => self.cplane = None,
                 "ortho" => self.cam.ortho = false,
@@ -646,6 +703,52 @@ impl StudioApp {
                                         }
                                     });
                                 });
+                                // Named Camera View Bookmarks row
+                                ui.horizontal(|ui| {
+                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
+                                    paint_studio_icon(ui, ir, StudioIcon::FlatHome, None, is_dark, Color32::WHITE);
+                                    ui.label(RichText::new(format!("Named Views ({})", self.named_views.len())).size(10.5).color(theme.text));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("+ Save")
+                                            .on_hover_text("Bookmark current 3D camera viewpoint")
+                                            .clicked()
+                                        {
+                                            self.save_named_view();
+                                        }
+                                    });
+                                });
+                                if !self.named_views.is_empty() {
+                                    let mut apply_view: Option<usize> = None;
+                                    let mut del_view: Option<usize> = None;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                                        for (vi, nv) in self.named_views.iter().enumerate() {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 1.0;
+                                                if ui
+                                                    .small_button(RichText::new(&nv.name).size(9.6).color(theme.accent))
+                                                    .on_hover_text("Click to glide camera smoothly to this view")
+                                                    .clicked()
+                                                {
+                                                    apply_view = Some(vi);
+                                                }
+                                                if ui
+                                                    .small_button(RichText::new("×").size(9.0).color(theme.muted))
+                                                    .on_hover_text("Delete bookmark")
+                                                    .clicked()
+                                                {
+                                                    del_view = Some(vi);
+                                                }
+                                            });
+                                        }
+                                    });
+                                    if let Some(vi) = apply_view {
+                                        self.named_views[vi].apply_animated(&mut self.cam);
+                                    }
+                                    if let Some(vi) = del_view {
+                                        self.named_views.remove(vi);
+                                    }
+                                }
                             });
                         });
 
@@ -1217,13 +1320,21 @@ impl StudioApp {
                         });
                     }
                     TopPopover::File => {
-                        ui.set_width(248.0);
-                        card_header_band(ui, &theme, "CAD / Mesh / Print I/O", Some(("Phases 1–10", TEAL)));
+                        ui.set_width(252.0);
+                        card_header_band(ui, &theme, "Project & CAD / Mesh I/O", Some(("Pure Rust", TEAL)));
                         ui.columns(2, |c| {
-                            if accent_button(&mut c[0], "Open .AETHERB", theme.accent, theme.accent_ink).clicked() {
+                            if accent_button(&mut c[0], "Open .AETHERPROJ", theme.accent, theme.accent_ink).clicked() {
+                                self.open_project_dialog();
+                            }
+                            if soft_button(&mut c[1], "Save .AETHERPROJ", GOLD).clicked() {
+                                self.save_project_dialog();
+                            }
+                        });
+                        ui.columns(2, |c| {
+                            if c[0].button("Open .AETHERB").clicked() {
                                 self.import_aetherb_dialog();
                             }
-                            if soft_button(&mut c[1], "Save .AETHERB", TEAL).clicked() {
+                            if c[1].button("Save .AETHERB").clicked() {
                                 self.export_file_dialog("aetherb");
                             }
                         });
@@ -1276,10 +1387,19 @@ impl StudioApp {
                         .show(ui, |ui| {
                             if is_modal {
                                 self.show_modal_inspector(ui, &theme);
+                            } else if self.measure.active {
+                                self.show_measure_inspector(ui, &theme);
                             } else if let Some(tool) = self.create_tool {
                                 self.show_create_tool_inspector(ui, &theme, tool);
                             } else if self.eng.workbench != ActiveWorkbench::Modeling {
                                 self.show_workbench_inspector(ui, &theme);
+                            } else if !self.measure.pinned.is_empty()
+                                && self.selected_ids.is_empty()
+                                && self.picked_face.is_none()
+                                && self.picked_edges.is_none()
+                                && self.picked_cv.is_none()
+                            {
+                                self.show_measure_inspector(ui, &theme);
                             } else {
                                 self.show_context_inspector(ui, &theme);
                             }
@@ -1409,50 +1529,160 @@ impl StudioApp {
         if do_cancel { self.cancel_modal(false); }
     }
 
+    fn show_measure_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        let u = self.eng.unit;
+        let us = u.factor();
+        let ul = u.suffix();
+        card_header_band(
+            ui,
+            theme,
+            "3D Caliper & Measure (M)",
+            Some((if self.measure.active { "SNAPPING" } else { "PINNED" }, GOLD)),
+        );
+        ui.label(
+            RichText::new(if self.measure.active {
+                if self.measure.first.is_some() {
+                    "Click Point B to pin measurement · RMB clears Point A · Esc exits"
+                } else {
+                    "Hover any Vertex, Edge Midpoint, Face Center or Surface & click Point A"
+                }
+            } else {
+                "Pinned 3D measurements stay visible while modeling. Press M to add more."
+            })
+            .size(10.0)
+            .color(theme.muted),
+        );
+        ui.checkbox(&mut self.measure.show_components, "Show ΔX / ΔY / ΔZ Projection Legs");
+
+        if let (Some(a), Some(h)) = (self.measure.first, self.measure.hover) {
+            let d = (h.pos - a.pos) * us;
+            let dist = d.length();
+            let elev = d.z.atan2(d.x.hypot(d.y)).to_degrees();
+            theme.metric_frame().show(ui, |ui| {
+                ui.label(RichText::new(format!("Live D = {dist:.3} {ul}")).monospace().strong().size(12.2).color(GOLD));
+                ui.label(
+                    RichText::new(format!("ΔX {:+.3}   ΔY {:+.3}   ΔZ {:+.3} {ul}", d.x, d.y, d.z))
+                        .monospace()
+                        .size(9.8)
+                        .color(theme.text),
+                );
+                ui.label(
+                    RichText::new(format!("Elevation: {elev:+.1}°  ·  {} → {}", a.kind.label(), h.kind.label()))
+                        .size(9.5)
+                        .color(TEAL),
+                );
+            });
+        }
+
+        if !self.measure.pinned.is_empty() {
+            section_header(
+                ui,
+                "Pinned Measurements",
+                Some((&format!("{}", self.measure.pinned.len()), GOLD)),
+            );
+            let mut del_idx: Option<usize> = None;
+            for (i, m) in self.measure.pinned.iter().enumerate() {
+                let d = m.delta() * us;
+                let dist = m.distance() * us;
+                let elev = m.elevation_angle_deg();
+                theme.metric_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("M{}: {:.3} {ul}", i + 1, dist)).monospace().strong().size(10.8).color(GOLD));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("Remove measurement").clicked() {
+                                del_idx = Some(i);
+                            }
+                            ui.label(RichText::new(format!("{elev:+.1}°")).monospace().size(9.4).color(TEAL));
+                        });
+                    });
+                    ui.label(
+                        RichText::new(format!("ΔX {:+.2} · ΔY {:+.2} · ΔZ {:+.2} {ul}", d.x, d.y, d.z))
+                            .monospace()
+                            .size(9.4)
+                            .color(theme.muted),
+                    );
+                });
+            }
+            if let Some(i) = del_idx {
+                self.measure.pinned.remove(i);
+            }
+        }
+
+        hairline(ui, theme);
+        ui.columns(2, |c| {
+            if accent_button(
+                &mut c[0],
+                if self.measure.active { "Done (Esc)" } else { "Measure (M)" },
+                if self.measure.active { GREEN } else { theme.accent },
+                if self.measure.active { StudioTheme::contrast_ink(GREEN) } else { theme.accent_ink },
+            )
+            .clicked()
+            {
+                self.measure.toggle();
+            }
+            if accent_button(&mut c[1], "Clear All", theme.control_fill, theme.text).clicked() {
+                self.measure.clear_all();
+            }
+        });
+    }
+
     fn show_create_tool_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, tool: CreateTool) {
         if let Some(cp) = &self.cplane {
             ui.label(RichText::new(format!("Active CPlane: {} (Space resets)", cp.label)).size(10.0).color(TEAL));
         }
         let cp_str = self.cplane_json_fields();
+        let u_lbl = self.eng.unit.suffix();
         let mut submit_json: Option<(String, bool)> = None; // (cmd, select_last)
+        let mut cancel_tool = false;
 
         match tool {
             CreateTool::CurveSpline => {
                 card_header_band(ui, theme, "3D PolySpline Curve", Some(("CURVE · 3D", TEAL)));
-                ui.add(egui::Slider::new(&mut self.params.curve_len, 1.0..=14.0).text("Span"));
-                ui.add(egui::Slider::new(&mut self.params.curve_amp, 0.0..=3.0).text("Wave Amp"));
-                if accent_button(ui, "Create Editable 3D Spline", theme.accent, theme.accent_ink).clicked() {
+                prop_row(ui, theme, "Span", |ui| ui.add(egui::Slider::new(&mut self.params.curve_len, 1.0..=14.0).suffix(format!(" {u_lbl}"))));
+                prop_row(ui, theme, "Wave Amp", |ui| ui.add(egui::Slider::new(&mut self.params.curve_amp, 0.0..=3.0).suffix(format!(" {u_lbl}"))));
+                let (c, ok) = dialog_footer(ui, theme, "Create Spline", theme.accent);
+                cancel_tool = c;
+                if ok {
                     submit_json = Some((format!(r#"{{"op":"create_curve","kind":"spline","len":{:.3},"amp":{:.3}{cp_str}}}"#, self.params.curve_len, self.params.curve_amp), true));
                 }
             }
             CreateTool::CurveCircle => {
                 card_header_band(ui, theme, "Rational NURBS Circle", Some(("CURVE · REGION", TEAL)));
-                ui.add(egui::Slider::new(&mut self.params.curve_r, 0.2..=10.0).text("Radius"));
-                if accent_button(ui, "Create Circle Region (E to Extrude)", theme.accent, theme.accent_ink).clicked() {
+                prop_row(ui, theme, "Radius", |ui| ui.add(egui::Slider::new(&mut self.params.curve_r, 0.2..=10.0).suffix(format!(" {u_lbl}"))));
+                let (c, ok) = dialog_footer(ui, theme, "Create Circle", theme.accent);
+                cancel_tool = c;
+                if ok {
                     submit_json = Some((format!(r#"{{"op":"create_curve","kind":"circle","r":{:.3}{cp_str}}}"#, self.params.curve_r), true));
                 }
             }
             CreateTool::CurveSlot => {
                 card_header_band(ui, theme, "Rounded Slot Curve", Some(("CURVE · REGION", TEAL)));
-                ui.add(egui::Slider::new(&mut self.params.curve_len, 1.0..=14.0).text("Length"));
-                ui.add(egui::Slider::new(&mut self.params.curve_w, 0.3..=5.0).text("Width"));
-                if accent_button(ui, "Create Slot Region (E to Extrude)", theme.accent, theme.accent_ink).clicked() {
+                prop_row(ui, theme, "Length", |ui| ui.add(egui::Slider::new(&mut self.params.curve_len, 1.0..=14.0).suffix(format!(" {u_lbl}"))));
+                prop_row(ui, theme, "Width", |ui| ui.add(egui::Slider::new(&mut self.params.curve_w, 0.3..=5.0).suffix(format!(" {u_lbl}"))));
+                let (c, ok) = dialog_footer(ui, theme, "Create Slot", theme.accent);
+                cancel_tool = c;
+                if ok {
                     submit_json = Some((format!(r#"{{"op":"create_curve","kind":"slot","len":{:.3},"w":{:.3}{cp_str}}}"#, self.params.curve_len, self.params.curve_w), true));
                 }
             }
             CreateTool::CurveLine => {
                 card_header_band(ui, theme, "Line / Rect / Arc / Helix", Some(("CURVE · 3D", TEAL)));
-                egui::ComboBox::from_id_salt("csub_combo")
-                    .selected_text(&self.params.curve_subkind)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.params.curve_subkind, "rect".into(), "Closed Rectangle");
-                        ui.selectable_value(&mut self.params.curve_subkind, "arc".into(), "Smooth Circular Arc");
-                        ui.selectable_value(&mut self.params.curve_subkind, "helix".into(), "3D Spiral Helix");
-                        ui.selectable_value(&mut self.params.curve_subkind, "line".into(), "Straight Line");
-                    });
-                ui.add(egui::Slider::new(&mut self.params.curve_r, 0.4..=8.0).text("Size / R"));
-                ui.add(egui::Slider::new(&mut self.params.curve_turns, 0.5..=5.0).text("Turns / Sweep"));
-                if accent_button(ui, "Create 3D Curve", theme.accent, theme.accent_ink).clicked() {
+                prop_row(ui, theme, "Curve Type", |ui| {
+                    egui::ComboBox::from_id_salt("csub_combo")
+                        .width(156.0)
+                        .selected_text(&self.params.curve_subkind)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.params.curve_subkind, "rect".into(), "Closed Rectangle");
+                            ui.selectable_value(&mut self.params.curve_subkind, "arc".into(), "Smooth Circular Arc");
+                            ui.selectable_value(&mut self.params.curve_subkind, "helix".into(), "3D Spiral Helix");
+                            ui.selectable_value(&mut self.params.curve_subkind, "line".into(), "Straight Line");
+                        });
+                });
+                prop_row(ui, theme, "Size / R", |ui| ui.add(egui::Slider::new(&mut self.params.curve_r, 0.4..=8.0).suffix(format!(" {u_lbl}"))));
+                prop_row(ui, theme, "Turns", |ui| ui.add(egui::Slider::new(&mut self.params.curve_turns, 0.5..=5.0)));
+                let (c, ok) = dialog_footer(ui, theme, "Create Curve", theme.accent);
+                cancel_tool = c;
+                if ok {
                     let r = self.params.curve_r;
                     submit_json = Some((format!(
                         r#"{{"op":"create_curve","kind":"{}","r":{r:.3},"w":{:.3},"h":{:.3},"len":{:.3},"turns":{:.2},"sweep_deg":{:.1}{cp_str}}}"#,
@@ -1461,16 +1691,21 @@ impl StudioApp {
                 }
             }
             CreateTool::Box => {
-                card_header_band(ui, theme, "Create B-Rep Box", Some(("SOLID · BREP", ACCENT)));
-                ui.add(egui::Slider::new(&mut self.params.box_w, 0.4..=12.0).text("Width"));
-                ui.add(egui::Slider::new(&mut self.params.box_d, 0.4..=12.0).text("Depth"));
-                ui.add(egui::Slider::new(&mut self.params.box_h, 0.4..=12.0).text("Height"));
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut self.params.pos_x).prefix("X:").speed(0.1));
-                    ui.add(egui::DragValue::new(&mut self.params.pos_y).prefix("Y:").speed(0.1));
-                    ui.add(egui::DragValue::new(&mut self.params.pos_z).prefix("Z:").speed(0.1));
+                card_header_band(ui, theme, "Create B-Rep Box", Some(("Live Preview", ACCENT)));
+                prop_row(ui, theme, "Width (X)", |ui| ui.add(egui::Slider::new(&mut self.params.box_w, 0.4..=12.0).suffix(format!(" {u_lbl}"))));
+                prop_row(ui, theme, "Depth (Y)", |ui| ui.add(egui::Slider::new(&mut self.params.box_d, 0.4..=12.0).suffix(format!(" {u_lbl}"))));
+                prop_row(ui, theme, "Height (Z)", |ui| ui.add(egui::Slider::new(&mut self.params.box_h, 0.4..=12.0).suffix(format!(" {u_lbl}"))));
+                prop_row(ui, theme, "Origin XYZ", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.add(egui::DragValue::new(&mut self.params.pos_x).prefix("X:").speed(0.1));
+                        ui.add(egui::DragValue::new(&mut self.params.pos_y).prefix("Y:").speed(0.1));
+                        ui.add(egui::DragValue::new(&mut self.params.pos_z).prefix("Z:").speed(0.1));
+                    });
                 });
-                if accent_button(ui, "Create Planar B-Rep Solid", theme.accent, theme.accent_ink).clicked() {
+                let (c, ok) = dialog_footer(ui, theme, "Create Box", theme.accent);
+                cancel_tool = c;
+                if ok {
                     submit_json = Some((format!(
                         r#"{{"op":"create_box","w":{:.3},"d":{:.3},"h":{:.3},"x":{:.3},"y":{:.3},"z":{:.3}}}"#,
                         self.params.box_w, self.params.box_d, self.params.box_h, self.params.pos_x, self.params.pos_y, self.params.pos_z
@@ -1478,15 +1713,20 @@ impl StudioApp {
                 }
             }
             CreateTool::Cylinder => {
-                card_header_band(ui, theme, "Create Analytic Cylinder", Some(("SOLID · CURVED", GREEN)));
-                ui.add(egui::Slider::new(&mut self.params.cyl_r, 0.2..=6.0).text("Radius"));
-                ui.add(egui::Slider::new(&mut self.params.cyl_h, 0.4..=12.0).text("Height"));
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut self.params.pos_x).prefix("X:").speed(0.1));
-                    ui.add(egui::DragValue::new(&mut self.params.pos_y).prefix("Y:").speed(0.1));
-                    ui.add(egui::DragValue::new(&mut self.params.pos_z).prefix("Z:").speed(0.1));
+                card_header_band(ui, theme, "Create Cylinder", Some(("Live Preview", GREEN)));
+                prop_row(ui, theme, "Radius", |ui| ui.add(egui::Slider::new(&mut self.params.cyl_r, 0.2..=6.0).suffix(format!(" {u_lbl}"))));
+                prop_row(ui, theme, "Height", |ui| ui.add(egui::Slider::new(&mut self.params.cyl_h, 0.4..=12.0).suffix(format!(" {u_lbl}"))));
+                prop_row(ui, theme, "Origin XYZ", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.add(egui::DragValue::new(&mut self.params.pos_x).prefix("X:").speed(0.1));
+                        ui.add(egui::DragValue::new(&mut self.params.pos_y).prefix("Y:").speed(0.1));
+                        ui.add(egui::DragValue::new(&mut self.params.pos_z).prefix("Z:").speed(0.1));
+                    });
                 });
-                if accent_button(ui, "Create Curved Cylinder", theme.accent, theme.accent_ink).clicked() {
+                let (c, ok) = dialog_footer(ui, theme, "Create Cylinder", theme.accent);
+                cancel_tool = c;
+                if ok {
                     submit_json = Some((format!(
                         r#"{{"op":"create_cylinder","r":{:.3},"h":{:.3},"x":{:.3},"y":{:.3},"z":{:.3}}}"#,
                         self.params.cyl_r, self.params.cyl_h, self.params.pos_x, self.params.pos_y, self.params.pos_z
@@ -1494,14 +1734,19 @@ impl StudioApp {
                 }
             }
             CreateTool::Sphere => {
-                card_header_band(ui, theme, "Create Analytic Sphere", Some(("SOLID · CURVED", GREEN)));
-                ui.add(egui::Slider::new(&mut self.params.sph_r, 0.3..=8.0).text("Radius"));
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut self.params.pos_x).prefix("X:").speed(0.1));
-                    ui.add(egui::DragValue::new(&mut self.params.pos_y).prefix("Y:").speed(0.1));
-                    ui.add(egui::DragValue::new(&mut self.params.pos_z).prefix("Z:").speed(0.1));
+                card_header_band(ui, theme, "Create Sphere", Some(("Live Preview", GREEN)));
+                prop_row(ui, theme, "Radius", |ui| ui.add(egui::Slider::new(&mut self.params.sph_r, 0.3..=8.0).suffix(format!(" {u_lbl}"))));
+                prop_row(ui, theme, "Center XYZ", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.add(egui::DragValue::new(&mut self.params.pos_x).prefix("X:").speed(0.1));
+                        ui.add(egui::DragValue::new(&mut self.params.pos_y).prefix("Y:").speed(0.1));
+                        ui.add(egui::DragValue::new(&mut self.params.pos_z).prefix("Z:").speed(0.1));
+                    });
                 });
-                if accent_button(ui, "Create Curved Sphere", theme.accent, theme.accent_ink).clicked() {
+                let (c, ok) = dialog_footer(ui, theme, "Create Sphere", theme.accent);
+                cancel_tool = c;
+                if ok {
                     submit_json = Some((format!(
                         r#"{{"op":"create_sphere","r":{:.3},"x":{:.3},"y":{:.3},"z":{:.3}}}"#,
                         self.params.sph_r, self.params.pos_x, self.params.pos_y, self.params.pos_z.max(self.params.sph_r)
@@ -1652,16 +1897,20 @@ impl StudioApp {
                 }
             }
             CreateTool::Mirror => {
-                card_header_band(ui, theme, "Exact Plane Mirror (Alt+X)", Some((&format!("{} sel", self.selected_ids.len()), TEAL)));
-                ui.columns(3, |c| {
-                    for (i, (p, lbl)) in [("yz", "YZ (X)"), ("xz", "XZ (Y)"), ("xy", "XY (Z)")].into_iter().enumerate() {
-                        if toggle_button(&mut c[i], theme, lbl, self.params.mirror_plane == p, TEAL).clicked() {
-                            self.params.mirror_plane = p.into();
+                card_header_band(ui, theme, "Exact Plane Mirror (Alt+X)", Some(("Live Preview", TEAL)));
+                prop_row(ui, theme, "Sym Plane", |ui| {
+                    ui.columns(3, |c| {
+                        for (i, (p, lbl)) in [("yz", "YZ"), ("xz", "XZ"), ("xy", "XY")].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, lbl, self.params.mirror_plane == p, TEAL).clicked() {
+                                self.params.mirror_plane = p.into();
+                            }
                         }
-                    }
+                    });
                 });
                 ui.checkbox(&mut self.params.mirror_union, "Auto-Union into Single Symmetric Solid");
-                if accent_button(ui, "Apply Exact Mirror", theme.accent, theme.accent_ink).clicked() {
+                let (c, ok) = dialog_footer(ui, theme, "Apply Mirror", theme.accent);
+                cancel_tool = c;
+                if ok {
                     submit_json = Some((format!(
                         r#"{{"op":"mirror","ids":{},"plane":"{}","keep_original":true,"union":{}}}"#,
                         Self::ids_json(&self.selected_ids), self.params.mirror_plane, self.params.mirror_union
@@ -1669,20 +1918,24 @@ impl StudioApp {
                 }
             }
             CreateTool::Array => {
-                card_header_band(ui, theme, "Rectangular / Radial Array", Some((&format!("{} sel", self.selected_ids.len()), TEAL)));
-                ui.columns(2, |c| {
-                    if toggle_button(&mut c[0], theme, "Radial 360°", self.params.array_radial, theme.accent).clicked() {
-                        self.params.array_radial = true;
-                    }
-                    if toggle_button(&mut c[1], theme, "Linear Step", !self.params.array_radial, theme.accent).clicked() {
-                        self.params.array_radial = false;
-                    }
+                card_header_band(ui, theme, "Pattern Array", Some(("Live Preview", TEAL)));
+                prop_row(ui, theme, "Pattern", |ui| {
+                    ui.columns(2, |c| {
+                        if toggle_button(&mut c[0], theme, "Radial", self.params.array_radial, theme.accent).clicked() {
+                            self.params.array_radial = true;
+                        }
+                        if toggle_button(&mut c[1], theme, "Linear", !self.params.array_radial, theme.accent).clicked() {
+                            self.params.array_radial = false;
+                        }
+                    });
                 });
-                ui.add(egui::Slider::new(&mut self.params.array_count, 2..=16).text("Count"));
+                prop_row(ui, theme, "Instances", |ui| ui.add(egui::Slider::new(&mut self.params.array_count, 2..=16)));
                 if !self.params.array_radial {
-                    ui.add(egui::Slider::new(&mut self.params.array_step, 0.5..=10.0).text("Step dX"));
+                    prop_row(ui, theme, "Step dX", |ui| ui.add(egui::Slider::new(&mut self.params.array_step, 0.5..=10.0).suffix(format!(" {u_lbl}"))));
                 }
-                if accent_button(ui, "Generate Array", theme.accent, theme.accent_ink).clicked() {
+                let (c, ok) = dialog_footer(ui, theme, "Apply Pattern", theme.accent);
+                cancel_tool = c;
+                if ok {
                     let cmd = if self.params.array_radial {
                         format!(r#"{{"op":"array_radial","ids":{},"count":{},"axis":"z","total_deg":360}}"#, Self::ids_json(&self.selected_ids), self.params.array_count)
                     } else {
@@ -1692,39 +1945,64 @@ impl StudioApp {
                 }
             }
             CreateTool::PlaneCut => {
-                card_header_band(ui, theme, "Plane Cut / Split Solid (C)", Some(("Watertight", ORANGE)));
-                ui.columns(3, |c| {
-                    for (i, ax) in ["x", "y", "z"].into_iter().enumerate() {
-                        if toggle_button(&mut c[i], theme, &ax.to_uppercase(), self.params.plane_cut_axis == ax, ORANGE).clicked() {
-                            self.params.plane_cut_axis = ax.into();
+                card_header_band(ui, theme, "Plane Cut / Split (C)", Some(("Live Preview", ORANGE)));
+                prop_row(ui, theme, "Cut Normal", |ui| {
+                    ui.columns(3, |c| {
+                        for (i, ax) in ["x", "y", "z"].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, &ax.to_uppercase(), self.params.plane_cut_axis == ax, ORANGE).clicked() {
+                                self.params.plane_cut_axis = ax.into();
+                            }
                         }
-                    }
+                    });
                 });
-                ui.columns(3, |c| {
-                    for (i, (k, lbl)) in [("both", "Both"), ("neg", "− Half"), ("pos", "+ Half")].into_iter().enumerate() {
-                        if toggle_button(&mut c[i], theme, lbl, self.params.plane_cut_keep == k, theme.accent).clicked() {
-                            self.params.plane_cut_keep = k.into();
+                prop_row(ui, theme, "Keep Halves", |ui| {
+                    ui.columns(3, |c| {
+                        for (i, (k, lbl)) in [("both", "Both"), ("neg", "−"), ("pos", "+")].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, lbl, self.params.plane_cut_keep == k, theme.accent).clicked() {
+                                self.params.plane_cut_keep = k.into();
+                            }
                         }
-                    }
+                    });
                 });
-                if accent_button(ui, "Split Solid at Midplane", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
+                let (c, ok) = dialog_footer(ui, theme, "Split Solid", ORANGE);
+                cancel_tool = c;
+                if ok {
                     let id = self.selected_ids.first().copied().unwrap_or(0);
                     submit_json = Some((format!(r#"{{"op":"plane_cut","id":{id},"axis":"{}","keep":"{}"}}"#, self.params.plane_cut_axis, self.params.plane_cut_keep), false));
                 }
             }
             CreateTool::Thicken => {
                 card_header_band(ui, theme, "Thicken Open Surface", Some(("6-Patch NURBS", ORANGE)));
-                ui.add(egui::Slider::new(&mut self.params.thicken_val, 0.05..=2.0).text("Thickness"));
-                if accent_button(ui, "Thicken to Closed NURBS Shell", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
+                prop_row(ui, theme, "Thickness", |ui| ui.add(egui::Slider::new(&mut self.params.thicken_val, 0.05..=2.0).suffix(format!(" {u_lbl}"))));
+                let (c, ok) = dialog_footer(ui, theme, "Thicken Solid", ORANGE);
+                cancel_tool = c;
+                if ok {
                     let id = self.selected_ids.first().copied().unwrap_or(0);
                     submit_json = Some((format!(r#"{{"op":"thicken","id":{id},"thickness":{:.3}}}"#, self.params.thicken_val), true));
                 }
             }
         }
 
-        hairline(ui, theme);
-        if ui.button("Close Tool").clicked() {
+        if cancel_tool {
             self.create_tool = None;
+        } else if !matches!(
+            tool,
+            CreateTool::CurveSpline
+                | CreateTool::CurveCircle
+                | CreateTool::CurveSlot
+                | CreateTool::CurveLine
+                | CreateTool::Box
+                | CreateTool::Cylinder
+                | CreateTool::Sphere
+                | CreateTool::Mirror
+                | CreateTool::Array
+                | CreateTool::PlaneCut
+                | CreateTool::Thicken
+        ) {
+            hairline(ui, theme);
+            if ui.button("Cancel").clicked() {
+                self.create_tool = None;
+            }
         }
         if let Some((cmd, select_last)) = submit_json {
             self.create_tool = None;

@@ -51,12 +51,14 @@ impl StudioApp {
                         for (k, v) in [
                             ("LMB / MMB Drag", "Orbit 3D Camera"),
                             ("RMB / Alt+LMB", "Pan 3D Camera"),
+                            ("Ctrl+LMB / V", "Box Select (L→R Win / R→L Cross)"),
                             ("Scroll Wheel", "Smooth Zoom"),
                             ("/", "Frame Scene / Selection"),
+                            ("M", "3D Point-to-Point Caliper"),
                             ("Space", "Align / Clear CPlane"),
-                            ("[  /  ]", "Toggle Outliner / Inspector"),
+                            ("[  /  ]", "Toggle Browser / Inspector"),
                             ("F / Ctrl+K", "Fuzzy Command Palette"),
-                            ("Shift+Q", "Context Radial Pie Menu"),
+                            ("Shift+Q / RMB", "Pie Menu / Context Menu"),
                         ] {
                             c[0].horizontal(|ui| {
                                 ui.label(RichText::new(format!("{k:<15}")).monospace().size(10.3).color(GOLD));
@@ -71,8 +73,10 @@ impl StudioApp {
                             ("G / R / S", "Modal Move / Rotate / Scale"),
                             ("B / E / O", "Fillet / Push-Pull / Shell"),
                             ("Q / C / L", "Boolean Cut / Plane Cut / Loft"),
+                            ("F2 / Dbl-Click", "Inline Rename Body"),
                             ("Alt+1 .. Alt+7", "Switch CAD/CAE/CAM Workbench"),
-                            ("Ctrl+N / O / S", "New / Open / Save .aetherb"),
+                            ("Ctrl+T / Ctrl+N", "New Tab / Clear Scene"),
+                            ("Ctrl+⇧S / ⇧O", "Save / Open .aetherproj"),
                             ("Ctrl+Z / Ctrl+Y", "Undo / Redo History"),
                         ] {
                             c[1].horizontal(|ui| {
