@@ -12,6 +12,7 @@ mod viewport;
 mod widgets;
 mod workbench_panels;
 mod workbenches;
+mod workspace;
 
 use eframe::egui;
 

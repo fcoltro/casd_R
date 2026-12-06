@@ -237,7 +237,7 @@ pub fn show_view_cube(ui: &mut egui::Ui, cam: &mut Camera, theme: &StudioTheme) 
     if resp.clicked()
         && let Some(face_id) = hovered_face
     {
-        cam.snap_view(face_id);
+        cam.snap_view_animated(face_id);
     }
 
     let cursor = if resp.dragged() {
@@ -362,7 +362,7 @@ pub fn show_view_compass(ui: &mut egui::Ui, cam: &mut Camera, theme: &StudioThem
     if resp.clicked()
         && let Some(view_id) = hovered_tip
     {
-        cam.snap_view(view_id);
+        cam.snap_view_animated(view_id);
     }
 
     let cursor = if resp.dragged() {
@@ -591,4 +591,69 @@ pub fn show_radial_pie_menu(
         });
 
     chosen
+}
+
+/// Renders an architectural CAD dynamic metric scale bar in the bottom-left viewport corner
+/// (`1 / 2 / 5 × 10^k` nice intervals dynamically scaled to camera zoom & active `LengthUnit`).
+pub fn show_viewport_scale_bar(
+    ctx: &egui::Context,
+    cam: &Camera,
+    viewport_rect: egui::Rect,
+    unit: crate::workbenches::LengthUnit,
+    theme: &StudioTheme,
+    shift_right_for_legend: bool,
+) {
+    let px_per_world = cam.pixels_per_world_unit(viewport_rect.height());
+    let px_per_unit = px_per_world / unit.factor().max(1e-6);
+    if px_per_unit <= 1e-4 {
+        return;
+    }
+    // Choose a clean 1 / 2 / 5 × 10^k ruler length targeting ~92 px on screen
+    let target_units = 92.0 / px_per_unit;
+    let exp = target_units.log10().floor();
+    let pow10 = 10.0_f64.powf(exp);
+    let mant = target_units / pow10;
+    let nice_mult = if mant < 1.5 {
+        1.0
+    } else if mant < 3.5 {
+        2.0
+    } else if mant < 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    let bar_units = nice_mult * pow10;
+    let bar_px = ((bar_units * px_per_unit) as f32).clamp(44.0, 150.0);
+    let lbl = if bar_units >= 1.0 && (bar_units - bar_units.round()).abs() < 1e-4 {
+        format!("{:.0} {}", bar_units, unit.suffix())
+    } else {
+        format!("{:.2} {}", bar_units, unit.suffix())
+    };
+    let x_off = if shift_right_for_legend { 222.0 } else { 14.0 };
+    egui::Area::new(egui::Id::unique("aether_vp_scale_bar"))
+        .anchor(
+            Align2::LEFT_BOTTOM,
+            Vec2::new(x_off, -(crate::ribbon::HISTORY_BAR_H + 10.0)),
+        )
+        .interactable(false)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(bar_px + 12.0, 24.0), Sense::hover());
+            let p = ui.painter();
+            let y_base = r.bottom() - 4.0;
+            let x0 = r.left() + 6.0;
+            let x1 = x0 + bar_px;
+            let xm = 0.5 * (x0 + x1);
+            let ink = theme.text.gamma_multiply(0.84);
+            p.line_segment([Pos2::new(x0, y_base), Pos2::new(x1, y_base)], Stroke::new(1.5, ink));
+            p.line_segment([Pos2::new(x0, y_base - 6.0), Pos2::new(x0, y_base)], Stroke::new(1.5, ink));
+            p.line_segment([Pos2::new(xm, y_base - 3.5), Pos2::new(xm, y_base)], Stroke::new(1.1, theme.muted));
+            p.line_segment([Pos2::new(x1, y_base - 6.0), Pos2::new(x1, y_base)], Stroke::new(1.5, ink));
+            p.text(
+                Pos2::new(xm, y_base - 11.0),
+                Align2::CENTER_CENTER,
+                lbl,
+                FontId::monospace(9.6),
+                ink,
+            );
+        });
 }

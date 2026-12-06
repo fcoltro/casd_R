@@ -149,6 +149,7 @@ pub struct ViewportFrame {
     pub backdrop_center: [f32; 3],
     pub backdrop_edge: [f32; 3],
     pub grid_color: [f32; 4],
+    pub shadow_disk: [f32; 4],
     pub bodies: Vec<BodyDrawCmd>,
     pub dyn_lines: Vec<DynamicLineBatch>,
     pub dyn_points: Vec<DynamicPointBatch>,
@@ -245,6 +246,7 @@ struct OffscreenTargets {
 struct CadGpuRenderer {
     // Pipelines
     backdrop_pipeline: wgpu::RenderPipeline,
+    floor_pipeline: wgpu::RenderPipeline,
     surf_opaque_pipeline: wgpu::RenderPipeline,
     surf_blend_pipeline: wgpu::RenderPipeline,
     line_depth_pipeline: wgpu::RenderPipeline,
@@ -254,6 +256,8 @@ struct CadGpuRenderer {
     // Shared dynamic uniform layouts & growing staging buffers
     backdrop_ub: wgpu::Buffer,
     backdrop_bg: wgpu::BindGroup,
+    floor_ub: wgpu::Buffer,
+    floor_bg: wgpu::BindGroup,
     surf_bgl: wgpu::BindGroupLayout,
     line_bgl: wgpu::BindGroupLayout,
     point_bgl: wgpu::BindGroupLayout,
@@ -268,11 +272,7 @@ struct CadGpuRenderer {
     point_ub: wgpu::Buffer,
     point_bg: wgpu::BindGroup,
     point_cap_slots: usize,
-    // Static floor grid & world axes
-    grid_vb: wgpu::Buffer,
-    grid_count: u32,
-    axis_x_vb: wgpu::Buffer,
-    axis_y_vb: wgpu::Buffer,
+    // Static vertical Z axis
     axis_z_vb: wgpu::Buffer,
     // Dynamic per-frame line & point vertex buffers
     dyn_line_vb: wgpu::Buffer,
@@ -297,6 +297,10 @@ impl CadGpuRenderer {
         let shader_backdrop = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("aether_backdrop_wgsl"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_BACKDROP)),
+        });
+        let shader_floor = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aether_floor_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_FLOOR)),
         });
         let shader_surf = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("aether_surface_wgsl"),
@@ -427,6 +431,75 @@ impl CadGpuRenderer {
                 targets: &[Some(wgpu::ColorTargetState {
                     format: color_fmt,
                     blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 1b. Procedural infinite anti-aliased multi-scale studio floor grid + soft contact shadow
+        let floor_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("floor_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(112),
+                },
+                count: None,
+            }],
+        });
+        let floor_ub = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("floor_ub"),
+            size: 112,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let floor_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("floor_bg"),
+            layout: &floor_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: floor_ub.as_entire_binding(),
+            }],
+        });
+        let floor_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("floor_pl"),
+            bind_group_layouts: &[Some(&floor_bgl)],
+            immediate_size: 0,
+        });
+        let floor_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("floor_pipe"),
+            layout: Some(&floor_pl),
+            vertex: wgpu::VertexState {
+                module: &shader_floor,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_fmt,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: msaa,
+            fragment: Some(wgpu::FragmentState {
+                module: &shader_floor,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_fmt,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -668,38 +741,7 @@ impl CadGpuRenderer {
         let (line_ub, line_bg) = make_dyn_ub(device, &line_bgl, "line_ub", 128, 160);
         let (point_ub, point_bg) = make_dyn_ub(device, &point_bgl, "point_ub", 64, 160);
 
-        // Static studio floor grid + RGB world axes
-        let mut grid_segs = Vec::new();
-        for i in -12..=12 {
-            if i == 0 {
-                continue;
-            }
-            let f = f64::from(i);
-            grid_segs.push([DVec3::new(f, -12.0, 0.0), DVec3::new(f, 12.0, 0.0)]);
-            grid_segs.push([DVec3::new(-12.0, f, 0.0), DVec3::new(12.0, f, 0.0)]);
-        }
-        let grid_bytes = pack_segments(&grid_segs);
-        let grid_vb = create_buffer_with_data(
-            device,
-            queue,
-            "grid_vb",
-            wgpu::BufferUsages::VERTEX,
-            &grid_bytes,
-        );
-        let axis_x_vb = create_buffer_with_data(
-            device,
-            queue,
-            "axis_x_vb",
-            wgpu::BufferUsages::VERTEX,
-            &pack_segments(&[[DVec3::new(-12.0, 0.0, 0.0), DVec3::new(12.0, 0.0, 0.0)]]),
-        );
-        let axis_y_vb = create_buffer_with_data(
-            device,
-            queue,
-            "axis_y_vb",
-            wgpu::BufferUsages::VERTEX,
-            &pack_segments(&[[DVec3::new(0.0, -12.0, 0.0), DVec3::new(0.0, 12.0, 0.0)]]),
-        );
+        // Static vertical Z world axis (XY grid + red X / green Y axes are rendered procedurally by WGSL_FLOOR)
         let axis_z_vb = create_buffer_with_data(
             device,
             queue,
@@ -725,6 +767,7 @@ impl CadGpuRenderer {
 
         Self {
             backdrop_pipeline,
+            floor_pipeline,
             surf_opaque_pipeline,
             surf_blend_pipeline,
             line_depth_pipeline,
@@ -733,6 +776,8 @@ impl CadGpuRenderer {
             blit_pipeline,
             backdrop_ub,
             backdrop_bg,
+            floor_ub,
+            floor_bg,
             surf_bgl,
             line_bgl,
             point_bgl,
@@ -747,10 +792,6 @@ impl CadGpuRenderer {
             point_ub,
             point_bg,
             point_cap_slots: 64,
-            grid_vb,
-            grid_count: grid_segs.len() as u32,
-            axis_x_vb,
-            axis_y_vb,
             axis_z_vb,
             dyn_line_vb,
             dyn_line_cap_bytes,
@@ -929,9 +970,6 @@ impl CadGpuRenderer {
         let mut dyn_line_bytes: Vec<u8> = Vec::new();
 
         enum LineSource {
-            Grid,
-            AxisX,
-            AxisY,
             AxisZ,
             BodyEdges(u64),
             BodyTanEdges(u64),
@@ -949,13 +987,7 @@ impl CadGpuRenderer {
             slot
         };
 
-        // Floor grid + XYZ axes
-        let s_grid = push_line_u(&MAT4_IDENTITY, frame.grid_color, 1.1);
-        line_draws_depth.push((LineSource::Grid, s_grid));
-        let s_ax = push_line_u(&MAT4_IDENTITY, [0.88, 0.30, 0.34, 0.58], 1.5);
-        line_draws_depth.push((LineSource::AxisX, s_ax));
-        let s_ay = push_line_u(&MAT4_IDENTITY, [0.22, 0.80, 0.45, 0.58], 1.5);
-        line_draws_depth.push((LineSource::AxisY, s_ay));
+        // Vertical world Z axis (XY multi-scale grid & X/Y axes rendered by procedural floor shader)
         let s_az = push_line_u(&MAT4_IDENTITY, [0.26, 0.60, 0.98, 0.72], 1.6);
         line_draws_depth.push((LineSource::AxisZ, s_az));
 
@@ -1075,6 +1107,21 @@ impl CadGpuRenderer {
         push_f32(&mut bd_bytes, 1.0);
         queue.write_buffer(&self.backdrop_ub, 0, &bd_bytes);
 
+        // Upload procedural studio floor grid & soft contact shadow uniform (112 bytes)
+        let mut fl_bytes = Vec::with_capacity(112);
+        push_mat4(&mut fl_bytes, &frame.vp);
+        for c in frame.grid_color {
+            push_f32(&mut fl_bytes, c);
+        }
+        for s in frame.shadow_disk {
+            push_f32(&mut fl_bytes, s);
+        }
+        push_f32(&mut fl_bytes, frame.eye[0]);
+        push_f32(&mut fl_bytes, frame.eye[1]);
+        push_f32(&mut fl_bytes, frame.eye[2]);
+        push_f32(&mut fl_bytes, 46.0);
+        queue.write_buffer(&self.floor_ub, 0, &fl_bytes);
+
         // Grow & upload uniform / dynamic buffers cleanly
         let surf_slots = (surf_u_bytes.len() / UNIFORM_STRIDE).max(1);
         if surf_slots > self.surf_cap_slots {
@@ -1189,6 +1236,11 @@ impl CadGpuRenderer {
             }
         }
 
+        // Pass 1b: Procedural Anti-Aliased Multi-Scale Studio Floor Grid + Soft Contact Shadow
+        rpass.set_pipeline(&self.floor_pipeline);
+        rpass.set_bind_group(0, &self.floor_bg, &[]);
+        rpass.draw(0..6, 0..1);
+
         // Pass 2: Alpha-blended X-Ray / Translucent Planar Curve Regions
         rpass.set_pipeline(&self.surf_blend_pipeline);
         for &(bid, slot, is_blend) in &surf_draws {
@@ -1210,18 +1262,6 @@ impl CadGpuRenderer {
         for (src, slot) in &line_draws_depth {
             rpass.set_bind_group(0, &self.line_bg, &[*slot * UNIFORM_STRIDE as u32]);
             match *src {
-                LineSource::Grid => {
-                    rpass.set_vertex_buffer(0, self.grid_vb.slice(..));
-                    rpass.draw(0..6, 0..self.grid_count);
-                }
-                LineSource::AxisX => {
-                    rpass.set_vertex_buffer(0, self.axis_x_vb.slice(..));
-                    rpass.draw(0..6, 0..1);
-                }
-                LineSource::AxisY => {
-                    rpass.set_vertex_buffer(0, self.axis_y_vb.slice(..));
-                    rpass.draw(0..6, 0..1);
-                }
                 LineSource::AxisZ => {
                     rpass.set_vertex_buffer(0, self.axis_z_vb.slice(..));
                     rpass.draw(0..6, 0..1);
@@ -1505,6 +1545,96 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let d = length((in.uv - vec2<f32>(0.5, 0.42)) * vec2<f32>(1.15, 1.0));
     let t = smoothstep(0.0, 0.95, d);
     return vec4<f32>(mix(bd.center.rgb, bd.edge.rgb, t), 1.0);
+}
+"#;
+
+const WGSL_FLOOR: &str = r#"
+struct FloorUniform {
+    vp: mat4x4<f32>,
+    grid_color: vec4<f32>,
+    shadow_disk: vec4<f32>, // xy=center, z=radius, w=strength
+    eye_fade: vec4<f32>,    // xyz=eye, w=fade_dist
+};
+
+@group(0) @binding(0) var<uniform> fl: FloorUniform;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) w_pos: vec3<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let e = 85.0;
+    var pts = array<vec2<f32>, 6>(
+        vec2<f32>(-e, -e), vec2<f32>( e, -e), vec2<f32>( e,  e),
+        vec2<f32>(-e, -e), vec2<f32>( e,  e), vec2<f32>(-e,  e),
+    );
+    let p = pts[vid];
+    let wp = vec3<f32>(p.x, p.y, -0.002);
+    var out: VsOut;
+    out.w_pos = wp;
+    out.clip_pos = fl.vp * vec4<f32>(wp, 1.0);
+    return out;
+}
+
+fn grid_line(coord: vec2<f32>, spacing: f32) -> f32 {
+    let c = coord / spacing;
+    let d = abs(fract(c - 0.5) - 0.5) / max(fwidth(c), vec2<f32>(1e-4));
+    let m = min(d.x, d.y);
+    return 1.0 - clamp(m, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let p = in.w_pos.xy;
+    let r = length(p);
+    let radial_fade = 1.0 - smoothstep(fl.eye_fade.w * 0.35, fl.eye_fade.w, r);
+    let v = normalize(fl.eye_fade.xyz - in.w_pos);
+    let grazing = smoothstep(0.03, 0.18, abs(v.z));
+    let fade = radial_fade * grazing;
+
+    // Multi-scale anti-aliased metric grid (1-unit minor + 5-unit major)
+    let minor = grid_line(p, 1.0) * 0.58;
+    let major = grid_line(p, 5.0) * 1.0;
+    let g_val = max(minor, major);
+
+    // Crisp anti-aliased X (red) and Y (green) world axes on z = 0
+    let fw = max(fwidth(p), vec2<f32>(1e-4));
+    let ax_x = (1.0 - clamp(abs(p.y) / (fw.y * 1.45), 0.0, 1.0)) * radial_fade;
+    let ax_y = (1.0 - clamp(abs(p.x) / (fw.x * 1.45), 0.0, 1.0)) * radial_fade;
+
+    // Soft studio ambient contact shadow beneath the scene's z = 0 footprint
+    let sd = length(p - fl.shadow_disk.xy) / max(fl.shadow_disk.z, 0.5);
+    let shadow_a = exp(-sd * sd * 1.55) * fl.shadow_disk.w;
+
+    var col = vec3<f32>(0.02, 0.03, 0.05);
+    var alpha = shadow_a;
+
+    let grid_a = g_val * fl.grid_color.a * fade * (0.65 + 0.55 * major);
+    if (grid_a > 0.002) {
+        let out_a = grid_a + alpha * (1.0 - grid_a);
+        col = (fl.grid_color.rgb * grid_a + col * alpha * (1.0 - grid_a)) / max(out_a, 1e-4);
+        alpha = out_a;
+    }
+
+    if (ax_x > 0.01) {
+        let a = ax_x * 0.68;
+        let out_a = a + alpha * (1.0 - a);
+        col = (vec3<f32>(0.90, 0.30, 0.34) * a + col * alpha * (1.0 - a)) / max(out_a, 1e-4);
+        alpha = out_a;
+    }
+    if (ax_y > 0.01) {
+        let a = ax_y * 0.68;
+        let out_a = a + alpha * (1.0 - a);
+        col = (vec3<f32>(0.22, 0.82, 0.46) * a + col * alpha * (1.0 - a)) / max(out_a, 1e-4);
+        alpha = out_a;
+    }
+
+    if (alpha < 0.002) {
+        discard;
+    }
+    return vec4<f32>(col, clamp(alpha, 0.0, 0.92));
 }
 "#;
 
@@ -1941,6 +2071,7 @@ mod tests {
             backdrop_center: [0.195, 0.222, 0.272],
             backdrop_edge: [0.122, 0.140, 0.178],
             grid_color: [0.30, 0.35, 0.44, 0.34],
+            shadow_disk: [0.0, 0.0, 4.0, 0.30],
             bodies,
             dyn_lines: vec![DynamicLineBatch {
                 segments: vec![[DVec3::ZERO, DVec3::new(1.0, 1.0, 1.0)]],

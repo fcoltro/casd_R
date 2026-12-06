@@ -764,6 +764,10 @@ impl StudioApp {
                     let mut pending_cmd: Option<String> = None;
                     let mut pending_select: Option<(u64, bool)> = None;
                     let mut pending_select_group: Option<Vec<u64>> = None;
+                    let mut pending_rename_start: Option<u64> = None;
+                    let mut pending_rename_commit = false;
+                    let mut pending_rename_cancel = false;
+                    let mut pending_ctx_pos: Option<egui::Pos2> = None;
                     let shift = ui.input(|i| i.modifiers.shift);
 
                     egui::ScrollArea::vertical()
@@ -810,13 +814,35 @@ impl StudioApp {
                                 if !collapsed {
                                     ui.indent(gname, |ui| {
                                         for &bid in member_ids {
-                                            self.draw_body_row(ui, &theme, bid, shift, &mut pending_select, &mut pending_cmd);
+                                            self.draw_body_row(
+                                                ui,
+                                                &theme,
+                                                bid,
+                                                shift,
+                                                &mut pending_select,
+                                                &mut pending_cmd,
+                                                &mut pending_rename_start,
+                                                &mut pending_rename_commit,
+                                                &mut pending_rename_cancel,
+                                                &mut pending_ctx_pos,
+                                            );
                                         }
                                     });
                                 }
                             }
                             for &bid in &ungrouped {
-                                self.draw_body_row(ui, &theme, bid, shift, &mut pending_select, &mut pending_cmd);
+                                self.draw_body_row(
+                                    ui,
+                                    &theme,
+                                    bid,
+                                    shift,
+                                    &mut pending_select,
+                                    &mut pending_cmd,
+                                    &mut pending_rename_start,
+                                    &mut pending_rename_commit,
+                                    &mut pending_rename_cancel,
+                                    &mut pending_ctx_pos,
+                                );
                             }
                         });
 
@@ -831,6 +857,16 @@ impl StudioApp {
                         self.create_tool = None;
                         self.select_body(bid, add);
                     }
+                    if let Some(pos) = pending_ctx_pos {
+                        self.context_menu_pos = Some(pos);
+                    }
+                    if pending_rename_commit {
+                        self.commit_rename_body();
+                    } else if pending_rename_cancel {
+                        self.renaming_body_id = None;
+                    } else if let Some(bid) = pending_rename_start {
+                        self.start_rename_body(bid);
+                    }
                     if let Some(cmd) = pending_cmd {
                         self.exec_cmd(&cmd, false);
                     }
@@ -838,29 +874,37 @@ impl StudioApp {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_body_row(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         theme: &StudioTheme,
         bid: u64,
         shift: bool,
         pending_select: &mut Option<(u64, bool)>,
         pending_cmd: &mut Option<String>,
+        pending_rename_start: &mut Option<u64>,
+        pending_rename_commit: &mut bool,
+        pending_rename_cancel: &mut bool,
+        pending_ctx_pos: &mut Option<egui::Pos2>,
     ) {
-        let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid) else {
+        let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid).cloned() else {
             return;
         };
         let s_idx = self.selected_ids.iter().position(|&id| id == bid);
         let rep = b.kind.rep_info();
         let (solid_c, _, _) = rep_colors(rep.rgb);
+        let is_hovered_3d = self.hover_body_id == Some(bid);
         let row_bg = match s_idx {
             Some(0) => Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 36),
             Some(_) => Color32::from_rgba_unmultiplied(ORANGE.r(), ORANGE.g(), ORANGE.b(), 36),
+            None if is_hovered_3d => theme.control_hover_fill,
             None => theme.row_bg,
         };
         let row_stroke = match s_idx {
             Some(0) => Stroke::new(1.0, theme.accent),
             Some(_) => Stroke::new(1.0, ORANGE),
+            None if is_hovered_3d => Stroke::new(1.0, TEAL),
             None => Stroke::new(1.0, Color32::TRANSPARENT),
         };
 
@@ -872,7 +916,7 @@ impl StudioApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    // Crisp HiDPI isometric geometry icon + domain color swatch
+                    // Crisp HiDPI isometric geometry icon
                     let (sw, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
                     paint_studio_icon(
                         ui,
@@ -887,27 +931,45 @@ impl StudioApp {
                         },
                     );
                     let _ = solid_c;
-                    let tag = if s_idx == Some(0) && self.selected_ids.len() == 2 {
-                        " [A]"
-                    } else if s_idx == Some(1) && self.selected_ids.len() == 2 {
-                        " [B]"
+                    if self.renaming_body_id == Some(bid) {
+                        let te = ui.add(
+                            egui::TextEdit::singleline(&mut self.rename_buf)
+                                .desired_width(114.0),
+                        );
+                        te.request_focus();
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            *pending_rename_commit = true;
+                        } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            *pending_rename_cancel = true;
+                        }
                     } else {
-                        ""
-                    };
-                    let name_col = if b.visible { theme.text } else { theme.muted };
-                    let name_lbl = egui::Label::new(
-                        RichText::new(format!("{}{}", b.name, tag)).size(10.8).color(name_col),
-                    )
-                    .truncate()
-                    .sense(egui::Sense::click());
-                    if ui
-                        .add_sized(Vec2::new(86.0, 18.0), name_lbl)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        *pending_select = Some((bid, shift));
+                        let tag = if s_idx == Some(0) && self.selected_ids.len() == 2 {
+                            " [A]"
+                        } else if s_idx == Some(1) && self.selected_ids.len() == 2 {
+                            " [B]"
+                        } else {
+                            ""
+                        };
+                        let name_col = if b.visible { theme.text } else { theme.muted };
+                        let name_lbl = egui::Label::new(
+                            RichText::new(format!("{}{}", b.name, tag)).size(10.8).color(name_col),
+                        )
+                        .truncate()
+                        .sense(egui::Sense::click());
+                        let r = ui
+                            .add_sized(Vec2::new(86.0, 18.0), name_lbl)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Click to select · Double-click or F2 to rename · Right-click for menu");
+                        if r.double_clicked() {
+                            *pending_rename_start = Some(bid);
+                        } else if r.clicked() {
+                            *pending_select = Some((bid, shift));
+                        } else if r.secondary_clicked() {
+                            *pending_select = Some((bid, false));
+                            *pending_ctx_pos = ui.ctx().pointer_interact_pos();
+                        }
+                        rep_pill(ui, rep);
                     }
-                    rep_pill(ui, rep);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         if icon_button(ui, theme, CadIcon::Close, 18.0, Some(theme.muted), false, "Delete Body").clicked() {
@@ -1004,14 +1066,16 @@ impl StudioApp {
                     match show_view_navigator(ui, &mut self.cam, self.nav_mode, &theme) {
                         NavAction::None => {}
                         NavAction::HomeIso => {
-                            self.cam.snap_view("iso");
-                            self.cam.frame_scene(&self.doc, &self.selected_ids);
+                            self.cam.snap_view_animated("iso");
+                            self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
                         }
                         NavAction::TurnAround => {
-                            self.run_action("turn_around");
+                            self.cam.turn_around_animated();
+                            self.set_toast("Camera rotated 180°", false);
                         }
                         NavAction::ToggleMode => {
                             self.run_action("toggle_nav_mode");
+                            self.persist_prefs();
                         }
                     }
                 });
@@ -1978,6 +2042,49 @@ impl StudioApp {
                         ui.label(RichText::new(v).monospace().size(10.4).color(theme.text));
                     });
                 }
+            });
+
+            // Appearance Finish & Inline Rename Row
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Finish:").size(9.6).color(theme.muted));
+                let finishes: [([f32; 3], &str); 8] = [
+                    ([0.54, 0.62, 0.72], "Titanium Steel"),
+                    ([0.42, 0.68, 0.78], "Arctic Cyan"),
+                    ([0.68, 0.58, 0.46], "Satin Bronze"),
+                    ([0.50, 0.68, 0.56], "Anodized Sage"),
+                    ([0.64, 0.52, 0.68], "Studio Violet"),
+                    ([0.72, 0.66, 0.54], "Warm Clay"),
+                    ([0.48, 0.58, 0.76], "Cobalt Alloy"),
+                    ([0.74, 0.48, 0.46], "Anodized Coral"),
+                ];
+                for (rgb, name) in finishes {
+                    let is_cur = (b.color[0] - rgb[0]).abs() < 0.03
+                        && (b.color[1] - rgb[1]).abs() < 0.03
+                        && (b.color[2] - rgb[2]).abs() < 0.03;
+                    let col = Color32::from_rgb(
+                        (rgb[0] * 255.0) as u8,
+                        (rgb[1] * 255.0) as u8,
+                        (rgb[2] * 255.0) as u8,
+                    );
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::click());
+                    ui.painter().circle(
+                        r.center(),
+                        6.5,
+                        col,
+                        Stroke::new(if is_cur { 2.0 } else { 1.0 }, if is_cur { theme.accent } else { theme.border }),
+                    );
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name).clicked() {
+                        self.exec_cmd(
+                            &format!(r#"{{"op":"set_color","id":{},"r":{:.3},"g":{:.3},"b":{:.3}}}"#, b.id, rgb[0], rgb[1], rgb[2]),
+                            false,
+                        );
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Rename").on_hover_text("Rename Body inline (F2)").clicked() {
+                        self.start_rename_body(b.id);
+                    }
+                });
             });
 
             // Live Exact Mass & Geometry Properties

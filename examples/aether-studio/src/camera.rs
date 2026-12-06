@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use eframe::egui::{Pos2, Rect};
 use kernel_math::DVec3;
 
@@ -13,7 +15,23 @@ pub const MAT4_IDENTITY: Mat4 = [
     [0.0, 0.0, 0.0, 1.0],
 ];
 
-/// Orbiting 3D CAD viewport camera supporting Perspective & Orthographic projection.
+/// Active cubic ease-out camera transition.
+#[derive(Debug, Clone)]
+struct CameraAnim {
+    from_yaw: f64,
+    from_pitch: f64,
+    from_dist: f64,
+    from_target: DVec3,
+    to_yaw: f64,
+    to_pitch: f64,
+    to_dist: f64,
+    to_target: DVec3,
+    started: Instant,
+    duration_s: f64,
+}
+
+/// Orbiting 3D CAD viewport camera supporting Perspective & Orthographic projection
+/// and smooth cubic ease-out view transitions.
 #[derive(Debug, Clone)]
 pub struct Camera {
     pub yaw: f64,
@@ -21,6 +39,7 @@ pub struct Camera {
     pub dist: f64,
     pub target: DVec3,
     pub ortho: bool,
+    anim: Option<CameraAnim>,
 }
 
 impl Default for Camera {
@@ -31,6 +50,7 @@ impl Default for Camera {
             dist: 14.5,
             target: DVec3::new(0.0, 0.0, 1.1),
             ortho: false,
+            anim: None,
         }
     }
 }
@@ -83,41 +103,107 @@ impl Camera {
     }
 
     pub fn snap_view(&mut self, view: &str) {
-        use std::f64::consts::FRAC_PI_2;
-        match view {
-            "iso" => {
-                self.yaw = 0.72;
-                self.pitch = 0.48;
-            }
-            "top" => {
-                self.yaw = -FRAC_PI_2;
-                self.pitch = 1.52;
-            }
-            "bot" => {
-                self.yaw = -FRAC_PI_2;
-                self.pitch = -1.52;
-            }
-            "front" => {
-                self.yaw = -FRAC_PI_2;
-                self.pitch = 0.01;
-            }
-            "back" => {
-                self.yaw = FRAC_PI_2;
-                self.pitch = 0.01;
-            }
-            "right" => {
-                self.yaw = 0.0;
-                self.pitch = 0.01;
-            }
-            "left" => {
-                self.yaw = std::f64::consts::PI;
-                self.pitch = 0.01;
-            }
-            _ => {}
+        self.anim = None;
+        if let Some((y, p)) = Self::preset_angles(view) {
+            self.yaw = y;
+            self.pitch = p;
         }
     }
 
-    pub fn frame_scene(&mut self, doc: &StudioDoc, selected_ids: &[u64]) {
+    fn preset_angles(view: &str) -> Option<(f64, f64)> {
+        use std::f64::consts::FRAC_PI_2;
+        match view {
+            "iso" => Some((0.72, 0.48)),
+            "top" => Some((-FRAC_PI_2, 1.52)),
+            "bot" => Some((-FRAC_PI_2, -1.52)),
+            "front" => Some((-FRAC_PI_2, 0.01)),
+            "back" => Some((FRAC_PI_2, 0.01)),
+            "right" => Some((0.0, 0.01)),
+            "left" => Some((std::f64::consts::PI, 0.01)),
+            _ => None,
+        }
+    }
+
+    /// Starts a smooth cubic ease-out camera transition using shortest-arc yaw interpolation.
+    pub fn animate_to(&mut self, yaw: f64, pitch: f64, dist: f64, target: DVec3, duration_s: f64) {
+        let mut dyaw = (yaw - self.yaw) % std::f64::consts::TAU;
+        if dyaw > std::f64::consts::PI {
+            dyaw -= std::f64::consts::TAU;
+        } else if dyaw < -std::f64::consts::PI {
+            dyaw += std::f64::consts::TAU;
+        }
+        self.anim = Some(CameraAnim {
+            from_yaw: self.yaw,
+            from_pitch: self.pitch,
+            from_dist: self.dist,
+            from_target: self.target,
+            to_yaw: self.yaw + dyaw,
+            to_pitch: pitch.clamp(-1.53, 1.53),
+            to_dist: dist.clamp(1.2, 90.0),
+            to_target: target,
+            started: Instant::now(),
+            duration_s: duration_s.max(0.05),
+        });
+    }
+
+    /// Smoothly animates to a canonical CAD view (`iso`, `top`, `front`, `right`, etc.).
+    pub fn snap_view_animated(&mut self, view: &str) {
+        if let Some((y, p)) = Self::preset_angles(view) {
+            self.animate_to(y, p, self.dist, self.target, 0.22);
+        }
+    }
+
+    /// Smoothly animates the camera to frame the scene or selected bodies.
+    pub fn frame_scene_animated(&mut self, doc: &StudioDoc, selected_ids: &[u64]) {
+        let (target, dist) = Self::compute_frame_target(doc, selected_ids);
+        self.animate_to(self.yaw, self.pitch, dist, target, 0.24);
+    }
+
+    /// Smoothly rotates camera 180° around Z without altering pitch or zoom.
+    pub fn turn_around_animated(&mut self) {
+        self.animate_to(
+            self.yaw + std::f64::consts::PI,
+            self.pitch,
+            self.dist,
+            self.target,
+            0.26,
+        );
+    }
+
+    /// Advances any active camera transition; returns `true` if still animating.
+    pub fn step_animation(&mut self) -> bool {
+        let Some(a) = self.anim.clone() else {
+            return false;
+        };
+        let raw_t = (a.started.elapsed().as_secs_f64() / a.duration_s).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - raw_t).powi(3);
+        self.yaw = a.from_yaw + (a.to_yaw - a.from_yaw) * ease;
+        self.pitch = a.from_pitch + (a.to_pitch - a.from_pitch) * ease;
+        self.dist = a.from_dist + (a.to_dist - a.from_dist) * ease;
+        self.target = a.from_target + (a.to_target - a.from_target) * ease;
+        if raw_t >= 1.0 {
+            self.anim = None;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Returns whether a smooth camera transition is currently in flight.
+    pub fn is_animating(&self) -> bool {
+        self.anim.is_some()
+    }
+
+    /// Computes approximate screen pixels per 1.0 kernel world unit at the focus depth.
+    pub fn pixels_per_world_unit(&self, viewport_height_px: f32) -> f64 {
+        let half_h_world = self.dist * (0.75_f64 * 0.5).tan();
+        if half_h_world <= 1e-6 {
+            return 40.0;
+        }
+        (f64::from(viewport_height_px.max(10.0)) * 0.5) / half_h_world
+    }
+
+    fn compute_frame_target(doc: &StudioDoc, selected_ids: &[u64]) -> (DVec3, f64) {
         let mut mn = DVec3::splat(f64::INFINITY);
         let mut mx = DVec3::splat(f64::NEG_INFINITY);
         let mut any = false;
@@ -145,21 +231,28 @@ impl Camera {
             );
         }
         if !any {
-            self.target = DVec3::new(0.0, 0.0, 1.0);
-            self.dist = 12.0;
-            return;
+            return (DVec3::new(0.0, 0.0, 1.0), 12.0);
         }
-        self.target = (mn + mx) * 0.5;
+        let target = (mn + mx) * 0.5;
         let rad = ((mx - mn).length() * 0.5).max(1.5);
-        self.dist = rad * 2.55;
+        (target, rad * 2.55)
+    }
+
+    pub fn frame_scene(&mut self, doc: &StudioDoc, selected_ids: &[u64]) {
+        self.anim = None;
+        let (target, dist) = Self::compute_frame_target(doc, selected_ids);
+        self.target = target;
+        self.dist = dist;
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.anim = None;
         self.yaw -= f64::from(dx) * 0.0068;
         self.pitch = (self.pitch + f64::from(dy) * 0.0068).clamp(-1.53, 1.53);
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
+        self.anim = None;
         let s = self.dist * 0.0017;
         let b = self.basis();
         self.target -= b.right * (f64::from(dx) * s);
@@ -167,6 +260,7 @@ impl Camera {
     }
 
     pub fn zoom(&mut self, scroll_y: f32) {
+        self.anim = None;
         self.dist = (self.dist * (-f64::from(scroll_y) * 0.0015).exp()).clamp(1.2, 90.0);
     }
 

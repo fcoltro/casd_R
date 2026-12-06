@@ -22,8 +22,9 @@ use crate::viewport::{
     BodyDrawCmd, BodyUpload, DynamicLineBatch, DynamicPointBatch, ViewportFrame, build_doc_uploads,
     init_viewport_renderer, viewport_paint_callback,
 };
-use crate::widgets::NavWidgetMode;
+use crate::widgets::{NavWidgetMode, show_viewport_scale_bar};
 use crate::workbenches::{ActiveWorkbench, EngineeringState};
+use crate::workspace::{DocumentTab, StudioPrefs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectMode {
@@ -315,7 +316,26 @@ pub struct StudioApp {
     pub open_ribbon_group: Option<&'static str>,
     pub ribbon_dropdown_x: f32,
     pub inspector_pinned: bool,
+    pub timeline_show_ops: bool,
     pub preset_name: String,
+
+    // Multi-Document Tabs & Persistent User Preferences
+    pub bg_tabs: Vec<DocumentTab>,
+    pub tab_order: Vec<u64>,
+    pub active_tab_id: u64,
+    pub active_tab_title: String,
+    pub active_file_path: Option<String>,
+    pub next_tab_id: u64,
+    pub prefs: StudioPrefs,
+    pub persist_enabled: bool,
+
+    // Live 3D Hover Pre-Selection, Context Menu & Inline Rename
+    pub hover_body_id: Option<u64>,
+    pub hover_face: Option<(u64, usize)>,
+    pub hover_edge: Option<(u64, usize)>,
+    pub context_menu_pos: Option<Pos2>,
+    pub renaming_body_id: Option<u64>,
+    pub rename_buf: String,
     pub ol_tab: OutlinerTab,
     pub rep_filter: RepFilter,
     pub search_query: String,
@@ -359,12 +379,20 @@ pub struct StudioApp {
 
 impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let prefs = StudioPrefs::load_default();
         install_studio_fonts(&cc.egui_ctx);
-        apply_studio_preset(&cc.egui_ctx, ThemePreset::DarkSlate);
+        apply_studio_preset(&cc.egui_ctx, prefs.theme_preset);
         if let Some(rs) = &cc.wgpu_render_state {
             init_viewport_renderer(rs);
         }
-        Self::new_headless()
+        let mut app = Self::new_headless();
+        app.theme_preset = prefs.theme_preset;
+        app.theme_mode = prefs.theme_preset.polarity();
+        app.nav_mode = prefs.nav_mode;
+        app.eng.unit = prefs.unit;
+        app.prefs = prefs;
+        app.persist_enabled = true;
+        app
     }
 
     pub fn new_headless() -> Self {
@@ -396,7 +424,22 @@ impl StudioApp {
             open_ribbon_group: None,
             ribbon_dropdown_x: 12.0,
             inspector_pinned: false,
+            timeline_show_ops: true,
             preset_name: "starter".into(),
+            bg_tabs: Vec::new(),
+            tab_order: vec![1],
+            active_tab_id: 1,
+            active_tab_title: "Starter Mechanical".into(),
+            active_file_path: None,
+            next_tab_id: 2,
+            prefs: StudioPrefs::default(),
+            persist_enabled: false,
+            hover_body_id: None,
+            hover_face: None,
+            hover_edge: None,
+            context_menu_pos: None,
+            renaming_body_id: None,
+            rename_buf: String::new(),
             ol_tab: OutlinerTab::Scene,
             rep_filter: RepFilter::All,
             search_query: String::new(),
@@ -500,7 +543,32 @@ impl StudioApp {
         self.theme_preset = preset;
         self.theme_mode = preset.polarity();
         self.theme_dirty = true;
+        self.persist_prefs();
         self.set_toast(format!("Theme: {}", preset.label()), false);
+    }
+
+    /// Starts inline renaming for `body_id` inside the left Browser tree (`F2` or double-click).
+    pub fn start_rename_body(&mut self, body_id: u64) {
+        if let Some(b) = self.doc.bodies.iter().find(|x| x.id == body_id) {
+            self.renaming_body_id = Some(body_id);
+            self.rename_buf = b.name.clone();
+            self.ol_collapsed = false;
+            self.ol_tab = OutlinerTab::Scene;
+        }
+    }
+
+    /// Commits any in-progress inline body rename via undoable `StudioDoc` command.
+    pub fn commit_rename_body(&mut self) {
+        let Some(bid) = self.renaming_body_id.take() else {
+            return;
+        };
+        let cleaned = self
+            .rename_buf
+            .trim()
+            .replace(['"', '\\', '\n', '\r'], "");
+        if !cleaned.is_empty() {
+            self.exec_cmd(&format!(r#"{{"op":"rename","id":{bid},"name":"{cleaned}"}}"#), false);
+        }
     }
 
     pub fn toggle_theme_mode(&mut self) {
@@ -1737,6 +1805,36 @@ impl StudioApp {
         // Assembly kinematic wireframe, Mass Principal Axes, Shortest Distance & Section Loops)
         self.eng.emit_3d_overlays(&mut dyn_lines, &mut dyn_points);
 
+        // Live 3D Hover Pre-Selection Highlight (Edge / Face / Body)
+        self.append_hover_preselect(&mut dyn_lines);
+
+        // Live 3D Wireframe Ghost Preview for active Create / Modify Tools (Box, Cyl, Sphere, Cut, Mirror, Array)
+        self.append_tool_ghost_preview(&mut dyn_lines);
+
+        // Compute soft ground contact shadow footprint on z = 0 from visible scene bodies
+        let mut s_mn = DVec3::splat(f64::INFINITY);
+        let mut s_mx = DVec3::splat(f64::NEG_INFINITY);
+        let mut s_any = false;
+        for b in &self.doc.bodies {
+            if b.visible && (!b.cache.positions.is_empty() || !b.cache.edge_lines.is_empty()) {
+                s_any = true;
+                s_mn = DVec3::new(s_mn.x.min(b.cache.aabb_min.x), s_mn.y.min(b.cache.aabb_min.y), s_mn.z.min(b.cache.aabb_min.z));
+                s_mx = DVec3::new(s_mx.x.max(b.cache.aabb_max.x), s_mx.y.max(b.cache.aabb_max.y), s_mx.z.max(b.cache.aabb_max.z));
+            }
+        }
+        let shadow_disk = if s_any {
+            let cx = 0.5 * (s_mn.x + s_mx.x);
+            let cy = 0.5 * (s_mn.y + s_mx.y);
+            let rad = (0.5 * (s_mx.x - s_mn.x).hypot(s_mx.y - s_mn.y)).max(1.2) * 1.45;
+            let strength = match self.theme().mode {
+                ThemeMode::Dark => 0.34,
+                ThemeMode::Light => 0.16,
+            };
+            [cx as f32, cy as f32, rad as f32, strength]
+        } else {
+            [0.0, 0.0, 1.0, 0.0]
+        };
+
         ViewportFrame {
             doc_rev: self.doc_rev,
             uploads: self.cached_uploads.clone(),
@@ -1752,9 +1850,241 @@ impl StudioApp {
             backdrop_center: theme.viewport_center,
             backdrop_edge: theme.viewport_edge,
             grid_color: theme.grid_col,
+            shadow_disk,
             bodies,
             dyn_lines,
             dyn_points,
+        }
+    }
+
+    fn append_hover_preselect(&self, dyn_lines: &mut Vec<DynamicLineBatch>) {
+        if self.modal.is_some() || self.sketch.open {
+            return;
+        }
+        if let Some((bid, eidx)) = self.hover_edge
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid)
+            && let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == eidx)
+        {
+            dyn_lines.push(DynamicLineBatch {
+                segments: vec![[em.start, em.end]],
+                model: self.body_model_matrix(bid),
+                color: [1.0, 0.90, 0.35, 0.92],
+                width_px: 3.0,
+                depth_test: false,
+            });
+            return;
+        }
+        if let Some((bid, fidx)) = self.hover_face
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid)
+            && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == fidx)
+            && !fm.boundary_segments.is_empty()
+        {
+            dyn_lines.push(DynamicLineBatch {
+                segments: fm.boundary_segments.clone(),
+                model: self.body_model_matrix(bid),
+                color: [0.30, 0.92, 1.0, 0.85],
+                width_px: 2.4,
+                depth_test: false,
+            });
+            return;
+        }
+        if let Some(bid) = self.hover_body_id
+            && !self.selected_ids.contains(&bid)
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid)
+            && b.visible
+        {
+            let mn = b.cache.aabb_min;
+            let mx = b.cache.aabb_max;
+            let d = (mx - mn) * 0.16;
+            let mut segs = Vec::with_capacity(24);
+            for (cx, sx) in [(mn.x, d.x), (mx.x, -d.x)] {
+                for (cy, sy) in [(mn.y, d.y), (mx.y, -d.y)] {
+                    for (cz, sz) in [(mn.z, d.z), (mx.z, -d.z)] {
+                        let c = DVec3::new(cx, cy, cz);
+                        segs.push([c, c + DVec3::new(sx, 0.0, 0.0)]);
+                        segs.push([c, c + DVec3::new(0.0, sy, 0.0)]);
+                        segs.push([c, c + DVec3::new(0.0, 0.0, sz)]);
+                    }
+                }
+            }
+            dyn_lines.push(DynamicLineBatch {
+                segments: segs,
+                model: self.body_model_matrix(bid),
+                color: [0.34, 0.82, 1.0, 0.65],
+                width_px: 1.7,
+                depth_test: true,
+            });
+        }
+    }
+
+    fn append_tool_ghost_preview(&self, dyn_lines: &mut Vec<DynamicLineBatch>) {
+        let Some(tool) = self.create_tool else {
+            return;
+        };
+        let ghost_cyan = [0.20, 0.92, 0.96, 0.84];
+        let ghost_orange = [1.0, 0.62, 0.18, 0.88];
+        let push_box_wire = |segs: &mut Vec<[DVec3; 2]>, mn: DVec3, mx: DVec3| {
+            let c = [
+                DVec3::new(mn.x, mn.y, mn.z),
+                DVec3::new(mx.x, mn.y, mn.z),
+                DVec3::new(mx.x, mx.y, mn.z),
+                DVec3::new(mn.x, mx.y, mn.z),
+                DVec3::new(mn.x, mn.y, mx.z),
+                DVec3::new(mx.x, mn.y, mx.z),
+                DVec3::new(mx.x, mx.y, mx.z),
+                DVec3::new(mn.x, mx.y, mx.z),
+            ];
+            for (i, j) in [
+                (0, 1), (1, 2), (2, 3), (3, 0),
+                (4, 5), (5, 6), (6, 7), (7, 4),
+                (0, 4), (1, 5), (2, 6), (3, 7),
+            ] {
+                segs.push([c[i], c[j]]);
+            }
+        };
+
+        match tool {
+            CreateTool::Box => {
+                let mut segs = Vec::with_capacity(12);
+                let mn = DVec3::new(
+                    self.params.pos_x - self.params.box_w * 0.5,
+                    self.params.pos_y - self.params.box_d * 0.5,
+                    self.params.pos_z,
+                );
+                let mx = DVec3::new(
+                    self.params.pos_x + self.params.box_w * 0.5,
+                    self.params.pos_y + self.params.box_d * 0.5,
+                    self.params.pos_z + self.params.box_h,
+                );
+                push_box_wire(&mut segs, mn, mx);
+                dyn_lines.push(DynamicLineBatch {
+                    segments: segs,
+                    model: MAT4_IDENTITY,
+                    color: ghost_cyan,
+                    width_px: 2.0,
+                    depth_test: true,
+                });
+            }
+            CreateTool::Cylinder => {
+                let mut segs = Vec::with_capacity(56);
+                let n = 24usize;
+                let r = self.params.cyl_r;
+                let h = self.params.cyl_h;
+                let (cx, cy, cz) = (self.params.pos_x, self.params.pos_y, self.params.pos_z);
+                for k in 0..n {
+                    let a0 = std::f64::consts::TAU * (k as f64) / (n as f64);
+                    let a1 = std::f64::consts::TAU * ((k + 1) as f64) / (n as f64);
+                    let b0 = DVec3::new(cx + r * a0.cos(), cy + r * a0.sin(), cz);
+                    let b1 = DVec3::new(cx + r * a1.cos(), cy + r * a1.sin(), cz);
+                    let t0 = b0 + DVec3::Z * h;
+                    let t1 = b1 + DVec3::Z * h;
+                    segs.push([b0, b1]);
+                    segs.push([t0, t1]);
+                    if k % 6 == 0 {
+                        segs.push([b0, t0]);
+                    }
+                }
+                dyn_lines.push(DynamicLineBatch {
+                    segments: segs,
+                    model: MAT4_IDENTITY,
+                    color: ghost_cyan,
+                    width_px: 2.0,
+                    depth_test: true,
+                });
+            }
+            CreateTool::Sphere => {
+                let mut segs = Vec::with_capacity(96);
+                let n = 28usize;
+                let r = self.params.sph_r;
+                let c = DVec3::new(self.params.pos_x, self.params.pos_y, self.params.pos_z.max(r));
+                for k in 0..n {
+                    let a0 = std::f64::consts::TAU * (k as f64) / (n as f64);
+                    let a1 = std::f64::consts::TAU * ((k + 1) as f64) / (n as f64);
+                    segs.push([
+                        c + DVec3::new(r * a0.cos(), r * a0.sin(), 0.0),
+                        c + DVec3::new(r * a1.cos(), r * a1.sin(), 0.0),
+                    ]);
+                    segs.push([
+                        c + DVec3::new(r * a0.cos(), 0.0, r * a0.sin()),
+                        c + DVec3::new(r * a1.cos(), 0.0, r * a1.sin()),
+                    ]);
+                    segs.push([
+                        c + DVec3::new(0.0, r * a0.cos(), r * a0.sin()),
+                        c + DVec3::new(0.0, r * a1.cos(), r * a1.sin()),
+                    ]);
+                }
+                dyn_lines.push(DynamicLineBatch {
+                    segments: segs,
+                    model: MAT4_IDENTITY,
+                    color: ghost_cyan,
+                    width_px: 1.9,
+                    depth_test: true,
+                });
+            }
+            CreateTool::PlaneCut | CreateTool::Mirror => {
+                let is_mirror = tool == CreateTool::Mirror;
+                let (origin, u, v) = if is_mirror {
+                    match self.params.mirror_plane.as_str() {
+                        "xz" => (DVec3::ZERO, DVec3::X, DVec3::Z),
+                        "xy" => (DVec3::ZERO, DVec3::X, DVec3::Y),
+                        _ => (DVec3::ZERO, DVec3::Y, DVec3::Z),
+                    }
+                } else {
+                    let c = self.compute_selection_pivot(&self.selected_ids);
+                    match self.params.plane_cut_axis.as_str() {
+                        "y" => (c, DVec3::X, DVec3::Z),
+                        "z" => (c, DVec3::X, DVec3::Y),
+                        _ => (c, DVec3::Y, DVec3::Z),
+                    }
+                };
+                let s = 3.2;
+                let mut segs = Vec::with_capacity(14);
+                for i in -2..=2 {
+                    let fi = f64::from(i) * (s * 0.5);
+                    segs.push([origin + u * fi - v * s, origin + u * fi + v * s]);
+                    segs.push([origin - u * s + v * fi, origin + u * s + v * fi]);
+                }
+                dyn_lines.push(DynamicLineBatch {
+                    segments: segs,
+                    model: MAT4_IDENTITY,
+                    color: if is_mirror { ghost_cyan } else { ghost_orange },
+                    width_px: 2.0,
+                    depth_test: false,
+                });
+            }
+            CreateTool::Array => {
+                if let Some(&bid) = self.selected_ids.first()
+                    && let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid)
+                {
+                    let count = self.params.array_count.clamp(2, 16);
+                    let mut segs = Vec::new();
+                    let mn = b.cache.aabb_min;
+                    let mx = b.cache.aabb_max;
+                    let cen = (mn + mx) * 0.5;
+                    let half = (mx - mn) * 0.5;
+                    for k in 1..count {
+                        let off = if self.params.array_radial {
+                            let ang = std::f64::consts::TAU * (k as f64) / (count as f64);
+                            let r = cen.x.hypot(cen.y).max(self.params.array_step * 0.5);
+                            let base_a = cen.y.atan2(cen.x);
+                            DVec3::new(r * (base_a + ang).cos(), r * (base_a + ang).sin(), cen.z) - cen
+                        } else {
+                            DVec3::new(self.params.array_step * (k as f64), 0.0, 0.0)
+                        };
+                        push_box_wire(&mut segs, cen + off - half, cen + off + half);
+                    }
+                    if !segs.is_empty() {
+                        dyn_lines.push(DynamicLineBatch {
+                            segments: segs,
+                            model: MAT4_IDENTITY,
+                            color: ghost_cyan,
+                            width_px: 1.6,
+                            depth_test: true,
+                        });
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1882,21 +2212,31 @@ impl StudioApp {
             return;
         }
 
-        // Hover gizmo feedback
+        // Hover gizmo & 3D pre-selection feedback
         if resp.hovered()
+            && !resp.dragged()
             && let Some(pos) = ptr_pos
         {
             let handles = self.active_gizmo_handles();
             self.hovered_gizmo_axis = pick_gizmo(&handles, &self.last_vp, rect, pos).map(|h| h.axis_name);
             if self.hovered_gizmo_axis.is_some() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                self.hover_body_id = None;
+                self.hover_face = None;
+                self.hover_edge = None;
+            } else {
+                self.update_viewport_hover(rect, pos);
             }
         } else {
             self.hovered_gizmo_axis = None;
+            self.hover_body_id = None;
+            self.hover_face = None;
+            self.hover_edge = None;
         }
 
         // Camera Orbit (LMB drag / MMB drag) & Pan (RMB drag / Alt+LMB / Shift+MMB)
         if resp.dragged() {
+            self.context_menu_pos = None;
             let d = resp.drag_delta();
             if resp.dragged_by(egui::PointerButton::Secondary)
                 || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt)
@@ -1908,14 +2248,52 @@ impl StudioApp {
             }
         }
 
+        // Clean Right-Click (without drag) -> SolidCraft-style 3D Viewport Context Menu!
+        if resp.clicked_by(egui::PointerButton::Secondary)
+            && let Some(pos) = ptr_pos
+        {
+            self.open_popover = None;
+            self.open_ribbon_group = None;
+            self.context_menu_pos = Some(pos);
+        }
+
         // Primary Click Selection (`1` CV, `2` Edge, `3` Face, `4` Body, `5` Smart All)
         if resp.clicked_by(egui::PointerButton::Primary)
             && !mods.alt
             && let Some(pos) = ptr_pos
         {
             self.open_popover = None;
+            self.open_ribbon_group = None;
+            self.context_menu_pos = None;
             self.create_tool = None;
             self.handle_viewport_click(rect, pos, mods.shift);
+        }
+    }
+
+    fn update_viewport_hover(&mut self, rect: Rect, pos: Pos2) {
+        self.hover_body_id = None;
+        self.hover_face = None;
+        self.hover_edge = None;
+        match self.select_mode {
+            SelectMode::Edge => {
+                if let Some((bid, eidx)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos) {
+                    self.hover_edge = Some((bid, eidx));
+                    self.hover_body_id = Some(bid);
+                }
+            }
+            SelectMode::Face => {
+                if let Some((bid, fidx)) = pick_surface(&self.doc, &self.cam, rect, pos) {
+                    self.hover_body_id = Some(bid);
+                    if fidx >= 0 {
+                        self.hover_face = Some((bid, fidx as usize));
+                    }
+                }
+            }
+            _ => {
+                if let Some((bid, _)) = pick_surface(&self.doc, &self.cam, rect, pos) {
+                    self.hover_body_id = Some(bid);
+                }
+            }
         }
     }
 
@@ -2130,6 +2508,15 @@ impl StudioApp {
                 self.palette_sel = 0;
                 continue;
             }
+            if mods.ctrl && key == egui::Key::T {
+                self.new_document_tab("empty");
+                continue;
+            }
+            if key == egui::Key::F2 && !self.selected_ids.is_empty() {
+                let bid = self.selected_ids[0];
+                self.start_rename_body(bid);
+                continue;
+            }
             if key == egui::Key::F1 {
                 self.eng.shortcuts_open = !self.eng.shortcuts_open;
                 continue;
@@ -2192,6 +2579,8 @@ impl StudioApp {
                     self.pie_open = false;
                     self.open_popover = None;
                     self.open_ribbon_group = None;
+                    self.context_menu_pos = None;
+                    self.renaming_body_id = None;
                     self.create_tool = None;
                     self.selected_ids.clear();
                     self.picked_face = None;
@@ -2271,7 +2660,7 @@ impl StudioApp {
                         self.exec_cmd(&format!(r#"{{"op":"isolate","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
                     }
                 }
-                egui::Key::Slash => self.cam.frame_scene(&self.doc, &self.selected_ids),
+                egui::Key::Slash => self.cam.frame_scene_animated(&self.doc, &self.selected_ids),
                 egui::Key::T => self.shader_mode = if self.shader_mode == 6 { 0 } else { 6 },
                 egui::Key::W => self.show_wire = !self.show_wire,
                 egui::Key::X | egui::Key::Delete if !self.selected_ids.is_empty() => {
@@ -2400,6 +2789,7 @@ impl eframe::App for StudioApp {
             apply_studio_preset(&ctx, self.theme_preset);
             self.theme_dirty = false;
         }
+        let cam_animating = self.cam.step_animation();
         if self.sketch.open {
             if self.sketch.request_look_at {
                 let dist = if self.sketch.target_face.is_some() {
@@ -2443,6 +2833,16 @@ impl eframe::App for StudioApp {
             }
         });
 
+        // Dynamic Metric Scale Bar (bottom-left architectural ruler)
+        show_viewport_scale_bar(
+            &ctx,
+            &self.cam,
+            self.last_viewport_rect,
+            self.eng.unit,
+            &theme,
+            self.shader_mode == 6,
+        );
+
         // Floating HUD Panels (swap Ribbon for dedicated Sketch Ribbon & Palette while Sketching)
         if self.sketch.open {
             self.show_outliner(&ctx);
@@ -2472,14 +2872,16 @@ impl eframe::App for StudioApp {
             self.show_top_popovers(&ctx);
             self.show_inspector(&ctx);
             self.show_viewport_nav_bar(&ctx);
+            self.show_viewport_context_menu(&ctx);
             self.show_command_palette(&ctx);
             self.show_pie_menu(&ctx);
             self.show_engineering_windows(&ctx);
         }
+        self.handle_file_drops(&ctx);
         self.show_help_modals(&ctx);
 
-        // Keep pulsing red failure highlight or live sketch preview animating smoothly
-        if self.fail_flash.is_some() || self.modal.is_some() || self.sketch.open {
+        // Keep camera easing, pulsing failure highlight, live modals & sketch preview smooth
+        if cam_animating || self.cam.is_animating() || self.fail_flash.is_some() || self.modal.is_some() || self.sketch.open {
             ctx.request_repaint();
         }
     }
@@ -2893,5 +3295,118 @@ mod tests {
                 out.textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn workstation_multitabs_prefs_camera_anim_ghosts_rename_history_scrub_and_ctx_menu() {
+        let mut app = StudioApp::new_headless();
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 920.0));
+
+        // 1. Persistent User Preferences round-trip & recent-file deduplication
+        let mut prefs = StudioPrefs {
+            theme_preset: ThemePreset::Blueprint,
+            unit: crate::workbenches::LengthUnit::Inch,
+            nav_mode: NavWidgetMode::Compass,
+            ..Default::default()
+        };
+        prefs.record_recent("C:\\parts\\gearbox.step");
+        prefs.record_recent("C:\\parts\\bracket.aetherb");
+        prefs.record_recent("C:\\parts\\gearbox.step");
+        assert_eq!(prefs.recent_files.len(), 2);
+        assert_eq!(prefs.recent_files[0], "C:\\parts\\gearbox.step");
+        let parsed = StudioPrefs::from_text(&prefs.to_text());
+        assert_eq!(parsed, prefs);
+
+        // 2. Multi-Document Tabs: spawn second tab, create box in Tab 2, switch back to Tab 1 & verify isolation
+        let tab1_id = app.active_tab_id;
+        let tab1_bodies = app.doc.bodies.len();
+        app.new_document_tab("empty");
+        let tab2_id = app.active_tab_id;
+        assert_ne!(tab1_id, tab2_id);
+        assert_eq!(app.tab_summaries().len(), 2);
+        assert_eq!(app.doc.bodies.len(), 0);
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":4,"d":3,"h":2}"#, false));
+        assert_eq!(app.doc.bodies.len(), 1);
+        app.switch_to_tab(tab1_id);
+        assert_eq!(app.doc.bodies.len(), tab1_bodies);
+        app.switch_to_tab(tab2_id);
+        assert_eq!(app.doc.bodies.len(), 1);
+
+        // 3. Inline Body Rename + Appearance Color Swatch + Operation History Timeline Scrubbing
+        let box_id = app.doc.bodies[0].id;
+        app.start_rename_body(box_id);
+        app.rename_buf = "Main Housing".into();
+        app.commit_rename_body();
+        assert_eq!(app.doc.bodies[0].name, "Main Housing");
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"set_color","id":{box_id},"r":0.74,"g":0.48,"b":0.46}}"#),
+            false
+        ));
+        let (past, future) = app.doc.history_timeline();
+        assert_eq!(past.len(), 3, "box + rename + set_color = 3 tracked history ops");
+        assert!(future.is_empty());
+        // Scrub all the way back to step 0, then roll forward to step 2 (renamed, before color)!
+        assert_eq!(app.doc.jump_to_history(0), 3);
+        assert!(app.doc.bodies.is_empty());
+        assert_eq!(app.doc.jump_to_history(2), 2);
+        assert_eq!(app.doc.bodies.len(), 1);
+        assert_eq!(app.doc.bodies[0].name, "Main Housing");
+        app.sync_doc_changed();
+
+        // 4. Smooth Animated Camera Transitions + Metric Scale computation
+        app.cam.snap_view_animated("top");
+        assert!(app.cam.is_animating());
+        let _ = app.cam.step_animation();
+        assert!(app.cam.pixels_per_world_unit(vp_rect.height()) > 5.0);
+
+        // 5. Live 3D Wireframe Ghost Previews + Hover Pre-Selection + Contact Shadow Disk
+        app.select_body(box_id, false);
+        app.hover_body_id = Some(box_id);
+        for tool in [
+            CreateTool::Box,
+            CreateTool::Cylinder,
+            CreateTool::Sphere,
+            CreateTool::PlaneCut,
+            CreateTool::Mirror,
+            CreateTool::Array,
+        ] {
+            app.create_tool = Some(tool);
+            let frame = app.build_viewport_frame(vp_rect);
+            assert!(
+                !frame.dyn_lines.is_empty(),
+                "CreateTool::{tool:?} must emit live 3D wireframe ghost preview lines"
+            );
+            assert!(frame.shadow_disk[3] > 0.0, "Contact shadow disk should be active");
+        }
+        app.create_tool = None;
+
+        // 6. Headless egui pass for Multi-Tab App Bar, Context Menu, Scale Bar & History Scrubber
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        app.context_menu_pos = Some(Pos2::new(500.0, 400.0));
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            let t = app.theme();
+            app.show_solidcraft_app_bar(&c);
+            app.show_solidcraft_ribbon(&c);
+            app.show_outliner(&c);
+            app.show_inspector(&c);
+            app.show_viewport_nav_bar(&c);
+            app.show_viewport_context_menu(&c);
+            app.show_history_timeline_bar(&c);
+            show_viewport_scale_bar(&c, &app.cam, vp_rect, app.eng.unit, &t, false);
+        });
+        assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
+
+        // Close Tab 2 cleanly -> returns to Tab 1
+        app.close_tab(tab2_id);
+        assert_eq!(app.tab_summaries().len(), 1);
+        assert_eq!(app.active_tab_id, tab1_id);
     }
 }

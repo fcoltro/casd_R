@@ -335,6 +335,13 @@ pub struct SceneBody {
     pub cache: DisplayCache,
 }
 
+/// Human-readable operation record stored in lockstep with `StudioDoc`'s undo/redo snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryOp {
+    pub op: String,
+    pub label: String,
+}
+
 /// Complete direct-modeling CAD document with undo/redo history and kernel operations.
 #[derive(Debug, Clone)]
 pub struct StudioDoc {
@@ -344,6 +351,8 @@ pub struct StudioDoc {
     next_feature: u64,
     undo_stack: Vec<Vec<SceneBody>>,
     redo_stack: Vec<Vec<SceneBody>>,
+    undo_ops: Vec<HistoryOp>,
+    redo_ops: Vec<HistoryOp>,
     pub last_message: String,
     pub last_ms: f64,
 }
@@ -375,12 +384,13 @@ impl StudioDoc {
             next_feature: 10,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            undo_ops: Vec::new(),
+            redo_ops: Vec::new(),
             last_message: "Welcome to Aether Studio".into(),
             last_ms: 0.0,
         };
         let _ = doc.load_preset("starter");
-        doc.undo_stack.clear();
-        doc.redo_stack.clear();
+        doc.clear_history();
         doc
     }
 
@@ -388,8 +398,63 @@ impl StudioDoc {
         self.undo_stack.len()
     }
 
+    #[allow(dead_code)]
     pub fn redo_depth(&self) -> usize {
         self.redo_stack.len()
+    }
+
+    /// Clears all undo/redo snapshots and operation history records.
+    pub fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.undo_ops.clear();
+        self.redo_ops.clear();
+    }
+
+    /// Returns `(past_ops, future_redo_ops)` in chronological order for timeline scrubbing.
+    pub fn history_timeline(&self) -> (Vec<HistoryOp>, Vec<HistoryOp>) {
+        let mut future = self.redo_ops.clone();
+        future.reverse();
+        (self.undo_ops.clone(), future)
+    }
+
+    /// Steps undo/redo forward or backward until `self.undo_depth() == target_undo_depth`.
+    /// Returns the number of steps traversed.
+    pub fn jump_to_history(&mut self, target_undo_depth: usize) -> usize {
+        let max_depth = self.undo_stack.len() + self.redo_stack.len();
+        let target = target_undo_depth.min(max_depth);
+        let mut steps = 0usize;
+        while self.undo_stack.len() > target {
+            let Some(prev) = self.undo_stack.pop() else { break };
+            let op = self.undo_ops.pop().unwrap_or(HistoryOp {
+                op: "edit".into(),
+                label: "Edit".into(),
+            });
+            self.redo_stack.push(std::mem::replace(&mut self.bodies, prev));
+            self.redo_ops.push(op);
+            steps += 1;
+        }
+        while self.undo_stack.len() < target {
+            let Some(next) = self.redo_stack.pop() else { break };
+            let op = self.redo_ops.pop().unwrap_or(HistoryOp {
+                op: "edit".into(),
+                label: "Edit".into(),
+            });
+            self.undo_stack.push(std::mem::replace(&mut self.bodies, next));
+            self.undo_ops.push(op);
+            steps += 1;
+        }
+        if steps > 0 {
+            self.last_message = format!("Timeline jumped to step {}/{}", self.undo_stack.len(), max_depth);
+        }
+        steps
+    }
+
+    fn stamp_last_op(&mut self, op: &str, label: impl Into<String>) {
+        if let Some(last) = self.undo_ops.last_mut() {
+            last.op = op.to_string();
+            last.label = label.into();
+        }
     }
 
     /// Inserts a newly generated closed `BRep` solid into the document with undo history.
@@ -413,6 +478,7 @@ impl StudioDoc {
         });
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = format!("Inserted B-Rep solid '{name}' (#{id})");
+        self.stamp_last_op("sheet_metal", format!("Solid: {name}"));
         id
     }
 
@@ -449,6 +515,7 @@ impl StudioDoc {
         });
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = format!("Inserted polygon mesh '{name}' (#{id})");
+        self.stamp_last_op("polygon_mesh", format!("Mesh: {name}"));
         id
     }
 
@@ -515,10 +582,18 @@ impl StudioDoc {
 
     fn push_undo(&mut self) {
         self.undo_stack.push(self.bodies.clone());
+        self.undo_ops.push(HistoryOp {
+            op: "edit".into(),
+            label: "Edit".into(),
+        });
         if self.undo_stack.len() > 32 {
             self.undo_stack.remove(0);
+            if !self.undo_ops.is_empty() {
+                self.undo_ops.remove(0);
+            }
         }
         self.redo_stack.clear();
+        self.redo_ops.clear();
     }
 
     fn next_color(&self) -> [f32; 3] {
@@ -710,14 +785,24 @@ impl StudioDoc {
                 let Some(prev) = self.undo_stack.pop() else {
                     return Err("Nothing to undo".into());
                 };
+                let hist = self.undo_ops.pop().unwrap_or(HistoryOp {
+                    op: "edit".into(),
+                    label: "Edit".into(),
+                });
                 self.redo_stack.push(std::mem::replace(&mut self.bodies, prev));
+                self.redo_ops.push(hist);
                 "Undo applied".into()
             }
             "redo" => {
                 let Some(next) = self.redo_stack.pop() else {
                     return Err("Nothing to redo".into());
                 };
+                let hist = self.redo_ops.pop().unwrap_or(HistoryOp {
+                    op: "edit".into(),
+                    label: "Edit".into(),
+                });
                 self.undo_stack.push(std::mem::replace(&mut self.bodies, next));
+                self.undo_ops.push(hist);
                 "Redo applied".into()
             }
             "create_box" => {
@@ -1362,6 +1447,7 @@ impl StudioDoc {
                         Err(e) => {
                             if converted == 0 {
                                 self.undo_stack.pop();
+                                self.undo_ops.pop();
                                 return Err(e);
                             }
                         }
@@ -1369,6 +1455,7 @@ impl StudioDoc {
                 }
                 if converted == 0 {
                     self.undo_stack.pop();
+                    self.undo_ops.pop();
                     return Err("Selected body is already an editable B-Rep solid".into());
                 }
                 format!("Converted {converted} body(s) to editable smooth-grouped B-Rep solid (Fillet/Shell/Cut/Boolean ready)")
@@ -1608,10 +1695,22 @@ impl StudioDoc {
             }
             "rename" => {
                 let id = json_u64(json, "id", 0);
-                let name = json_str(json, "name", "Body");
+                let name = json_str(json, "name", "Body").trim().to_string();
+                let name = if name.is_empty() { "Body".to_string() } else { name };
                 let idx = self.find_idx(id)?;
+                self.push_undo();
                 self.bodies[idx].name = name.clone();
                 format!("Renamed #{id} -> {name}")
+            }
+            "set_color" => {
+                let id = json_u64(json, "id", 0);
+                let r = json_f64(json, "r", 0.54).clamp(0.05, 1.0) as f32;
+                let g = json_f64(json, "g", 0.62).clamp(0.05, 1.0) as f32;
+                let b = json_f64(json, "b", 0.72).clamp(0.05, 1.0) as f32;
+                let idx = self.find_idx(id)?;
+                self.push_undo();
+                self.bodies[idx].color = [r, g, b];
+                format!("Updated appearance color of '{}'", self.bodies[idx].name)
             }
             // ======================== Phase 2: First-Class 3D Curves & Direct Modeling ========================
             "create_curve" => {
@@ -1924,6 +2023,7 @@ impl StudioDoc {
                 }
                 if flipped == 0 {
                     self.undo_stack.pop();
+                    self.undo_ops.pop();
                     return Err("Select one or more 3D Curves to flip direction".into());
                 }
                 format!("Reversed direction of {flipped} 3D Curve(s)")
@@ -2074,6 +2174,7 @@ impl StudioDoc {
                     }
                     Err(e) => {
                         self.undo_stack.pop();
+                        self.undo_ops.pop();
                         return Err(e);
                     }
                 }
@@ -2775,6 +2876,7 @@ impl StudioDoc {
                     format!("Updated N-Sided xNURBS #{id} (bubble={bubble:+.2}, fullness={fullness:.2})")
                 } else {
                     self.undo_stack.pop();
+                    self.undo_ops.pop();
                     return Err("Selected body is not a multi-sided xNURBS patch".into());
                 }
             }
@@ -2898,6 +3000,10 @@ impl StudioDoc {
             }
             _ => return Err(format!("Unknown command op: '{op}'")),
         };
+        if !matches!(op.as_str(), "undo" | "redo" | "preset") {
+            let short_lbl: String = msg.chars().take(46).collect();
+            self.stamp_last_op(&op, short_lbl);
+        }
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
         Ok(msg)
@@ -2964,9 +3070,11 @@ impl StudioDoc {
         }
         if added == 0 {
             self.undo_stack.pop();
+            self.undo_ops.pop();
             return Err("No supported B-Rep solids, B-Spline surfaces, or analytic primitives found in STEP file".into());
         }
         let msg = format!("Imported STEP '{filename}' -> {added} live kernel object(s)");
+        self.stamp_last_op("import_step", format!("STEP: {filename}"));
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
         Ok(msg)
@@ -7207,6 +7315,7 @@ impl StudioDoc {
         }
         if created_ids.is_empty() {
             self.undo_stack.pop();
+            self.undo_ops.pop();
             return Err("No valid closed profiles to extrude".into());
         }
         let msg = format!(
@@ -7215,6 +7324,7 @@ impl StudioDoc {
             total_holes,
             created_ids.last().copied().unwrap_or(0)
         );
+        self.stamp_last_op("sketch_extrude", format!("Sketch Extrude ({d:.1})"));
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
         Ok(msg)
@@ -7364,6 +7474,10 @@ impl StudioDoc {
             rep.euler_characteristic,
             rep.is_closed_manifold
         );
+        self.stamp_last_op(
+            if boss { "sketch_extrude" } else { "boolean" },
+            if boss { format!("Boss +{d:.1}") } else { format!("Pocket −{d:.1}") },
+        );
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
         Ok(msg)
@@ -7436,6 +7550,7 @@ impl StudioDoc {
             "Revolved Sketch ({angle_deg:.0}°) -> Watertight Solid #{new_id} ({} faces, χ={}, closed={})",
             rep.face_count, rep.euler_characteristic, rep.is_closed_manifold
         );
+        self.stamp_last_op("revolve", format!("Sketch Revolve {angle_deg:.0}°"));
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
         Ok(msg)
@@ -7483,9 +7598,11 @@ impl StudioDoc {
         }
         if added == 0 {
             self.undo_stack.pop();
+            self.undo_ops.pop();
             return Err("No geometry in sketch to commit as 3D curves".into());
         }
         let msg = format!("Committed {added} live 3D curve(s) from 2D sketch");
+        self.stamp_last_op("create_curve", format!("Sketch Curves ({added})"));
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
         Ok(msg)

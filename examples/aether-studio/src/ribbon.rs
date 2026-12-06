@@ -141,6 +141,44 @@ fn scene_tab_title(preset: &str) -> &'static str {
     }
 }
 
+fn icon_for_history_op(op: &str) -> StudioIcon {
+    match op {
+        "create_box" => StudioIcon::Box,
+        "create_cylinder" => StudioIcon::Cylinder,
+        "create_sphere" => StudioIcon::Sphere,
+        "create_curve" | "offset_curve" | "bridge_curves" | "split_curve" | "join_curves" => {
+            StudioIcon::Spline
+        }
+        "sketch_extrude" | "create_sketch_extrude" => StudioIcon::NewSketch,
+        "extrude_curve" | "push_pull" => StudioIcon::Extrude,
+        "revolve" | "revolve_curve" | "create_revolve" => StudioIcon::Revolve,
+        "fillet_edges" => StudioIcon::Fillet,
+        "chamfer_edges" => StudioIcon::Chamfer,
+        "shell" => StudioIcon::Shell,
+        "draft_face" => StudioIcon::Draft,
+        "boolean" => StudioIcon::BooleanCut,
+        "plane_cut" => StudioIcon::PlaneCut,
+        "translate" | "move_cv" => StudioIcon::Move,
+        "rotate" => StudioIcon::Rotate,
+        "scale" => StudioIcon::Scale,
+        "mirror" => StudioIcon::Mirror,
+        "array" | "array_curve" => StudioIcon::Array,
+        "loft" | "loft_solid" => StudioIcon::Loft,
+        "sweep" | "pipe" | "pipe_solid" => StudioIcon::Sweep,
+        "square_patch" => StudioIcon::CoonsSquare,
+        "xnurbs_patch" | "update_multisided" => StudioIcon::Xnurbs,
+        "create_g2_fillet" | "create_setback_blend" => StudioIcon::G2Fillet,
+        "create_class_a" | "align_class_a" => StudioIcon::ClassA,
+        "create_subd" | "subd_update" => StudioIcon::Subd,
+        "thicken" => StudioIcon::Thicken,
+        "create_sdf" => StudioIcon::SdfMesh,
+        "sheet_metal" => StudioIcon::SheetMetal,
+        "polygon_mesh" => StudioIcon::Remesh,
+        "import_step" => StudioIcon::FlatFile,
+        _ => StudioIcon::Box,
+    }
+}
+
 /// Flat monochrome `StudioIcon` square button for the App Bar & Floating Viewport Nav Bar.
 fn flat_svg_btn(
     ui: &mut egui::Ui,
@@ -375,6 +413,10 @@ impl StudioApp {
             .inner_margin(Margin::symmetric(8, 3));
 
         let screen = ctx.content_rect();
+        let tabs = self.tab_summaries();
+        let mut switch_tab: Option<u64> = None;
+        let mut close_tab_id: Option<u64> = None;
+        let mut open_recent: Option<String> = None;
         egui::Area::new(egui::Id::unique("aether_sc_app_bar"))
             .fixed_pos(screen.min)
             .order(egui::Order::Middle)
@@ -401,15 +443,33 @@ impl StudioApp {
                             RichText::new("File ▾").size(11.4).strong().color(bar_fg),
                             |ui| {
                                 ui.set_min_width(238.0);
-                                if ui.button("New Empty Scene                 Ctrl+N").clicked() {
+                                if ui.button("New Document Tab                Ctrl+T").clicked() {
+                                    self.new_document_tab("empty");
+                                    ui.close();
+                                }
+                                if ui.button("Clear to Empty Scene            Ctrl+N").clicked() {
                                     self.preset_name = "empty".into();
                                     self.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true);
                                     ui.close();
                                 }
-                                if ui.button("New Starter Mechanical Scene").clicked() {
+                                if ui.button("Load Starter Mechanical Scene").clicked() {
                                     self.preset_name = "starter".into();
                                     self.exec_cmd(r#"{"op":"preset","preset":"starter"}"#, true);
                                     ui.close();
+                                }
+                                if !self.prefs.recent_files.is_empty() {
+                                    ui.separator();
+                                    ui.label(RichText::new("RECENT FILES").size(9.4).color(theme.muted));
+                                    for rf in self.prefs.recent_files.clone() {
+                                        let short = std::path::Path::new(&rf)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or(&rf);
+                                        if ui.button(short).on_hover_text(&rf).clicked() {
+                                            open_recent = Some(rf);
+                                            ui.close();
+                                        }
+                                    }
                                 }
                                 ui.separator();
                                 if ui.button("Open Native Binary (.aetherb)   Ctrl+O").clicked() {
@@ -521,38 +581,73 @@ impl StudioApp {
                             Stroke::new(1.0, bar_stroke),
                         );
 
-                        // Active Document Tab Pill
-                        let dirty = self.doc.undo_depth() > 0;
-                        let tab_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
-                        Frame::NONE
-                            .fill(tab_bg)
-                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(9, 3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                                    ui.painter().circle_filled(
-                                        dr.center(),
-                                        3.0,
-                                        if dirty { GOLD } else { GREEN },
-                                    );
-                                    ui.label(
-                                        RichText::new(scene_tab_title(&self.preset_name))
-                                            .size(11.0)
-                                            .strong()
-                                            .color(bar_fg),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("· {} bodies", self.doc.bodies.len()))
-                                            .size(9.8)
-                                            .color(bar_muted),
-                                    );
+                        // Multi-Document Tab Strip (switchable tabs + close × + '+' new tab)
+                        for tab in &tabs {
+                            let tab_bg = if tab.active {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 6)
+                            };
+                            let tab_stroke = if tab.active {
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 150))
+                            } else {
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16))
+                            };
+                            Frame::NONE
+                                .fill(tab_bg)
+                                .stroke(tab_stroke)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                        ui.painter().circle_filled(
+                                            dr.center(),
+                                            3.0,
+                                            if tab.dirty { GOLD } else { GREEN },
+                                        );
+                                        let title_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(&tab.title)
+                                                        .size(10.8)
+                                                        .strong()
+                                                        .color(if tab.active { bar_fg } else { bar_muted }),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text(format!("{} ({} bodies) — Click to switch", tab.title, tab.body_count));
+                                        if title_resp.clicked() && !tab.active {
+                                            switch_tab = Some(tab.id);
+                                        }
+                                        if tab.active {
+                                            ui.label(
+                                                RichText::new(format!("· {}", tab.body_count))
+                                                    .size(9.4)
+                                                    .color(bar_muted),
+                                            );
+                                        }
+                                        if tabs.len() > 1 {
+                                            let x_resp = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new("×").size(11.0).color(bar_muted),
+                                                    )
+                                                    .sense(Sense::click()),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text("Close Document Tab");
+                                            if x_resp.clicked() {
+                                                close_tab_id = Some(tab.id);
+                                            }
+                                        }
+                                    });
                                 });
-                            });
+                        }
 
-                        // "+" New Empty Document Tab button
+                        // "+" New Document Tab button (Ctrl+T)
                         let plus_btn = egui::Button::new(RichText::new("+").size(12.5).strong().color(bar_muted))
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE)
@@ -560,11 +655,10 @@ impl StudioApp {
                         if ui
                             .add_sized(Vec2::splat(22.0), plus_btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("New Empty Part (Ctrl+N)")
+                            .on_hover_text("Open New Part Document Tab (Ctrl+T)")
                             .clicked()
                         {
-                            self.preset_name = "empty".into();
-                            self.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true);
+                            self.new_document_tab("empty");
                         }
 
                         // Right-aligned utilities: Help, Theme Preset, Units, fx Params, Inspector Pin
@@ -630,7 +724,10 @@ impl StudioApp {
                                         ui.selectable_value(&mut cur_unit, u, u.suffix());
                                     }
                                 });
-                            self.eng.unit = cur_unit;
+                            if cur_unit != self.eng.unit {
+                                self.eng.unit = cur_unit;
+                                self.persist_prefs();
+                            }
 
                             // fx Parameters pill
                             let fx_open = self.eng.formulas.open;
@@ -691,6 +788,16 @@ impl StudioApp {
                     });
                 });
             });
+
+        if let Some(tid) = close_tab_id {
+            self.close_tab(tid);
+        } else if let Some(tid) = switch_tab {
+            self.switch_to_tab(tid);
+        }
+        if let Some(path) = open_recent {
+            self.import_file_by_path(std::path::Path::new(&path));
+        }
+        let _ = scene_tab_title;
     }
 
     /// Renders Tier 2: SolidCraft-style `86px` CAD Ribbon with left Workspace Switcher Tile,
@@ -1685,8 +1792,8 @@ impl StudioApp {
                         )
                         .clicked()
                         {
-                            self.cam.snap_view("iso");
-                            self.cam.frame_scene(&self.doc, &self.selected_ids);
+                            self.cam.snap_view_animated("iso");
+                            self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
                         }
                         if flat_svg_btn(
                             ui,
@@ -1699,7 +1806,7 @@ impl StudioApp {
                         )
                         .clicked()
                         {
-                            self.cam.frame_scene(&self.doc, &self.selected_ids);
+                            self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
                         }
                         if flat_svg_btn(
                             ui,
@@ -1777,8 +1884,132 @@ impl StudioApp {
             });
     }
 
-    /// Renders the Docked Bottom Feature & Undo History Timeline (`32px`) with Undo/Redo transport,
-    /// clickable HiDPI body/feature history tiles, live 3D cursor `(X, Y, Z)` coordinates & kernel timing.
+    /// Renders a SolidCraft-style Right-Click 3D Viewport / Browser Context Menu tailored to
+    /// the current selection (Edges, Face, 2 Bodies, Single Body, or Empty Canvas).
+    pub fn show_viewport_context_menu(&mut self, ctx: &egui::Context) {
+        let Some(anchor_pos) = self.context_menu_pos else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.context_menu_pos = None;
+            return;
+        }
+        let theme = self.theme();
+        let screen = ctx.content_rect();
+        let menu_w = 232.0;
+        let menu_h_est = 250.0;
+        let pos = Pos2::new(
+            anchor_pos.x.clamp(screen.left() + 8.0, (screen.right() - menu_w - 8.0).max(8.0)),
+            anchor_pos.y.clamp(screen.top() + TOP_CHROME_H + 4.0, (screen.bottom() - menu_h_est - HISTORY_BAR_H).max(40.0)),
+        );
+
+        let mut act: Option<&'static str> = None;
+        let mut rename_id: Option<u64> = None;
+        let mut open_shade = false;
+        let mut close_now = false;
+
+        egui::Area::new(egui::Id::unique("aether_vp_ctx_menu"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                theme.modal_frame(6).show(ui, |ui| {
+                    ui.set_width(menu_w);
+                    if self.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty()) {
+                        ui.label(RichText::new("EDGE ACTIONS").size(9.2).strong().color(GOLD));
+                        hairline(ui, &theme);
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Fillet, "Fillet / Chamfer Edges", "B") { act = Some("bevel"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Spline, "Expand Tangent Chain", "") { act = Some("expand_tangent"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Select All Convex Edges", "") { act = Some("all_convex"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Spline, "Extract Edge -> 3D Curve", "") { act = Some("extract_edge_curve"); }
+                        hairline(ui, &theme);
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Select Parent Body", "^4") { act = Some("conv_body"); }
+                    } else if self.picked_face.is_some() {
+                        ui.label(RichText::new("FACE ACTIONS").size(9.2).strong().color(ORANGE));
+                        hairline(ui, &theme);
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::PushPull, "Push / Pull Face", "E") { act = Some("push_pull"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::NewSketch, "Sketch on Face", "K") { act = Some("sketch"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Shell, "Shell / Hollow Solid", "O") { act = Some("shell"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Draft, "Draft / Taper Face (+5°)", "") { act = Some("draft_face"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatCPlane, "Align Construction Plane", "␣") { act = Some("cplane"); }
+                        hairline(ui, &theme);
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Fillet, "Select Boundary Edges", "^2") { act = Some("conv_edge"); }
+                    } else if self.selected_ids.len() == 2 {
+                        ui.label(RichText::new("BOOLEAN & PAIR ACTIONS").size(9.2).strong().color(ORANGE));
+                        hairline(ui, &theme);
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::BooleanCut, "Boolean Difference (A \\ B)", "Q") { act = Some("bool_diff"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::BooleanUnion, "Boolean Union (A ∪ B)", "") { act = Some("bool_union"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::BooleanCut, "Boolean Intersect (A ∩ B)", "") { act = Some("bool_inter"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::MeasureDist, "Measure Shortest Distance", "") {
+                            self.set_workbench(ActiveWorkbench::Inspect);
+                            self.exec_workbench_ribbon_op("insp_dist");
+                            close_now = true;
+                        }
+                        hairline(ui, &theme);
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatFit, "Fit Selection", "/") {
+                            self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
+                            close_now = true;
+                        }
+                    } else if !self.selected_ids.is_empty() {
+                        let first_id = self.selected_ids[0];
+                        ui.label(RichText::new("BODY ACTIONS").size(9.2).strong().color(theme.accent));
+                        hairline(ui, &theme);
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Move, "Move / Translate", "G") { act = Some("move"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Rotate, "Rotate", "R") { act = Some("rotate"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Scale, "Scale", "S") { act = Some("scale"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Mirror, "Mirror Across Plane", "Alt+X") { act = Some("tool_mirror"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::PlaneCut, "Plane Cut / Split", "C") { act = Some("tool_cut"); }
+                        hairline(ui, &theme);
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::FormulaFx, "Rename Body", "F2") { rename_id = Some(first_id); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Duplicate", "⇧D") { act = Some("duplicate"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatDisplay, "Isolate Selected", ".") { act = Some("isolate"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatFit, "Fit Selection", "/") {
+                            self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
+                            close_now = true;
+                        }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::BooleanCut, "Delete Selected", "X") { act = Some("delete"); }
+                    } else {
+                        ui.label(RichText::new("VIEWPORT ACTIONS").size(9.2).strong().color(theme.accent));
+                        hairline(ui, &theme);
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::NewSketch, "Create 2D Sketch", "K") { act = Some("sketch"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Create B-Rep Box", "") { act = Some("tool_box"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Cylinder, "Create Analytic Cylinder", "") { act = Some("tool_cyl"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Sphere, "Create Analytic Sphere", "") { act = Some("tool_sph"); }
+                        hairline(ui, &theme);
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatFit, "Fit Entire Scene", "/") {
+                            self.cam.frame_scene_animated(&self.doc, &[]);
+                            close_now = true;
+                        }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatHome, "Isometric Home View", "") {
+                            self.cam.snap_view_animated("iso");
+                            self.cam.frame_scene_animated(&self.doc, &[]);
+                            close_now = true;
+                        }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatDisplay, "Display & Shading...", "") { open_shade = true; }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatSearch, "Command Palette...", "F") { act = Some("search"); }
+                    }
+                });
+            });
+
+        if close_now {
+            self.context_menu_pos = None;
+        }
+        if open_shade {
+            self.context_menu_pos = None;
+            self.open_popover = Some(TopPopover::Shade);
+        }
+        if let Some(bid) = rename_id {
+            self.context_menu_pos = None;
+            self.start_rename_body(bid);
+        }
+        if let Some(a) = act {
+            self.context_menu_pos = None;
+            self.run_action(a);
+        }
+    }
+
+    /// Renders the Docked Bottom Parametric Feature & Undo History Timeline (`32px`) with
+    /// `⏮ ◀ ▶ ⏭` transport, `Ops | Bodies` toggle, clickable click-to-scrub history tiles with
+    /// glowing Playhead Bar, live hover target, live 3D `(X, Y, Z)` cursor & kernel timing.
     pub fn show_history_timeline_bar(&mut self, ctx: &egui::Context) {
         let theme = self.theme();
         let is_dark = theme.mode == ThemeMode::Dark;
@@ -1789,6 +2020,9 @@ impl StudioApp {
         let u_lbl = unit.suffix();
         let cursor_3d = self.cursor_world_3d();
         let shift = ctx.input(|i| i.modifiers.shift);
+        let (past_ops, future_ops) = self.doc.history_timeline();
+        let total_ops = past_ops.len() + future_ops.len();
+        let cur_step = past_ops.len();
 
         let bar_frame = Frame::NONE
             .fill(theme.panel_header)
@@ -1796,6 +2030,7 @@ impl StudioApp {
             .inner_margin(Margin::symmetric(8, 2));
 
         let mut clicked_body: Option<u64> = None;
+        let mut jump_target: Option<usize> = None;
 
         egui::Area::new(egui::Id::unique("aether_sc_history_bar"))
             .fixed_pos(Pos2::new(screen.left(), (screen.bottom() - HISTORY_BAR_H).max(screen.top())))
@@ -1805,14 +2040,44 @@ impl StudioApp {
                     ui.set_width((screen.width() - 16.0).max(320.0));
                     ui.set_height(HISTORY_BAR_H - 4.0);
                     ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().item_spacing.x = 4.0;
 
-                        ui.label(RichText::new("History").size(10.2).strong().color(theme.muted));
+                        // Ops | Bodies mode switch pill
+                        let mode_lbl = if self.timeline_show_ops && total_ops > 0 {
+                            "Timeline"
+                        } else {
+                            "Bodies"
+                        };
+                        let m_btn = egui::Button::new(
+                            RichText::new(mode_lbl).size(9.8).strong().color(theme.accent),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 22))
+                        .stroke(Stroke::new(1.0, theme.divider))
+                        .corner_radius(CornerRadius::same(4));
+                        if ui
+                            .add(m_btn)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Click to switch between Operation History Scrubber & Scene Body Tiles")
+                            .clicked()
+                        {
+                            self.timeline_show_ops = !self.timeline_show_ops;
+                        }
 
+                        // Transport controls: ⏮ ◀ ▶ ⏭
+                        if ui
+                            .add_enabled(
+                                cur_step > 0,
+                                egui::Button::new(RichText::new("|◀").monospace().size(9.2)).corner_radius(CornerRadius::same(4)),
+                            )
+                            .on_hover_text("Rollback to Start (Undo All)")
+                            .clicked()
+                        {
+                            jump_target = Some(0);
+                        }
                         if flat_svg_btn(
                             ui,
                             StudioIcon::FlatUndo,
-                            22.0,
+                            21.0,
                             false,
                             is_dark,
                             theme.accent,
@@ -1825,7 +2090,7 @@ impl StudioApp {
                         if flat_svg_btn(
                             ui,
                             StudioIcon::FlatRedo,
-                            22.0,
+                            21.0,
                             false,
                             is_dark,
                             theme.accent,
@@ -1835,8 +2100,19 @@ impl StudioApp {
                         {
                             self.run_action("redo");
                         }
+                        if ui
+                            .add_enabled(
+                                !future_ops.is_empty(),
+                                egui::Button::new(RichText::new("▶|").monospace().size(9.2)).corner_radius(CornerRadius::same(4)),
+                            )
+                            .on_hover_text("Roll Forward to Latest (Redo All)")
+                            .clicked()
+                        {
+                            jump_target = Some(total_ops);
+                        }
+
                         ui.label(
-                            RichText::new(format!("{}/{}", self.doc.undo_depth(), self.doc.redo_depth()))
+                            RichText::new(format!("{cur_step}/{total_ops}"))
                                 .monospace()
                                 .size(9.4)
                                 .color(theme.muted),
@@ -1849,60 +2125,122 @@ impl StudioApp {
                             Stroke::new(1.0, theme.divider),
                         );
 
-                        // Clickable HiDPI Feature / Body History Tiles
-                        let max_tiles = 14usize;
-                        for b in self.doc.bodies.iter().take(max_tiles) {
-                            let is_sel = self.selected_ids.contains(&b.id);
-                            let (tr, tresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                            let bg = if is_sel {
-                                Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 42)
-                            } else if tresp.hovered() {
-                                theme.control_hover_fill
-                            } else {
-                                theme.control_fill
-                            };
-                            let stroke = if is_sel {
-                                Stroke::new(1.2, theme.accent)
-                            } else {
-                                Stroke::new(1.0, theme.divider)
-                            };
-                            ui.painter().rect(tr, CornerRadius::same(5), bg, stroke, egui::StrokeKind::Inside);
-                            paint_studio_icon(
-                                ui,
-                                tr.shrink(3.0),
-                                icon_for_body_kind(&b.kind),
-                                None,
-                                is_dark,
-                                if b.visible {
-                                    Color32::WHITE
+                        if self.timeline_show_ops && total_ops > 0 {
+                            // True Operation History Scrubber Tiles + Playhead Bar!
+                            let max_tiles = 14usize;
+                            let start_idx = total_ops.saturating_sub(max_tiles);
+                            for step_idx in start_idx..total_ops {
+                                let is_future = step_idx >= cur_step;
+                                let op = if !is_future {
+                                    &past_ops[step_idx]
                                 } else {
-                                    Color32::from_white_alpha(120)
-                                },
-                            );
-                            let rep = b.kind.rep_info();
-                            if tresp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(format!(
-                                    "{} · {} · {} tris (Click to select)",
-                                    b.name,
-                                    rep.pill,
-                                    b.cache.triangles.len()
-                                ))
-                                .clicked()
-                            {
-                                clicked_body = Some(b.id);
+                                    &future_ops[step_idx - cur_step]
+                                };
+                                let is_head = step_idx + 1 == cur_step;
+                                let (tr, tresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                                let bg = if is_head {
+                                    Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 44)
+                                } else if tresp.hovered() {
+                                    theme.control_hover_fill
+                                } else {
+                                    theme.control_fill
+                                };
+                                let stroke = if is_head {
+                                    Stroke::new(1.3, theme.accent)
+                                } else {
+                                    Stroke::new(1.0, theme.divider)
+                                };
+                                ui.painter().rect(tr, CornerRadius::same(5), bg, stroke, egui::StrokeKind::Inside);
+                                paint_studio_icon(
+                                    ui,
+                                    tr.shrink(3.0),
+                                    icon_for_history_op(&op.op),
+                                    None,
+                                    is_dark,
+                                    if is_future {
+                                        Color32::from_white_alpha(105)
+                                    } else {
+                                        Color32::WHITE
+                                    },
+                                );
+                                if tresp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(format!(
+                                        "Step #{}: {} ({})",
+                                        step_idx + 1,
+                                        op.label,
+                                        if is_future { "Undone — click to roll forward" } else { "Click to roll back here" }
+                                    ))
+                                    .clicked()
+                                {
+                                    jump_target = Some(step_idx + 1);
+                                }
+                                // Glowing vertical Playhead Bar right after the active step
+                                if is_head {
+                                    let (pr, _) = ui.allocate_exact_size(Vec2::new(4.0, 22.0), Sense::hover());
+                                    ui.painter().rect_filled(
+                                        Rect::from_center_size(pr.center(), Vec2::new(2.5, 22.0)),
+                                        CornerRadius::same(2),
+                                        theme.accent,
+                                    );
+                                }
+                            }
+                        } else {
+                            // Clickable HiDPI Scene Body Tiles
+                            let max_tiles = 14usize;
+                            for b in self.doc.bodies.iter().take(max_tiles) {
+                                let is_sel = self.selected_ids.contains(&b.id);
+                                let (tr, tresp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                                let bg = if is_sel {
+                                    Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 42)
+                                } else if tresp.hovered() {
+                                    theme.control_hover_fill
+                                } else {
+                                    theme.control_fill
+                                };
+                                let stroke = if is_sel {
+                                    Stroke::new(1.2, theme.accent)
+                                } else {
+                                    Stroke::new(1.0, theme.divider)
+                                };
+                                ui.painter().rect(tr, CornerRadius::same(5), bg, stroke, egui::StrokeKind::Inside);
+                                paint_studio_icon(
+                                    ui,
+                                    tr.shrink(3.0),
+                                    icon_for_body_kind(&b.kind),
+                                    None,
+                                    is_dark,
+                                    if b.visible {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_white_alpha(120)
+                                    },
+                                );
+                                let rep = b.kind.rep_info();
+                                if tresp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(format!(
+                                        "{} · {} · {} tris (Click to select)",
+                                        b.name,
+                                        rep.pill,
+                                        b.cache.triangles.len()
+                                    ))
+                                    .clicked()
+                                {
+                                    clicked_body = Some(b.id);
+                                }
+                            }
+                            if self.doc.bodies.len() > max_tiles {
+                                ui.label(
+                                    RichText::new(format!("+{}", self.doc.bodies.len() - max_tiles))
+                                        .monospace()
+                                        .size(9.4)
+                                        .color(theme.muted),
+                                );
                             }
                         }
-                        if self.doc.bodies.len() > max_tiles {
-                            ui.label(
-                                RichText::new(format!("+{}", self.doc.bodies.len() - max_tiles))
-                                    .monospace()
-                                    .size(9.4)
-                                    .color(theme.muted),
-                            );
-                        }
 
-                        // Right-aligned live status & 3D cursor readout
+                        // Right-aligned live hover target, 3D cursor, workbench & timing readout
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
@@ -1935,11 +2273,28 @@ impl StudioApp {
                                 format!("X —  Y —  Z — {u_lbl}")
                             };
                             ui.label(RichText::new(coord_txt).monospace().size(9.8).color(theme.muted));
+
+                            if let Some(hid) = self.hover_body_id
+                                && let Some(hb) = self.doc.bodies.iter().find(|x| x.id == hid)
+                            {
+                                ui.label(
+                                    RichText::new(format!("Hover: {}", hb.name))
+                                        .size(9.8)
+                                        .color(TEAL),
+                                );
+                            }
                         });
                     });
                 });
             });
 
+        if let Some(target) = jump_target
+            && self.doc.jump_to_history(target) > 0
+        {
+            self.cancel_modal(true);
+            self.sync_doc_changed();
+            self.set_toast(self.doc.last_message.clone(), false);
+        }
         if let Some(bid) = clicked_body {
             self.cancel_modal(true);
             self.create_tool = None;
