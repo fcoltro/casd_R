@@ -28,7 +28,10 @@ use kernel_sdf::{
     DualContourConfig, GyroidLattice, SdfBox, SdfCylinder, SmoothIntersect, SmoothSubtract,
     SparseDualContourConfig, extract_dual_contour, extract_dual_contour_sparse, extract_isosurface,
 };
-use kernel_sdk::{AetherSession, ViewerModel, generate_class_a_webgl_inspector, serve_workbench};
+use kernel_sdk::{
+    AetherSession, HeadlessPipelineConfig, ViewerModel, generate_class_a_webgl_inspector,
+    run_headless_cad_pipeline, serve_workbench,
+};
 use kernel_sketch::{ParametricBracketModel, revolve_profile_nurbs};
 use kernel_ssi::{SsiConfig, intersect_surfaces};
 use kernel_subd::{
@@ -74,6 +77,43 @@ fn main() {
             eprintln!("Failed to start Aether Live CAD Workbench on port {port}: {e}");
             std::process::exit(1);
         }
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--pipeline") {
+        let Some(in_path) = args.get(pos + 1) else {
+            eprintln!("Usage: kernel-cli --pipeline <part.aether> [out_dir]");
+            std::process::exit(2);
+        };
+        let out_dir = args
+            .get(pos + 2)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("aether_pipeline_out"));
+        let src = fs::read_to_string(in_path).unwrap_or_else(|e| {
+            eprintln!("Failed to read {in_path}: {e}");
+            std::process::exit(1);
+        });
+        let res = run_headless_cad_pipeline(&src, &HeadlessPipelineConfig::default())
+            .unwrap_or_else(|e| {
+                eprintln!("Pipeline failed: {e}");
+                std::process::exit(1);
+            });
+        let _ = fs::create_dir_all(&out_dir);
+        let stem = &res.part_name;
+        let _ = fs::write(out_dir.join(format!("{stem}.step")), &res.step_ap242);
+        let _ = fs::write(out_dir.join(format!("{stem}.3mf")), &res.threemf_zip);
+        let _ = fs::write(out_dir.join(format!("{stem}.stl")), &res.stl_binary);
+        let _ = fs::write(out_dir.join(format!("{stem}.aetherb")), &res.aetherb_binary);
+        let _ = fs::write(out_dir.join(format!("{stem}.gcode")), &res.additive_gcode);
+        println!(
+            "Pipeline OK: '{}' | vol={:.3} | manifold={} (χ={}) | layers={} | outputs -> {}",
+            res.part_name,
+            res.volume,
+            res.is_closed_manifold,
+            res.euler_characteristic,
+            res.additive_plan.layers.len(),
+            out_dir.display()
+        );
         return;
     }
 

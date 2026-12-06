@@ -28,23 +28,32 @@
 //! 25. CAD Feature Recognition + Polyhedral/Curved Defeaturing + Mold Undercut & Core/Cavity Split
 //! 26. Pure-Rust 3D FEA (`TET4` `IC(0)`-PCG Hooke/von Mises + Inverse-Power-Iteration Modal Analysis)
 //! 27. 3+2 Indexed 5-Axis Tilted Finishing (`G68.2`) + Constant-Z Waterline Mold Finishing
+//! 28. Quadratic `TET10` Shear-Locking-Free Bending + Multi-Mode Modal + Thermal & Thermo-Mechanical FEA
+//! 29. GD&T Tolerance Stack-Up (RSS + 10k Xoshiro256++ Monte-Carlo) + 3D Kinematic Velocity/Acceleration
+//! 30. True-Shape Concave 2D Sheet Metal Nesting + 3D Additive Slicer (Gyroid Infill + Overhang Supports)
+//! 31. Lossless IGES 5.3 NURBS + Pure-Rust PKZIP `.3mf` + Headless `.aether`→FEA→CAM Batch Pipeline
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2, TAU};
 
 use kernel_assembly::{
-    Assembly, Mate3D, RigidTransform, check_assembly_interference, export_assembly_step,
-    import_assembly_step,
+    Assembly, Mate3D, MatePerturbation, RigidTransform, ToleranceDimension,
+    analyze_tolerance_stack, check_assembly_interference, evaluate_kinematic_sweep,
+    export_assembly_step, import_assembly_step, run_assembly_mate_monte_carlo,
 };
 use kernel_cam::{
-    CamConfig, IndexedOrientation, MoveKind, ToolGeometry, export_indexed_5axis_gcode,
-    export_toolpath_gcode, generate_25d_pocket_toolpath, generate_25d_profile_contour,
-    generate_3axis_finishing_trimmed, generate_constant_z_waterline_brep,
-    generate_indexed_5axis_finishing, point_in_polygon_2d, verify_toolpath_gouge_free,
+    AdditiveConfig, CamConfig, IndexedOrientation, InfillPattern, MoveKind, ToolGeometry,
+    export_additive_gcode, export_indexed_5axis_gcode, export_toolpath_gcode,
+    generate_25d_pocket_toolpath, generate_25d_profile_contour, generate_3axis_finishing_trimmed,
+    generate_constant_z_waterline_brep, generate_indexed_5axis_finishing, point_in_polygon_2d,
+    slice_brep_for_3d_printing, verify_toolpath_gouge_free,
 };
 use kernel_fea::{
-    FixedSupport, IsotropicMaterial, compute_fundamental_frequency_hz, consistent_traction_forces,
-    delaunay_tetrahedralize_3d, generate_box_tet_mesh, generate_brep_tet_mesh, solve_linear_static,
+    FixedSupport, FixedTemperature, IsotropicMaterial, Tet10Mesh, ThermalMaterial,
+    compute_fundamental_frequency_hz, compute_tet10_modal_modes, consistent_traction_forces,
+    consistent_traction_forces_tet10, delaunay_tetrahedralize_3d, generate_box_tet_mesh,
+    generate_brep_tet_mesh, solve_linear_static, solve_steady_state_thermal, solve_tet10_static,
+    solve_thermo_mechanical_static,
 };
 use kernel_hlr::{
     EdgeKind, EdgeVisibility, OrthoCamera, ProjectionView, compute_hlr_brep, compute_hlr_trimmed,
@@ -55,14 +64,16 @@ use kernel_mesh::{
     repair_mesh, tessellate_trimmed_solid_adaptive,
 };
 use kernel_sdk::{
-    BRepSnapshot, BinaryIoError, KernelDocumentLog, decode_assembly_binary,
-    decode_brep_solid_binary, decode_trimmed_solid_binary, encode_assembly_binary,
-    encode_brep_solid_binary, encode_trimmed_solid_binary, ray_cast_brep, ray_cast_trimmed,
-    section_slice_brep, shortest_distance_brep_solids,
+    BRepSnapshot, BinaryIoError, HeadlessPipelineConfig, KernelDocumentLog,
+    decode_assembly_binary, decode_brep_solid_binary, decode_trimmed_solid_binary,
+    encode_assembly_binary, encode_brep_solid_binary, encode_trimmed_solid_binary, ray_cast_brep,
+    ray_cast_trimmed, run_headless_cad_pipeline, section_slice_brep,
+    shortest_distance_brep_solids,
 };
 use kernel_sheetmetal::{
-    BendDirection, EdgeFlangeSpec, FlangeEdge, SheetMetalParams, SheetMetalPart, bend_allowance,
-    din6935_k_factor, export_flat_pattern_dxf,
+    BendDirection, EdgeFlangeSpec, FlangeEdge, NestPart2D, SheetMetalParams, SheetMetalPart,
+    bend_allowance, din6935_k_factor, export_flat_pattern_dxf, export_nested_layout_dxf,
+    nest_parts_on_sheet, polygons_violate_kerf,
 };
 use kernel_brep::{
     BRep, BooleanOp, FeatureId, SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid,
@@ -84,14 +95,15 @@ use kernel_fillet::{
 };
 use kernel_geom::{
     Axis3, BezierCurve, BezierSurface, Cylinder, EdgeSide, HelixSpec, LoftEndConstraint,
-    NurbsSurface, ParametricCurve, ParametricSurface, Plane, Sphere, Torus, create_helix_curve,
-    create_helical_spring_surface, create_helical_thread_surface, eval_helix_point,
-    loft_curves_g1_g2, sweep_variable_profile,
+    NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, Plane, Sphere, Torus,
+    create_helix_curve, create_helical_spring_surface, create_helical_thread_surface,
+    eval_helix_point, loft_curves_g1_g2, sweep_variable_profile,
 };
 use kernel_io::{
     GdtKind, StepColorRgb, StepDatum, StepGeometricTolerance, StepLayerStyle, StepPmiData,
-    export_brep_solid_step, export_trimmed_solid_step, export_trimmed_solid_step_with_pmi,
-    extract_step_pmi, import_step_ap242,
+    export_brep_solid_step, export_mesh_3mf_zip, export_nurbs_iges, export_trimmed_solid_step,
+    export_trimmed_solid_step_with_pmi, extract_3mf_zip_entries, extract_step_pmi,
+    import_iges_file, import_step_ap242,
 };
 use kernel_math::{
     DVec2, DVec3, IntervalBox3, insphere_3d, orient_3d, parallel_map, point_in_tet_exact,
@@ -2063,4 +2075,255 @@ fn torture_27_cam_indexed_5axis_tilted_finishing_and_constant_z_waterline() {
     assert!(idx.gouge_report.is_gouge_free && idx.world_moves.len() > 20);
     let gcode5 = export_indexed_5axis_gcode(&idx, cfg);
     assert!(gcode5.contains("G00 A45.000") && gcode5.contains("G68.2") && gcode5.contains("G69"));
+}
+
+#[test]
+fn torture_28_quadratic_tet10_bending_multimode_modal_and_coupled_thermo_mechanical_fea() {
+    let mat = IsotropicMaterial {
+        name: "Euler-Bernoulli Steel",
+        youngs_modulus_pa: 200.0e9,
+        poissons_ratio: 0.0,
+        density_kg_m3: 7850.0,
+    };
+    let (l, b, h) = (1.0, 0.08, 0.08);
+    let tet4 = generate_box_tet_mesh(DVec3::ZERO, DVec3::new(l, b, h), 10, 1, 1);
+    let tet10 = Tet10Mesh::from_tet4(&tet4);
+
+    let sup10: Vec<_> = tet10
+        .nodes_where(|p| p.x < 1e-9)
+        .into_iter()
+        .map(FixedSupport::clamp_all)
+        .collect();
+    let tip_f = 1000.0;
+    let area = b * h;
+    let i_yy = b * h * h * h / 12.0;
+    let forces10 = consistent_traction_forces_tet10(
+        &tet10,
+        |p| (p.x - l).abs() < 1e-9,
+        DVec3::new(0.0, 0.0, -tip_f / area),
+    );
+    let stat = solve_tet10_static(&tet10, mat, &sup10, &forces10).expect("TET10 static");
+    let end_nodes = tet10.nodes_where(|p| (p.x - l).abs() < 1e-9);
+    let avg_w = end_nodes.iter().map(|&i| -stat.displacements[i].z).sum::<f64>() / (end_nodes.len() as f64);
+    let exact_w = tip_f * l.powi(3) / (3.0 * mat.youngs_modulus_pa * i_yy);
+    assert!((avg_w - exact_w).abs() / exact_w < 0.025);
+
+    let modes = compute_tet10_modal_modes(&tet10, mat, &sup10, 2, 25).expect("TET10 2-mode modal");
+    let f1_exact = (1.8751_f64.powi(2) / TAU) * ((mat.youngs_modulus_pa * i_yy) / (mat.density_kg_m3 * area * l.powi(4))).sqrt();
+    assert!((modes[0].fundamental_freq_hz - f1_exact).abs() / f1_exact < 0.03);
+
+    // Steady-state 3D Fourier conduction + coupled thermo-mechanical clamped stress
+    let tmat = ThermalMaterial::STRUCTURAL_STEEL;
+    let mut tbcs = Vec::new();
+    for ni in tet4.nodes_where(|p| p.x < 1e-9) {
+        tbcs.push(FixedTemperature { node: ni, temp_k: 300.0 });
+    }
+    for ni in tet4.nodes_where(|p| (p.x - l).abs() < 1e-9) {
+        tbcs.push(FixedTemperature { node: ni, temp_k: 400.0 });
+    }
+    let therm = solve_steady_state_thermal(&tet4, tmat, &tbcs, 0.0).expect("thermal solve");
+    assert!((therm.element_heat_flux[0].x - (-5000.0)).abs() < 1e-7);
+
+    let uniform_t = vec![tmat.reference_temp_k + 100.0; tet4.nodes.len()];
+    let mut clamp_sup: Vec<_> = tet4
+        .nodes_where(|p| p.x < 1e-9)
+        .into_iter()
+        .map(|ni| FixedSupport {
+            node: ni,
+            fix_x: true,
+            fix_y: tet4.nodes[ni].y < 1e-9,
+            fix_z: tet4.nodes[ni].z < 1e-9,
+        })
+        .collect();
+    for ni in tet4.nodes_where(|p| (p.x - l).abs() < 1e-9) {
+        clamp_sup.push(FixedSupport {
+            node: ni,
+            fix_x: true,
+            fix_y: false,
+            fix_z: false,
+        });
+    }
+    let tm = solve_thermo_mechanical_static(&tet4, mat, tmat, &uniform_t, &clamp_sup, &[])
+        .expect("thermo-mechanical");
+    let exact_sigma = mat.youngs_modulus_pa * tmat.thermal_expansion_per_k * 100.0;
+    assert!((tm.max_von_mises - exact_sigma).abs() / exact_sigma < 1e-8);
+}
+
+#[test]
+fn torture_29_tolerance_stackup_monte_carlo_and_3d_kinematic_velocity_acceleration() {
+    // 1. 10,000-trial RSS + Xoshiro256++ Monte-Carlo stack-up
+    let dims = [
+        ToleranceDimension::symmetric("pocket", 50.0, 0.15, 1.0),
+        ToleranceDimension::symmetric("gear_a", 20.0, 0.06, -1.0),
+        ToleranceDimension::symmetric("gear_b", 29.5, 0.08, -1.0),
+    ];
+    let stack = analyze_tolerance_stack(&dims, Some((0.10, 0.90)), 10_000, 123);
+    assert!((stack.nominal_gap - 0.50).abs() < 1e-12);
+    assert!((stack.mc_std_dev - stack.rss_std_dev).abs() / stack.rss_std_dev < 0.05);
+    assert!(stack.cpk.unwrap() > 2.0 && stack.yield_pct > 99.9);
+
+    // 2. Driven rotary mechanism velocity, centripetal acceleration & 3D Monte-Carlo mate noise
+    let mut b_base = BRep::new();
+    let s_base = b_base.create_box(DVec3::ZERO, DVec3::new(1.0, 1.0, 1.0), FeatureId(1));
+    let mut b_arm = BRep::new();
+    let s_arm = b_arm.create_box(DVec3::ZERO, DVec3::new(2.0, 0.2, 0.2), FeatureId(2));
+    let mut asm = Assembly::new("kinematic_arm");
+    let pb = asm.add_part("base", b_base, s_base);
+    let pa = asm.add_part("arm", b_arm, s_arm);
+    let ib = asm.add_instance("base_1", pb, RigidTransform::IDENTITY, true);
+    let ia = asm.add_instance("arm_1", pa, RigidTransform::IDENTITY, false);
+    asm.add_mate(Mate3D::CoincidentPoints {
+        inst_a: ib,
+        pt_a: DVec3::ZERO,
+        inst_b: ia,
+        pt_b: DVec3::ZERO,
+    });
+    asm.add_mate(Mate3D::ConcentricAxes {
+        inst_a: ib,
+        origin_a: DVec3::ZERO,
+        axis_a: DVec3::Z,
+        inst_b: ia,
+        origin_b: DVec3::ZERO,
+        axis_b: DVec3::Z,
+        aligned: true,
+    });
+    let drv = asm.add_mate(Mate3D::DriveAngle {
+        inst: ia,
+        local_ref_dir: DVec3::X,
+        world_axis: DVec3::Z,
+        world_ref_dir: DVec3::X,
+        angle_rad: 0.0,
+    });
+
+    let sweep = evaluate_kinematic_sweep(&asm, drv, ia, DVec3::new(2.0, 0.0, 0.0), 0.0, PI, 10.0, 9);
+    assert_eq!(sweep.reachable_count, 9);
+    assert!((sweep.max_speed - 20.0).abs() < 1e-4);
+    assert!((sweep.max_acceleration - 200.0).abs() < 1e-2);
+
+    let mc = run_assembly_mate_monte_carlo(
+        &asm,
+        &[MatePerturbation::PointAxisShift {
+            mate_index: 0,
+            axis: DVec3::Z,
+            sigma_mm: 0.05,
+        }],
+        |a| a.instances[ia.0].transform.transform_point(DVec3::new(2.0, 0.0, 0.0)).z,
+        60,
+        99,
+    );
+    assert_eq!(mc.converged_trials, 60);
+    assert!(mc.std_dev > 0.02 && mc.std_dev < 0.09);
+}
+
+#[test]
+fn torture_30_true_shape_2d_sheet_nesting_and_3d_additive_gyroid_slicer_with_supports() {
+    // 1. True-shape concave L-blank nesting with zero kerf violations + multi-part DXF
+    let l_poly = vec![
+        DVec2::new(0.0, 0.0),
+        DVec2::new(20.0, 0.0),
+        DVec2::new(20.0, 10.0),
+        DVec2::new(10.0, 10.0),
+        DVec2::new(10.0, 20.0),
+        DVec2::new(0.0, 20.0),
+    ];
+    let parts = vec![
+        NestPart2D {
+            id: "L1".into(),
+            contour_ccw: l_poly.clone(),
+            allow_rotations_deg: vec![0.0, 90.0, 180.0, 270.0],
+        },
+        NestPart2D {
+            id: "L2".into(),
+            contour_ccw: l_poly,
+            allow_rotations_deg: vec![0.0, 90.0, 180.0, 270.0],
+        },
+    ];
+    let nest = nest_parts_on_sheet(&parts, 50.0, 25.0, 1.0);
+    assert!(nest.unplaced.is_empty() && nest.strip_utilization > 0.65);
+    assert!(!polygons_violate_kerf(
+        &nest.placements[0].placed_polygon,
+        nest.placements[0].bbox_min,
+        nest.placements[0].bbox_max,
+        &nest.placements[1].placed_polygon,
+        nest.placements[1].bbox_min,
+        nest.placements[1].bbox_max,
+        0.99
+    ));
+    let dxf = export_nested_layout_dxf(&nest);
+    assert!(dxf.contains("SHEET_BORDER") && dxf.contains("PART_CONTOURS"));
+
+    // 2. 3D overhang bracket additive slicing with automatic support pillars + Gyroid infill + FDM G-code
+    let mut brep = BRep::new();
+    let col = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 6.0, 6.0), FeatureId(1));
+    let arm = brep.create_box(DVec3::new(3.0, 0.0, 4.0), DVec3::new(10.0, 6.0, 6.0), FeatureId(2));
+    let part = boolean_op(&mut brep, col, arm, BooleanOp::Union, FeatureId(3)).unwrap();
+    let acfg = AdditiveConfig {
+        layer_height: 0.5,
+        infill_pattern: InfillPattern::Gyroid,
+        infill_density: 0.30,
+        ..AdditiveConfig::default()
+    };
+    let plan = slice_brep_for_3d_printing(&brep, part, acfg);
+    assert_eq!(plan.layers.len(), 12);
+    assert!(plan.overhang_face_count >= 1 && plan.support_pillar_count >= 1);
+    assert!(plan.layers.iter().any(|l| !l.support_segments.is_empty()));
+    let gcode = export_additive_gcode(&plan, acfg);
+    assert!(gcode.contains("M109 S210") && gcode.contains(";LAYER:0") && gcode.contains(" E"));
+}
+
+#[test]
+fn torture_31_iges_53_threemf_zip_and_headless_aether_fea_cam_pipeline() {
+    // 1. IGES 5.3 strict 80-column Type-128 & Type-126 rational NURBS round-trip
+    let mut grid = Vec::new();
+    for i in 0..=3 {
+        for j in 0..=2 {
+            grid.push(DVec3::new(i as f64, j as f64, 0.2 * ((i * j) as f64)));
+        }
+    }
+    let surf = BezierSurface::new(3, 2, grid).unwrap().to_nurbs();
+    let arc = NurbsCurve::new(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        &[DVec3::new(2.0, 0.0, 0.0), DVec3::new(2.0, 2.0, 0.0), DVec3::new(0.0, 2.0, 0.0)],
+        &[1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0],
+    )
+    .unwrap();
+    let iges = export_nurbs_iges("torture_iges", &[&surf], &[&arc]);
+    assert!(iges.lines().all(|l| l.len() == 80));
+    let imp = import_iges_file(&iges).expect("IGES 5.3 import");
+    assert!((imp.surfaces[0].evaluate(0.5, 0.5).point - surf.evaluate(0.5, 0.5).point).length() < 1e-11);
+    assert!((imp.curves[0].evaluate(0.5).point - arc.evaluate(0.5).point).length() < 1e-11);
+
+    // 2. Pure-Rust PKZIP .3mf OPC archive verification
+    let mut brep = BRep::new();
+    let cube = brep.create_box(DVec3::ZERO, DVec3::new(8.0, 4.0, 3.0), FeatureId(1));
+    let (pos, _, tris) = brep.tessellate_solid(cube);
+    let zip = export_mesh_3mf_zip("torture_3mf", &pos, &tris);
+    let entries = extract_3mf_zip_entries(&zip).expect("3MF CRC32 zip verify");
+    assert_eq!(entries.len(), 3);
+    assert!(std::str::from_utf8(&entries[2].1).unwrap().contains("torture_3mf"));
+
+    // 3. Full headless .aether -> rebuild -> FEA -> additive slice + G-code -> STEP/3MF/STL/.aetherb pipeline
+    let mut part = ParametricPart::new("headless_bracket");
+    part.set_param("w", 8.0);
+    part.set_param("h", 4.0);
+    part.set_param("d", 3.0);
+    part.push_feature(
+        "body",
+        FeatureOp::ExtrudeRect {
+            origin: [ParamExpr::Const(0.0), ParamExpr::Const(0.0), ParamExpr::Const(0.0)],
+            width: ParamExpr::Param("w".into()),
+            height: ParamExpr::Param("h".into()),
+            depth: ParamExpr::Param("d".into()),
+            draft_deg: ParamExpr::Const(0.0),
+        },
+    );
+    let out = run_headless_cad_pipeline(&part.to_aether_text(), &HeadlessPipelineConfig::default())
+        .expect("headless pipeline");
+    assert!(out.is_closed_manifold && (out.volume - 96.0).abs() < 1e-6);
+    assert!(out.fea_result.as_ref().is_some_and(|f| f.converged && f.max_von_mises > 0.0));
+    assert!(out.step_ap242.contains("MANIFOLD_SOLID_BREP"));
+    assert_eq!(&out.threemf_zip[0..4], b"PK\x03\x04");
+    assert_eq!(&out.aetherb_binary[0..4], b"AETH");
+    assert!(out.additive_gcode.contains(";LAYER:0"));
 }

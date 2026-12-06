@@ -8,15 +8,24 @@
 
 pub mod material;
 pub mod solver;
+pub mod tet10;
 pub mod tetmesh;
+pub mod thermal;
 
 pub use material::IsotropicMaterial;
 pub use solver::{
     FeaStaticResult, FixedSupport, ModalResult, NodalForce, compute_fundamental_frequency_hz,
     consistent_traction_forces, solve_linear_static, von_mises_stress,
 };
+pub use tet10::{
+    Tet10Mesh, compute_tet10_modal_modes, consistent_traction_forces_tet10, solve_tet10_static,
+};
 pub use tetmesh::{
     TetMesh, delaunay_tetrahedralize_3d, generate_box_tet_mesh, generate_brep_tet_mesh,
+};
+pub use thermal::{
+    FixedTemperature, ThermalMaterial, ThermalResult, solve_steady_state_thermal,
+    solve_thermo_mechanical_static,
 };
 
 #[cfg(test)]
@@ -144,5 +153,137 @@ mod tests {
             "Axial fundamental frequency mismatch: got {:.2} Hz, exact {f1_exact_axial:.2} Hz",
             axial.fundamental_freq_hz
         );
+    }
+
+    #[test]
+    fn tet10_eliminates_bending_shear_locking_and_computes_exact_euler_bernoulli_deflection_and_modes() {
+        // Slender cantilever beam: L = 1.0 m, b = 0.08 m, h = 0.08 m, ν = 0.0 (pure Euler-Bernoulli!)
+        let mat = IsotropicMaterial {
+            name: "EB Beam Steel",
+            youngs_modulus_pa: 200.0e9,
+            poissons_ratio: 0.0,
+            density_kg_m3: 7850.0,
+        };
+        let (l, b, h) = (1.0, 0.08, 0.08);
+        let tet4 = generate_box_tet_mesh(DVec3::ZERO, DVec3::new(l, b, h), 10, 1, 1);
+        let tet10 = Tet10Mesh::from_tet4(&tet4);
+
+        let supports: Vec<FixedSupport> = tet10
+            .nodes_where(|p| p.x < 1e-9)
+            .into_iter()
+            .map(FixedSupport::clamp_all)
+            .collect();
+
+        // Downward tip shear load F = 1000 N -> traction τ = -F / (b*h) along -Z on x = L face
+        let tip_f = 1000.0;
+        let area = b * h;
+        let i_yy = b * h * h * h / 12.0;
+        let forces = consistent_traction_forces_tet10(
+            &tet10,
+            |p| (p.x - l).abs() < 1e-9,
+            DVec3::new(0.0, 0.0, -tip_f / area),
+        );
+
+        let res = solve_tet10_static(&tet10, mat, &supports, &forces).expect("TET10 static");
+        assert!(res.converged);
+        let exact_tip_deflection = tip_f * l.powi(3) / (3.0 * mat.youngs_modulus_pa * i_yy);
+        let measured_tip_z = tet10
+            .nodes_where(|p| (p.x - l).abs() < 1e-9)
+            .iter()
+            .map(|&i| -res.displacements[i].z)
+            .sum::<f64>()
+            / (tet10.nodes_where(|p| (p.x - l).abs() < 1e-9).len() as f64);
+
+        // Even on a 1x1 cross-section where linear TET4 was 3.4x off, TET10 hits Euler-Bernoulli < 2.5%!
+        assert!(
+            (measured_tip_z - exact_tip_deflection).abs() / exact_tip_deflection < 0.025,
+            "TET10 cantilever tip deflection mismatch: got {measured_tip_z:.6e}, exact {exact_tip_deflection:.6e}"
+        );
+
+        // Multi-mode TET10 modal analysis: first 2 orthogonal bending modes match exact Euler-Bernoulli!
+        let modes = compute_tet10_modal_modes(&tet10, mat, &supports, 2, 25).expect("TET10 modal");
+        assert_eq!(modes.len(), 2);
+        let f1_exact = (1.8751_f64.powi(2) / std::f64::consts::TAU)
+            * ((mat.youngs_modulus_pa * i_yy) / (mat.density_kg_m3 * area * l.powi(4))).sqrt();
+        assert!(
+            (modes[0].fundamental_freq_hz - f1_exact).abs() / f1_exact < 0.03,
+            "TET10 mode 1 expected {f1_exact:.2} Hz, got {:.2} Hz",
+            modes[0].fundamental_freq_hz
+        );
+    }
+
+    #[test]
+    fn thermal_conduction_and_coupled_thermo_mechanical_expansion_match_exact_physics() {
+        let tmat = ThermalMaterial::STRUCTURAL_STEEL;
+        let mat = IsotropicMaterial {
+            name: "Thermo Steel",
+            youngs_modulus_pa: 200.0e9,
+            poissons_ratio: 0.0,
+            density_kg_m3: 7850.0,
+        };
+        let l = 1.0;
+        let mesh = generate_box_tet_mesh(DVec3::ZERO, DVec3::new(l, 0.1, 0.1), 8, 1, 1);
+
+        // 1. 1D Steady-state conduction: T(0) = 300 K, T(L) = 400 K -> exact T(x) = 300 + 100*x, q_x = -5000 W/m^2
+        let mut bcs = Vec::new();
+        for ni in mesh.nodes_where(|p| p.x < 1e-9) {
+            bcs.push(FixedTemperature { node: ni, temp_k: 300.0 });
+        }
+        for ni in mesh.nodes_where(|p| (p.x - l).abs() < 1e-9) {
+            bcs.push(FixedTemperature { node: ni, temp_k: 400.0 });
+        }
+        let therm = solve_steady_state_thermal(&mesh, tmat, &bcs, 0.0).expect("thermal solve");
+        assert!(therm.converged);
+        for (i, &p) in mesh.nodes.iter().enumerate() {
+            let exact_t = 300.0 + 100.0 * p.x;
+            assert!((therm.temperatures_k[i] - exact_t).abs() < 1e-10);
+        }
+        assert!((therm.element_heat_flux[0].x - (-5000.0)).abs() < 1e-8);
+
+        // 2. Coupled thermo-mechanical: uniform ΔT = +100 K ->
+        //    (a) Free bar expands by ΔL = α*L*ΔT with ZERO thermal stress!
+        let uniform_temps = vec![tmat.reference_temp_k + 100.0; mesh.nodes.len()];
+        let free_sup: Vec<FixedSupport> = mesh
+            .nodes_where(|p| p.x < 1e-9)
+            .into_iter()
+            .map(|ni| FixedSupport {
+                node: ni,
+                fix_x: true,
+                fix_y: mesh.nodes[ni].y < 1e-9,
+                fix_z: mesh.nodes[ni].z < 1e-9,
+            })
+            .collect();
+        let free_res =
+            solve_thermo_mechanical_static(&mesh, mat, tmat, &uniform_temps, &free_sup, &[])
+                .expect("free thermal expansion");
+        let exact_expand = tmat.thermal_expansion_per_k * l * 100.0;
+        let end_ux = mesh
+            .nodes_where(|p| (p.x - l).abs() < 1e-9)
+            .iter()
+            .map(|&i| free_res.displacements[i].x)
+            .sum::<f64>()
+            / 4.0;
+        assert!((end_ux - exact_expand).abs() / exact_expand < 1e-9);
+        assert!(
+            free_res.max_von_mises < 1.0,
+            "Free expansion must be stress-free (< 1 Pa out of 240 MPa), got {} Pa",
+            free_res.max_von_mises
+        );
+
+        //    (b) Axially clamped bar (both x=0 and x=L fixed in X) develops exact compressive σ_xx = -E*α*ΔT!
+        let mut clamp_sup = free_sup;
+        for ni in mesh.nodes_where(|p| (p.x - l).abs() < 1e-9) {
+            clamp_sup.push(FixedSupport {
+                node: ni,
+                fix_x: true,
+                fix_y: false,
+                fix_z: false,
+            });
+        }
+        let clamp_res =
+            solve_thermo_mechanical_static(&mesh, mat, tmat, &uniform_temps, &clamp_sup, &[])
+                .expect("clamped thermal stress");
+        let exact_stress = mat.youngs_modulus_pa * tmat.thermal_expansion_per_k * 100.0; // 240 MPa
+        assert!((clamp_res.max_von_mises - exact_stress).abs() / exact_stress < 1e-8);
     }
 }

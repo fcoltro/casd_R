@@ -12,6 +12,7 @@
 //! - Lossless CRC32-verified native binary `.aetherb` B-Rep persistence (`binary_io`)
 
 pub mod binary_io;
+pub mod pipeline;
 pub mod queries;
 pub mod server;
 pub mod session;
@@ -25,6 +26,7 @@ pub use binary_io::{
     decode_brep_solid_binary, decode_brep_solid_binary_with_labels, decode_trimmed_solid_binary,
     encode_assembly_binary, encode_brep_solid_binary, encode_trimmed_solid_binary,
 };
+pub use pipeline::{HeadlessPipelineConfig, HeadlessPipelineOutput, run_headless_cad_pipeline};
 pub use queries::{
     DistanceQueryResult, RayHit, SectionSlice, ray_cast_brep, ray_cast_mesh, ray_cast_trimmed,
     section_slice_brep, section_slice_mesh, shortest_distance_brep_solids,

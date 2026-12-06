@@ -6,12 +6,17 @@
 //! - Independent BVH-accelerated gouge verification (`verify_toolpath_gouge_free`)
 //! - Modal RS-274 / ISO 6983 G-code emission (`export_toolpath_gcode`)
 
+pub mod additive;
 pub mod gcode;
 pub mod multiaxis;
 pub mod pocket;
 pub mod surface_cam;
 pub mod tool;
 
+pub use additive::{
+    AdditiveConfig, AdditiveLayer, AdditiveSlicePlan, InfillPattern, export_additive_gcode,
+    slice_brep_for_3d_printing,
+};
 pub use gcode::export_toolpath_gcode;
 pub use multiaxis::{
     IndexedOrientation, IndexedToolpath, export_indexed_5axis_gcode,
@@ -208,5 +213,33 @@ mod tests {
         );
         let gcode5 = export_indexed_5axis_gcode(&idx, cfg);
         assert!(gcode5.contains("G00 A45.000") && gcode5.contains("G68.2") && gcode5.contains("G69"));
+    }
+
+    #[test]
+    fn additive_slicer_generates_perimeters_gyroid_infill_overhang_supports_and_fdm_gcode() {
+        use kernel_brep::{BRep, BooleanOp, boolean_op};
+
+        // Inverted-L overhang bracket (base column 4x6x6 + overhanging horizontal arm x=[4,10], z=[4,6])
+        let mut brep = BRep::new();
+        let col = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 6.0, 6.0), FeatureId(1));
+        let arm = brep.create_box(DVec3::new(3.0, 0.0, 4.0), DVec3::new(10.0, 6.0, 6.0), FeatureId(2));
+        let part = boolean_op(&mut brep, col, arm, BooleanOp::Union, FeatureId(3)).unwrap();
+
+        let cfg = AdditiveConfig {
+            layer_height: 0.5,
+            infill_pattern: InfillPattern::Gyroid,
+            infill_density: 0.30,
+            ..AdditiveConfig::default()
+        };
+        let plan = slice_brep_for_3d_printing(&brep, part, cfg);
+        assert_eq!(plan.layers.len(), 12);
+        assert!(plan.overhang_face_count >= 1, "Must detect horizontal overhang under arm");
+        assert!(plan.support_pillar_count >= 1, "Must generate support pillars under overhang");
+        assert!(plan.layers.iter().any(|l| !l.infill_segments.is_empty()));
+        assert!(plan.layers.iter().any(|l| !l.support_segments.is_empty()));
+        assert!(plan.total_filament_mm > 5.0);
+
+        let gcode = export_additive_gcode(&plan, cfg);
+        assert!(gcode.contains("M109 S210") && gcode.contains(";LAYER:0") && gcode.contains(" E"));
     }
 }

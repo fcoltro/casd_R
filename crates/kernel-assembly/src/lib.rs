@@ -8,16 +8,23 @@
 //! - ISO 10303-21 STEP AP242 `NEXT_ASSEMBLY_USAGE_OCCURRENCE` Assembly Export & Import
 
 pub mod collision;
+pub mod kinematics;
 pub mod solver;
 pub mod step_assembly;
+pub mod tolerance;
 pub mod transform;
 
 pub use collision::{PairInterferenceReport, check_assembly_interference};
+pub use kinematics::{KinematicStation, KinematicSweepReport, evaluate_kinematic_sweep};
 pub use solver::{
     Assembly, AssemblySolveReport, InstanceId, Mate3D, PartDefinition, PartId, PartInstance,
 };
 pub use step_assembly::{
     ImportedOccurrence, ImportedStepAssembly, export_assembly_step, import_assembly_step,
+};
+pub use tolerance::{
+    AssemblyMonteCarloReport, MatePerturbation, ToleranceDimension, ToleranceStackReport,
+    Xoshiro256PlusPlus, analyze_tolerance_stack, run_assembly_mate_monte_carlo,
 };
 pub use transform::RigidTransform;
 
@@ -181,5 +188,103 @@ mod tests {
         assert!(imported.occurrences[1].transform.approx_dist(&ta) < 1e-9);
         assert!(imported.occurrences[2].transform.approx_dist(&tb) < 1e-9);
         let _ = (FRAC_PI_2, PI);
+    }
+
+    #[test]
+    fn tolerance_stackup_rss_monte_carlo_and_kinematic_velocity_acceleration_match_analytics() {
+        // 1. 1D Tolerance stack-up: Housing pocket (50.0 ± 0.15) - Gear1 (20.0 ± 0.06) - Gear2 (29.5 ± 0.08)
+        //    Nominal gap = 0.50 mm, WC = [0.21, 0.79], RSS σ = sqrt(0.05^2 + 0.02^2 + (0.08/3)^2)
+        let dims = [
+            ToleranceDimension::symmetric("housing_pocket", 50.0, 0.15, 1.0),
+            ToleranceDimension::symmetric("gear_a_width", 20.0, 0.06, -1.0),
+            ToleranceDimension::symmetric("gear_b_width", 29.5, 0.08, -1.0),
+        ];
+        let rep = analyze_tolerance_stack(&dims, Some((0.10, 0.90)), 10_000, 42);
+        assert!((rep.nominal_gap - 0.50).abs() < 1e-12);
+        assert!((rep.worst_case_min - 0.21).abs() < 1e-12);
+        assert!((rep.worst_case_max - 0.79).abs() < 1e-12);
+        assert!((rep.mc_mean - 0.50).abs() < 0.005);
+        assert!((rep.mc_std_dev - rep.rss_std_dev).abs() / rep.rss_std_dev < 0.05);
+        assert!(rep.cpk.unwrap() > 2.0 && rep.yield_pct > 99.9);
+
+        // 2. Kinematic velocity & acceleration on a driven rotary crank arm (r = 2.0, ω = 10 rad/s)
+        //    Exact circular motion: |v| = r*ω = 20.0, |a| = r*ω² = 200.0 at every angle!
+        let mut b_base = BRep::new();
+        let s_base = b_base.create_box(DVec3::ZERO, DVec3::new(1.0, 1.0, 1.0), FeatureId(1));
+        let mut b_arm = BRep::new();
+        let s_arm = b_arm.create_box(DVec3::ZERO, DVec3::new(2.0, 0.2, 0.2), FeatureId(2));
+        let mut asm = Assembly::new("rotary_arm");
+        let p_b = asm.add_part("base", b_base, s_base);
+        let p_a = asm.add_part("arm", b_arm, s_arm);
+        let ib = asm.add_instance("base_1", p_b, RigidTransform::IDENTITY, true);
+        let ia = asm.add_instance("arm_1", p_a, RigidTransform::IDENTITY, false);
+        asm.add_mate(Mate3D::CoincidentPoints {
+            inst_a: ib,
+            pt_a: DVec3::ZERO,
+            inst_b: ia,
+            pt_b: DVec3::ZERO,
+        });
+        asm.add_mate(Mate3D::ConcentricAxes {
+            inst_a: ib,
+            origin_a: DVec3::ZERO,
+            axis_a: DVec3::Z,
+            inst_b: ia,
+            origin_b: DVec3::ZERO,
+            axis_b: DVec3::Z,
+            aligned: true,
+        });
+        let drive_idx = asm.add_mate(Mate3D::DriveAngle {
+            inst: ia,
+            local_ref_dir: DVec3::X,
+            world_axis: DVec3::Z,
+            world_ref_dir: DVec3::X,
+            angle_rad: 0.0,
+        });
+
+        let sweep = evaluate_kinematic_sweep(
+            &asm,
+            drive_idx,
+            ia,
+            DVec3::new(2.0, 0.0, 0.0),
+            0.0,
+            PI,
+            10.0,
+            9,
+        );
+        assert_eq!(sweep.reachable_count, 9);
+        for st in &sweep.stations {
+            assert!(
+                (st.speed - 20.0).abs() < 1e-4,
+                "Expected speed 20.0, got {:.6}",
+                st.speed
+            );
+            assert!(
+                (st.accel_mag - 200.0).abs() < 1e-2,
+                "Expected centripetal accel 200.0, got {:.6}",
+                st.accel_mag
+            );
+        }
+
+        // 3. Live 3D Assembly Monte-Carlo mate perturbation on axial pin play Z (σ = 0.05) + encoder backlash!
+        let mc3d = run_assembly_mate_monte_carlo(
+            &asm,
+            &[
+                MatePerturbation::PointAxisShift {
+                    mate_index: 0,
+                    axis: DVec3::Z,
+                    sigma_mm: 0.05,
+                },
+                MatePerturbation::DriveAngleShift {
+                    mate_index: drive_idx,
+                    sigma_rad: 0.01,
+                },
+            ],
+            |a| a.instances[ia.0].transform.transform_point(DVec3::new(2.0, 0.0, 0.0)).z,
+            80,
+            7,
+        );
+        assert_eq!(mc3d.converged_trials, 80);
+        assert!(mc3d.mean.abs() < 0.03);
+        assert!(mc3d.std_dev > 0.02 && mc3d.std_dev < 0.09);
     }
 }

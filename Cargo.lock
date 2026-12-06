@@ -1825,8 +1825,10 @@ version = "0.1.0"
 dependencies = [
  "kernel-assembly",
  "kernel-brep",
+ "kernel-cam",
  "kernel-class-a",
  "kernel-diag",
+ "kernel-fea",
  "kernel-fillet",
  "kernel-geom",
  "kernel-io",

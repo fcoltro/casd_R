@@ -8,6 +8,7 @@
 
 pub mod bend;
 pub mod dxf;
+pub mod nesting;
 pub mod part;
 
 pub use bend::{
@@ -15,6 +16,10 @@ pub use bend::{
     din6935_k_factor, is_valid_bend_angle, outside_setback,
 };
 pub use dxf::{BendLine2D, BendRelief2D, FlatPattern2D, export_flat_pattern_dxf};
+pub use nesting::{
+    NestPart2D, NestedPlacement, NestingReport, export_nested_layout_dxf, nest_parts_on_sheet,
+    polygons_violate_kerf,
+};
 pub use part::{EdgeFlangeSpec, FlangeEdge, FlangeId, SheetCutout, SheetMetalPart};
 
 #[cfg(test)]
@@ -106,5 +111,77 @@ mod tests {
             (vol_3d - expected_vol).abs() / expected_vol < 0.01,
             "3D folded sheet volume mismatch: got {vol_3d:.4}, expected {expected_vol:.4}"
         );
+    }
+
+    #[test]
+    fn true_shape_2d_sheet_nesting_interlocks_concave_l_blanks_zero_overlap() {
+        // Two complementary concave L-shaped blanks (each 20x20 with a 10x10 corner notch -> area 300)
+        // + two 8x12 rectangular brackets (area 96 each) nested onto a 60x30 sheet with 1.0 mm kerf!
+        let l_shape = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(20.0, 0.0),
+            DVec2::new(20.0, 10.0),
+            DVec2::new(10.0, 10.0),
+            DVec2::new(10.0, 20.0),
+            DVec2::new(0.0, 20.0),
+        ];
+        let rect = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(12.0, 0.0),
+            DVec2::new(12.0, 8.0),
+            DVec2::new(0.0, 8.0),
+        ];
+        let parts = vec![
+            NestPart2D {
+                id: "L_bracket_1".into(),
+                contour_ccw: l_shape.clone(),
+                allow_rotations_deg: vec![0.0, 90.0, 180.0, 270.0],
+            },
+            NestPart2D {
+                id: "L_bracket_2".into(),
+                contour_ccw: l_shape,
+                allow_rotations_deg: vec![0.0, 90.0, 180.0, 270.0],
+            },
+            NestPart2D {
+                id: "tab_1".into(),
+                contour_ccw: rect.clone(),
+                allow_rotations_deg: vec![0.0, 90.0],
+            },
+            NestPart2D {
+                id: "tab_2".into(),
+                contour_ccw: rect,
+                allow_rotations_deg: vec![0.0, 90.0],
+            },
+        ];
+
+        let rep = nest_parts_on_sheet(&parts, 60.0, 30.0, 1.0);
+        assert!(rep.unplaced.is_empty(), "All 4 blanks must fit: {:?}", rep.unplaced);
+        assert_eq!(rep.placements.len(), 4);
+        assert!(rep.strip_utilization > 0.60, "Expected tight concave strip utilization > 60%, got {:.1}%", rep.strip_utilization * 100.0);
+
+        // Certify pairwise kerf clearance across ALL placed blanks!
+        for i in 0..rep.placements.len() {
+            for j in (i + 1)..rep.placements.len() {
+                let a = &rep.placements[i];
+                let b = &rep.placements[j];
+                assert!(
+                    !polygons_violate_kerf(
+                        &a.placed_polygon,
+                        a.bbox_min,
+                        a.bbox_max,
+                        &b.placed_polygon,
+                        b.bbox_min,
+                        b.bbox_max,
+                        0.99
+                    ),
+                    "Nested blanks {} and {} violated kerf clearance!",
+                    a.part_id,
+                    b.part_id
+                );
+            }
+        }
+
+        let dxf = export_nested_layout_dxf(&rep);
+        assert!(dxf.contains("SHEET_BORDER") && dxf.contains("PART_CONTOURS") && dxf.contains("L_bracket_1"));
     }
 }
