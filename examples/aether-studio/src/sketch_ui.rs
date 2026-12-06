@@ -701,6 +701,33 @@ impl SketchModalState {
                 });
                 self.recompute();
             }
+            "ellipse" => {
+                let ell = kernel_sketch::EllipseArc2D::full(DVec2::ZERO, r * 1.15, r * 0.65, 0.25);
+                let pts = ell.sample_closed_polygon(24);
+                self.load_polygon_into_sketch(&pts, false);
+            }
+            "arc_slot" => {
+                let pts = kernel_sketch::create_arc_slot_2d(
+                    DVec2::ZERO,
+                    r * 0.9,
+                    -0.3,
+                    std::f64::consts::FRAC_PI_2 + 0.3,
+                    r * 0.42,
+                    16,
+                );
+                self.load_polygon_into_sketch(&pts, false);
+            }
+            "filleted_rect" => {
+                let rect = vec![
+                    DVec2::new(-r, -r * 0.68),
+                    DVec2::new(r, -r * 0.68),
+                    DVec2::new(r, r * 0.68),
+                    DVec2::new(-r, r * 0.68),
+                ];
+                if let Some(pts) = kernel_sketch::offset_polygon_filleted_2d(&rect, 0.0, r * 0.25, 6) {
+                    self.load_polygon_into_sketch(&pts, false);
+                }
+            }
             _ => {}
         }
         self.status_msg = format!("Loaded preset '{kind}' into live editable sketch");
@@ -2583,7 +2610,7 @@ pub fn show_sketch_hud(
 
     // 1. Top-Center Floating Sketch Ribbon (Tools + Modify + Constraints)
     egui::Area::new(egui::Id::unique("aether_sketch_ribbon"))
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 38.0))
         .show(ctx, |ui| {
             theme.panel_frame(10).show(ui, |ui| {
                 ui.vertical(|ui| {
@@ -2665,7 +2692,7 @@ pub fn show_sketch_hud(
     // 2. Right-Docked "Sketch Palette" (replaces normal Inspector during sketch editing)
     let mut close_cancel = false;
     egui::Area::new(egui::Id::unique("aether_sketch_palette"))
-        .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 106.0))
+        .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 134.0))
         .show(ctx, |ui| {
             theme.modal_frame(10).show(ui, |ui| {
                 ui.set_width(284.0);
@@ -2792,7 +2819,12 @@ pub fn show_sketch_hud(
                                 if c[1].button("Plate + Hole").clicked() { st.load_preset_shape("plate_hole"); }
                                 if c[0].button("L-Bracket").clicked() { st.load_preset_shape("l_shape"); }
                                 if c[1].button("Hexagon").clicked() { st.load_preset_shape("hex"); }
+                                if c[0].button("Ellipse").clicked() { st.load_preset_shape("ellipse"); }
+                                if c[1].button("Arc Slot").clicked() { st.load_preset_shape("arc_slot"); }
                             });
+                            if ui.button("Filleted Rect Plate").clicked() {
+                                st.load_preset_shape("filleted_rect");
+                            }
                             let mut changed = false;
                             ui.horizontal(|ui| {
                                 for (k, lbl) in [("bracket", "GCS Bracket"), ("t_slot", "T-Slot"), ("l_angle", "L-Angle")] {
@@ -2923,7 +2955,7 @@ pub fn show_sketch_hud(
         let mut commit = false;
         let mut cancel = false;
         egui::Area::new(egui::Id::unique("aether_sketch_dim_edit"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 96.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 124.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme.modal_frame(8).show(ui, |ui| {

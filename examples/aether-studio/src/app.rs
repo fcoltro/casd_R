@@ -20,6 +20,7 @@ use crate::viewport::{
     init_viewport_renderer, viewport_paint_callback,
 };
 use crate::widgets::NavWidgetMode;
+use crate::workbenches::{ActiveWorkbench, EngineeringState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectMode {
@@ -345,6 +346,7 @@ pub struct StudioApp {
     pub pie_open: bool,
     pub pie_center: Pos2,
     pub sketch: SketchModalState,
+    pub eng: EngineeringState,
 }
 
 impl StudioApp {
@@ -413,7 +415,27 @@ impl StudioApp {
             pie_open: false,
             pie_center: Pos2::new(640.0, 400.0),
             sketch: SketchModalState::default(),
+            eng: EngineeringState::default(),
         }
+    }
+
+    /// Refreshes GPU uploads and reconciles selection after a direct `StudioDoc` mutation.
+    pub fn sync_doc_changed(&mut self) {
+        self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
+        self.cached_uploads = Some(build_doc_uploads(&self.doc));
+        self.reconcile_selection();
+    }
+
+    /// Switches the active CAD/CAE/CAM desktop workbench and ensures the right inspector is open.
+    pub fn set_workbench(&mut self, wb: ActiveWorkbench) {
+        self.eng.workbench = wb;
+        self.open_popover = None;
+        if wb != ActiveWorkbench::Modeling {
+            self.create_tool = None;
+            self.modal = None;
+            self.insp_collapsed = false;
+        }
+        self.set_toast(format!("Workbench: {}", wb.title()), false);
     }
 
     pub fn theme(&self) -> StudioTheme {
@@ -1075,6 +1097,147 @@ impl StudioApp {
         }
     }
 
+    pub fn import_aetherb_dialog(&mut self) {
+        self.open_popover = None;
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Aether Binary Solid (.aetherb)", &["aetherb"])
+            .pick_file()
+        {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("solid");
+                    match self.doc.import_aetherb_bytes(fname, &bytes) {
+                        Ok(msg) => {
+                            self.sync_doc_changed();
+                            self.cam.frame_scene(&self.doc, &[]);
+                            self.set_toast(msg, false);
+                        }
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                Err(e) => self.set_toast(format!("Failed reading .aetherb: {e}"), true),
+            }
+        }
+    }
+
+    pub fn import_iges_dialog(&mut self) {
+        self.open_popover = None;
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("IGES 5.3 NURBS", &["igs", "iges"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("iges_part");
+                    match self.doc.import_iges_text(fname, &text) {
+                        Ok(msg) => {
+                            self.sync_doc_changed();
+                            self.cam.frame_scene(&self.doc, &[]);
+                            self.set_toast(msg, false);
+                        }
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                Err(e) => self.set_toast(format!("Failed reading IGES file: {e}"), true),
+            }
+        }
+    }
+
+    pub fn import_obj_dialog(&mut self) {
+        self.open_popover = None;
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Wavefront OBJ", &["obj"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
+                    match self.doc.import_obj_text(fname, &text) {
+                        Ok(msg) => {
+                            self.sync_doc_changed();
+                            self.cam.frame_scene(&self.doc, &[]);
+                            self.set_toast(msg, false);
+                        }
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                Err(e) => self.set_toast(format!("Failed reading OBJ file: {e}"), true),
+            }
+        }
+    }
+
+    pub fn import_ply_dialog(&mut self) {
+        self.open_popover = None;
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Stanford PLY", &["ply"])
+            .pick_file()
+        {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
+                    match self.doc.import_ply_bytes(fname, &bytes) {
+                        Ok(msg) => {
+                            self.sync_doc_changed();
+                            self.cam.frame_scene(&self.doc, &[]);
+                            self.set_toast(msg, false);
+                        }
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                Err(e) => self.set_toast(format!("Failed reading PLY file: {e}"), true),
+            }
+        }
+    }
+
+    pub fn export_sheet_metal_dxf_dialog(&mut self) {
+        match self.eng.sheet_metal.export_dxf() {
+            Ok((stem, text)) => self.save_bytes_dialog(&stem, "dxf", text.into_bytes()),
+            Err(e) => self.set_toast(e, true),
+        }
+    }
+
+    pub fn export_assembly_step_dialog(&mut self) {
+        match self.eng.assembly.export_step() {
+            Ok((stem, text)) => self.save_bytes_dialog(&stem, "step", text.into_bytes()),
+            Err(e) => self.set_toast(e, true),
+        }
+    }
+
+    pub fn export_hlr_dialog(&mut self, as_dxf: bool) {
+        let res = if as_dxf {
+            self.eng.drawing.export_dxf().map(|(s, t)| (s, "dxf", t.into_bytes()))
+        } else {
+            self.eng.drawing.export_svg().map(|(s, t)| (s, "svg", t.into_bytes()))
+        };
+        match res {
+            Ok((stem, ext, bytes)) => self.save_bytes_dialog(&stem, ext, bytes),
+            Err(e) => self.set_toast(e, true),
+        }
+    }
+
+    pub fn export_gcode_dialog(&mut self) {
+        if self.eng.cam.gcode_preview.is_empty() {
+            self.set_toast("Generate a CNC toolpath or 3D print slice first", true);
+            return;
+        }
+        let ext = if self.eng.cam.additive_plan.is_some() { "gcode" } else { "nc" };
+        let bytes = self.eng.cam.gcode_preview.clone().into_bytes();
+        self.save_bytes_dialog("aether_toolpath", ext, bytes);
+    }
+
+    fn save_bytes_dialog(&mut self, stem: &str, ext: &str, bytes: Vec<u8>) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}.{ext}"))
+            .add_filter(ext.to_uppercase(), &[ext])
+            .save_file()
+        {
+            match std::fs::write(&path, bytes) {
+                Ok(()) => self.set_toast(format!("Exported {}", path.display()), false),
+                Err(e) => self.set_toast(format!("Save failed: {e}"), true),
+            }
+        }
+    }
+
     pub fn export_file_dialog(&mut self, fmt: &str) {
         self.open_popover = None;
         let sel_id = if self.selected_ids.len() == 1 {
@@ -1084,6 +1247,9 @@ impl StudioApp {
         };
         let prepared: Result<(String, Vec<u8>, &str), String> = match fmt {
             "step" => self.doc.export_step(sel_id).map(|(s, t)| (s, t.into_bytes(), "step")),
+            "igs" => self.doc.export_iges(sel_id).map(|(s, t)| (s, t.into_bytes(), "igs")),
+            "aetherb" => self.doc.export_aetherb(sel_id).map(|(s, b)| (s, b, "aetherb")),
+            "3mf" => self.doc.export_3mf(sel_id).map(|(s, b)| (s, b, "3mf")),
             "svg" => self
                 .doc
                 .export_svg(sel_id, self.cam.yaw, self.cam.pitch, true)
@@ -1091,21 +1257,16 @@ impl StudioApp {
             "glb" => self.doc.export_glb(sel_id).map(|(s, b)| (s, b, "glb")),
             "stl" => self.doc.export_stl(sel_id).map(|(s, b)| (s, b, "stl")),
             "obj" => self.doc.export_obj(sel_id).map(|(s, t)| (s, t.into_bytes(), "obj")),
+            "ply" => self.doc.export_ply(sel_id, true).map(|(s, b)| (s, b, "ply")),
+            "h" => Ok((
+                "aether_kernel".into(),
+                kernel_sdk::generate_aether_c_header().into_bytes(),
+                "h",
+            )),
             _ => Err("Unknown export format".into()),
         };
         match prepared {
-            Ok((stem, bytes, ext)) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(format!("{stem}.{ext}"))
-                    .add_filter(ext.to_uppercase(), &[ext])
-                    .save_file()
-                {
-                    match std::fs::write(&path, bytes) {
-                        Ok(()) => self.set_toast(format!("Exported {}", path.display()), false),
-                        Err(e) => self.set_toast(format!("Save failed: {e}"), true),
-                    }
-                }
-            }
+            Ok((stem, bytes, ext)) => self.save_bytes_dialog(&stem, ext, bytes),
             Err(e) => self.set_toast(e, true),
         }
     }
@@ -1262,7 +1423,7 @@ impl StudioApp {
             }
             let s_idx = self.selected_ids.iter().position(|&id| id == b.id);
             let is_curve = matches!(b.kind, BodyKind::Curve3D { .. });
-            let is_poly = matches!(b.kind, BodyKind::SdfField(_));
+            let is_poly = matches!(b.kind, BodyKind::SdfField(_) | BodyKind::PolygonMesh { .. });
             let rep = b.kind.rep_info();
             let model = self.body_model_matrix(b.id);
             let sel_state = if rep_mode {
@@ -1508,6 +1669,10 @@ impl StudioApp {
                 depth_test: false,
             });
         }
+
+        // Live 3D Engineering Workbench Overlays (CAM toolpaths, 3D Print layers, FEA meshes,
+        // Assembly kinematic wireframe, Mass Principal Axes, Shortest Distance & Section Loops)
+        self.eng.emit_3d_overlays(&mut dyn_lines, &mut dyn_points);
 
         ViewportFrame {
             doc_rev: self.doc_rev,
@@ -1887,6 +2052,41 @@ impl StudioApp {
             // Modifier combos
             if mods.ctrl && key == egui::Key::Z { self.exec_cmd(r#"{"op":"undo"}"#, false); continue; }
             if mods.ctrl && key == egui::Key::Y { self.exec_cmd(r#"{"op":"redo"}"#, false); continue; }
+            if mods.ctrl && key == egui::Key::N {
+                self.preset_name = "empty".into();
+                self.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true);
+                continue;
+            }
+            if mods.ctrl && key == egui::Key::O { self.import_aetherb_dialog(); continue; }
+            if mods.ctrl && key == egui::Key::S { self.export_file_dialog("aetherb"); continue; }
+            if mods.ctrl && key == egui::Key::K {
+                self.pie_open = false;
+                self.open_popover = None;
+                self.palette_open = true;
+                self.palette_query.clear();
+                self.palette_sel = 0;
+                continue;
+            }
+            if key == egui::Key::F1 {
+                self.eng.shortcuts_open = !self.eng.shortcuts_open;
+                continue;
+            }
+            if mods.alt {
+                let wb_opt = match key {
+                    egui::Key::Num1 => Some(ActiveWorkbench::Modeling),
+                    egui::Key::Num2 => Some(ActiveWorkbench::SheetMetal),
+                    egui::Key::Num3 => Some(ActiveWorkbench::Assembly),
+                    egui::Key::Num4 => Some(ActiveWorkbench::Drawing),
+                    egui::Key::Num5 => Some(ActiveWorkbench::Cam),
+                    egui::Key::Num6 => Some(ActiveWorkbench::Fea),
+                    egui::Key::Num7 => Some(ActiveWorkbench::Inspect),
+                    _ => None,
+                };
+                if let Some(wb) = wb_opt {
+                    self.set_workbench(wb);
+                    continue;
+                }
+            }
             if mods.ctrl && key == egui::Key::G && !self.selected_ids.is_empty() {
                 self.exec_cmd(&format!(r#"{{"op":"group","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
                 continue;
@@ -2144,10 +2344,15 @@ impl eframe::App for StudioApp {
             self.handle_shortcuts(&ctx);
         }
 
+        // Docked Top Desktop Menu Bar + Workbench Switcher & Bottom Status Bar
+        self.show_desktop_menu_bar(&ctx);
+        self.show_desktop_status_bar(&ctx);
+
         // Full-bleed wgpu 3D CAD Viewport Canvas
         let theme = self.theme();
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let rect = ui.max_rect();
+            self.last_viewport_rect = rect;
             let resp = ui.allocate_rect(rect, Sense::click_and_drag());
             // Keep `last_vp` fresh before sketch ray-snapping so Look At snaps immediately on frame 0!
             self.last_vp = self
@@ -2196,7 +2401,9 @@ impl eframe::App for StudioApp {
             self.show_bottom_bar_and_toast(&ctx);
             self.show_command_palette(&ctx);
             self.show_pie_menu(&ctx);
+            self.show_engineering_windows(&ctx);
         }
+        self.show_help_modals(&ctx);
 
         // Keep pulsing red failure highlight or live sketch preview animating smoothly
         if self.fail_flash.is_some() || self.modal.is_some() || self.sketch.open {
@@ -2408,6 +2615,135 @@ mod tests {
             assert!(rep.is_closed_manifold && rep.unmatched_half_edges == 0);
         } else {
             panic!("expected SolidBRep from sketch revolve");
+        }
+
+        // 5. Phase 10 Sketch curves presets: Ellipse, Arc Slot, Filleted Rect Plate
+        for preset in ["ellipse", "arc_slot", "filleted_rect"] {
+            app.sketch.load_preset_shape(preset);
+            assert!(
+                !app.sketch.profiles.is_empty(),
+                "Sketch preset '{preset}' must produce a valid closed profile"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_chrome_all_seven_workbenches_2d_viewers_3d_overlays_and_multiformat_io() {
+        let mut app = StudioApp::new_headless();
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 920.0));
+        app.last_viewport_rect = vp_rect;
+        app.last_vp = app.cam.view_proj(vp_rect.width() / vp_rect.height());
+
+        let brep_id = app
+            .doc
+            .bodies
+            .iter()
+            .find(|b| matches!(b.kind, BodyKind::SolidBRep { .. }))
+            .expect("starter B-Rep")
+            .id;
+        app.select_body(brep_id, false);
+        let target_body = app.doc.bodies.iter().find(|b| b.id == brep_id).unwrap().clone();
+
+        // 1. Symbolic Formula Sheet (`ParamSheet`)
+        assert!(app.eng.formulas.error.is_none());
+        assert!((app.eng.formulas.evaluated["flange_h"] - 20.0).abs() < 1e-9);
+        app.eng.formulas.open = true;
+
+        // 2. Sheet Metal Fold 3D + Unfold 2D + Concave Nesting + DXF
+        let (sm_id, _) = app.eng.sheet_metal.fold_into_doc(&mut app.doc).expect("sheet metal fold");
+        app.sync_doc_changed();
+        assert!(app.doc.bodies.iter().any(|b| b.id == sm_id));
+        app.eng.sheet_metal.unfold_now().expect("sheet metal unfold");
+        let _ = app.eng.sheet_metal.run_nesting();
+        assert!(app.eng.sheet_metal.export_dxf().unwrap().1.contains("PART_CONTOURS"));
+
+        // 3. Assembly Gearbox SE(3) + BVH + Tolerance Stack-Up + STEP Assembly
+        let _ = app.eng.assembly.solve_gearbox();
+        let _ = app.eng.assembly.run_tolerance_analysis();
+        assert!(app.eng.assembly.export_step().unwrap().1.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE"));
+
+        // 4. HLR 4-View Technical Drawing + SVG & DXF
+        app.eng.drawing.generate_for_body(&target_body).expect("4-view HLR");
+        assert_eq!(app.eng.drawing.views.len(), 4);
+        assert!(app.eng.drawing.export_svg().unwrap().1.contains("<svg"));
+        assert!(app.eng.drawing.export_dxf().unwrap().1.contains("VISIBLE"));
+
+        // 5. CAM (3-Axis Gouge-Checked + 3D Print Gyroid Slicer) + 3D Viewport Overlays
+        app.set_workbench(ActiveWorkbench::Cam);
+        app.eng.cam.mode = crate::workbenches::CamSubMode::Surface3Axis;
+        app.eng.cam.generate_for_body(&target_body).expect("3-axis CAM");
+        assert!(app.eng.cam.gouge.as_ref().is_some_and(|g| g.is_gouge_free));
+        let cam_frame = app.build_viewport_frame(vp_rect);
+        assert!(!cam_frame.dyn_lines.is_empty());
+
+        app.eng.cam.mode = crate::workbenches::CamSubMode::Additive3DPrint;
+        app.eng.cam.generate_for_body(&target_body).expect("3D print slicer");
+        assert!(app.eng.cam.additive_plan.as_ref().is_some_and(|p| !p.layers.is_empty()));
+
+        // 6. FEA (TET4 Static/Modal + Thermal + 3D SIMP Generative TopOpt -> Insert Organic Mesh!)
+        app.set_workbench(ActiveWorkbench::Fea);
+        app.eng.fea.run_static_and_modal(&target_body).expect("FEA static+modal");
+        app.eng.fea.run_thermal(&target_body).expect("FEA thermal");
+        app.eng.fea.simp_iters = 7;
+        app.eng.fea.run_simp_topopt().expect("SIMP 3D topopt");
+        let (top_id, _) = app.eng.fea.insert_topopt_mesh_into_doc(&mut app.doc).expect("insert SIMP mesh");
+        app.sync_doc_changed();
+        assert!(app.doc.bodies.iter().any(|b| b.id == top_id && matches!(b.kind, BodyKind::PolygonMesh { .. })));
+
+        // 7. Inspect, Mold, QEM Decimation, Isotropic Remeshing & Mass/Distance/Section
+        app.set_workbench(ActiveWorkbench::Inspect);
+        let _ = app.eng.inspect.compute_mass(&target_body);
+        let _ = app.eng.inspect.compute_section(&target_body);
+        app.eng.inspect.analyze_features_and_mold(&target_body).expect("features + mold");
+        let top_body = app.doc.bodies.iter().find(|b| b.id == top_id).unwrap().clone();
+        app.eng.inspect.measure_between(&target_body, &top_body).expect("shortest distance");
+        let insp_frame = app.build_viewport_frame(vp_rect);
+        assert!(!insp_frame.dyn_lines.is_empty() && !insp_frame.dyn_points.is_empty());
+
+        app.eng.inspect.run_qem_decimate(&mut app.doc, top_id).expect("QEM decimate");
+        app.eng.inspect.run_isotropic_remesh(&mut app.doc, top_id).expect("isotropic remesh");
+        app.sync_doc_changed();
+
+        // 8. Multi-Format StudioDoc I/O Round-Trips (.aetherb, IGES 5.3, .3mf, .obj, .ply Binary)
+        let (_, aeth_bytes) = app.doc.export_aetherb(Some(brep_id)).expect("export .aetherb");
+        app.doc.import_aetherb_bytes("reopened", &aeth_bytes).expect("import .aetherb");
+        let (_, iges_txt) = app.doc.export_iges(Some(brep_id)).expect("export IGES");
+        app.doc.import_iges_text("reopened_igs", &iges_txt).expect("import IGES");
+        let (_, tm_bytes) = app.doc.export_3mf(Some(brep_id)).expect("export 3MF");
+        assert_eq!(&tm_bytes[0..4], b"PK\x03\x04");
+        let (_, obj_txt) = app.doc.export_obj(Some(top_id)).expect("export OBJ");
+        app.doc.import_obj_text("reopened_obj", &obj_txt).expect("import OBJ");
+        let (_, ply_bytes) = app.doc.export_ply(Some(top_id), true).expect("export PLY binary");
+        app.doc.import_ply_bytes("reopened_ply", &ply_bytes).expect("import PLY binary");
+        app.sync_doc_changed();
+
+        // 9. Headless egui rendering pass across ALL 7 workbenches, Menu Bar, Status Bar,
+        //    Formula Sheet, 4-View HLR Blueprint, Sheet Metal 2D Canvas, Tolerance Histogram & Modals!
+        app.eng.shortcuts_open = true;
+        app.eng.about_open = true;
+        let ctx = egui::Context::default();
+        apply_studio_theme(&ctx, ThemeMode::Dark);
+        for wb in ActiveWorkbench::ALL {
+            app.set_workbench(wb);
+            let input = egui::RawInput {
+                screen_rect: Some(vp_rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let c = ui.ctx().clone();
+                app.show_desktop_menu_bar(&c);
+                app.show_desktop_status_bar(&c);
+                app.show_top_selection_bar(&c);
+                app.show_left_tool_rail(&c);
+                app.show_outliner(&c);
+                app.show_top_right_rig(&c);
+                app.show_inspector(&c);
+                app.show_bottom_bar_and_toast(&c);
+                app.show_engineering_windows(&c);
+                app.show_help_modals(&c);
+            });
+            assert!(!out.shapes.is_empty(), "Headless egui frame empty for workbench {wb:?}");
+            out.textures_delta.clear();
         }
     }
 }

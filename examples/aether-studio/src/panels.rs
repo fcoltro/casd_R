@@ -17,6 +17,7 @@ use crate::widgets::{
     NavAction, PieItem, ViewportPill, show_radial_pie_menu, show_view_navigator,
     show_viewport_status_pills,
 };
+use crate::workbenches::ActiveWorkbench;
 
 struct PaletteCmd {
     cat: &'static str,
@@ -102,11 +103,29 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "View", name: "Turn Camera Around 180°", kbd: "", action: "turn_around" },
     PaletteCmd { cat: "View", name: "Frame Scene / Selection", kbd: "/", action: "frame" },
     PaletteCmd { cat: "File", name: "Import ISO STEP AP242 (.step)", kbd: "", action: "import_step" },
+    PaletteCmd { cat: "File", name: "Import IGES 5.3 NURBS (.igs)", kbd: "", action: "import_iges" },
+    PaletteCmd { cat: "File", name: "Import Wavefront OBJ (.obj)", kbd: "", action: "import_obj" },
+    PaletteCmd { cat: "File", name: "Import Stanford PLY (.ply)", kbd: "", action: "import_ply" },
+    PaletteCmd { cat: "File", name: "Open Native Binary Solid (.aetherb)", kbd: "^O", action: "open_aetherb" },
+    PaletteCmd { cat: "File", name: "Save Native Binary Solid (.aetherb)", kbd: "^S", action: "exp_aetherb" },
     PaletteCmd { cat: "File", name: "Export ISO STEP AP242 (.step)", kbd: "", action: "exp_step" },
+    PaletteCmd { cat: "File", name: "Export IGES 5.3 NURBS (.igs)", kbd: "", action: "exp_igs" },
+    PaletteCmd { cat: "File", name: "Export 3MF Print Package (.3mf)", kbd: "", action: "exp_3mf" },
     PaletteCmd { cat: "File", name: "Export 2D Hidden-Line Technical Drawing (.svg)", kbd: "", action: "exp_svg" },
     PaletteCmd { cat: "File", name: "Export glTF 2.0 (.glb)", kbd: "", action: "exp_glb" },
     PaletteCmd { cat: "File", name: "Export Binary STL (.stl)", kbd: "", action: "exp_stl" },
     PaletteCmd { cat: "File", name: "Export Wavefront OBJ (.obj)", kbd: "", action: "exp_obj" },
+    PaletteCmd { cat: "File", name: "Export Stanford PLY Binary (.ply)", kbd: "", action: "exp_ply" },
+    PaletteCmd { cat: "File", name: "Export C99/C++17 SDK Header (aether_kernel.h)", kbd: "", action: "exp_header" },
+    PaletteCmd { cat: "Workbench", name: "Switch Workbench: Direct & NURBS Modeling", kbd: "Alt+1", action: "wb_model" },
+    PaletteCmd { cat: "Workbench", name: "Switch Workbench: Sheet Metal & 2D Nesting", kbd: "Alt+2", action: "wb_sheet" },
+    PaletteCmd { cat: "Workbench", name: "Switch Workbench: 3D Assembly & GD&T Tolerance", kbd: "Alt+3", action: "wb_asm" },
+    PaletteCmd { cat: "Workbench", name: "Switch Workbench: 4-View HLR Technical Drawings", kbd: "Alt+4", action: "wb_draw" },
+    PaletteCmd { cat: "Workbench", name: "Switch Workbench: CNC CAM & 3D Printing Slicer", kbd: "Alt+5", action: "wb_cam" },
+    PaletteCmd { cat: "Workbench", name: "Switch Workbench: FEA, Thermal & SIMP TopOpt", kbd: "Alt+6", action: "wb_fea" },
+    PaletteCmd { cat: "Workbench", name: "Switch Workbench: Inspect, Mold, Defeature & Mesh", kbd: "Alt+7", action: "wb_inspect" },
+    PaletteCmd { cat: "Params", name: "Open fx Symbolic Formula & Parameter Sheet", kbd: "", action: "toggle_formulas" },
+    PaletteCmd { cat: "Help", name: "Show Keyboard Shortcuts Cheat-Sheet", kbd: "F1", action: "show_shortcuts" },
     PaletteCmd { cat: "Edit", name: "Undo", kbd: "^Z", action: "undo" },
     PaletteCmd { cat: "Edit", name: "Redo", kbd: "^Y", action: "redo" },
     PaletteCmd { cat: "Edit", name: "Delete Selected", kbd: "X", action: "delete" },
@@ -345,11 +364,29 @@ impl StudioApp {
             }
             "frame" => self.cam.frame_scene(&self.doc, &self.selected_ids),
             "import_step" => self.import_step_dialog(),
+            "import_iges" => self.import_iges_dialog(),
+            "import_obj" => self.import_obj_dialog(),
+            "import_ply" => self.import_ply_dialog(),
+            "open_aetherb" => self.import_aetherb_dialog(),
+            "exp_aetherb" => self.export_file_dialog("aetherb"),
             "exp_step" => self.export_file_dialog("step"),
+            "exp_igs" => self.export_file_dialog("igs"),
+            "exp_3mf" => self.export_file_dialog("3mf"),
             "exp_svg" => self.export_file_dialog("svg"),
             "exp_glb" => self.export_file_dialog("glb"),
             "exp_stl" => self.export_file_dialog("stl"),
             "exp_obj" => self.export_file_dialog("obj"),
+            "exp_ply" => self.export_file_dialog("ply"),
+            "exp_header" => self.export_file_dialog("h"),
+            "wb_model" => self.set_workbench(ActiveWorkbench::Modeling),
+            "wb_sheet" => self.set_workbench(ActiveWorkbench::SheetMetal),
+            "wb_asm" => self.set_workbench(ActiveWorkbench::Assembly),
+            "wb_draw" => self.set_workbench(ActiveWorkbench::Drawing),
+            "wb_cam" => self.set_workbench(ActiveWorkbench::Cam),
+            "wb_fea" => self.set_workbench(ActiveWorkbench::Fea),
+            "wb_inspect" => self.set_workbench(ActiveWorkbench::Inspect),
+            "toggle_formulas" => self.eng.formulas.open = !self.eng.formulas.open,
+            "show_shortcuts" => self.eng.shortcuts_open = !self.eng.shortcuts_open,
             "undo" => { self.exec_cmd(r#"{"op":"undo"}"#, false); }
             "redo" => { self.exec_cmd(r#"{"op":"redo"}"#, false); }
             "search" => {
@@ -406,7 +443,7 @@ impl StudioApp {
     pub fn show_top_selection_bar(&mut self, ctx: &egui::Context) {
         let theme = self.theme();
         egui::Area::new(egui::Id::unique("aether_sel_bar"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 38.0))
             .show(ctx, |ui| {
                 theme.panel_frame(4).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -553,12 +590,12 @@ impl StudioApp {
     pub fn show_left_tool_rail(&mut self, ctx: &egui::Context) {
         let theme = self.theme();
         egui::Area::new(egui::Id::unique("aether_tool_rail"))
-            .anchor(Align2::LEFT_TOP, Vec2::new(10.0, 10.0))
+            .anchor(Align2::LEFT_TOP, Vec2::new(10.0, 38.0))
             .show(ctx, |ui| {
                 theme.panel_frame(5).show(ui, |ui| {
                     ui.set_width(50.0);
                     egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 36.0).max(200.0))
+                        .max_height((ctx.content_rect().height() - 84.0).max(200.0))
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
                             ui.vertical_centered(|ui| {
@@ -656,7 +693,7 @@ impl StudioApp {
         let theme = self.theme();
         if self.ol_collapsed {
             egui::Area::new(egui::Id::unique("aether_ol_reopen"))
-                .anchor(Align2::LEFT_TOP, Vec2::new(70.0, 10.0))
+                .anchor(Align2::LEFT_TOP, Vec2::new(70.0, 38.0))
                 .show(ctx, |ui| {
                     theme.panel_frame(4).show(ui, |ui| {
                         if icon_label_button(ui, &theme, CadIcon::Layers, "Scene ([)", false, None).clicked() {
@@ -668,7 +705,7 @@ impl StudioApp {
         }
 
         egui::Area::new(egui::Id::unique("aether_outliner"))
-            .anchor(Align2::LEFT_TOP, Vec2::new(70.0, 10.0))
+            .anchor(Align2::LEFT_TOP, Vec2::new(70.0, 38.0))
             .show(ctx, |ui| {
                 theme.panel_frame(8).show(ui, |ui| {
                     ui.set_width(276.0);
@@ -1056,7 +1093,7 @@ impl StudioApp {
     pub fn show_top_right_rig(&mut self, ctx: &egui::Context) {
         let theme = self.theme();
         egui::Area::new(egui::Id::unique("aether_view_rig"))
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 10.0))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 38.0))
             .show(ctx, |ui| {
                 theme.panel_frame(6).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1131,7 +1168,7 @@ impl StudioApp {
         let theme = self.theme();
         let x_off = if self.insp_collapsed { -10.0 } else { -316.0 };
         egui::Area::new(egui::Id::unique("aether_top_pop"))
-            .anchor(Align2::RIGHT_TOP, Vec2::new(x_off, 106.0))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(x_off, 134.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme.modal_frame(10).show(ui, |ui| match pop {
@@ -1250,25 +1287,39 @@ impl StudioApp {
                         });
                     }
                     TopPopover::File => {
-                        ui.set_width(228.0);
-                        card_header_band(ui, &theme, "CAD File I/O", Some(("ISO AP242", TEAL)));
-                        if accent_button(ui, "Import ISO STEP AP242 (.step)", theme.accent, theme.accent_ink).clicked() {
-                            self.import_step_dialog();
-                        }
-                        section_header(ui, "Exact B-Rep & 2D Drawings", None);
+                        ui.set_width(248.0);
+                        card_header_band(ui, &theme, "CAD / Mesh / Print I/O", Some(("Phases 1–10", TEAL)));
                         ui.columns(2, |c| {
-                            if soft_button(&mut c[0], ".STEP", TEAL).clicked() {
-                                self.export_file_dialog("step");
+                            if accent_button(&mut c[0], "Open .AETHERB", theme.accent, theme.accent_ink).clicked() {
+                                self.import_aetherb_dialog();
                             }
-                            if accent_button(&mut c[1], ".SVG 2D", GOLD, StudioTheme::contrast_ink(GOLD)).clicked() {
-                                self.export_file_dialog("svg");
+                            if soft_button(&mut c[1], "Save .AETHERB", TEAL).clicked() {
+                                self.export_file_dialog("aetherb");
                             }
                         });
-                        section_header(ui, "Mesh Formats", None);
+                        section_header(ui, "Import Geometry", None);
+                        ui.columns(4, |c| {
+                            if c[0].button("STEP").clicked() { self.import_step_dialog(); }
+                            if c[1].button("IGES").clicked() { self.import_iges_dialog(); }
+                            if c[2].button("OBJ").clicked() { self.import_obj_dialog(); }
+                            if c[3].button("PLY").clicked() { self.import_ply_dialog(); }
+                        });
+                        section_header(ui, "Export Exact CAD & Drawings", None);
                         ui.columns(3, |c| {
-                            if c[0].button(".GLB").clicked() { self.export_file_dialog("glb"); }
-                            if c[1].button(".STL").clicked() { self.export_file_dialog("stl"); }
-                            if c[2].button(".OBJ").clicked() { self.export_file_dialog("obj"); }
+                            if soft_button(&mut c[0], ".STEP", TEAL).clicked() { self.export_file_dialog("step"); }
+                            if soft_button(&mut c[1], ".IGES", ACCENT).clicked() { self.export_file_dialog("igs"); }
+                            if accent_button(&mut c[2], ".SVG", GOLD, StudioTheme::contrast_ink(GOLD)).clicked() { self.export_file_dialog("svg"); }
+                        });
+                        section_header(ui, "Export Mesh, 3D Print & C-ABI", None);
+                        ui.columns(4, |c| {
+                            if c[0].button(".3MF").clicked() { self.export_file_dialog("3mf"); }
+                            if c[1].button(".GLB").clicked() { self.export_file_dialog("glb"); }
+                            if c[2].button(".STL").clicked() { self.export_file_dialog("stl"); }
+                            if c[3].button(".OBJ").clicked() { self.export_file_dialog("obj"); }
+                        });
+                        ui.columns(2, |c| {
+                            if c[0].button(".PLY Binary").clicked() { self.export_file_dialog("ply"); }
+                            if c[1].button("aether_kernel.h").clicked() { self.export_file_dialog("h"); }
                         });
                     }
                 });
@@ -1284,18 +1335,20 @@ impl StudioApp {
         let theme = self.theme();
         let is_modal = self.modal.is_some();
         egui::Area::new(egui::Id::unique("aether_inspector"))
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 106.0))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 134.0))
             .show(ctx, |ui| {
                 let frame = if is_modal { theme.modal_frame(10) } else { theme.panel_frame(10) };
                 frame.show(ui, |ui| {
                     ui.set_width(286.0);
                     egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 184.0).max(200.0))
+                        .max_height((ctx.content_rect().height() - 216.0).max(200.0))
                         .show(ui, |ui| {
                             if is_modal {
                                 self.show_modal_inspector(ui, &theme);
                             } else if let Some(tool) = self.create_tool {
                                 self.show_create_tool_inspector(ui, &theme, tool);
+                            } else if self.eng.workbench != ActiveWorkbench::Modeling {
+                                self.show_workbench_inspector(ui, &theme);
                             } else {
                                 self.show_context_inspector(ui, &theme);
                             }
@@ -2204,7 +2257,9 @@ impl StudioApp {
                         if c[2].button("Cut (C)").clicked() { self.open_tool(CreateTool::PlaneCut); }
                     });
                 }
-                BodyKind::CurvedTrimmed { .. } | BodyKind::SdfField(_) => {
+                BodyKind::CurvedTrimmed { .. }
+                | BodyKind::SdfField(_)
+                | BodyKind::PolygonMesh { .. } => {
                     ui.columns(2, |c| {
                         if accent_button(&mut c[0], "Convert -> B-Rep", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
                             self.run_action("convert_to_brep");
@@ -2296,7 +2351,7 @@ impl StudioApp {
         // Rep Type floating legend when shader_mode == 6
         if self.shader_mode == 6 {
             egui::Area::new(egui::Id::unique("aether_rep_legend"))
-                .anchor(Align2::LEFT_BOTTOM, Vec2::new(70.0, -64.0))
+                .anchor(Align2::LEFT_BOTTOM, Vec2::new(70.0, -88.0))
                 .show(ctx, |ui| {
                     theme.modal_frame(8).show(ui, |ui| {
                         section_header(ui, "Viewport: Rep Type", None);
@@ -2323,7 +2378,7 @@ impl StudioApp {
         // Subtle status toast above bottom bar
         if !self.toast.is_empty() {
             egui::Area::new(egui::Id::unique("aether_toast"))
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -54.0))
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -78.0))
                 .interactable(false)
                 .show(ctx, |ui| {
                     let frame = if self.toast_err {
@@ -2352,7 +2407,7 @@ impl StudioApp {
 
         // Single sleek bottom bar (morphs into Live Modal Prompt Strip!)
         egui::Area::new(egui::Id::unique("aether_bottom_bar"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -10.0))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -34.0))
             .show(ctx, |ui| {
                 let frame = if self.modal.is_some() { theme.modal_frame(6) } else { theme.panel_frame(5) };
                 frame.show(ui, |ui| {
@@ -2521,7 +2576,7 @@ impl StudioApp {
         self.palette_sel = self.palette_sel.min(matches.len().saturating_sub(1));
 
         egui::Area::new(egui::Id::unique("aether_cmd_palette"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 82.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 110.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme.modal_frame(10).show(ui, |ui| {
@@ -2529,7 +2584,7 @@ impl StudioApp {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.palette_query)
                             .desired_width(454.0)
-                            .hint_text("Search 75+ CAD commands (theme, compass, loft, sweep, xnurbs, mirror, svg)..."),
+                            .hint_text("Search 100+ CAD/CAE/CAM commands (sheet metal, fea, cam, hlr, formula, iges, 3mf)..."),
                     );
                     resp.request_focus();
                     ui.add_space(4.0);

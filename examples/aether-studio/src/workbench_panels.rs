@@ -1,0 +1,1170 @@
+//! Interactive Engineering Workbench Panels, Live 2D Technical Vector Canvases (4-View HLR Blueprint,
+//! Sheet Metal Flat Pattern & Concave Nesting, Tolerance Monte-Carlo Histogram), and the `fx`
+//! Symbolic Formula Sheet (`ParamSheet`) for Aether Studio.
+
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use kernel_hlr::{EdgeKind, EdgeVisibility, HlrDrawing};
+use kernel_math::DVec2;
+use kernel_sheetmetal::BendDirection;
+
+use crate::app::StudioApp;
+use crate::theme::{
+    ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, VIOLET, accent_button,
+    card_header_band, hairline, section_header, soft_button, toggle_button,
+};
+use crate::workbenches::{ActiveWorkbench, CamSubMode, FeaState, FeaSubMode, FormulaRow};
+
+impl StudioApp {
+    /// Returns the currently selected body (or first visible body if none selected).
+    pub fn active_target_body_id(&self) -> Option<u64> {
+        self.selected_ids
+            .first()
+            .copied()
+            .or_else(|| self.doc.bodies.iter().find(|b| b.visible).map(|b| b.id))
+    }
+
+    /// Renders the dedicated right-hand inspector cockpit for any non-Modeling engineering workbench.
+    pub fn show_workbench_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        match self.eng.workbench {
+            ActiveWorkbench::Modeling => {}
+            ActiveWorkbench::SheetMetal => self.show_sheet_metal_inspector(ui, theme),
+            ActiveWorkbench::Assembly => self.show_assembly_inspector(ui, theme),
+            ActiveWorkbench::Drawing => self.show_drawing_inspector(ui, theme),
+            ActiveWorkbench::Cam => self.show_cam_inspector(ui, theme),
+            ActiveWorkbench::Fea => self.show_fea_inspector(ui, theme),
+            ActiveWorkbench::Inspect => self.show_inspect_inspector(ui, theme),
+        }
+    }
+
+    // ===================== Sheet Metal & 2D Nesting Workbench =====================
+
+    fn show_sheet_metal_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        card_header_band(ui, theme, "Sheet Metal & Nesting", Some(("DIN 6935", TEAL)));
+
+        section_header(ui, "Base Tab & Material", None);
+        ui.columns(2, |c| {
+            c[0].add(egui::DragValue::new(&mut self.eng.sheet_metal.base_width).range(10.0..=200.0).speed(0.5).prefix("W: ").suffix(" mm"));
+            c[1].add(egui::DragValue::new(&mut self.eng.sheet_metal.base_length).range(10.0..=200.0).speed(0.5).prefix("L: ").suffix(" mm"));
+        });
+        ui.columns(2, |c| {
+            c[0].add(egui::DragValue::new(&mut self.eng.sheet_metal.thickness).range(0.5..=8.0).speed(0.1).prefix("t: ").suffix(" mm"));
+            c[1].add(egui::DragValue::new(&mut self.eng.sheet_metal.bend_radius).range(0.5..=12.0).speed(0.1).prefix("R: ").suffix(" mm"));
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.eng.sheet_metal.auto_din_k, "Auto DIN 6935 K");
+            if !self.eng.sheet_metal.auto_din_k {
+                ui.add(egui::DragValue::new(&mut self.eng.sheet_metal.k_factor).range(0.15..=0.85).speed(0.01).prefix("K: "));
+            }
+        });
+
+        section_header(ui, "Flanges, Hem & Cutout", None);
+        ui.columns(2, |c| {
+            c[0].add(egui::DragValue::new(&mut self.eng.sheet_metal.right_flange_len).range(0.0..=80.0).speed(0.5).prefix("+X: ").suffix(" mm"));
+            c[1].add(egui::DragValue::new(&mut self.eng.sheet_metal.left_flange_len).range(0.0..=80.0).speed(0.5).prefix("-X: ").suffix(" mm"));
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.eng.sheet_metal.add_top_hem, "180° Top Hem");
+            ui.add(egui::DragValue::new(&mut self.eng.sheet_metal.hole_radius).range(0.0..=15.0).speed(0.2).prefix("Hole R: "));
+        });
+
+        ui.columns(2, |c| {
+            if accent_button(&mut c[0], "Fold 3D B-Rep", TEAL, StudioTheme::contrast_ink(TEAL)).clicked() {
+                match self.eng.sheet_metal.fold_into_doc(&mut self.doc) {
+                    Ok((id, msg)) => {
+                        self.sync_doc_changed();
+                        self.select_body(id, false);
+                        self.cam.frame_scene(&self.doc, &self.selected_ids);
+                        self.set_toast(msg, false);
+                    }
+                    Err(e) => self.set_toast(e, true),
+                }
+            }
+            if soft_button(&mut c[1], "Unfold 2D Flat", GOLD).clicked() {
+                match self.eng.sheet_metal.unfold_now() {
+                    Ok(msg) => self.set_toast(msg, false),
+                    Err(e) => self.set_toast(e, true),
+                }
+            }
+        });
+
+        hairline(ui, theme);
+        section_header(ui, "2D True-Shape Concave Nesting", None);
+        ui.columns(3, |c| {
+            c[0].add(egui::DragValue::new(&mut self.eng.sheet_metal.sheet_w).range(30.0..=300.0).prefix("W:"));
+            c[1].add(egui::DragValue::new(&mut self.eng.sheet_metal.sheet_h).range(20.0..=200.0).prefix("H:"));
+            c[2].add(egui::DragValue::new(&mut self.eng.sheet_metal.kerf_mm).range(0.1..=5.0).speed(0.1).prefix("K:"));
+        });
+        ui.columns(2, |c| {
+            if soft_button(&mut c[0], "Run 2D Nesting", ACCENT).clicked() {
+                let msg = self.eng.sheet_metal.run_nesting();
+                self.set_toast(msg, false);
+            }
+            if c[1].button("Export .DXF").clicked() {
+                self.export_sheet_metal_dxf_dialog();
+            }
+        });
+
+        if self.eng.sheet_metal.flat_pattern.is_some() || self.eng.sheet_metal.nesting.is_some() {
+            let lbl = if self.eng.sheet_metal.preview_open {
+                "Hide 2D Flat / Nest Preview"
+            } else {
+                "Open 2D Flat / Nest Preview"
+            };
+            if ui.button(lbl).clicked() {
+                self.eng.sheet_metal.preview_open = !self.eng.sheet_metal.preview_open;
+            }
+        }
+
+        theme.metric_frame().show(ui, |ui| {
+            ui.label(RichText::new(&self.eng.sheet_metal.last_summary).size(10.0).color(theme.muted));
+        });
+    }
+
+    // ===================== Assembly, Kinematics & GD&T Workbench =====================
+
+    fn show_assembly_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        card_header_band(ui, theme, "Assembly & GD&T", Some(("SE(3)", GOLD)));
+
+        section_header(ui, "Live Gearbox Kinematic Stage", None);
+        let prev_ang = self.eng.assembly.drive_angle_deg;
+        ui.add(
+            egui::Slider::new(&mut self.eng.assembly.drive_angle_deg, -180.0..=180.0)
+                .text("Drive θ (°)"),
+        );
+        ui.columns(2, |c| {
+            c[0].add(egui::DragValue::new(&mut self.eng.assembly.gear_ratio).range(-5.0..=5.0).speed(0.1).prefix("Ratio: "));
+            c[1].add(egui::DragValue::new(&mut self.eng.assembly.omega_rad_s).range(0.5..=100.0).speed(0.5).prefix("ω: ").suffix(" r/s"));
+        });
+        ui.checkbox(&mut self.eng.assembly.show_overlay, "Show 3D Assembly Overlay in Viewport");
+
+        // Re-solve smoothly whenever user drags the drive angle slider after solving once
+        if (self.eng.assembly.drive_angle_deg - prev_ang).abs() > 1e-4 && self.eng.assembly.assembly.is_some() {
+            let _ = self.eng.assembly.solve_gearbox();
+        }
+
+        ui.columns(2, |c| {
+            if accent_button(&mut c[0], "Solve Mates + BVH", GOLD, StudioTheme::contrast_ink(GOLD)).clicked() {
+                let msg = self.eng.assembly.solve_gearbox();
+                self.set_toast(msg, false);
+            }
+            if c[1].button("Export STEP Asm").clicked() {
+                self.export_assembly_step_dialog();
+            }
+        });
+
+        if let Some(sweep) = &self.eng.assembly.sweep {
+            theme.metric_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Sweep: {} reachable · max |v|={:.2} · max |a|={:.1}",
+                        sweep.reachable_count, sweep.max_speed, sweep.max_acceleration
+                    ))
+                    .monospace()
+                    .size(9.6)
+                    .color(theme.text),
+                );
+            });
+        }
+
+        hairline(ui, theme);
+        section_header(ui, "GD&T Tolerance Stack-Up (RSS + MC)", None);
+        ui.columns(2, |c| {
+            c[0].add(egui::DragValue::new(&mut self.eng.assembly.pocket_nom).speed(0.1).prefix("Pocket: "));
+            c[1].add(egui::DragValue::new(&mut self.eng.assembly.pocket_tol).range(0.005..=2.0).speed(0.01).prefix("± "));
+        });
+        ui.columns(2, |c| {
+            c[0].add(egui::DragValue::new(&mut self.eng.assembly.gear_a_nom).speed(0.1).prefix("Gear A: "));
+            c[1].add(egui::DragValue::new(&mut self.eng.assembly.gear_a_tol).range(0.005..=2.0).speed(0.01).prefix("± "));
+        });
+        ui.columns(2, |c| {
+            c[0].add(egui::DragValue::new(&mut self.eng.assembly.gear_b_nom).speed(0.1).prefix("Gear B: "));
+            c[1].add(egui::DragValue::new(&mut self.eng.assembly.gear_b_tol).range(0.005..=2.0).speed(0.01).prefix("± "));
+        });
+        ui.columns(2, |c| {
+            c[0].add(egui::DragValue::new(&mut self.eng.assembly.lsl).speed(0.02).prefix("LSL: "));
+            c[1].add(egui::DragValue::new(&mut self.eng.assembly.usl).speed(0.02).prefix("USL: "));
+        });
+        ui.columns(2, |c| {
+            if soft_button(&mut c[0], "Run 10k Monte-Carlo", TEAL).clicked() {
+                let msg = self.eng.assembly.run_tolerance_analysis();
+                self.set_toast(msg, false);
+            }
+            if c[1].button(if self.eng.assembly.hist_open { "Hide Chart" } else { "Show Chart" }).clicked() {
+                self.eng.assembly.hist_open = !self.eng.assembly.hist_open;
+            }
+        });
+
+        theme.metric_frame().show(ui, |ui| {
+            ui.label(RichText::new(&self.eng.assembly.last_summary).size(10.0).color(theme.muted));
+        });
+    }
+
+    // ===================== HLR Technical Drawing Workbench =====================
+
+    fn show_drawing_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        card_header_band(ui, theme, "Technical Drawings (HLR)", Some(("4-VIEW", VIOLET)));
+
+        let target_id = self.active_target_body_id();
+        let target_name = target_id
+            .and_then(|id| self.doc.bodies.iter().find(|b| b.id == id))
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| "None".into());
+        ui.label(RichText::new(format!("Target Part: {target_name}")).size(10.8).strong().color(theme.text));
+        ui.checkbox(&mut self.eng.drawing.show_hidden, "Show Occluded Hidden Lines (Dashed)");
+
+        if accent_button(ui, "Generate 4-View HLR Sheet", VIOLET, StudioTheme::contrast_ink(VIOLET)).clicked() {
+            if let Some(id) = target_id
+                && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+            {
+                match self.eng.drawing.generate_for_body(&body) {
+                    Ok(msg) => self.set_toast(msg, false),
+                    Err(e) => self.set_toast(e, true),
+                }
+            } else {
+                self.set_toast("Select a B-Rep or Curved Solid first", true);
+            }
+        }
+
+        if !self.eng.drawing.views.is_empty() {
+            ui.columns(2, |c| {
+                if soft_button(&mut c[0], "Export Multi-SVG", GOLD).clicked() {
+                    self.export_hlr_dialog(false);
+                }
+                if soft_button(&mut c[1], "Export Iso .DXF", TEAL).clicked() {
+                    self.export_hlr_dialog(true);
+                }
+            });
+            if ui
+                .button(if self.eng.drawing.preview_open {
+                    "Hide 2D Blueprint Window"
+                } else {
+                    "Open 2D Blueprint Window"
+                })
+                .clicked()
+            {
+                self.eng.drawing.preview_open = !self.eng.drawing.preview_open;
+            }
+        }
+
+        theme.metric_frame().show(ui, |ui| {
+            ui.label(RichText::new(&self.eng.drawing.last_summary).size(10.0).color(theme.muted));
+        });
+    }
+
+    // ===================== CNC CAM & 3D Printing Slicer Workbench =====================
+
+    fn show_cam_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        card_header_band(ui, theme, "CAM & 3D Printing", Some(("RS-274", ORANGE)));
+
+        section_header(ui, "Manufacturing Strategy", None);
+        ui.columns(3, |c| {
+            for (i, (m, lbl)) in [
+                (CamSubMode::Pocket25D, "2.5D Pkt"),
+                (CamSubMode::Surface3Axis, "3-Axis"),
+                (CamSubMode::Waterline, "Waterline"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if toggle_button(&mut c[i], theme, lbl, self.eng.cam.mode == m, ORANGE).clicked() {
+                    self.eng.cam.mode = m;
+                }
+            }
+        });
+        ui.columns(2, |c| {
+            if toggle_button(&mut c[0], theme, "3+2 5-Axis", self.eng.cam.mode == CamSubMode::Indexed5Axis, ORANGE).clicked() {
+                self.eng.cam.mode = CamSubMode::Indexed5Axis;
+            }
+            if toggle_button(&mut c[1], theme, "3D Print Slicer", self.eng.cam.mode == CamSubMode::Additive3DPrint, TEAL).clicked() {
+                self.eng.cam.mode = CamSubMode::Additive3DPrint;
+            }
+        });
+
+        hairline(ui, theme);
+        if self.eng.cam.mode == CamSubMode::Additive3DPrint {
+            section_header(ui, "FDM Additive Slicer Settings", None);
+            ui.columns(2, |c| {
+                c[0].add(egui::DragValue::new(&mut self.eng.cam.layer_height).range(0.08..=1.2).speed(0.02).prefix("Layer: "));
+                c[1].add(egui::DragValue::new(&mut self.eng.cam.infill_density).range(0.05..=0.80).speed(0.02).prefix("Infill: "));
+            });
+            ui.columns(2, |c| {
+                if toggle_button(&mut c[0], theme, "Gyroid TPMS", self.eng.cam.infill_gyroid, TEAL).clicked() {
+                    self.eng.cam.infill_gyroid = true;
+                }
+                if toggle_button(&mut c[1], theme, "Rectilinear", !self.eng.cam.infill_gyroid, TEAL).clicked() {
+                    self.eng.cam.infill_gyroid = false;
+                }
+            });
+        } else {
+            section_header(ui, "Cutting Tool & Step Parameters", None);
+            ui.columns(2, |c| {
+                c[0].add(egui::DragValue::new(&mut self.eng.cam.tool_radius).range(0.05..=2.5).speed(0.02).prefix("Tool R: "));
+                c[1].add(egui::DragValue::new(&mut self.eng.cam.stepover).range(0.1..=2.5).speed(0.05).prefix("Stepover: "));
+            });
+            ui.columns(2, |c| {
+                c[0].add(egui::DragValue::new(&mut self.eng.cam.stepdown).range(0.1..=3.0).speed(0.05).prefix("Stepdown: "));
+                if self.eng.cam.mode == CamSubMode::Indexed5Axis {
+                    c[1].add(egui::DragValue::new(&mut self.eng.cam.tilt_deg).range(5.0..=75.0).speed(1.0).prefix("Tilt A: ").suffix("°"));
+                } else {
+                    c[1].add(egui::DragValue::new(&mut self.eng.cam.safe_z).range(1.0..=20.0).speed(0.2).prefix("Safe Z: "));
+                }
+            });
+        }
+
+        ui.checkbox(&mut self.eng.cam.show_overlay, "Render 3D Toolpath / Layers in Viewport");
+
+        let target_id = self.active_target_body_id();
+        ui.columns(2, |c| {
+            let btn_lbl = if self.eng.cam.mode == CamSubMode::Additive3DPrint {
+                "Slice Solid"
+            } else {
+                "Generate Path"
+            };
+            if accent_button(&mut c[0], btn_lbl, ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
+                if let Some(id) = target_id
+                    && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+                {
+                    match self.eng.cam.generate_for_body(&body) {
+                        Ok(msg) => self.set_toast(msg, false),
+                        Err(e) => self.set_toast(e, true),
+                    }
+                } else {
+                    self.set_toast("Select a solid body first", true);
+                }
+            }
+            if c[1].button("Export G-Code").clicked() {
+                self.export_gcode_dialog();
+            }
+        });
+
+        // Interactive 3D Print Layer Scrubber
+        if let Some(plan) = &self.eng.cam.additive_plan
+            && !plan.layers.is_empty()
+        {
+            let max_l = plan.layers.len() - 1;
+            self.eng.cam.active_layer = self.eng.cam.active_layer.min(max_l);
+            ui.add(
+                egui::Slider::new(&mut self.eng.cam.active_layer, 0..=max_l)
+                    .text(format!("Layer / {max_l}")),
+            );
+            ui.checkbox(&mut self.eng.cam.show_all_layers, "Show All Layers Simultaneously");
+        }
+
+        // Gouge certification badge
+        if let Some(g) = &self.eng.cam.gouge {
+            let col = if g.is_gouge_free { GREEN } else { RED };
+            theme.metric_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "BVH Gouge Check: {} ({} samples, max depth {:.4})",
+                        if g.is_gouge_free { "PASS · 0 GOUGES" } else { "FAIL" },
+                        g.sample_count,
+                        g.max_gouge_depth
+                    ))
+                    .monospace()
+                    .size(9.5)
+                    .color(col),
+                );
+            });
+        }
+
+        theme.metric_frame().show(ui, |ui| {
+            ui.label(RichText::new(&self.eng.cam.last_summary).size(10.0).color(theme.muted));
+            if !self.eng.cam.gcode_preview.is_empty() {
+                let preview: String = self
+                    .eng
+                    .cam
+                    .gcode_preview
+                    .lines()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.separator();
+                ui.label(RichText::new(preview).monospace().size(9.0).color(theme.text));
+            }
+        });
+    }
+
+    // ===================== FEA, Thermal & Generative TopOpt Workbench =====================
+
+    fn show_fea_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        card_header_band(ui, theme, "FEA, Thermal & TopOpt", Some(("3D FEM", RED)));
+
+        ui.columns(3, |c| {
+            for (i, (m, lbl)) in [
+                (FeaSubMode::StaticModal, "Static/Modal"),
+                (FeaSubMode::Thermal, "Thermal"),
+                (FeaSubMode::TopOpt, "SIMP 3D"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if toggle_button(&mut c[i], theme, lbl, self.eng.fea.mode == m, RED).clicked() {
+                    self.eng.fea.mode = m;
+                }
+            }
+        });
+
+        hairline(ui, theme);
+        let target_id = self.active_target_body_id();
+
+        match self.eng.fea.mode {
+            FeaSubMode::StaticModal => {
+                egui::ComboBox::from_id_salt("fea_mat_combo")
+                    .width(268.0)
+                    .selected_text(FeaState::material_label(self.eng.fea.material_idx))
+                    .show_ui(ui, |ui| {
+                        for idx in 0..3 {
+                            ui.selectable_value(&mut self.eng.fea.material_idx, idx, FeaState::material_label(idx));
+                        }
+                    });
+                ui.columns(2, |c| {
+                    if toggle_button(&mut c[0], theme, "TET4 Linear", !self.eng.fea.use_tet10, ACCENT).clicked() {
+                        self.eng.fea.use_tet10 = false;
+                    }
+                    if toggle_button(&mut c[1], theme, "TET10 Quad", self.eng.fea.use_tet10, TEAL).clicked() {
+                        self.eng.fea.use_tet10 = true;
+                    }
+                });
+                ui.add(egui::DragValue::new(&mut self.eng.fea.traction_mpa).range(1.0..=500.0).speed(1.0).prefix("Axial Load: ").suffix(" MPa"));
+                ui.add(egui::Slider::new(&mut self.eng.fea.deform_scale, 1.0..=2000.0).text("Deform ×"));
+                ui.checkbox(&mut self.eng.fea.show_overlay, "Render Tet Mesh & Deformed Overlay");
+
+                if accent_button(ui, "Solve 3D Static + Modal FEA", RED, StudioTheme::contrast_ink(RED)).clicked() {
+                    if let Some(id) = target_id
+                        && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+                    {
+                        match self.eng.fea.run_static_and_modal(&body) {
+                            Ok(msg) => self.set_toast(msg, false),
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    } else {
+                        self.set_toast("Select a solid body for FEA", true);
+                    }
+                }
+                if let Some(st) = &self.eng.fea.static_res {
+                    theme.metric_frame().show(ui, |ui| {
+                        ui.label(RichText::new(format!("Max Displacement: {:.4e}", st.max_displacement)).monospace().size(9.8));
+                        ui.label(RichText::new(format!("Max von Mises:    {:.2} MPa", st.max_von_mises / 1e6)).monospace().size(9.8).color(ORANGE));
+                        if !self.eng.fea.modal_freqs_hz.is_empty() {
+                            let fstr: Vec<String> = self
+                                .eng
+                                .fea
+                                .modal_freqs_hz
+                                .iter()
+                                .enumerate()
+                                .map(|(i, f)| format!("f{}={f:.1} Hz", i + 1))
+                                .collect();
+                            ui.label(RichText::new(format!("Modes: {}", fstr.join(" · "))).monospace().size(9.8).color(TEAL));
+                        }
+                    });
+                }
+            }
+            FeaSubMode::Thermal => {
+                ui.columns(2, |c| {
+                    c[0].add(egui::DragValue::new(&mut self.eng.fea.temp_cold_k).range(200.0..=800.0).prefix("T_cold: ").suffix(" K"));
+                    c[1].add(egui::DragValue::new(&mut self.eng.fea.temp_hot_k).range(200.0..=1200.0).prefix("T_hot: ").suffix(" K"));
+                });
+                if accent_button(ui, "Solve 3D Fourier Thermal", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
+                    if let Some(id) = target_id
+                        && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+                    {
+                        match self.eng.fea.run_thermal(&body) {
+                            Ok(msg) => self.set_toast(msg, false),
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    } else {
+                        self.set_toast("Select a solid body first", true);
+                    }
+                }
+            }
+            FeaSubMode::TopOpt => {
+                section_header(ui, "3D SIMP Generative Cantilever", None);
+                ui.add(egui::Slider::new(&mut self.eng.fea.simp_vol_frac, 0.25..=0.70).text("Target Mass Frac"));
+                ui.add(egui::Slider::new(&mut self.eng.fea.simp_iters, 6..=15).text("OC Iterations"));
+                ui.columns(2, |c| {
+                    if accent_button(&mut c[0], "Run 3D SIMP", RED, StudioTheme::contrast_ink(RED)).clicked() {
+                        match self.eng.fea.run_simp_topopt() {
+                            Ok(msg) => self.set_toast(msg, false),
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    }
+                    if soft_button(&mut c[1], "Insert Smooth Mesh", TEAL).clicked() {
+                        match self.eng.fea.insert_topopt_mesh_into_doc(&mut self.doc) {
+                            Ok((id, msg)) => {
+                                self.sync_doc_changed();
+                                self.select_body(id, false);
+                                self.cam.frame_scene(&self.doc, &self.selected_ids);
+                                self.set_toast(msg, false);
+                            }
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    }
+                });
+                // Live SIMP compliance convergence sparkline
+                if let Some(top) = &self.eng.fea.topopt_res
+                    && top.compliance_history.len() >= 2
+                {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(262.0, 62.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect(rect, CornerRadius::same(6), theme.card_bg, Stroke::new(1.0, theme.divider), egui::StrokeKind::Inside);
+                    let max_c = top.compliance_history.iter().copied().fold(1e-9_f64, f64::max);
+                    let min_c = top.compliance_history.iter().copied().fold(max_c, f64::min) * 0.9;
+                    let span = (max_c - min_c).max(1e-9);
+                    let n = top.compliance_history.len();
+                    let pts: Vec<Pos2> = top
+                        .compliance_history
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &c)| {
+                            let fx = i as f32 / (n - 1) as f32;
+                            let fy = ((c - min_c) / span) as f32;
+                            Pos2::new(
+                                rect.left() + 8.0 + fx * (rect.width() - 16.0),
+                                rect.bottom() - 8.0 - fy * (rect.height() - 20.0),
+                            )
+                        })
+                        .collect();
+                    p.add(egui::Shape::line(pts, Stroke::new(2.0, TEAL)));
+                    p.text(
+                        Pos2::new(rect.left() + 8.0, rect.top() + 5.0),
+                        Align2::LEFT_TOP,
+                        format!("Compliance {:.1} → {:.1}", top.initial_compliance, top.final_compliance),
+                        FontId::monospace(9.2),
+                        theme.text,
+                    );
+                }
+            }
+        }
+
+        theme.metric_frame().show(ui, |ui| {
+            ui.label(RichText::new(&self.eng.fea.last_summary).size(10.0).color(theme.muted));
+        });
+    }
+
+    // ===================== Inspect, Mold, Defeature & Mesh Workbench =====================
+
+    fn show_inspect_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        card_header_band(ui, theme, "Inspect, Mold & Mesh", Some(("Mirtich/QEM", GREEN)));
+
+        let target_id = self.active_target_body_id();
+
+        section_header(ui, "Physical Mass, Distance & Section", None);
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut self.eng.inspect.density).range(0.1..=25.0).speed(0.05).prefix("ρ: "));
+            ui.checkbox(&mut self.eng.inspect.show_principal_axes, "3D Axes");
+        });
+        ui.columns(2, |c| {
+            if accent_button(&mut c[0], "Mass & Inertia", GREEN, StudioTheme::contrast_ink(GREEN)).clicked() {
+                if let Some(id) = target_id
+                    && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+                {
+                    let msg = self.eng.inspect.compute_mass(&body);
+                    self.set_toast(msg, false);
+                } else {
+                    self.set_toast("Select a body first", true);
+                }
+            }
+            if soft_button(&mut c[1], "Measure 2 Bodies", TEAL).clicked() {
+                if self.selected_ids.len() >= 2
+                    && let (Some(a), Some(b)) = (
+                        self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0]).cloned(),
+                        self.doc.bodies.iter().find(|x| x.id == self.selected_ids[1]).cloned(),
+                    )
+                {
+                    match self.eng.inspect.measure_between(&a, &b) {
+                        Ok(msg) => self.set_toast(msg, false),
+                        Err(e) => self.set_toast(e, true),
+                    }
+                } else {
+                    self.set_toast("Shift+Click 2 bodies to measure shortest 3D distance", true);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut self.eng.inspect.section_z).speed(0.1).prefix("Section Z: "));
+            if ui.button("Slice Area").clicked()
+                && let Some(id) = target_id
+                && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+            {
+                let msg = self.eng.inspect.compute_section(&body);
+                self.set_toast(msg, false);
+            }
+        });
+
+        if let Some(mp) = &self.eng.inspect.mass_props {
+            theme.metric_frame().show(ui, |ui| {
+                ui.label(RichText::new(format!("Vol: {:.4} · Mass: {:.3} · Area: {:.3}", mp.volume, mp.mass, mp.surface_area)).monospace().size(9.5));
+                ui.label(RichText::new(format!("CoM: ({:.3}, {:.3}, {:.3})", mp.centroid.x, mp.centroid.y, mp.centroid.z)).monospace().size(9.5));
+                ui.label(RichText::new(format!("I_p: [{:.2}, {:.2}, {:.2}]", mp.principal_moments[0], mp.principal_moments[1], mp.principal_moments[2])).monospace().size(9.5).color(TEAL));
+            });
+        }
+
+        hairline(ui, theme);
+        section_header(ui, "Feature Recognition, Defeature & Mold", None);
+        ui.columns(2, |c| {
+            if soft_button(&mut c[0], "Scan Features/Mold", GOLD).clicked()
+                && let Some(id) = target_id
+                && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+            {
+                match self.eng.inspect.analyze_features_and_mold(&body) {
+                    Ok(msg) => self.set_toast(msg, false),
+                    Err(e) => self.set_toast(e, true),
+                }
+            }
+            if c[1].button("Defeature Blends").clicked()
+                && let Some(id) = target_id
+            {
+                match self.eng.inspect.defeature_body(&mut self.doc, id) {
+                    Ok(msg) => {
+                        self.sync_doc_changed();
+                        self.set_toast(msg, false);
+                    }
+                    Err(e) => self.set_toast(e, true),
+                }
+            }
+        });
+        if ui.button("Split Mold Core & Cavity Halves Into Scene").clicked()
+            && let Some(id) = target_id
+        {
+            match self.eng.inspect.split_mold_into_doc(&mut self.doc, id) {
+                Ok(msg) => {
+                    self.sync_doc_changed();
+                    self.set_toast(msg, false);
+                }
+                Err(e) => self.set_toast(e, true),
+            }
+        }
+
+        hairline(ui, theme);
+        section_header(ui, "Mesh QEM Decimation, Remesh & Repair", None);
+        ui.columns(2, |c| {
+            c[0].add(egui::DragValue::new(&mut self.eng.inspect.qem_keep_ratio).range(0.10..=0.90).speed(0.05).prefix("QEM: "));
+            c[1].add(egui::DragValue::new(&mut self.eng.inspect.remesh_target_edge).range(0.2..=3.0).speed(0.05).prefix("Edge: "));
+        });
+        ui.columns(3, |c| {
+            if c[0].button("Inspect").clicked()
+                && let Some(id) = target_id
+                && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+            {
+                let msg = self.eng.inspect.inspect_mesh_quality(&body);
+                self.set_toast(msg, false);
+            }
+            if soft_button(&mut c[1], "QEM", ORANGE).clicked()
+                && let Some(id) = target_id
+            {
+                match self.eng.inspect.run_qem_decimate(&mut self.doc, id) {
+                    Ok(msg) => {
+                        self.sync_doc_changed();
+                        self.set_toast(msg, false);
+                    }
+                    Err(e) => self.set_toast(e, true),
+                }
+            }
+            if soft_button(&mut c[2], "Remesh", ACCENT).clicked()
+                && let Some(id) = target_id
+            {
+                match self.eng.inspect.run_isotropic_remesh(&mut self.doc, id) {
+                    Ok(msg) => {
+                        self.sync_doc_changed();
+                        self.set_toast(msg, false);
+                    }
+                    Err(e) => self.set_toast(e, true),
+                }
+            }
+        });
+        if ui.button("Auto-Repair Watertight Mesh").clicked()
+            && let Some(id) = target_id
+        {
+            match self.eng.inspect.run_mesh_repair(&mut self.doc, id) {
+                Ok(msg) => {
+                    self.sync_doc_changed();
+                    self.set_toast(msg, false);
+                }
+                Err(e) => self.set_toast(e, true),
+            }
+        }
+
+        theme.metric_frame().show(ui, |ui| {
+            ui.label(RichText::new(&self.eng.inspect.last_summary).size(10.0).color(theme.muted));
+        });
+    }
+
+    // ===================== Floating 2D Technical Windows & Formula Sheet =====================
+
+    /// Renders all open floating engineering sub-windows:
+    /// - `fx` Symbolic Formula Sheet (`ParamSheet`)
+    /// - 4-View HLR Technical Blueprint Viewer
+    /// - 2D Sheet Metal Flat Pattern & Concave Nesting Viewer
+    /// - GD&T Monte-Carlo Tolerance Distribution Histogram
+    pub fn show_engineering_windows(&mut self, ctx: &egui::Context) {
+        let theme = self.theme();
+        self.show_formula_sheet_window(ctx, &theme);
+        self.show_hlr_blueprint_window(ctx, &theme);
+        self.show_sheet_metal_2d_window(ctx, &theme);
+        self.show_tolerance_histogram_window(ctx, &theme);
+    }
+
+    fn show_formula_sheet_window(&mut self, ctx: &egui::Context, theme: &StudioTheme) {
+        if !self.eng.formulas.open {
+            return;
+        }
+        let mut open = self.eng.formulas.open;
+        let mut changed = false;
+        let mut del_idx: Option<usize> = None;
+        let mut apply_to_sm = false;
+
+        egui::Window::new("fx Symbolic Formula & Parameter Sheet")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(430.0)
+            .default_pos(Pos2::new(360.0, 90.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Pure-Rust topological equation evaluator (+, -, *, /, ^, sin/cos/tan/sqrt/min/max/rad/deg/pi)")
+                        .size(9.8)
+                        .color(theme.muted),
+                );
+                hairline(ui, theme);
+
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    for (i, row) in self.eng.formulas.rows.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            let r1 = ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(92.0));
+                            ui.label(RichText::new("=").monospace().color(theme.muted));
+                            let r2 = ui.add(egui::TextEdit::singleline(&mut row.expr).desired_width(172.0));
+                            if r1.changed() || r2.changed() {
+                                changed = true;
+                            }
+                            let val_txt = self
+                                .eng
+                                .formulas
+                                .evaluated
+                                .get(row.name.trim())
+                                .map(|v| format!("{v:.3}"))
+                                .unwrap_or_else(|| "ERR".into());
+                            ui.label(RichText::new(format!("→ {val_txt}")).monospace().size(10.2).color(TEAL));
+                            if ui.small_button("×").clicked() {
+                                del_idx = Some(i);
+                            }
+                        });
+                    }
+                });
+
+                if let Some(i) = del_idx {
+                    self.eng.formulas.rows.remove(i);
+                    changed = true;
+                }
+
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.eng.formulas.new_name).desired_width(92.0).hint_text("param_name"));
+                    ui.label("=");
+                    ui.add(egui::TextEdit::singleline(&mut self.eng.formulas.new_expr).desired_width(172.0).hint_text("e.g. base_w * 0.5"));
+                    if soft_button(ui, "+ Add", TEAL).clicked()
+                        && !self.eng.formulas.new_name.trim().is_empty()
+                        && !self.eng.formulas.new_expr.trim().is_empty()
+                    {
+                        let n = std::mem::take(&mut self.eng.formulas.new_name);
+                        let e = std::mem::take(&mut self.eng.formulas.new_expr);
+                        self.eng.formulas.rows.push(FormulaRow { name: n, expr: e });
+                        changed = true;
+                    }
+                });
+
+                if changed {
+                    self.eng.formulas.recompute();
+                }
+
+                if let Some(err) = &self.eng.formulas.error {
+                    ui.label(RichText::new(format!("⚠ {err}")).size(10.2).color(RED));
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("✓ All equations solved cleanly").size(10.0).color(GREEN));
+                        if ui.button("Apply to Sheet Metal").clicked() {
+                            apply_to_sm = true;
+                        }
+                    });
+                }
+            });
+
+        self.eng.formulas.open = open;
+        if apply_to_sm {
+            if let Some(&w) = self.eng.formulas.evaluated.get("base_w") {
+                self.eng.sheet_metal.base_width = w.clamp(10.0, 200.0);
+            }
+            if let Some(&d) = self.eng.formulas.evaluated.get("base_d") {
+                self.eng.sheet_metal.base_length = d.clamp(10.0, 200.0);
+            }
+            if let Some(&t) = self.eng.formulas.evaluated.get("wall_t") {
+                self.eng.sheet_metal.thickness = t.clamp(0.5, 8.0);
+            }
+            if let Some(&fh) = self.eng.formulas.evaluated.get("flange_h") {
+                self.eng.sheet_metal.right_flange_len = fh.clamp(0.0, 80.0);
+            }
+            self.set_toast("Applied evaluated ParamSheet dimensions to Sheet Metal workbench", false);
+        }
+    }
+
+    fn show_hlr_blueprint_window(&mut self, ctx: &egui::Context, theme: &StudioTheme) {
+        if !self.eng.drawing.preview_open || self.eng.drawing.views.is_empty() {
+            return;
+        }
+        let mut open = self.eng.drawing.preview_open;
+        let show_hidden = self.eng.drawing.show_hidden;
+        let title = self.eng.drawing.part_title.clone();
+        let views = self.eng.drawing.views.clone();
+        let mut do_svg = false;
+        let mut do_dxf = false;
+
+        egui::Window::new(format!("2D Technical Drawing — {title} (4-View HLR)"))
+            .open(&mut open)
+            .resizable(true)
+            .default_size(Vec2::new(660.0, 480.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if soft_button(ui, "Export .SVG", GOLD).clicked() {
+                        do_svg = true;
+                    }
+                    if soft_button(ui, "Export .DXF", TEAL).clicked() {
+                        do_dxf = true;
+                    }
+                    ui.label(RichText::new("Solid = Visible · Dashed = Hidden · Cyan = Silhouette").size(10.0).color(theme.muted));
+                });
+                let avail = ui.available_size().max(Vec2::new(320.0, 240.0));
+                let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+                let p = ui.painter_at(rect);
+                let paper = match theme.mode {
+                    ThemeMode::Dark => Color32::from_rgb(20, 24, 32),
+                    ThemeMode::Light => Color32::from_rgb(252, 253, 255),
+                };
+                p.rect(rect, CornerRadius::same(4), paper, Stroke::new(1.2, theme.border), egui::StrokeKind::Inside);
+
+                let hw = rect.width() * 0.5;
+                let hh = rect.height() * 0.5;
+                let cells = [
+                    Rect::from_min_size(rect.min, Vec2::new(hw, hh)),
+                    Rect::from_min_size(Pos2::new(rect.left() + hw, rect.top()), Vec2::new(hw, hh)),
+                    Rect::from_min_size(Pos2::new(rect.left(), rect.top() + hh), Vec2::new(hw, hh)),
+                    Rect::from_min_size(Pos2::new(rect.left() + hw, rect.top() + hh), Vec2::new(hw, hh)),
+                ];
+                let labels = ["TOP", "FRONT", "RIGHT", "ISOMETRIC"];
+                for (i, cell) in cells.iter().enumerate() {
+                    p.rect_stroke(*cell, CornerRadius::ZERO, Stroke::new(0.8, theme.divider), egui::StrokeKind::Inside);
+                    p.text(
+                        Pos2::new(cell.left() + 8.0, cell.top() + 6.0),
+                        Align2::LEFT_TOP,
+                        labels[i],
+                        FontId::monospace(10.0),
+                        theme.accent,
+                    );
+                    if let Some(view) = views.get(i) {
+                        paint_hlr_view(&p, cell.shrink(18.0), view, show_hidden, theme);
+                    }
+                }
+            });
+        self.eng.drawing.preview_open = open;
+        if do_svg {
+            self.export_hlr_dialog(false);
+        }
+        if do_dxf {
+            self.export_hlr_dialog(true);
+        }
+    }
+
+    fn show_sheet_metal_2d_window(&mut self, ctx: &egui::Context, theme: &StudioTheme) {
+        if !self.eng.sheet_metal.preview_open {
+            return;
+        }
+        let mut open = self.eng.sheet_metal.preview_open;
+        let mut do_dxf = false;
+
+        egui::Window::new("Sheet Metal 2D Flat Pattern & Concave Nesting")
+            .open(&mut open)
+            .resizable(true)
+            .default_size(Vec2::new(620.0, 420.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if toggle_button(ui, theme, "Flat Pattern", !self.eng.sheet_metal.show_nesting_tab, TEAL).clicked() {
+                        self.eng.sheet_metal.show_nesting_tab = false;
+                    }
+                    if toggle_button(ui, theme, "2D Nested Sheet", self.eng.sheet_metal.show_nesting_tab, ACCENT).clicked() {
+                        self.eng.sheet_metal.show_nesting_tab = true;
+                    }
+                    if soft_button(ui, "Export .DXF", GOLD).clicked() {
+                        do_dxf = true;
+                    }
+                });
+                let avail = ui.available_size().max(Vec2::new(300.0, 220.0));
+                let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+                let p = ui.painter_at(rect);
+                p.rect(rect, CornerRadius::same(4), theme.card_bg, Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
+
+                if self.eng.sheet_metal.show_nesting_tab {
+                    if let Some(nest) = &self.eng.sheet_metal.nesting {
+                        paint_nesting_2d(&p, rect.shrink(16.0), nest, theme);
+                    } else {
+                        p.text(rect.center(), Align2::CENTER_CENTER, "Click 'Run 2D Nesting' in Inspector", FontId::proportional(12.0), theme.muted);
+                    }
+                } else if let Some(flat) = &self.eng.sheet_metal.flat_pattern {
+                    paint_flat_pattern_2d(&p, rect.shrink(16.0), flat, theme);
+                } else {
+                    p.text(rect.center(), Align2::CENTER_CENTER, "Click 'Unfold 2D Flat' in Inspector", FontId::proportional(12.0), theme.muted);
+                }
+            });
+        self.eng.sheet_metal.preview_open = open;
+        if do_dxf {
+            self.export_sheet_metal_dxf_dialog();
+        }
+    }
+
+    fn show_tolerance_histogram_window(&mut self, ctx: &egui::Context, theme: &StudioTheme) {
+        if !self.eng.assembly.hist_open {
+            return;
+        }
+        let Some(rep) = self.eng.assembly.tol_report.clone() else {
+            return;
+        };
+        let mut open = self.eng.assembly.hist_open;
+        let hist = self.eng.assembly.tol_histogram.clone();
+        let lsl = self.eng.assembly.lsl;
+        let usl = self.eng.assembly.usl;
+
+        egui::Window::new("GD&T Monte-Carlo Tolerance Stack-Up Distribution")
+            .open(&mut open)
+            .resizable(true)
+            .default_size(Vec2::new(480.0, 270.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Nom: {:.3} mm", rep.nominal_gap)).monospace().color(theme.text));
+                    ui.label(RichText::new(format!("RSS σ: {:.4}", rep.rss_std_dev)).monospace().color(TEAL));
+                    ui.label(RichText::new(format!("MC σ: {:.4}", rep.mc_std_dev)).monospace().color(ACCENT));
+                    ui.label(RichText::new(format!("Cpk: {:.2} · Yield: {:.2}%", rep.cpk.unwrap_or(0.0), rep.yield_pct)).monospace().strong().color(GREEN));
+                });
+                let avail = ui.available_size().max(Vec2::new(300.0, 140.0));
+                let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+                let p = ui.painter_at(rect);
+                p.rect(rect, CornerRadius::same(6), theme.card_bg, Stroke::new(1.0, theme.divider), egui::StrokeKind::Inside);
+
+                let inner = rect.shrink(18.0);
+                let max_h = hist.iter().copied().max().unwrap_or(1).max(1) as f32;
+                let bw = inner.width() / (hist.len().max(1) as f32);
+                for (i, &cnt) in hist.iter().enumerate() {
+                    let h = (cnt as f32 / max_h) * inner.height();
+                    let bar = Rect::from_min_max(
+                        Pos2::new(inner.left() + i as f32 * bw + 1.0, inner.bottom() - h),
+                        Pos2::new(inner.left() + (i + 1) as f32 * bw - 1.0, inner.bottom()),
+                    );
+                    p.rect_filled(bar, CornerRadius::same(2), Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 190));
+                }
+                let lo = rep.worst_case_min.min(lsl) - 0.05;
+                let hi = rep.worst_case_max.max(usl) + 0.05;
+                let span = (hi - lo).max(1e-6);
+                let x_of = |v: f64| inner.left() + (((v - lo) / span) as f32) * inner.width();
+                for (val, col, lbl) in [(lsl, RED, "LSL"), (rep.nominal_gap, GOLD, "NOM"), (usl, RED, "USL")] {
+                    let x = x_of(val).clamp(inner.left(), inner.right());
+                    p.line_segment([Pos2::new(x, inner.top()), Pos2::new(x, inner.bottom())], Stroke::new(1.6, col));
+                    p.text(Pos2::new(x + 3.0, inner.top()), Align2::LEFT_TOP, lbl, FontId::monospace(9.0), col);
+                }
+            });
+        self.eng.assembly.hist_open = open;
+    }
+}
+
+fn paint_hlr_view(
+    p: &egui::Painter,
+    rect: Rect,
+    view: &HlrDrawing,
+    show_hidden: bool,
+    theme: &StudioTheme,
+) {
+    if view.segments.is_empty() {
+        return;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for s in &view.segments {
+        for pt in [s.start, s.end] {
+            min_x = min_x.min(pt.x);
+            max_x = max_x.max(pt.x);
+            min_y = min_y.min(pt.y);
+            max_y = max_y.max(pt.y);
+        }
+    }
+    let span_x = (max_x - min_x).max(1e-4);
+    let span_y = (max_y - min_y).max(1e-4);
+    let scale = ((rect.width() as f64) / span_x).min((rect.height() as f64) / span_y) * 0.92;
+    let cx = 0.5 * (min_x + max_x);
+    let cy = 0.5 * (min_y + max_y);
+    let map = |pt: DVec2| {
+        Pos2::new(
+            rect.center().x + ((pt.x - cx) * scale) as f32,
+            rect.center().y - ((pt.y - cy) * scale) as f32,
+        )
+    };
+
+    for s in &view.segments {
+        if s.visibility == EdgeVisibility::Hidden && !show_hidden {
+            continue;
+        }
+        let a = map(s.start);
+        let b = map(s.end);
+        match s.visibility {
+            EdgeVisibility::Visible => {
+                let col = if s.kind == EdgeKind::Silhouette { TEAL } else { theme.text };
+                p.line_segment([a, b], Stroke::new(1.5, col));
+            }
+            EdgeVisibility::Hidden => {
+                draw_dashed_line(p, a, b, 5.0, 4.0, Stroke::new(1.0, theme.muted));
+            }
+        }
+    }
+}
+
+fn paint_flat_pattern_2d(
+    p: &egui::Painter,
+    rect: Rect,
+    flat: &kernel_sheetmetal::FlatPattern2D,
+    theme: &StudioTheme,
+) {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut touch = |pt: DVec2| {
+        min_x = min_x.min(pt.x);
+        max_x = max_x.max(pt.x);
+        min_y = min_y.min(pt.y);
+        max_y = max_y.max(pt.y);
+    };
+    for poly in &flat.panel_polygons {
+        for &pt in poly {
+            touch(pt);
+        }
+    }
+    for bl in &flat.bend_lines {
+        touch(bl.start);
+        touch(bl.end);
+    }
+    if !min_x.is_finite() {
+        return;
+    }
+    let scale = ((rect.width() as f64) / (max_x - min_x).max(1.0))
+        .min((rect.height() as f64) / (max_y - min_y).max(1.0))
+        * 0.90;
+    let cx = 0.5 * (min_x + max_x);
+    let cy = 0.5 * (min_y + max_y);
+    let map = |pt: DVec2| {
+        Pos2::new(
+            rect.center().x + ((pt.x - cx) * scale) as f32,
+            rect.center().y - ((pt.y - cy) * scale) as f32,
+        )
+    };
+
+    for poly in &flat.panel_polygons {
+        for k in 0..poly.len() {
+            let a = map(poly[k]);
+            let b = map(poly[(k + 1) % poly.len()]);
+            p.line_segment([a, b], Stroke::new(2.0, theme.text));
+        }
+    }
+    for cut in &flat.cutouts {
+        for k in 0..cut.len() {
+            let a = map(cut[k]);
+            let b = map(cut[(k + 1) % cut.len()]);
+            p.line_segment([a, b], Stroke::new(1.5, GOLD));
+        }
+    }
+    for bl in &flat.bend_lines {
+        let col = match bl.direction {
+            BendDirection::Up => TEAL,
+            BendDirection::Down => ORANGE,
+        };
+        draw_dashed_line(p, map(bl.start), map(bl.end), 6.0, 4.0, Stroke::new(1.6, col));
+    }
+    p.text(
+        Pos2::new(rect.left() + 4.0, rect.bottom() - 4.0),
+        Align2::LEFT_BOTTOM,
+        format!(
+            "Flat Area: {:.1} mm² · Bends: {} (Teal=UP, Orange=DOWN) · Reliefs: {}",
+            flat.total_area,
+            flat.bend_lines.len(),
+            flat.reliefs.len()
+        ),
+        FontId::monospace(9.8),
+        theme.muted,
+    );
+}
+
+fn paint_nesting_2d(
+    p: &egui::Painter,
+    rect: Rect,
+    nest: &kernel_sheetmetal::NestingReport,
+    theme: &StudioTheme,
+) {
+    let sw = nest.sheet_width.max(1.0);
+    let sh = nest.sheet_height.max(1.0);
+    let scale = ((rect.width() as f64) / sw).min((rect.height() as f64) / sh) * 0.90;
+    let map = |pt: DVec2| {
+        Pos2::new(
+            rect.center().x + ((pt.x - sw * 0.5) * scale) as f32,
+            rect.center().y - ((pt.y - sh * 0.5) * scale) as f32,
+        )
+    };
+    let sheet_rect = Rect::from_two_pos(map(DVec2::ZERO), map(DVec2::new(sw, sh)));
+    p.rect_stroke(sheet_rect, CornerRadius::ZERO, Stroke::new(1.6, theme.border_hi), egui::StrokeKind::Inside);
+
+    let cols = [TEAL, ACCENT, GOLD, ORANGE, VIOLET, GREEN];
+    for (idx, pl) in nest.placements.iter().enumerate() {
+        let col = cols[idx % cols.len()];
+        let pts = &pl.placed_polygon;
+        for k in 0..pts.len() {
+            p.line_segment([map(pts[k]), map(pts[(k + 1) % pts.len()])], Stroke::new(2.0, col));
+        }
+        let center = (pl.bbox_min + pl.bbox_max) * 0.5;
+        p.text(
+            map(center),
+            Align2::CENTER_CENTER,
+            format!("{} ({:.0}°)", pl.part_id, pl.rotation_deg),
+            FontId::monospace(9.0),
+            col,
+        );
+    }
+    p.text(
+        Pos2::new(rect.left() + 4.0, rect.bottom() - 4.0),
+        Align2::LEFT_BOTTOM,
+        format!(
+            "Sheet {:.0}×{:.0} mm · Placed: {} · Strip Utilization: {:.1}%",
+            sw,
+            sh,
+            nest.placements.len(),
+            nest.strip_utilization * 100.0
+        ),
+        FontId::monospace(9.8),
+        theme.muted,
+    );
+}
+
+fn draw_dashed_line(
+    p: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    dash: f32,
+    gap: f32,
+    stroke: Stroke,
+) {
+    let delta = b - a;
+    let len = delta.length();
+    if len < 0.5 {
+        return;
+    }
+    let dir = delta / len;
+    let step = dash + gap;
+    let mut t = 0.0;
+    while t < len {
+        let t1 = (t + dash).min(len);
+        p.line_segment([a + dir * t, a + dir * t1], stroke);
+        t += step;
+    }
+}

@@ -24,13 +24,20 @@ use kernel_geom::{
     sweep_one_rail_positioned, sweep_two_rails,
 };
 use kernel_io::{
-    export_bezier_surfaces_step, export_brep_solid_step, export_mesh_glb, export_mesh_stl_binary,
-    export_nurbs_surfaces_step, export_trimmed_brep_step, import_step_ap242,
+    export_bezier_surfaces_step, export_brep_solid_step, export_mesh_3mf_zip, export_mesh_glb,
+    export_mesh_obj, export_mesh_ply_ascii, export_mesh_ply_binary, export_mesh_stl_binary,
+    export_nurbs_iges, export_nurbs_surfaces_step, export_trimmed_brep_step, import_iges_file,
+    import_mesh_obj, import_mesh_ply, import_step_ap242,
 };
 use kernel_math::{DVec2, DVec3, DVec4, IntervalBox3};
+use kernel_mesh::compute_mass_properties;
 use kernel_sdf::{
     GyroidLattice, SdfBox, SdfCylinder, SmoothIntersect, SmoothSubtract, SparseDualContourConfig,
     extract_dual_contour_sparse, extract_isosurface,
+};
+use kernel_sdk::{
+    decode_brep_solid_binary, decode_trimmed_solid_binary, encode_brep_solid_binary,
+    encode_trimmed_solid_binary,
 };
 #[cfg(test)]
 use kernel_sdk::viewer::{
@@ -154,6 +161,12 @@ pub enum BodyKind {
         polynomial: bool,
     },
     SdfField(SdfBodySpec),
+    PolygonMesh {
+        positions: Vec<DVec3>,
+        normals: Vec<DVec3>,
+        triangles: Vec<[u32; 3]>,
+        source: String,
+    },
 }
 
 /// Explicit kernel geometry representation descriptor shown in the Outliner, Inspector, and Rep shader.
@@ -187,6 +200,7 @@ impl BodyKind {
             Self::MultiSided { .. } => "xNURBS",
             Self::SubdCage { .. } => "SubD",
             Self::SdfField(_) => "SDF",
+            Self::PolygonMesh { .. } => "Mesh",
         }
     }
 
@@ -286,6 +300,15 @@ impl BodyKind {
                 ops: "✓ Binary STL (3D Print)  ✓ GLB / OBJ  ✗ STEP  ✗ B-Rep Ops",
                 rgb: [0.98, 0.44, 0.52], // Rose Coral
             },
+            Self::PolygonMesh { .. } => RepInfo {
+                pill: "POLY MESH",
+                category: "polygon",
+                title: "Indexed Polygon Triangle Mesh",
+                topology: "Indexed Triangle Surface Mesh (OBJ / PLY / QEM / Remesh / SIMP)",
+                math: "Direct Indexed Triangle Mesh (QEM, Botsch-Kobbelt Remesh, SIMP SDF)",
+                ops: "✓ QEM Decimate  ✓ Isotropic Remesh  ✓ Repair  ✓ 3MF / STL / OBJ / PLY / GLB",
+                rgb: [0.96, 0.48, 0.42], // Warm Coral
+            },
         }
     }
 }
@@ -359,6 +382,123 @@ impl StudioDoc {
         doc.undo_stack.clear();
         doc.redo_stack.clear();
         doc
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Inserts a newly generated closed `BRep` solid into the document with undo history.
+    pub fn insert_brep_solid(&mut self, name: impl Into<String>, brep: BRep, solid: SolidId) -> u64 {
+        let t0 = Instant::now();
+        self.push_undo();
+        let kind = BodyKind::SolidBRep { brep, solid };
+        let cache = build_display_cache(&kind);
+        let id = self.alloc_id();
+        let name = name.into();
+        let color = self.next_color();
+        self.bodies.push(SceneBody {
+            id,
+            name: name.clone(),
+            visible: true,
+            locked: false,
+            group: None,
+            color,
+            kind,
+            cache,
+        });
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_message = format!("Inserted B-Rep solid '{name}' (#{id})");
+        id
+    }
+
+    /// Inserts an indexed polygon mesh (SIMP TopOpt, QEM, Remesh, OBJ/PLY import) with undo history.
+    pub fn insert_polygon_mesh(
+        &mut self,
+        name: impl Into<String>,
+        positions: Vec<DVec3>,
+        normals: Vec<DVec3>,
+        triangles: Vec<[u32; 3]>,
+        source: impl Into<String>,
+    ) -> u64 {
+        let t0 = Instant::now();
+        self.push_undo();
+        let kind = BodyKind::PolygonMesh {
+            positions,
+            normals,
+            triangles,
+            source: source.into(),
+        };
+        let cache = build_display_cache(&kind);
+        let id = self.alloc_id();
+        let name = name.into();
+        let color = self.next_color();
+        self.bodies.push(SceneBody {
+            id,
+            name: name.clone(),
+            visible: true,
+            locked: false,
+            group: None,
+            color,
+            kind,
+            cache,
+        });
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_message = format!("Inserted polygon mesh '{name}' (#{id})");
+        id
+    }
+
+    /// Replaces an existing body's geometry with a modified `BRep` solid (undo-tracked).
+    pub fn replace_body_brep(
+        &mut self,
+        id: u64,
+        brep: BRep,
+        solid: SolidId,
+        msg: impl Into<String>,
+    ) -> Result<String, String> {
+        let t0 = Instant::now();
+        let idx = self.find_idx(id)?;
+        self.push_undo();
+        let kind = BodyKind::SolidBRep { brep, solid };
+        let cache = build_display_cache(&kind);
+        self.bodies[idx].kind = kind;
+        self.bodies[idx].cache = cache;
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let m = msg.into();
+        self.last_message = m.clone();
+        Ok(m)
+    }
+
+    /// Replaces an existing body's geometry with a processed polygon mesh (QEM / Remesh / Repair).
+    pub fn replace_body_mesh(
+        &mut self,
+        id: u64,
+        positions: Vec<DVec3>,
+        normals: Vec<DVec3>,
+        triangles: Vec<[u32; 3]>,
+        source: impl Into<String>,
+        msg: impl Into<String>,
+    ) -> Result<String, String> {
+        let t0 = Instant::now();
+        let idx = self.find_idx(id)?;
+        self.push_undo();
+        let kind = BodyKind::PolygonMesh {
+            positions,
+            normals,
+            triangles,
+            source: source.into(),
+        };
+        let cache = build_display_cache(&kind);
+        self.bodies[idx].kind = kind;
+        self.bodies[idx].cache = cache;
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let m = msg.into();
+        self.last_message = m.clone();
+        Ok(m)
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -2870,7 +3010,8 @@ impl StudioDoc {
                 let refs: Vec<&BezierSurface> = poly.patches.iter().collect();
                 Ok((stem.clone(), export_bezier_surfaces_step(&stem, &refs)))
             }
-            BodyKind::SdfField(_) => Err("SDF voxel meshes export to STL / GLB / OBJ (not analytic STEP)".into()),
+            BodyKind::SdfField(_) => Err("SDF voxel meshes export to STL / GLB / OBJ / 3MF / PLY (not analytic STEP)".into()),
+            BodyKind::PolygonMesh { .. } => Err("Polygon meshes export to STL / GLB / OBJ / 3MF / PLY (convert to B-Rep first for STEP)".into()),
         }
     }
 
@@ -3103,20 +3244,211 @@ impl StudioDoc {
     /// Exports a specific body (or all visible bodies merged) to Wavefront `.obj`.
     pub fn export_obj(&self, id: Option<u64>) -> Result<(String, String), String> {
         let (stem, (pos, nrm, tris)) = self.collect_mesh_for_export(id)?;
-        let mut out = String::with_capacity(pos.len() * 64);
-        let _ = writeln!(out, "# Aether Kernel — Aether Studio Export");
-        let _ = writeln!(out, "o {stem}");
-        for p in &pos {
-            let _ = writeln!(out, "v {:.9} {:.9} {:.9}", p.x, p.y, p.z);
-        }
-        for n in &nrm {
-            let _ = writeln!(out, "vn {:.9} {:.9} {:.9}", n.x, n.y, n.z);
-        }
-        for &[a, b, c] in &tris {
-            let (i, j, k) = (a + 1, b + 1, c + 1);
-            let _ = writeln!(out, "f {i}//{i} {j}//{j} {k}//{k}");
-        }
+        let nrm_opt = if nrm.len() == pos.len() { Some(nrm.as_slice()) } else { None };
+        let out = export_mesh_obj(&stem, &pos, nrm_opt, &tris);
         Ok((stem, out))
+    }
+
+    /// Exports a specific body (or all visible bodies merged) to a PKZIP `.3mf` OPC package.
+    pub fn export_3mf(&self, id: Option<u64>) -> Result<(String, Vec<u8>), String> {
+        let (stem, (pos, _nrm, tris)) = self.collect_mesh_for_export(id)?;
+        Ok((stem.clone(), export_mesh_3mf_zip(&stem, &pos, &tris)))
+    }
+
+    /// Exports a specific body (or all visible bodies merged) to Stanford `.ply` (binary or ASCII).
+    pub fn export_ply(&self, id: Option<u64>, binary: bool) -> Result<(String, Vec<u8>), String> {
+        let (stem, (pos, _nrm, tris)) = self.collect_mesh_for_export(id)?;
+        let bytes = if binary {
+            export_mesh_ply_binary(&pos, None, &tris)
+        } else {
+            export_mesh_ply_ascii(&pos, None, &tris).into_bytes()
+        };
+        Ok((stem, bytes))
+    }
+
+    /// Exports NURBS / Class-A surfaces & curves to strict 80-column IGES 5.3 (`.igs`).
+    pub fn export_iges(&self, id: Option<u64>) -> Result<(String, String), String> {
+        let body = self
+            .select_export_body(id)
+            .ok_or_else(|| "No visible geometry to export as IGES 5.3".to_string())?;
+        let stem = sanitize_stem(&body.name);
+        let mut owned_surfs: Vec<NurbsSurface> = Vec::new();
+        let mut owned_curves: Vec<NurbsCurve> = Vec::new();
+        match &body.kind {
+            BodyKind::NurbsGroup { surfaces, .. } => owned_surfs.extend(surfaces.iter().cloned()),
+            BodyKind::BezierGroup { patches, .. } => {
+                owned_surfs.extend(patches.iter().map(BezierSurface::to_nurbs));
+            }
+            BodyKind::Curve3D { curve, .. } => owned_curves.push(curve.clone()),
+            BodyKind::SubdCage { net, levels, .. } => {
+                let poly = subd_to_polynomial_g2_patches(net, *levels)
+                    .map_err(|e| format!("SubD IGES export failed: {e:?}"))?;
+                owned_surfs.extend(poly.patches.iter().map(BezierSurface::to_nurbs));
+            }
+            BodyKind::SolidBRep { brep, solid } => {
+                // Convert every planar B-Rep face bbox into a bilinear NURBS surface patch
+                if let Some(s) = brep.solids.get(*solid) {
+                    for &fid in &s.faces {
+                        if let Some(face) = brep.faces.get(fid)
+                            && face.vertices.len() >= 3
+                        {
+                            let pts: Vec<DVec3> = face
+                                .vertices
+                                .iter()
+                                .filter_map(|&vid| brep.vertices.get(vid).map(|v| v.point))
+                                .collect();
+                            if pts.len() >= 3 {
+                                let p0 = pts[0];
+                                let p1 = pts[1];
+                                let p2 = pts[2];
+                                let p3 = if pts.len() >= 4 { pts[3] } else { p2 };
+                                if let Ok(bz) = BezierSurface::new(1, 1, vec![p0, p3, p1, p2]) {
+                                    owned_surfs.push(bz.to_nurbs());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            BodyKind::CurvedTrimmed { tbrep, solid } => {
+                for &fid in &solid.faces {
+                    if let Some(f) = tbrep.faces.get(fid)
+                        && let SurfaceGeom::Nurbs(ns) = &f.surface
+                    {
+                        owned_surfs.push(ns.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if owned_surfs.is_empty() && owned_curves.is_empty() {
+            return Err("Select a NURBS, Class-A, SubD, Curve, or B-Rep body to export IGES 5.3".into());
+        }
+        let s_refs: Vec<&NurbsSurface> = owned_surfs.iter().collect();
+        let c_refs: Vec<&NurbsCurve> = owned_curves.iter().collect();
+        Ok((stem.clone(), export_nurbs_iges(&stem, &s_refs, &c_refs)))
+    }
+
+    /// Exports the selected solid to native CRC32-verified binary `.aetherb`.
+    pub fn export_aetherb(&self, id: Option<u64>) -> Result<(String, Vec<u8>), String> {
+        let body = self
+            .select_export_body(id)
+            .ok_or_else(|| "Select a B-Rep or Curved Solid to save as .aetherb".to_string())?;
+        let stem = sanitize_stem(&body.name);
+        match &body.kind {
+            BodyKind::SolidBRep { brep, solid } => encode_brep_solid_binary(brep, *solid)
+                .map(|bytes| (stem, bytes))
+                .map_err(|e| format!("Binary .aetherb export failed: {e}")),
+            BodyKind::CurvedTrimmed { tbrep, solid } => encode_trimmed_solid_binary(tbrep, solid)
+                .map(|bytes| (stem, bytes))
+                .map_err(|e| format!("Binary .aetherb export failed: {e}")),
+            _ => Err("Native .aetherb saves exact B-Rep or Curved Trimmed solids".into()),
+        }
+    }
+
+    /// Imports a CRC32-verified binary `.aetherb` solid (`SolidBRep` or `CurvedTrimmed`).
+    pub fn import_aetherb_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<String, String> {
+        let t0 = Instant::now();
+        if let Ok((brep, sid)) = decode_brep_solid_binary(bytes) {
+            let id = self.insert_brep_solid(name, brep, sid);
+            self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok(format!("Opened .aetherb B-Rep solid '{name}' (#{id})"));
+        }
+        if let Ok((tbrep, solid)) = decode_trimmed_solid_binary(bytes) {
+            self.push_undo();
+            let kind = BodyKind::CurvedTrimmed { tbrep, solid };
+            let cache = build_display_cache(&kind);
+            let id = self.alloc_id();
+            let color = self.next_color();
+            self.bodies.push(SceneBody {
+                id,
+                name: name.to_string(),
+                visible: true,
+                locked: false,
+                group: None,
+                color,
+                kind,
+                cache,
+            });
+            self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok(format!("Opened .aetherb Curved Solid '{name}' (#{id})"));
+        }
+        Err("Failed to decode .aetherb file (invalid header or CRC32 checksum mismatch)".into())
+    }
+
+    /// Imports rational NURBS surfaces and curves from an IGES 5.3 (`.igs` / `.iges`) file.
+    pub fn import_iges_text(&mut self, name: &str, text: &str) -> Result<String, String> {
+        let t0 = Instant::now();
+        let imp = import_iges_file(text).map_err(|e| format!("IGES import failed: {e}"))?;
+        if imp.surfaces.is_empty() && imp.curves.is_empty() {
+            return Err("IGES file contained no Type 128 NURBS surfaces or Type 126 curves".into());
+        }
+        self.push_undo();
+        let mut added = 0usize;
+        if !imp.surfaces.is_empty() {
+            let kind = BodyKind::NurbsGroup {
+                surfaces: imp.surfaces,
+                extra_mesh: None,
+            };
+            let cache = build_display_cache(&kind);
+            let id = self.alloc_id();
+            let color = self.next_color();
+            self.bodies.push(SceneBody {
+                id,
+                name: format!("{name} (IGES Surfs)"),
+                visible: true,
+                locked: false,
+                group: None,
+                color,
+                kind,
+                cache,
+            });
+            added += 1;
+        }
+        for (ci, curve) in imp.curves.into_iter().enumerate() {
+            let closed = (curve.evaluate(0.0).point - curve.evaluate(1.0).point).length() < 1e-4;
+            let kind = BodyKind::Curve3D { curve, closed };
+            let cache = build_display_cache(&kind);
+            let id = self.alloc_id();
+            let color = self.next_color();
+            self.bodies.push(SceneBody {
+                id,
+                name: format!("{name} Curve {}", ci + 1),
+                visible: true,
+                locked: false,
+                group: None,
+                color,
+                kind,
+                cache,
+            });
+            added += 1;
+        }
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let msg = format!("Imported IGES 5.3 '{name}' ({added} body/bodies)");
+        self.last_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Imports an indexed triangle mesh from Wavefront `.obj` text.
+    pub fn import_obj_text(&mut self, name: &str, text: &str) -> Result<String, String> {
+        let mesh = import_mesh_obj(text);
+        if mesh.positions.is_empty() || mesh.triangles.is_empty() {
+            return Err("OBJ file contained no valid vertices or faces".into());
+        }
+        let n_tris = mesh.triangles.len();
+        let id = self.insert_polygon_mesh(name, mesh.positions, mesh.normals, mesh.triangles, "Wavefront OBJ");
+        Ok(format!("Imported OBJ '{name}' (#{id}, {n_tris} tris)"))
+    }
+
+    /// Imports an indexed triangle mesh from Stanford `.ply` (ASCII or Binary Little-Endian).
+    pub fn import_ply_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<String, String> {
+        let mesh = import_mesh_ply(bytes).map_err(|e| format!("PLY import failed: {e}"))?;
+        if mesh.positions.is_empty() || mesh.triangles.is_empty() {
+            return Err("PLY file contained no valid vertices or faces".into());
+        }
+        let n_tris = mesh.triangles.len();
+        let id = self.insert_polygon_mesh(name, mesh.positions, mesh.normals, mesh.triangles, "Stanford PLY");
+        Ok(format!("Imported PLY '{name}' (#{id}, {n_tris} tris)"))
     }
 
     fn select_export_body(&self, id: Option<u64>) -> Option<&SceneBody> {
@@ -3415,6 +3747,90 @@ fn build_display_cache(kind: &BodyKind) -> DisplayCache {
             polynomial,
         } => build_subd_cache(net, *levels, *polynomial),
         BodyKind::SdfField(spec) => build_sdf_cache(spec),
+        BodyKind::PolygonMesh {
+            positions,
+            normals,
+            triangles,
+            source,
+        } => build_polygon_mesh_cache(positions, normals, triangles, source),
+    }
+}
+
+fn build_polygon_mesh_cache(
+    positions: &[DVec3],
+    normals: &[DVec3],
+    triangles: &[[u32; 3]],
+    source: &str,
+) -> DisplayCache {
+    let mut nrms = if normals.len() == positions.len() {
+        normals.to_vec()
+    } else {
+        vec![DVec3::ZERO; positions.len()]
+    };
+    let mut tri_normals = Vec::with_capacity(triangles.len());
+    for &[a, b, c] in triangles {
+        let (au, bu, cu) = (a as usize, b as usize, c as usize);
+        if au < positions.len() && bu < positions.len() && cu < positions.len() {
+            let n = (positions[bu] - positions[au]).cross(positions[cu] - positions[au]);
+            if normals.len() != positions.len() {
+                nrms[au] += n;
+                nrms[bu] += n;
+                nrms[cu] += n;
+            }
+            let len = n.length();
+            tri_normals.push(if len > 1e-14 { n / len } else { DVec3::Z });
+        } else {
+            tri_normals.push(DVec3::Z);
+        }
+    }
+    for n in &mut nrms {
+        let l = n.length();
+        *n = if l > 1e-14 { *n / l } else { DVec3::Z };
+    }
+
+    // Extract sharp crease / open boundary edges for crisp CAD wireframe silhouettes
+    let mut edge_faces: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (ti, &[a, b, c]) in triangles.iter().enumerate() {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let k = if u < v { (u, v) } else { (v, u) };
+            edge_faces.entry(k).or_default().push(ti);
+        }
+    }
+    let mut edge_lines = Vec::new();
+    for (&(u, v), inc) in &edge_faces {
+        let is_crease = inc.len() != 2 || tri_normals[inc[0]].dot(tri_normals[inc[1]]) < 0.84;
+        if is_crease && (u as usize) < positions.len() && (v as usize) < positions.len() {
+            edge_lines.push([positions[u as usize], positions[v as usize]]);
+        }
+    }
+
+    let (aabb_min, aabb_max) = compute_aabb(positions);
+    let mp = compute_mass_properties(positions, triangles, 1.0);
+    let metrics = vec![
+        ("Source".into(), source.to_string()),
+        ("Vertices".into(), positions.len().to_string()),
+        ("Triangles".into(), triangles.len().to_string()),
+        ("Volume".into(), format!("{:.3}", mp.volume.abs())),
+        ("Surface Area".into(), format!("{:.3}", mp.surface_area)),
+    ];
+
+    DisplayCache {
+        positions: positions.to_vec(),
+        normals: nrms,
+        curvatures_kh: vec![(0.0, 0.0); positions.len()],
+        triangles: triangles.to_vec(),
+        tri_face_idx: vec![-1; triangles.len()],
+        edge_lines,
+        tangent_edge_lines: Vec::new(),
+        cage_lines: Vec::new(),
+        comb_lines: Vec::new(),
+        cv_points: Vec::new(),
+        faces_meta: Vec::new(),
+        edges_meta: Vec::new(),
+        aabb_min,
+        aabb_max,
+        metrics,
+        has_step: false,
     }
 }
 
@@ -4079,6 +4495,18 @@ fn promote_body_to_brep(kind: &BodyKind, feat: FeatureId) -> Result<(BRep, Solid
             let sid = brep
                 .from_closed_mesh(&cache.positions, &cache.triangles, sg, feat)
                 .ok_or_else(|| "Failed to promote SDF mesh to B-Rep solid".to_string())?;
+            Ok((brep, sid))
+        }
+        BodyKind::PolygonMesh {
+            positions,
+            triangles,
+            ..
+        } => {
+            let mut brep = BRep::new();
+            let sg = brep.alloc_surface_group();
+            let sid = brep
+                .from_closed_mesh(positions, triangles, sg, feat)
+                .ok_or_else(|| "Polygon mesh must be closed/watertight to convert to B-Rep".to_string())?;
             Ok((brep, sid))
         }
         BodyKind::NurbsGroup { surfaces, .. } if surfaces.len() >= 2 => {
@@ -4917,6 +5345,16 @@ fn rotate_body_kind(kind: &mut BodyKind, pivot: DVec3, axis: DVec3, angle_rad: f
             }
         }
         BodyKind::SdfField(_) => {}
+        BodyKind::PolygonMesh {
+            positions, normals, ..
+        } => {
+            for p in positions {
+                *p = rot_pt(*p, pivot, axis, angle_rad);
+            }
+            for n in normals {
+                *n = rot_pt(*n, DVec3::ZERO, axis, angle_rad).normalize();
+            }
+        }
     }
 }
 
@@ -5138,6 +5576,11 @@ fn translate_body_kind(kind: &mut BodyKind, delta: DVec3) {
         BodyKind::SdfField(spec) => {
             spec.center += delta;
         }
+        BodyKind::PolygonMesh { positions, .. } => {
+            for p in positions {
+                *p += delta;
+            }
+        }
     }
 }
 
@@ -5290,6 +5733,11 @@ fn scale_body_kind(kind: &mut BodyKind, pivot: DVec3, f: DVec3) {
         }
         BodyKind::SdfField(spec) => {
             spec.size = (spec.size * uni).clamp(0.5, 4.0);
+        }
+        BodyKind::PolygonMesh { positions, .. } => {
+            for p in positions {
+                *p = scale_pt(*p, pivot, f);
+            }
         }
     }
 }
@@ -6142,7 +6590,10 @@ fn move_body_cv(kind: &mut BodyKind, cv_index: usize, delta: DVec3) -> Result<&'
             net.vertices[cv_index] += delta;
             Ok("SubD Control Cage Vertex")
         }
-        BodyKind::SolidBRep { .. } | BodyKind::CurvedTrimmed { .. } | BodyKind::SdfField(_) => {
+        BodyKind::SolidBRep { .. }
+        | BodyKind::CurvedTrimmed { .. }
+        | BodyKind::SdfField(_)
+        | BodyKind::PolygonMesh { .. } => {
             Err("Direct CV drag operates on 3D Curves, NURBS, Class-A Bézier, xNURBS & SubD cages (use Face Push/Pull on solids)".into())
         }
     }
@@ -6357,6 +6808,22 @@ fn mirror_body_kind(kind: &mut BodyKind, origin: DVec3, n: DVec3) {
         }
         BodyKind::SdfField(spec) => {
             spec.center = reflect_pt(spec.center, origin, n);
+        }
+        BodyKind::PolygonMesh {
+            positions,
+            normals,
+            triangles,
+            ..
+        } => {
+            for p in positions {
+                *p = reflect_pt(*p, origin, n);
+            }
+            for nrm in normals {
+                *nrm = reflect_vec(*nrm, n);
+            }
+            for t in triangles {
+                t.swap(1, 2);
+            }
         }
     }
 }

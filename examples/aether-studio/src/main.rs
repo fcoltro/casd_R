@@ -2,20 +2,23 @@ mod app;
 mod camera;
 mod document;
 mod icons;
+mod menubar;
 mod panels;
 mod sketch_ui;
 mod theme;
 mod viewport;
 mod widgets;
+mod workbench_panels;
+mod workbenches;
 
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Aether Studio — Pure-Rust CAD Direct Modeler")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([960.0, 620.0]),
+            .with_title("Aether Studio — Pure-Rust CAD / CAE / CAM")
+            .with_inner_size([1480.0, 920.0])
+            .with_min_inner_size([1024.0, 640.0]),
         ..eframe::NativeOptions::default()
     };
 
