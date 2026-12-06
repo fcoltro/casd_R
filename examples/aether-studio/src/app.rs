@@ -13,8 +13,11 @@ use crate::camera::{
     pick_surface, project_to_screen,
 };
 use crate::document::{BodyKind, StudioDoc};
+use crate::ribbon::RibbonTab;
 use crate::sketch_ui::{SketchModalState, SketchSubmitAction, show_sketch_hud};
-use crate::theme::{StudioTheme, ThemeMode, apply_studio_theme};
+use crate::theme::{
+    StudioTheme, ThemeMode, ThemePreset, apply_studio_preset, install_studio_fonts,
+};
 use crate::viewport::{
     BodyDrawCmd, BodyUpload, DynamicLineBatch, DynamicPointBatch, ViewportFrame, build_doc_uploads,
     init_viewport_renderer, viewport_paint_callback,
@@ -305,8 +308,13 @@ pub struct StudioApp {
 
     // UI State
     pub theme_mode: ThemeMode,
+    pub theme_preset: ThemePreset,
     pub theme_dirty: bool,
     pub nav_mode: NavWidgetMode,
+    pub ribbon_tab: RibbonTab,
+    pub open_ribbon_group: Option<&'static str>,
+    pub ribbon_dropdown_x: f32,
+    pub inspector_pinned: bool,
     pub preset_name: String,
     pub ol_tab: OutlinerTab,
     pub rep_filter: RepFilter,
@@ -351,7 +359,8 @@ pub struct StudioApp {
 
 impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_studio_theme(&cc.egui_ctx, ThemeMode::Dark);
+        install_studio_fonts(&cc.egui_ctx);
+        apply_studio_preset(&cc.egui_ctx, ThemePreset::DarkSlate);
         if let Some(rs) = &cc.wgpu_render_state {
             init_viewport_renderer(rs);
         }
@@ -380,8 +389,13 @@ impl StudioApp {
             picked_edges: None,
             tangent_prop: true,
             theme_mode: ThemeMode::Dark,
+            theme_preset: ThemePreset::DarkSlate,
             theme_dirty: false,
             nav_mode: NavWidgetMode::Cube,
+            ribbon_tab: RibbonTab::Model,
+            open_ribbon_group: None,
+            ribbon_dropdown_x: 12.0,
+            inspector_pinned: false,
             preset_name: "starter".into(),
             ol_tab: OutlinerTab::Scene,
             rep_filter: RepFilter::All,
@@ -426,26 +440,75 @@ impl StudioApp {
         self.reconcile_selection();
     }
 
-    /// Switches the active CAD/CAE/CAM desktop workbench and ensures the right inspector is open.
+    /// Switches the active CAD/CAE/CAM desktop workbench and syncs the contextual Ribbon tab.
     pub fn set_workbench(&mut self, wb: ActiveWorkbench) {
         self.eng.workbench = wb;
         self.open_popover = None;
+        self.open_ribbon_group = None;
         if wb != ActiveWorkbench::Modeling {
+            self.ribbon_tab = RibbonTab::from_workbench(wb);
             self.create_tool = None;
             self.modal = None;
             self.insp_collapsed = false;
+        } else if !matches!(self.ribbon_tab, RibbonTab::Model | RibbonTab::Surface) {
+            self.ribbon_tab = RibbonTab::Model;
         }
         self.set_toast(format!("Workbench: {}", wb.title()), false);
     }
 
+    /// Selects a contextual Ribbon tab and synchronizes the active CAD/CAE/CAM workbench.
+    pub fn select_ribbon_tab(&mut self, tab: RibbonTab) {
+        self.ribbon_tab = tab;
+        let wb = tab.to_workbench();
+        if self.eng.workbench != wb {
+            self.eng.workbench = wb;
+            self.open_popover = None;
+            if wb != ActiveWorkbench::Modeling {
+                self.create_tool = None;
+                self.modal = None;
+                self.insp_collapsed = false;
+            }
+        }
+    }
+
+    /// Returns whether the Right Context Inspector should currently be displayed (auto-hides
+    /// when idle in Modeling so the 3D canvas stays unobstructed, unless explicitly pinned).
+    pub fn inspector_visible(&self) -> bool {
+        if self.modal.is_some() || self.inspector_pinned {
+            return true;
+        }
+        if self.insp_collapsed {
+            return false;
+        }
+        self.create_tool.is_some()
+            || !self.selected_ids.is_empty()
+            || self.picked_face.is_some()
+            || self.picked_edges.is_some()
+            || self.picked_cv.is_some()
+            || self.eng.workbench != ActiveWorkbench::Modeling
+    }
+
     pub fn theme(&self) -> StudioTheme {
-        StudioTheme::for_mode(self.theme_mode)
+        if self.theme_preset.polarity() == self.theme_mode {
+            StudioTheme::for_preset(self.theme_preset)
+        } else {
+            StudioTheme::for_mode(self.theme_mode)
+        }
+    }
+
+    pub fn set_theme_preset(&mut self, preset: ThemePreset) {
+        self.theme_preset = preset;
+        self.theme_mode = preset.polarity();
+        self.theme_dirty = true;
+        self.set_toast(format!("Theme: {}", preset.label()), false);
     }
 
     pub fn toggle_theme_mode(&mut self) {
-        self.theme_mode = self.theme_mode.toggled();
-        self.theme_dirty = true;
-        self.set_toast(format!("Theme: {}", self.theme_mode.label()), false);
+        let next = match self.theme_mode {
+            ThemeMode::Dark => ThemePreset::DaylightStudio,
+            ThemeMode::Light => ThemePreset::DarkSlate,
+        };
+        self.set_theme_preset(next);
     }
 
     pub fn clear_selection(&mut self) {
@@ -2128,6 +2191,7 @@ impl StudioApp {
                 egui::Key::Escape => {
                     self.pie_open = false;
                     self.open_popover = None;
+                    self.open_ribbon_group = None;
                     self.create_tool = None;
                     self.selected_ids.clear();
                     self.picked_face = None;
@@ -2141,7 +2205,15 @@ impl StudioApp {
                 egui::Key::Num5 => self.set_select_mode(SelectMode::All),
                 egui::Key::Space => self.toggle_construction_plane(),
                 egui::Key::OpenBracket => self.ol_collapsed = !self.ol_collapsed,
-                egui::Key::CloseBracket => self.insp_collapsed = !self.insp_collapsed,
+                egui::Key::CloseBracket => {
+                    if self.inspector_visible() {
+                        self.inspector_pinned = false;
+                        self.insp_collapsed = true;
+                    } else {
+                        self.inspector_pinned = true;
+                        self.insp_collapsed = false;
+                    }
+                }
                 egui::Key::F => {
                     self.pie_open = false;
                     self.open_popover = None;
@@ -2325,7 +2397,7 @@ impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.theme_dirty {
-            apply_studio_theme(&ctx, self.theme_mode);
+            apply_studio_preset(&ctx, self.theme_preset);
             self.theme_dirty = false;
         }
         if self.sketch.open {
@@ -2344,9 +2416,12 @@ impl eframe::App for StudioApp {
             self.handle_shortcuts(&ctx);
         }
 
-        // Docked Top Desktop Menu Bar + Workbench Switcher & Bottom Status Bar
-        self.show_desktop_menu_bar(&ctx);
-        self.show_desktop_status_bar(&ctx);
+        // SolidCraft-Style 2-Tier Desktop Top Shell & Bottom Feature/Undo History Timeline
+        self.show_solidcraft_app_bar(&ctx);
+        if !self.sketch.open {
+            self.show_solidcraft_ribbon(&ctx);
+        }
+        self.show_history_timeline_bar(&ctx);
 
         // Full-bleed wgpu 3D CAD Viewport Canvas
         let theme = self.theme();
@@ -2368,12 +2443,12 @@ impl eframe::App for StudioApp {
             }
         });
 
-        // Floating HUD Panels (swap to dedicated Sketch Ribbon & Sketch Palette while Sketch Mode is active)
+        // Floating HUD Panels (swap Ribbon for dedicated Sketch Ribbon & Palette while Sketching)
         if self.sketch.open {
             self.show_outliner(&ctx);
             self.show_top_right_rig(&ctx);
             self.show_top_popovers(&ctx);
-            self.show_bottom_bar_and_toast(&ctx);
+            self.show_viewport_nav_bar(&ctx);
             let was_open = self.sketch.open;
             let cp_axis = self.cplane.as_ref().map(|cp| Axis3 {
                 origin: cp.origin,
@@ -2391,14 +2466,12 @@ impl eframe::App for StudioApp {
                 self.set_toast("Canceled 2D sketch", false);
             }
         } else {
-            self.show_top_selection_bar(&ctx);
             self.show_viewport_status_bar(&ctx);
-            self.show_left_tool_rail(&ctx);
             self.show_outliner(&ctx);
             self.show_top_right_rig(&ctx);
             self.show_top_popovers(&ctx);
             self.show_inspector(&ctx);
-            self.show_bottom_bar_and_toast(&ctx);
+            self.show_viewport_nav_bar(&ctx);
             self.show_command_palette(&ctx);
             self.show_pie_menu(&ctx);
             self.show_engineering_windows(&ctx);
@@ -2505,23 +2578,25 @@ mod tests {
         app.open_popover = Some(TopPopover::Shade);
 
         let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             app.theme_mode = mode;
-            apply_studio_theme(&ctx, mode);
+            crate::theme::apply_studio_theme(&ctx, mode);
             let input = egui::RawInput {
                 screen_rect: Some(vp_rect),
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
                 let c = ui.ctx().clone();
-                app.show_top_selection_bar(&c);
+                app.show_solidcraft_app_bar(&c);
+                app.show_solidcraft_ribbon(&c);
                 app.show_viewport_status_bar(&c);
-                app.show_left_tool_rail(&c);
                 app.show_outliner(&c);
                 app.show_top_right_rig(&c);
                 app.show_top_popovers(&c);
                 app.show_inspector(&c);
-                app.show_bottom_bar_and_toast(&c);
+                app.show_viewport_nav_bar(&c);
+                app.show_history_timeline_bar(&c);
             });
             assert!(!out.shapes.is_empty(), "egui must emit UI shapes in {mode:?}");
             out.textures_delta.clear();
@@ -2553,7 +2628,8 @@ mod tests {
         let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
         app.last_vp = app.cam.view_proj(vp_rect.width() / vp_rect.height());
         let ctx = egui::Context::default();
-        apply_studio_theme(&ctx, ThemeMode::Dark);
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
         let theme = app.theme();
         let input = egui::RawInput {
             screen_rect: Some(vp_rect),
@@ -2717,12 +2793,14 @@ mod tests {
         app.doc.import_ply_bytes("reopened_ply", &ply_bytes).expect("import PLY binary");
         app.sync_doc_changed();
 
-        // 9. Headless egui rendering pass across ALL 7 workbenches, Menu Bar, Status Bar,
-        //    Formula Sheet, 4-View HLR Blueprint, Sheet Metal 2D Canvas, Tolerance Histogram & Modals!
+        // 9. Headless egui rendering pass across ALL 7 workbenches, 2-Tier App Bar + CAD Ribbon,
+        //    Floating Browser, View Compass, Nav Pill, History Timeline, Formula Sheet, 4-View HLR,
+        //    Sheet Metal 2D Canvas, Tolerance Histogram & Modals!
         app.eng.shortcuts_open = true;
         app.eng.about_open = true;
         let ctx = egui::Context::default();
-        apply_studio_theme(&ctx, ThemeMode::Dark);
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
         for wb in ActiveWorkbench::ALL {
             app.set_workbench(wb);
             let input = egui::RawInput {
@@ -2731,19 +2809,89 @@ mod tests {
             };
             let mut out = ctx.run_ui(input, |ui| {
                 let c = ui.ctx().clone();
-                app.show_desktop_menu_bar(&c);
-                app.show_desktop_status_bar(&c);
-                app.show_top_selection_bar(&c);
-                app.show_left_tool_rail(&c);
+                app.show_solidcraft_app_bar(&c);
+                app.show_solidcraft_ribbon(&c);
                 app.show_outliner(&c);
                 app.show_top_right_rig(&c);
                 app.show_inspector(&c);
-                app.show_bottom_bar_and_toast(&c);
+                app.show_viewport_nav_bar(&c);
+                app.show_history_timeline_bar(&c);
                 app.show_engineering_windows(&c);
                 app.show_help_modals(&c);
             });
             assert!(!out.shapes.is_empty(), "Headless egui frame empty for workbench {wb:?}");
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn solidcraft_shell_65_hidpi_icons_fonts_four_themes_ribbon_tabs_and_auto_inspector() {
+        use crate::svg_icons::{StudioIcon, rasterize_icon};
+
+        // 1. Verify all 65 original tiny-skia CAD & monochrome icons rasterize cleanly in Dark & Light
+        for icon in StudioIcon::ALL {
+            for dark in [false, true] {
+                let img = rasterize_icon(icon, icon.default_accent(), dark, 48);
+                assert_eq!(img.resolution(), [48, 48]);
+                let non_empty = img.pixels().iter().filter(|p| p.a() > 20).count();
+                assert!(
+                    non_empty >= 32,
+                    "StudioIcon::{icon:?} (dark={dark}) rendered too few opaque pixels ({non_empty})"
+                );
+            }
+        }
+
+        // 2. Auto-hiding Right Inspector stays hidden when idle in Modeling, pops open on selection/tool/workbench
+        let mut app = StudioApp::new_headless();
+        assert!(!app.inspector_visible(), "Inspector should auto-hide when idle in Modeling");
+        app.select_body(1, false);
+        assert!(app.inspector_visible(), "Inspector should appear when a body is selected");
+        app.clear_selection();
+        assert!(!app.inspector_visible(), "Inspector should auto-hide again after clearing selection");
+        app.open_tool(CreateTool::Box);
+        assert!(app.inspector_visible(), "Inspector should appear when a creation tool is opened");
+        app.create_tool = None;
+        app.set_workbench(ActiveWorkbench::SheetMetal);
+        assert!(app.inspector_visible(), "Inspector should appear in Engineering workbenches");
+        app.set_workbench(ActiveWorkbench::Modeling);
+        assert!(!app.inspector_visible());
+
+        // 3. Render complete SolidCraft shell across all 4 ThemePresets & all 8 RibbonTabs + Dropdowns
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 920.0));
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        for preset in ThemePreset::ALL {
+            app.set_theme_preset(preset);
+            apply_studio_preset(&ctx, preset);
+            let frame = app.build_viewport_frame(vp_rect);
+            if preset == ThemePreset::DaylightStudio {
+                assert!(frame.backdrop_center[0] > 0.85);
+            } else {
+                assert!(frame.backdrop_center[0] < 0.35);
+            }
+            for tab in RibbonTab::ALL {
+                app.select_ribbon_tab(tab);
+                app.open_ribbon_group = Some("__workspace");
+                let input = egui::RawInput {
+                    screen_rect: Some(vp_rect),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let c = ui.ctx().clone();
+                    app.show_solidcraft_app_bar(&c);
+                    app.show_solidcraft_ribbon(&c);
+                    app.show_outliner(&c);
+                    app.show_top_right_rig(&c);
+                    app.show_inspector(&c);
+                    app.show_viewport_nav_bar(&c);
+                    app.show_history_timeline_bar(&c);
+                });
+                assert!(
+                    !out.shapes.is_empty(),
+                    "SolidCraft shell failed for preset {preset:?} / tab {tab:?}"
+                );
+                out.textures_delta.clear();
+            }
         }
     }
 }

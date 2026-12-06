@@ -2610,7 +2610,7 @@ pub fn show_sketch_hud(
 
     // 1. Top-Center Floating Sketch Ribbon (Tools + Modify + Constraints)
     egui::Area::new(egui::Id::unique("aether_sketch_ribbon"))
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 38.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, crate::ribbon::APP_BAR_H + 8.0))
         .show(ctx, |ui| {
             theme.panel_frame(10).show(ui, |ui| {
                 ui.vertical(|ui| {
@@ -2692,7 +2692,7 @@ pub fn show_sketch_hud(
     // 2. Right-Docked "Sketch Palette" (replaces normal Inspector during sketch editing)
     let mut close_cancel = false;
     egui::Area::new(egui::Id::unique("aether_sketch_palette"))
-        .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 134.0))
+        .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, crate::ribbon::APP_BAR_H + 124.0))
         .show(ctx, |ui| {
             theme.modal_frame(10).show(ui, |ui| {
                 ui.set_width(284.0);
@@ -2955,7 +2955,7 @@ pub fn show_sketch_hud(
         let mut commit = false;
         let mut cancel = false;
         egui::Area::new(egui::Id::unique("aether_sketch_dim_edit"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 124.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, crate::ribbon::APP_BAR_H + 92.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme.modal_frame(8).show(ui, |ui| {

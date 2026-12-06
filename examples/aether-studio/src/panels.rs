@@ -8,10 +8,12 @@ use crate::app::{
 };
 use crate::document::{BodyKind, RepInfo};
 use crate::icons::{CadIcon, icon_button, icon_label_button, paint_icon};
+use crate::ribbon::{APP_BAR_H, HISTORY_BAR_H, TOP_CHROME_H};
+use crate::svg_icons::{StudioIcon, icon_for_body_kind, paint_studio_icon};
 use crate::theme::{
-    ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, VIOLET, accent_button,
-    card_header_band, hairline, rep_colors, rep_pill, section_header, selection_banner,
-    soft_button, toggle_button,
+    ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, ThemePreset, VIOLET,
+    accent_button, card_header_band, hairline, rep_colors, rep_pill, section_header,
+    selection_banner, soft_button, toggle_button,
 };
 use crate::widgets::{
     NavAction, PieItem, ViewportPill, show_radial_pie_menu, show_view_navigator,
@@ -438,68 +440,8 @@ impl StudioApp {
             .collect();
     }
 
-    // ===================== 1. Top-Center Selection Mode & CPlane Bar =====================
-
-    pub fn show_top_selection_bar(&mut self, ctx: &egui::Context) {
-        let theme = self.theme();
-        egui::Area::new(egui::Id::unique("aether_sel_bar"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 38.0))
-            .show(ctx, |ui| {
-                theme.panel_frame(4).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let modes = [
-                            (SelectMode::Cv,   "1 CV",   VIOLET, "Control Vertex / Point Mode (1) — Select CV + G to drag live in 3D"),
-                            (SelectMode::Edge, "2 Edge", GOLD,   "Edge Mode (2) — Tangent Propagation + Fillet/Chamfer (B)"),
-                            (SelectMode::Face, "3 Face", ORANGE, "Face Mode (3) — Push/Pull (E), Shell (O), Sketch (K), CPlane (Space)"),
-                            (SelectMode::Body, "4 Body", ACCENT, "Body Mode (4) — Move (G), Rotate (R), Scale (S), Boolean (Q)"),
-                            (SelectMode::All,  "5 All",  GREEN,  "Smart All Mode (5) — Auto-picks Edges, Curves, Faces & Bodies"),
-                        ];
-                        for (mode, lbl, col, tip) in modes {
-                            let active = self.select_mode == mode;
-                            if toggle_button(ui, &theme, lbl, active, col)
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                self.set_select_mode(mode);
-                            }
-                        }
-                        ui.separator();
-                        if icon_label_button(
-                            ui,
-                            &theme,
-                            CadIcon::CPlane,
-                            "CPlane",
-                            self.cplane.is_some(),
-                            Some(TEAL),
-                        )
-                        .on_hover_text("Temporary Construction Plane from selected Face/Body (Space)")
-                        .clicked()
-                        {
-                            self.toggle_construction_plane();
-                        }
-                        if icon_label_button(ui, &theme, CadIcon::Search, "Search (F)", false, None)
-                            .on_hover_text("Fuzzy Command Palette (F)")
-                            .clicked()
-                        {
-                            self.palette_open = true;
-                            self.palette_query.clear();
-                            self.palette_sel = 0;
-                        }
-                        if icon_label_button(ui, &theme, CadIcon::Pie, "Pie", self.pie_open, None)
-                            .on_hover_text("Context-Aware Radial Pie Menu (Shift+Q)")
-                            .clicked()
-                        {
-                            self.pie_open = true;
-                            self.pie_center = ctx.content_rect().center();
-                        }
-                    });
-                });
-            });
-    }
-
     /// Persistent one-click dismissible viewport status pills (Section Cut, CPlane, Ortho,
-    /// non-default Shader, Wireframe, Hidden Bodies) displayed beneath the top selection bar.
+    /// non-default Shader, Wireframe, Hidden Bodies) displayed cleanly below the CAD Ribbon.
     pub fn show_viewport_status_bar(&mut self, ctx: &egui::Context) {
         let theme = self.theme();
         let mut pills: Vec<ViewportPill> = Vec::new();
@@ -585,118 +527,22 @@ impl StudioApp {
         }
     }
 
-    // ===================== 2. Slim Floating Left Creation Rail =====================
-
-    pub fn show_left_tool_rail(&mut self, ctx: &egui::Context) {
-        let theme = self.theme();
-        egui::Area::new(egui::Id::unique("aether_tool_rail"))
-            .anchor(Align2::LEFT_TOP, Vec2::new(10.0, 38.0))
-            .show(ctx, |ui| {
-                theme.panel_frame(5).show(ui, |ui| {
-                    ui.set_width(50.0);
-                    egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 84.0).max(200.0))
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            ui.vertical_centered(|ui| {
-                                let rail_cat = |ui: &mut egui::Ui, name: &str, col: Color32| {
-                                    ui.label(RichText::new(name).size(8.0).strong().color(col));
-                                };
-                                let rail_btn = |ui: &mut egui::Ui, label: &str, tip: &str, stripe: Color32, active: bool| -> bool {
-                                    let fill = if active {
-                                        stripe
-                                    } else {
-                                        theme.control_fill
-                                    };
-                                    let fg = if active {
-                                        StudioTheme::contrast_ink(stripe)
-                                    } else {
-                                        theme.text
-                                    };
-                                    let stroke_col = if active {
-                                        stripe
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(stripe.r(), stripe.g(), stripe.b(), 120)
-                                    };
-                                    let resp = ui
-                                        .add_sized(
-                                            Vec2::new(44.0, 25.0),
-                                            egui::Button::new(RichText::new(label).size(9.4).strong().color(fg))
-                                                .fill(fill)
-                                                .stroke(Stroke::new(1.0, stroke_col))
-                                                .corner_radius(CornerRadius::same(6)),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(tip);
-                                    resp.clicked()
-                                };
-
-                                rail_cat(ui, "CURVE", TEAL);
-                                if rail_btn(ui, "Sketch", "2D Sketch & GCS Extrude (K)", TEAL, self.sketch.open) {
-                                    self.open_sketch_context();
-                                }
-                                let curve_tools = [
-                                    (CreateTool::CurveSpline, "Spline", "Editable 3D PolySpline Curve"),
-                                    (CreateTool::CurveCircle, "Circle", "Exact Rational NURBS Circle Region"),
-                                    (CreateTool::CurveSlot,   "Slot",   "Rounded Slot Loop Region"),
-                                    (CreateTool::CurveLine,   "Line+",  "Line / Rect / Arc / 3D Helix"),
-                                ];
-                                for (t, lbl, tip) in curve_tools {
-                                    if rail_btn(ui, lbl, tip, TEAL, self.create_tool == Some(t)) {
-                                        self.open_tool(t);
-                                    }
-                                }
-
-                                hairline(ui, &theme);
-                                rail_cat(ui, "SOLID", ACCENT);
-                                for (t, lbl, tip, col) in [
-                                    (CreateTool::Box,      "Box", "Closed Planar B-Rep Box", ACCENT),
-                                    (CreateTool::Cylinder, "Cyl", "Closed Analytic Cylinder", GREEN),
-                                    (CreateTool::Sphere,   "Sph", "Closed Analytic Sphere", GREEN),
-                                ] {
-                                    if rail_btn(ui, lbl, tip, col, self.create_tool == Some(t)) {
-                                        self.open_tool(t);
-                                    }
-                                }
-
-                                hairline(ui, &theme);
-                                rail_cat(ui, "SURF", VIOLET);
-                                for (t, lbl, tip, col) in [
-                                    (CreateTool::Loft,     "Loft",   "NURBS Loft (L)", VIOLET),
-                                    (CreateTool::Sweep,    "Sweep",  "1/2-Rail Sweep (Shift+P)", VIOLET),
-                                    (CreateTool::Square,   "Square", "4-Sided Coons Patch", VIOLET),
-                                    (CreateTool::Xnurbs,   "xNRB",   "3–6 Sided Adaptive xNURBS", VIOLET),
-                                    (CreateTool::G2Fillet, "G2Fil",  "Class-A G2 Fillet / Setback", VIOLET),
-                                    (CreateTool::Revolve,  "Rev",    "Rational NURBS Revolve", VIOLET),
-                                    (CreateTool::ClassA,   "Cls-A",  "Class-A G3 Fender Pair", VIOLET),
-                                    (CreateTool::Subd,     "SubD",   "Catmull-Clark SubD -> Splines", GOLD),
-                                ] {
-                                    if rail_btn(ui, lbl, tip, col, self.create_tool == Some(t)) {
-                                        self.open_tool(t);
-                                    }
-                                }
-
-                                hairline(ui, &theme);
-                                rail_cat(ui, "POLY", RED);
-                                if rail_btn(ui, "SDF", "Implicit SDF Polygon Mesh", RED, self.create_tool == Some(CreateTool::Sdf)) {
-                                    self.open_tool(CreateTool::Sdf);
-                                }
-                            });
-                        });
-                });
-            });
-    }
-
-    // ===================== 3. Collapsible Left Scene / Assets Outliner =====================
+    // ===================== 3. Collapsible Left Browser / Assets Outliner =====================
 
     pub fn show_outliner(&mut self, ctx: &egui::Context) {
         let theme = self.theme();
+        let is_dark = theme.mode == ThemeMode::Dark;
+        let top_y = if self.sketch.open {
+            APP_BAR_H + 8.0
+        } else {
+            TOP_CHROME_H + 8.0
+        };
         if self.ol_collapsed {
             egui::Area::new(egui::Id::unique("aether_ol_reopen"))
-                .anchor(Align2::LEFT_TOP, Vec2::new(70.0, 38.0))
+                .anchor(Align2::LEFT_TOP, Vec2::new(12.0, top_y))
                 .show(ctx, |ui| {
                     theme.panel_frame(4).show(ui, |ui| {
-                        if icon_label_button(ui, &theme, CadIcon::Layers, "Scene ([)", false, None).clicked() {
+                        if icon_label_button(ui, &theme, CadIcon::Layers, "Browser ([)", false, None).clicked() {
                             self.ol_collapsed = false;
                         }
                     });
@@ -705,11 +551,11 @@ impl StudioApp {
         }
 
         egui::Area::new(egui::Id::unique("aether_outliner"))
-            .anchor(Align2::LEFT_TOP, Vec2::new(70.0, 38.0))
+            .anchor(Align2::LEFT_TOP, Vec2::new(12.0, top_y))
             .show(ctx, |ui| {
                 theme.panel_frame(8).show(ui, |ui| {
-                    ui.set_width(276.0);
-                    // Crisp tinted brand header band
+                    ui.set_width(256.0);
+                    // Crisp SolidCraft-style Browser header band
                     egui::Frame::NONE
                         .fill(theme.panel_header)
                         .stroke(Stroke::new(1.0, theme.divider))
@@ -717,9 +563,12 @@ impl StudioApp {
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
-                                ui.painter().circle_filled(dot_r.center(), 3.8, theme.accent);
-                                ui.label(RichText::new("Aether Studio").strong().size(12.2).color(theme.text));
+                                ui.label(RichText::new("Browser").strong().size(12.0).color(theme.text));
+                                ui.label(
+                                    RichText::new(format!("{} bodies", self.doc.bodies.len()))
+                                        .size(9.6)
+                                        .color(theme.muted),
+                                );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if icon_button(
                                         ui,
@@ -728,30 +577,24 @@ impl StudioApp {
                                         20.0,
                                         None,
                                         false,
-                                        "Collapse Outliner ([)",
+                                        "Collapse Browser ([)",
                                     )
                                     .clicked()
                                     {
                                         self.ol_collapsed = true;
                                     }
-                                    ui.label(
-                                        RichText::new(format!("{:.1} ms", self.doc.last_ms))
-                                            .monospace()
-                                            .size(9.4)
-                                            .color(GREEN),
-                                    );
                                 });
                             });
                         });
 
-                    // Scene Tree | Assets Library segmented tabs
+                    // Browser | Assets Library segmented tabs
                     ui.columns(2, |c| {
                         let s_act = self.ol_tab == OutlinerTab::Scene;
-                        if toggle_button(&mut c[0], &theme, "Scene Tree", s_act, theme.accent).clicked() {
+                        if toggle_button(&mut c[0], &theme, "Browser", s_act, theme.accent).clicked() {
                             self.ol_tab = OutlinerTab::Scene;
                         }
                         let a_act = self.ol_tab == OutlinerTab::Assets;
-                        if toggle_button(&mut c[1], &theme, "Assets Library", a_act, TEAL).clicked() {
+                        if toggle_button(&mut c[1], &theme, "Assets", a_act, TEAL).clicked() {
                             self.ol_tab = OutlinerTab::Assets;
                         }
                     });
@@ -761,10 +604,55 @@ impl StudioApp {
                         return;
                     }
 
+                    // Compact Tree Document Nodes: Origin / CPlane & fx Parameters
+                    egui::Frame::NONE
+                        .fill(theme.row_bg)
+                        .stroke(Stroke::new(1.0, theme.divider))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                // Origin / CPlane row
+                                ui.horizontal(|ui| {
+                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
+                                    paint_studio_icon(ui, ir, StudioIcon::FlatCPlane, None, is_dark, Color32::WHITE);
+                                    let cp_lbl = self
+                                        .cplane
+                                        .as_ref()
+                                        .map_or("Origin · World XY", |c| c.label.as_str());
+                                    ui.label(RichText::new(cp_lbl).size(10.5).color(if self.cplane.is_some() { TEAL } else { theme.text }));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button(if self.cplane.is_some() { "Reset" } else { "Align" })
+                                            .on_hover_text("Align / Reset Construction Plane (Space)")
+                                            .clicked()
+                                        {
+                                            self.toggle_construction_plane();
+                                        }
+                                    });
+                                });
+                                // Symbolic Parameters (fx) row
+                                ui.horizontal(|ui| {
+                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
+                                    paint_studio_icon(ui, ir, StudioIcon::FormulaFx, None, is_dark, Color32::WHITE);
+                                    ui.label(RichText::new("Parameters (fx)").size(10.5).color(theme.text));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let cnt = self.eng.formulas.rows.len();
+                                        if ui.small_button(format!("{cnt} vars"))
+                                            .on_hover_text("Open Symbolic Algebraic Formula Sheet")
+                                            .clicked()
+                                        {
+                                            self.eng.formulas.open = !self.eng.formulas.open;
+                                        }
+                                    });
+                                });
+                            });
+                        });
+
                     // Scene preset selector
                     let mut next_preset = self.preset_name.clone();
                     egui::ComboBox::from_id_salt("preset_combo")
-                        .width(272.0)
+                        .width(252.0)
                         .selected_text(match self.preset_name.as_str() {
                             "surfacing" => "Scene: Studio Surfacing & xNURBS",
                             "archimedes" => "Scene: Archimedes Sphere \\ Cyl",
@@ -792,8 +680,8 @@ impl StudioApp {
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.search_query)
-                                .desired_width(156.0)
-                                .hint_text("Filter scene..."),
+                                .desired_width(136.0)
+                                .hint_text("Filter bodies..."),
                         );
                         if ui.small_button("Grp").on_hover_text("Group Selected (Ctrl+G)").clicked() {
                             self.run_action("group");
@@ -879,7 +767,7 @@ impl StudioApp {
                     let shift = ui.input(|i| i.modifiers.shift);
 
                     egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 295.0).clamp(140.0, 440.0))
+                        .max_height((ctx.content_rect().height() - top_y - HISTORY_BAR_H - 230.0).clamp(130.0, 410.0))
                         .show(ui, |ui| {
                             for (gname, member_ids) in &groups {
                                 let collapsed = self.collapsed_groups.contains(gname);
@@ -980,13 +868,25 @@ impl StudioApp {
             .fill(row_bg)
             .stroke(row_stroke)
             .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(6, 4))
+            .inner_margin(Margin::symmetric(5, 3))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    // Crisp colored geometry domain swatch bar
-                    let (sw, _) = ui.allocate_exact_size(Vec2::new(3.5, 14.0), egui::Sense::hover());
-                    ui.painter().rect_filled(sw, CornerRadius::same(2), solid_c);
+                    // Crisp HiDPI isometric geometry icon + domain color swatch
+                    let (sw, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                    paint_studio_icon(
+                        ui,
+                        sw,
+                        icon_for_body_kind(&b.kind),
+                        None,
+                        theme.mode == ThemeMode::Dark,
+                        if b.visible {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_white_alpha(120)
+                        },
+                    );
+                    let _ = solid_c;
                     let tag = if s_idx == Some(0) && self.selected_ids.len() == 2 {
                         " [A]"
                     } else if s_idx == Some(1) && self.selected_ids.len() == 2 {
@@ -996,12 +896,12 @@ impl StudioApp {
                     };
                     let name_col = if b.visible { theme.text } else { theme.muted };
                     let name_lbl = egui::Label::new(
-                        RichText::new(format!("{}{}", b.name, tag)).size(11.0).color(name_col),
+                        RichText::new(format!("{}{}", b.name, tag)).size(10.8).color(name_col),
                     )
                     .truncate()
                     .sense(egui::Sense::click());
                     if ui
-                        .add_sized(Vec2::new(104.0, 18.0), name_lbl)
+                        .add_sized(Vec2::new(86.0, 18.0), name_lbl)
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
@@ -1088,105 +988,71 @@ impl StudioApp {
         }
     }
 
-    // ===================== 4. Top-Right View Navigator & Popover Triggers =====================
+    // ===================== 4. Ultra-Clean Top-Right View Navigator =====================
 
     pub fn show_top_right_rig(&mut self, ctx: &egui::Context) {
         let theme = self.theme();
+        let top_y = if self.sketch.open {
+            APP_BAR_H + 8.0
+        } else {
+            TOP_CHROME_H + 8.0
+        };
         egui::Area::new(egui::Id::unique("aether_view_rig"))
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 38.0))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, top_y))
             .show(ctx, |ui| {
-                theme.panel_frame(6).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        match show_view_navigator(ui, &mut self.cam, self.nav_mode, &theme) {
-                            NavAction::None => {}
-                            NavAction::HomeIso => {
-                                self.cam.snap_view("iso");
-                                self.cam.frame_scene(&self.doc, &self.selected_ids);
-                            }
-                            NavAction::TurnAround => {
-                                self.run_action("turn_around");
-                            }
-                            NavAction::ToggleMode => {
-                                self.run_action("toggle_nav_mode");
-                            }
+                theme.panel_frame(5).show(ui, |ui| {
+                    match show_view_navigator(ui, &mut self.cam, self.nav_mode, &theme) {
+                        NavAction::None => {}
+                        NavAction::HomeIso => {
+                            self.cam.snap_view("iso");
+                            self.cam.frame_scene(&self.doc, &self.selected_ids);
                         }
-                        ui.vertical(|ui| {
-                            ui.set_width(146.0);
-                            ui.horizontal(|ui| {
-                                let o_lbl = if self.cam.ortho { "Ortho" } else { "Persp" };
-                                if toggle_button(ui, &theme, o_lbl, self.cam.ortho, theme.accent).clicked() {
-                                    self.run_action("toggle_ortho");
-                                }
-                                if ui.button("Frame").on_hover_text("Frame Scene (/)").clicked() {
-                                    self.cam.frame_scene(&self.doc, &self.selected_ids);
-                                }
-                                let theme_ic = match self.theme_mode {
-                                    ThemeMode::Dark => CadIcon::Sun,
-                                    ThemeMode::Light => CadIcon::Moon,
-                                };
-                                let theme_tip = match self.theme_mode {
-                                    ThemeMode::Dark => "Switch to Daylight CAD Studio Light Theme",
-                                    ThemeMode::Light => "Switch to Architectural Dark Slate Theme",
-                                };
-                                if icon_button(ui, &theme, theme_ic, 24.0, Some(GOLD), false, theme_tip).clicked() {
-                                    self.toggle_theme_mode();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                let s_open = self.open_popover == Some(TopPopover::Shade);
-                                if icon_label_button(ui, &theme, CadIcon::Shade, "Shade", s_open, None).clicked() {
-                                    self.open_popover = if s_open { None } else { Some(TopPopover::Shade) };
-                                }
-                                let f_open = self.open_popover == Some(TopPopover::File);
-                                if icon_label_button(ui, &theme, CadIcon::Export, "File", f_open, None).clicked() {
-                                    self.open_popover = if f_open { None } else { Some(TopPopover::File) };
-                                }
-                            });
-                            let (i_ic, i_lbl) = if self.insp_collapsed {
-                                (CadIcon::ChevronLeft, "Show Inspector")
-                            } else {
-                                (CadIcon::ChevronRight, "Hide Inspector")
-                            };
-                            if icon_label_button(ui, &theme, i_ic, i_lbl, !self.insp_collapsed, None)
-                                .on_hover_text("Toggle Right Context Inspector (])")
-                                .clicked()
-                            {
-                                self.insp_collapsed = !self.insp_collapsed;
-                            }
-                        });
-                    });
+                        NavAction::TurnAround => {
+                            self.run_action("turn_around");
+                        }
+                        NavAction::ToggleMode => {
+                            self.run_action("toggle_nav_mode");
+                        }
+                    }
                 });
             });
     }
 
-    // ===================== 5. Top-Right Popovers (`Shade` & `File`) =====================
+    // ===================== 5. Floating Popovers (`Shade` & `File`) =====================
 
     pub fn show_top_popovers(&mut self, ctx: &egui::Context) {
         let Some(pop) = self.open_popover else {
             return;
         };
         let theme = self.theme();
-        let x_off = if self.insp_collapsed { -10.0 } else { -316.0 };
+        let (anchor, offset) = match pop {
+            TopPopover::Shade => (Align2::CENTER_BOTTOM, Vec2::new(0.0, -(HISTORY_BAR_H + 48.0))),
+            TopPopover::File => (Align2::LEFT_TOP, Vec2::new(12.0, APP_BAR_H + 6.0)),
+        };
         egui::Area::new(egui::Id::unique("aether_top_pop"))
-            .anchor(Align2::RIGHT_TOP, Vec2::new(x_off, 134.0))
+            .anchor(anchor, offset)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme.modal_frame(10).show(ui, |ui| match pop {
                     TopPopover::Shade => {
-                        ui.set_width(262.0);
-                        card_header_band(ui, &theme, "Viewport Display & Theme", Some((self.theme_mode.label(), theme.accent)));
+                        ui.set_width(270.0);
+                        card_header_band(ui, &theme, "Viewport Display & Theme", Some((self.theme_preset.label(), theme.accent)));
 
-                        // Light / Dark CAD Theme segmented toggle
+                        // 4-Theme Commercial CAD Palette Switcher
                         ui.columns(2, |c| {
-                            if toggle_button(&mut c[0], &theme, "Dark Slate", self.theme_mode == ThemeMode::Dark, theme.accent).clicked()
-                                && self.theme_mode != ThemeMode::Dark
-                            {
-                                self.toggle_theme_mode();
+                            if toggle_button(&mut c[0], &theme, "Dark Slate", self.theme_preset == ThemePreset::DarkSlate, theme.accent).clicked() {
+                                self.set_theme_preset(ThemePreset::DarkSlate);
                             }
-                            if toggle_button(&mut c[1], &theme, "Daylight Light", self.theme_mode == ThemeMode::Light, theme.accent).clicked()
-                                && self.theme_mode != ThemeMode::Light
-                            {
-                                self.toggle_theme_mode();
+                            if toggle_button(&mut c[1], &theme, "Daylight Studio", self.theme_preset == ThemePreset::DaylightStudio, theme.accent).clicked() {
+                                self.set_theme_preset(ThemePreset::DaylightStudio);
+                            }
+                        });
+                        ui.columns(2, |c| {
+                            if toggle_button(&mut c[0], &theme, "Graphite Carbon", self.theme_preset == ThemePreset::Graphite, theme.accent).clicked() {
+                                self.set_theme_preset(ThemePreset::Graphite);
+                            }
+                            if toggle_button(&mut c[1], &theme, "CAD Blueprint", self.theme_preset == ThemePreset::Blueprint, theme.accent).clicked() {
+                                self.set_theme_preset(ThemePreset::Blueprint);
                             }
                         });
                         hairline(ui, &theme);
@@ -1326,22 +1192,23 @@ impl StudioApp {
             });
     }
 
-    // ===================== 6. Collapsible Right Context Inspector =====================
+    // ===================== 6. Auto-Hiding Right Context Inspector =====================
 
     pub fn show_inspector(&mut self, ctx: &egui::Context) {
-        if self.insp_collapsed && self.modal.is_none() {
+        if !self.inspector_visible() {
             return;
         }
         let theme = self.theme();
         let is_modal = self.modal.is_some();
+        let insp_top = TOP_CHROME_H + 124.0;
         egui::Area::new(egui::Id::unique("aether_inspector"))
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 134.0))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, insp_top))
             .show(ctx, |ui| {
                 let frame = if is_modal { theme.modal_frame(10) } else { theme.panel_frame(10) };
                 frame.show(ui, |ui| {
-                    ui.set_width(286.0);
+                    ui.set_width(284.0);
                     egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 216.0).max(200.0))
+                        .max_height((ctx.content_rect().height() - insp_top - HISTORY_BAR_H - 16.0).max(180.0))
                         .show(ui, |ui| {
                             if is_modal {
                                 self.show_modal_inspector(ui, &theme);
@@ -2344,199 +2211,6 @@ impl StudioApp {
         });
     }
 
-    // ===================== 7. Sleek Contextual Bottom Bar, Toast & Rep Legend =====================
-
-    pub fn show_bottom_bar_and_toast(&mut self, ctx: &egui::Context) {
-        let theme = self.theme();
-        // Rep Type floating legend when shader_mode == 6
-        if self.shader_mode == 6 {
-            egui::Area::new(egui::Id::unique("aether_rep_legend"))
-                .anchor(Align2::LEFT_BOTTOM, Vec2::new(70.0, -88.0))
-                .show(ctx, |ui| {
-                    theme.modal_frame(8).show(ui, |ui| {
-                        section_header(ui, "Viewport: Rep Type", None);
-                        let rows = [
-                            (ACCENT, "SOLID · BREP",   "Planar Solid"),
-                            (GREEN,  "SOLID · CURVED", "Analytic Solid"),
-                            (TEAL,   "CURVE · 3D",     "NURBS Curve"),
-                            (VIOLET, "NURBS / xNURBS", "Parametric Sheet"),
-                            (GOLD,   "SUBD · NURBS",   "SubD → Splines"),
-                            (RED,    "POLY MESH",      "Triangle Mesh"),
-                        ];
-                        for (col, k, v) in rows {
-                            ui.horizontal(|ui| {
-                                let (sw, _) = ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
-                                ui.painter().rect_filled(sw, CornerRadius::same(2), col);
-                                ui.label(RichText::new(k).strong().size(10.0).color(theme.text));
-                                ui.label(RichText::new(v).size(9.5).color(theme.muted));
-                            });
-                        }
-                    });
-                });
-        }
-
-        // Subtle status toast above bottom bar
-        if !self.toast.is_empty() {
-            egui::Area::new(egui::Id::unique("aether_toast"))
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -78.0))
-                .interactable(false)
-                .show(ctx, |ui| {
-                    let frame = if self.toast_err {
-                        theme.panel_frame(5)
-                            .fill(match theme.mode {
-                                ThemeMode::Dark => Color32::from_rgba_unmultiplied(54, 18, 24, 240),
-                                ThemeMode::Light => Color32::from_rgba_unmultiplied(254, 236, 238, 246),
-                            })
-                            .stroke(Stroke::new(1.0, RED))
-                    } else {
-                        theme.panel_frame(5)
-                    };
-                    frame.show(ui, |ui| {
-                        let msg_col = if self.toast_err {
-                            match theme.mode {
-                                ThemeMode::Dark => Color32::from_rgb(254, 202, 202),
-                                ThemeMode::Light => Color32::from_rgb(153, 27, 27),
-                            }
-                        } else {
-                            theme.text
-                        };
-                        ui.label(RichText::new(&self.toast).size(10.6).color(msg_col));
-                    });
-                });
-        }
-
-        // Single sleek bottom bar (morphs into Live Modal Prompt Strip!)
-        egui::Area::new(egui::Id::unique("aether_bottom_bar"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -34.0))
-            .show(ctx, |ui| {
-                let frame = if self.modal.is_some() { theme.modal_frame(6) } else { theme.panel_frame(5) };
-                frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if let Some(m) = &self.modal {
-                            let (tag, val, hint) = match &m.kind {
-                                ModalKind::Move { axis, vec, .. } => (
-                                    "MOVE (G)",
-                                    format!("{} · Δ ({:.2}, {:.2}, {:.2})", axis.label(), vec.x, vec.y, vec.z),
-                                    "X/Y/Z Axis · ⇧X/Y/Z Plane · Tab Type · RMB/Enter OK · Esc Cancel",
-                                ),
-                                ModalKind::MoveCv { cv_index, axis, vec, .. } => (
-                                    "DRAG CV (G)",
-                                    format!("#{cv_index} · {} · Δ ({:.2}, {:.2}, {:.2})", axis.label(), vec.x, vec.y, vec.z),
-                                    "X/Y/Z Axis · Tab Type · RMB/Enter OK · Esc Cancel",
-                                ),
-                                ModalKind::Rotate { axis, deg, .. } => (
-                                    "ROTATE (R)",
-                                    format!("{} · {:+.1}°", axis.label(), deg),
-                                    "X/Y/Z Axis · Shift 1° · Tab Type · RMB/Enter OK · Esc Cancel",
-                                ),
-                                ModalKind::Scale { axis, factor, .. } => (
-                                    "SCALE (S)",
-                                    format!("{} · {:.2}×", axis.label(), factor),
-                                    "X/Y/Z Axis · Tab Type · RMB/Enter OK · Esc Cancel",
-                                ),
-                                ModalKind::Bevel { value, segments, .. } => (
-                                    if *value >= 0.0 { "FILLET (B+)" } else { "CHAMFER (B−)" },
-                                    format!("{:.2} ({segments} segs)", value.abs()),
-                                    "Drag + Fillet / − Chamfer · D Segs · Tab Type · RMB/Enter OK",
-                                ),
-                                ModalKind::PushPull { face_index, value, .. } => (
-                                    "PUSH / PULL (E)",
-                                    format!("Face #{face_index} · {:+.2}", value),
-                                    "Drag Normal · Tab Type · RMB/Enter OK · Esc Cancel",
-                                ),
-                                ModalKind::Shell { face_index, thickness, .. } => (
-                                    "SHELL (O)",
-                                    format!("Face #{face_index} · t={thickness:.2}"),
-                                    "Drag Wall · Tab Type · RMB/Enter OK · Esc Cancel",
-                                ),
-                                ModalKind::ExtrudeCurve { depth, .. } => (
-                                    "EXTRUDE CURVE (E)",
-                                    format!("depth={depth:.2}"),
-                                    "Drag Depth · Tab Type · RMB/Enter OK · Esc Cancel",
-                                ),
-                                ModalKind::Pipe { radius, .. } => (
-                                    "PIPE (P)",
-                                    format!("R={radius:.2}"),
-                                    "Drag Radius · Tab Type · RMB/Enter OK · Esc Cancel",
-                                ),
-                                ModalKind::OffsetCurve { distance, .. } => (
-                                    "OFFSET CURVE (O)",
-                                    format!("{:+.2}", distance),
-                                    "Drag Offset · Tab Type · RMB/Enter OK · Esc Cancel",
-                                ),
-                            };
-                            ui.label(RichText::new(tag).strong().color(theme.accent));
-                            ui.label(RichText::new(val).monospace().strong().color(GOLD));
-                            ui.label(RichText::new(hint).size(10.2).color(theme.muted));
-                            return;
-                        }
-
-                        // Crisp vector Undo / Redo buttons
-                        if icon_button(ui, &theme, CadIcon::Undo, 22.0, Some(theme.text), false, "Undo (Ctrl+Z)").clicked() {
-                            self.run_action("undo");
-                        }
-                        if icon_button(ui, &theme, CadIcon::Redo, 22.0, Some(theme.text), false, "Redo (Ctrl+Y)").clicked() {
-                            self.run_action("redo");
-                        }
-                        ui.separator();
-
-                        let curve_ids = self.selected_curve_ids();
-                        if self.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty()) {
-                            if soft_button(ui, "Fillet / Chamfer [B]", GOLD).clicked() { self.start_modal_bevel(); }
-                            if ui.button("Tangent Chain").clicked() { self.expand_picked_tangent_chains(); }
-                            if ui.button("All Convex").clicked() { self.select_all_convex_edges(); }
-                            if ui.button("Parent Body [^4]").clicked() { self.convert_selection(SelectMode::Body); }
-                        } else if self.picked_face.is_some() {
-                            if soft_button(ui, "Push / Pull [E]", ORANGE).clicked() { self.start_modal_push_pull(); }
-                            if soft_button(ui, "Shell [O]", ORANGE).clicked() { self.start_modal_shell(); }
-                            if soft_button(ui, "Sketch [K]", GOLD).clicked() { self.open_sketch_context(); }
-                            if soft_button(ui, "CPlane [␣]", TEAL).clicked() { self.toggle_construction_plane(); }
-                            if ui.button("Edges [^2]").clicked() { self.convert_selection(SelectMode::Edge); }
-                        } else if self.picked_cv.is_some() {
-                            if soft_button(ui, "Drag CV Live [G]", theme.accent).clicked() { self.start_modal_move(); }
-                            if ui.button("Combs").clicked() { self.run_action("toggle_combs"); }
-                            if ui.button("Parent Body [^4]").clicked() { self.convert_selection(SelectMode::Body); }
-                        } else if curve_ids.len() >= 2 {
-                            if soft_button(ui, &format!("Loft ({}) [L]", curve_ids.len()), theme.accent).clicked() { self.run_action("loft"); }
-                            if soft_button(ui, "Sweep [⇧P]", TEAL).clicked() { self.run_action("sweep"); }
-                            if curve_ids.len() == 2 && ui.button("Bridge G1").clicked() { self.run_action("bridge_curves"); }
-                            if curve_ids.len() == 4 && soft_button(ui, "Square Patch", GOLD).clicked() { self.run_action("square"); }
-                        } else if curve_ids.len() == 1 && self.selected_ids.len() == 1 {
-                            let cid = curve_ids[0];
-                            let is_closed = self.doc.bodies.iter().find(|b| b.id == cid).is_some_and(|b| matches!(b.kind, BodyKind::Curve3D { closed: true, .. }));
-                            if is_closed && soft_button(ui, "Extrude Solid [E]", ORANGE).clicked() { self.start_modal_extrude_curve(cid); }
-                            if soft_button(ui, "Pipe [P]", TEAL).clicked() { self.start_modal_pipe(cid); }
-                            if ui.button("Offset [O]").clicked() { self.start_modal_offset_curve(cid); }
-                            if soft_button(ui, "Edit CVs [1]", theme.accent).clicked() { self.set_select_mode(SelectMode::Cv); }
-                            if ui.button("Combs").clicked() { self.run_action("toggle_combs"); }
-                        } else if self.selected_ids.len() == 2 {
-                            if soft_button(ui, "Cut A\\B [Q]", ORANGE).clicked() { self.do_boolean("difference"); }
-                            if soft_button(ui, "Union A∪B", theme.accent).clicked() { self.do_boolean("union"); }
-                            if ui.button("Intersect").clicked() { self.do_boolean("intersection"); }
-                            if ui.button("Join").clicked() { self.run_action("join"); }
-                        } else if !self.selected_ids.is_empty() {
-                            if soft_button(ui, "Move [G]", theme.accent).clicked() { self.start_modal_move(); }
-                            if ui.button("Rotate [R]").clicked() { self.start_modal_rotate(); }
-                            if ui.button("Scale [S]").clicked() { self.start_modal_scale(); }
-                            if soft_button(ui, "Mirror [Alt+X]", TEAL).clicked() { self.open_tool(CreateTool::Mirror); }
-                            if ui.button("Array").clicked() { self.open_tool(CreateTool::Array); }
-                            if ui.button("Cut [C]").clicked() { self.open_tool(CreateTool::PlaneCut); }
-                            if ui.button("Dup [⇧D]").clicked() { self.run_action("duplicate"); }
-                            if icon_button(ui, &theme, CadIcon::Trash, 22.0, Some(RED), false, "Delete Selected (X)").clicked() {
-                                self.run_action("delete");
-                            }
-                        } else {
-                            if soft_button(ui, "2D Sketch [K]", theme.accent).clicked() { self.open_sketch_context(); }
-                            if soft_button(ui, "3D Spline", TEAL).clicked() { self.open_tool(CreateTool::CurveSpline); }
-                            if ui.button("Box").clicked() { self.open_tool(CreateTool::Box); }
-                            if ui.button("xNURBS").clicked() { self.open_tool(CreateTool::Xnurbs); }
-                            if soft_button(ui, "Commands [F]", GOLD).clicked() { self.run_action("search"); }
-                        }
-                    });
-                });
-            });
-    }
-
     // ===================== 8. Fuzzy Command Search Palette (`F`) =====================
 
     pub fn show_command_palette(&mut self, ctx: &egui::Context) {
@@ -2576,7 +2250,7 @@ impl StudioApp {
         self.palette_sel = self.palette_sel.min(matches.len().saturating_sub(1));
 
         egui::Area::new(egui::Id::unique("aether_cmd_palette"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 110.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, TOP_CHROME_H + 10.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme.modal_frame(10).show(ui, |ui| {

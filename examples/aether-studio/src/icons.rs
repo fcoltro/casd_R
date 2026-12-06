@@ -7,6 +7,7 @@ use crate::theme::StudioTheme;
 /// Pure-Rust geometric vector CAD icons rendered crisply via `egui::Painter`
 /// at any HiDPI scale without font or emoji inconsistencies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum CadIcon {
     Eye,
     EyeOff,

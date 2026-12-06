@@ -414,7 +414,7 @@ pub fn show_viewport_status_pills(
     }
     let mut dismissed: Option<&'static str> = None;
     egui::Area::new(egui::Id::unique("aether_vp_status_pills"))
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 78.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, crate::ribbon::TOP_CHROME_H + 8.0))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;

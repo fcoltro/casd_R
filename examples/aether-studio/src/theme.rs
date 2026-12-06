@@ -1,10 +1,45 @@
-use eframe::egui::{self, Color32, CornerRadius, FontId, Frame, Margin, Shadow, Stroke, TextStyle, Visuals};
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
+    Shadow, Stroke, TextStyle, Visuals,
+};
 
 use crate::document::RepInfo;
 use crate::icons::{CadIcon, icon_button};
 
+/// Embedded IBM Plex Sans Variable font (SIL Open Font License 1.1).
+const IBM_PLEX_SANS: &[u8] = include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Variable.ttf");
+/// Embedded IBM Plex Mono Regular font (SIL Open Font License 1.1).
+const IBM_PLEX_MONO: &[u8] = include_bytes!("../assets/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf");
+
+/// Installs IBM Plex Sans (Proportional) and IBM Plex Mono (Monospace) while preserving
+/// egui's built-in symbol/emoji fallbacks at the tail of each font family.
+pub fn install_studio_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "ibm-plex-sans".to_owned(),
+        Arc::new(FontData::from_static(IBM_PLEX_SANS)),
+    );
+    fonts.font_data.insert(
+        "ibm-plex-mono".to_owned(),
+        Arc::new(FontData::from_static(IBM_PLEX_MONO)),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "ibm-plex-sans".to_owned());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, "ibm-plex-mono".to_owned());
+    ctx.set_fonts(fonts);
+}
+
 // ===================== Semantic Accent Constants (compat & domain coding) =====================
-pub const ACCENT: Color32 = Color32::from_rgb(58, 136, 238);
+pub const ACCENT: Color32 = Color32::from_rgb(56, 139, 253);
 pub const TEAL: Color32 = Color32::from_rgb(38, 198, 178);
 pub const ORANGE: Color32 = Color32::from_rgb(245, 140, 56);
 pub const GOLD: Color32 = Color32::from_rgb(238, 184, 38);
@@ -12,7 +47,7 @@ pub const GREEN: Color32 = Color32::from_rgb(46, 196, 138);
 pub const RED: Color32 = Color32::from_rgb(236, 96, 98);
 pub const VIOLET: Color32 = Color32::from_rgb(156, 126, 245);
 
-/// Active UI & 3D Viewport color theme mode.
+/// Active UI & 3D Viewport color polarity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
     Dark,
@@ -20,6 +55,7 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
+    #[allow(dead_code)]
     pub fn toggled(self) -> Self {
         match self {
             Self::Dark => Self::Light,
@@ -27,6 +63,7 @@ impl ThemeMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Dark => "Dark Slate",
@@ -35,11 +72,48 @@ impl ThemeMode {
     }
 }
 
+/// Built-in commercial CAD studio color palettes (Dark Slate, Daylight Studio, Graphite, Blueprint).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemePreset {
+    #[default]
+    DarkSlate,
+    DaylightStudio,
+    Graphite,
+    Blueprint,
+}
+
+impl ThemePreset {
+    pub const ALL: [Self; 4] = [
+        Self::DarkSlate,
+        Self::DaylightStudio,
+        Self::Graphite,
+        Self::Blueprint,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DarkSlate => "Dark Slate",
+            Self::DaylightStudio => "Daylight Studio",
+            Self::Graphite => "Graphite Carbon",
+            Self::Blueprint => "CAD Blueprint",
+        }
+    }
+
+    pub fn polarity(self) -> ThemeMode {
+        match self {
+            Self::DaylightStudio => ThemeMode::Light,
+            Self::DarkSlate | Self::Graphite | Self::Blueprint => ThemeMode::Dark,
+        }
+    }
+}
+
 /// Complete semantic design tokens for Aether Studio's UI surfaces, controls,
-/// and native `wgpu` 3D viewport (architectural slate Dark + daylight CAD Light).
+/// and native `wgpu` 3D viewport.
 #[derive(Debug, Clone, Copy)]
 pub struct StudioTheme {
     pub mode: ThemeMode,
+    pub app_bar_bg: Color32,
+    pub ribbon_bg: Color32,
     pub panel_bg: Color32,
     pub panel_header: Color32,
     pub card_bg: Color32,
@@ -70,61 +144,130 @@ pub struct StudioTheme {
 impl StudioTheme {
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
-            ThemeMode::Dark => Self {
-                mode,
-                panel_bg: Color32::from_rgba_unmultiplied(30, 34, 43, 242),
-                panel_header: Color32::from_rgba_unmultiplied(40, 45, 56, 248),
-                card_bg: Color32::from_rgba_unmultiplied(23, 27, 35, 236),
-                row_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 8),
-                border: Color32::from_rgb(62, 69, 84),
-                border_hi: Color32::from_rgb(58, 136, 238),
-                divider: Color32::from_rgb(52, 58, 72),
-                control_fill: Color32::from_rgb(26, 30, 38),
-                control_hover_fill: Color32::from_rgba_unmultiplied(58, 136, 238, 42),
-                control_border: Color32::from_rgb(72, 80, 96),
-                text: Color32::from_rgb(232, 237, 245),
-                muted: Color32::from_rgb(146, 158, 178),
-                accent: Color32::from_rgb(58, 136, 238),
+            ThemeMode::Dark => Self::for_preset(ThemePreset::DarkSlate),
+            ThemeMode::Light => Self::for_preset(ThemePreset::DaylightStudio),
+        }
+    }
+
+    pub fn for_preset(preset: ThemePreset) -> Self {
+        match preset {
+            ThemePreset::DarkSlate => Self {
+                mode: ThemeMode::Dark,
+                app_bar_bg: Color32::from_rgb(24, 28, 36),
+                ribbon_bg: Color32::from_rgb(33, 38, 48),
+                panel_bg: Color32::from_rgba_unmultiplied(31, 36, 46, 245),
+                panel_header: Color32::from_rgba_unmultiplied(39, 45, 57, 250),
+                card_bg: Color32::from_rgba_unmultiplied(24, 28, 36, 238),
+                row_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 7),
+                border: Color32::from_rgb(56, 63, 78),
+                border_hi: Color32::from_rgb(56, 139, 253),
+                divider: Color32::from_rgb(47, 53, 66),
+                control_fill: Color32::from_rgb(25, 29, 37),
+                control_hover_fill: Color32::from_rgba_unmultiplied(56, 139, 253, 40),
+                control_border: Color32::from_rgb(66, 74, 90),
+                text: Color32::from_rgb(232, 238, 246),
+                muted: Color32::from_rgb(142, 154, 174),
+                accent: Color32::from_rgb(56, 139, 253),
                 accent_ink: Color32::from_rgb(248, 251, 255),
-                shadow_color: Color32::from_black_alpha(110),
-                // Cool architectural slate backdrop + high-clarity dark ink CAD edges
-                viewport_center: [0.195, 0.222, 0.272],
-                viewport_edge: [0.122, 0.140, 0.178],
-                grid_col: [0.30, 0.35, 0.44, 0.34],
-                edge_unselected: [0.06, 0.07, 0.09, 0.92],
-                tan_edge_unselected: [0.33, 0.36, 0.41, 0.62],
+                shadow_color: Color32::from_black_alpha(115),
+                // Signature cool blue-slate CAD viewport (#2e3440 center -> #222731 edge)
+                viewport_center: [0.215, 0.242, 0.295],
+                viewport_edge: [0.145, 0.165, 0.205],
+                grid_col: [0.32, 0.37, 0.46, 0.34],
+                edge_unselected: [0.06, 0.07, 0.09, 0.94],
+                tan_edge_unselected: [0.33, 0.36, 0.42, 0.62],
                 edge_selected: [0.22, 0.72, 0.99, 1.0],
                 tan_edge_selected: [0.46, 0.84, 1.0, 0.76],
                 edge_secondary: [0.99, 0.60, 0.22, 0.96],
                 tan_edge_secondary: [0.99, 0.76, 0.44, 0.68],
             },
-            ThemeMode::Light => Self {
-                mode,
-                panel_bg: Color32::from_rgba_unmultiplied(249, 250, 252, 246),
-                panel_header: Color32::from_rgba_unmultiplied(238, 241, 246, 250),
-                card_bg: Color32::from_rgb(242, 245, 249),
-                row_bg: Color32::from_rgba_unmultiplied(15, 23, 42, 7),
-                border: Color32::from_rgb(206, 214, 226),
+            ThemePreset::DaylightStudio => Self {
+                mode: ThemeMode::Light,
+                app_bar_bg: Color32::from_rgb(27, 32, 42),
+                ribbon_bg: Color32::from_rgb(248, 250, 252),
+                panel_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 248),
+                panel_header: Color32::from_rgba_unmultiplied(243, 246, 250, 252),
+                card_bg: Color32::from_rgb(245, 247, 251),
+                row_bg: Color32::from_rgba_unmultiplied(15, 23, 42, 6),
+                border: Color32::from_rgb(212, 220, 232),
                 border_hi: Color32::from_rgb(37, 99, 235),
-                divider: Color32::from_rgb(218, 224, 234),
+                divider: Color32::from_rgb(224, 230, 239),
                 control_fill: Color32::from_rgb(255, 255, 255),
-                control_hover_fill: Color32::from_rgba_unmultiplied(37, 99, 235, 26),
-                control_border: Color32::from_rgb(184, 194, 209),
-                text: Color32::from_rgb(26, 33, 46),
-                muted: Color32::from_rgb(96, 108, 128),
+                control_hover_fill: Color32::from_rgba_unmultiplied(37, 99, 235, 22),
+                control_border: Color32::from_rgb(190, 200, 214),
+                text: Color32::from_rgb(24, 32, 46),
+                muted: Color32::from_rgb(94, 107, 126),
                 accent: Color32::from_rgb(37, 99, 235),
                 accent_ink: Color32::from_rgb(255, 255, 255),
-                shadow_color: Color32::from_black_alpha(36),
+                shadow_color: Color32::from_black_alpha(30),
                 // Crisp daylight drafting studio backdrop + razor-sharp graphite ink edges
-                viewport_center: [0.945, 0.958, 0.976],
-                viewport_edge: [0.835, 0.862, 0.902],
-                grid_col: [0.56, 0.62, 0.70, 0.36],
+                viewport_center: [0.948, 0.962, 0.980],
+                viewport_edge: [0.855, 0.882, 0.918],
+                grid_col: [0.58, 0.64, 0.72, 0.34],
                 edge_unselected: [0.13, 0.15, 0.19, 0.92],
                 tan_edge_unselected: [0.44, 0.48, 0.54, 0.60],
                 edge_selected: [0.12, 0.44, 0.96, 1.0],
                 tan_edge_selected: [0.28, 0.58, 0.96, 0.76],
                 edge_secondary: [0.90, 0.44, 0.08, 0.96],
                 tan_edge_secondary: [0.92, 0.60, 0.24, 0.68],
+            },
+            ThemePreset::Graphite => Self {
+                mode: ThemeMode::Dark,
+                app_bar_bg: Color32::from_rgb(22, 23, 26),
+                ribbon_bg: Color32::from_rgb(32, 34, 38),
+                panel_bg: Color32::from_rgba_unmultiplied(32, 34, 38, 245),
+                panel_header: Color32::from_rgba_unmultiplied(40, 42, 47, 250),
+                card_bg: Color32::from_rgba_unmultiplied(24, 26, 29, 238),
+                row_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 7),
+                border: Color32::from_rgb(58, 61, 68),
+                border_hi: Color32::from_rgb(56, 189, 248),
+                divider: Color32::from_rgb(48, 50, 56),
+                control_fill: Color32::from_rgb(25, 27, 30),
+                control_hover_fill: Color32::from_rgba_unmultiplied(56, 189, 248, 36),
+                control_border: Color32::from_rgb(68, 72, 80),
+                text: Color32::from_rgb(235, 237, 240),
+                muted: Color32::from_rgb(148, 153, 162),
+                accent: Color32::from_rgb(56, 189, 248),
+                accent_ink: Color32::from_rgb(14, 18, 24),
+                shadow_color: Color32::from_black_alpha(120),
+                viewport_center: [0.20, 0.21, 0.23],
+                viewport_edge: [0.125, 0.132, 0.145],
+                grid_col: [0.34, 0.36, 0.40, 0.34],
+                edge_unselected: [0.05, 0.06, 0.07, 0.94],
+                tan_edge_unselected: [0.34, 0.36, 0.39, 0.60],
+                edge_selected: [0.22, 0.78, 0.99, 1.0],
+                tan_edge_selected: [0.46, 0.86, 1.0, 0.76],
+                edge_secondary: [0.99, 0.60, 0.22, 0.96],
+                tan_edge_secondary: [0.99, 0.76, 0.44, 0.68],
+            },
+            ThemePreset::Blueprint => Self {
+                mode: ThemeMode::Dark,
+                app_bar_bg: Color32::from_rgb(12, 24, 42),
+                ribbon_bg: Color32::from_rgb(18, 35, 59),
+                panel_bg: Color32::from_rgba_unmultiplied(16, 32, 54, 246),
+                panel_header: Color32::from_rgba_unmultiplied(22, 42, 70, 250),
+                card_bg: Color32::from_rgba_unmultiplied(12, 26, 46, 240),
+                row_bg: Color32::from_rgba_unmultiplied(160, 210, 255, 10),
+                border: Color32::from_rgb(44, 78, 120),
+                border_hi: Color32::from_rgb(96, 188, 255),
+                divider: Color32::from_rgb(34, 62, 98),
+                control_fill: Color32::from_rgb(14, 28, 48),
+                control_hover_fill: Color32::from_rgba_unmultiplied(96, 188, 255, 40),
+                control_border: Color32::from_rgb(56, 94, 140),
+                text: Color32::from_rgb(232, 244, 255),
+                muted: Color32::from_rgb(138, 174, 214),
+                accent: Color32::from_rgb(96, 188, 255),
+                accent_ink: Color32::from_rgb(10, 22, 38),
+                shadow_color: Color32::from_black_alpha(125),
+                viewport_center: [0.11, 0.21, 0.35],
+                viewport_edge: [0.065, 0.135, 0.245],
+                grid_col: [0.42, 0.68, 0.96, 0.34],
+                edge_unselected: [0.85, 0.94, 1.0, 0.90],
+                tan_edge_unselected: [0.54, 0.74, 0.94, 0.58],
+                edge_selected: [1.0, 0.86, 0.25, 1.0],
+                tan_edge_selected: [1.0, 0.92, 0.50, 0.76],
+                edge_secondary: [0.35, 0.95, 0.78, 0.96],
+                tan_edge_secondary: [0.55, 0.96, 0.86, 0.68],
             },
         }
     }
@@ -180,8 +323,18 @@ impl StudioTheme {
 }
 
 /// Installs Aether Studio's crisp architectural CAD theme (`Dark` or `Light`) onto `egui::Context`.
+#[allow(dead_code)]
 pub fn apply_studio_theme(ctx: &egui::Context, mode: ThemeMode) {
-    let t = StudioTheme::for_mode(mode);
+    let preset = match mode {
+        ThemeMode::Dark => ThemePreset::DarkSlate,
+        ThemeMode::Light => ThemePreset::DaylightStudio,
+    };
+    apply_studio_preset(ctx, preset);
+}
+
+/// Installs any named `ThemePreset` onto `egui::Context`.
+pub fn apply_studio_preset(ctx: &egui::Context, preset: ThemePreset) {
+    let t = StudioTheme::for_preset(preset);
     let mut style = (*ctx.global_style()).clone();
     style.text_styles.insert(TextStyle::Body, FontId::proportional(12.0));
     style.text_styles.insert(TextStyle::Button, FontId::proportional(11.3));
@@ -194,7 +347,7 @@ pub fn apply_studio_theme(ctx: &egui::Context, mode: ThemeMode) {
     style.spacing.interact_size.y = 24.0;
     style.spacing.slider_width = 148.0;
 
-    let mut v = match mode {
+    let mut v = match t.mode {
         ThemeMode::Dark => Visuals::dark(),
         ThemeMode::Light => Visuals::light(),
     };
