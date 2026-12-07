@@ -13,7 +13,8 @@ use crate::theme::{
     card_header_band, hairline, section_header, soft_button, toggle_button,
 };
 use crate::workbenches::{
-    ActiveWorkbench, CamSubMode, Canvas2DView, FeaState, FeaSubMode, FormulaRow,
+    ActiveWorkbench, CamSubMode, Canvas2DView, FeaContourField, FeaState, FeaSubMode, FormulaRow,
+    thermal_rgba, turbo_rgba,
 };
 
 impl StudioApp {
@@ -339,6 +340,81 @@ impl StudioApp {
             }
         });
 
+        // Interactive CNC Toolpath / 3D-Print Extruder Simulation Playback Controls
+        if self.eng.cam.toolpath.is_some()
+            || self.eng.cam.indexed.is_some()
+            || self.eng.cam.additive_plan.is_some()
+        {
+            hairline(ui, theme);
+            section_header(
+                ui,
+                "Toolpath / Print Simulation",
+                Some((&format!("{:.0}%", self.eng.cam.sim_progress * 100.0), TEAL)),
+            );
+            ui.horizontal(|ui| {
+                let play_lbl = if self.eng.cam.sim_playing { "⏸ Pause" } else { "▶ Simulate" };
+                if accent_button(
+                    ui,
+                    play_lbl,
+                    if self.eng.cam.sim_playing { ORANGE } else { GREEN },
+                    StudioTheme::contrast_ink(if self.eng.cam.sim_playing { ORANGE } else { GREEN }),
+                )
+                .clicked()
+                {
+                    if !self.eng.cam.sim_playing && self.eng.cam.sim_progress >= 0.995 {
+                        self.eng.cam.sim_progress = 0.0;
+                        self.eng.cam.active_layer = 0;
+                    }
+                    self.eng.cam.sim_playing = !self.eng.cam.sim_playing;
+                }
+                if ui.small_button("↺ 0%").on_hover_text("Reset Toolpath to Start").clicked() {
+                    self.eng.cam.sim_playing = false;
+                    self.eng.cam.sim_progress = 0.0;
+                    self.eng.cam.active_layer = 0;
+                }
+                for (spd, lbl) in [(0.08, "1×"), (0.24, "3×"), (0.72, "10×")] {
+                    if ui
+                        .selectable_label((self.eng.cam.sim_speed - spd).abs() < 0.02, lbl)
+                        .clicked()
+                    {
+                        self.eng.cam.sim_speed = spd;
+                    }
+                }
+            });
+            let mut pct = self.eng.cam.sim_progress * 100.0;
+            if ui
+                .add(egui::Slider::new(&mut pct, 0.0..=100.0).suffix("%").text("Progress"))
+                .changed()
+            {
+                self.eng.cam.sim_playing = false;
+                self.eng.cam.sim_progress = (pct / 100.0).clamp(0.0, 1.0);
+                if let Some(plan) = &self.eng.cam.additive_plan
+                    && !plan.layers.is_empty()
+                {
+                    let max_l = plan.layers.len() - 1;
+                    self.eng.cam.active_layer =
+                        ((self.eng.cam.sim_progress * max_l as f64).round() as usize).min(max_l);
+                }
+            }
+            if let Some((tip, tag)) = self.eng.cam.active_tool_pos() {
+                let uf = self.eng.unit.factor();
+                let ul = self.eng.unit.suffix();
+                theme.metric_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{tag}  ·  X {:.2}  Y {:.2}  Z {:.2} {ul}",
+                            tip.x * uf,
+                            tip.y * uf,
+                            tip.z * uf
+                        ))
+                        .monospace()
+                        .size(9.5)
+                        .color(GOLD),
+                    );
+                });
+            }
+        }
+
         // Interactive 3D Print Layer Scrubber
         if let Some(plan) = &self.eng.cam.additive_plan
             && !plan.layers.is_empty()
@@ -430,7 +506,29 @@ impl StudioApp {
                 });
                 ui.add(egui::DragValue::new(&mut self.eng.fea.traction_mpa).range(1.0..=500.0).speed(1.0).prefix("Axial Load: ").suffix(" MPa"));
                 ui.add(egui::Slider::new(&mut self.eng.fea.deform_scale, 1.0..=2000.0).text("Deform ×"));
-                ui.checkbox(&mut self.eng.fea.show_overlay, "Render Tet Mesh & Deformed Overlay");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.eng.fea.show_contour_mesh, "3D Contour");
+                    ui.checkbox(&mut self.eng.fea.show_overlay, "Tet Wire");
+                    if toggle_button(
+                        ui,
+                        theme,
+                        if self.eng.fea.animate_load { "⏸ Stop" } else { "▶ Anim" },
+                        self.eng.fea.animate_load,
+                        TEAL,
+                    )
+                    .clicked()
+                    {
+                        self.eng.fea.animate_load = !self.eng.fea.animate_load;
+                    }
+                });
+                ui.columns(2, |c| {
+                    if toggle_button(&mut c[0], theme, "von Mises σ", self.eng.fea.contour_field == FeaContourField::VonMises, RED).clicked() {
+                        self.eng.fea.contour_field = FeaContourField::VonMises;
+                    }
+                    if toggle_button(&mut c[1], theme, "Displacement |u|", self.eng.fea.contour_field == FeaContourField::Displacement, ACCENT).clicked() {
+                        self.eng.fea.contour_field = FeaContourField::Displacement;
+                    }
+                });
 
                 if accent_button(ui, "Solve 3D Static + Modal FEA", RED, StudioTheme::contrast_ink(RED)).clicked() {
                     if let Some(id) = target_id
@@ -447,7 +545,15 @@ impl StudioApp {
                 if let Some(st) = &self.eng.fea.static_res {
                     theme.metric_frame().show(ui, |ui| {
                         ui.label(RichText::new(format!("Max Displacement: {:.4e}", st.max_displacement)).monospace().size(9.8));
-                        ui.label(RichText::new(format!("Max von Mises:    {:.2} MPa", st.max_von_mises / 1e6)).monospace().size(9.8).color(ORANGE));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("Max von Mises: {:.2} MPa", st.max_von_mises / 1e6)).monospace().size(9.8).color(ORANGE));
+                            if let Some(sf) = self.eng.fea.safety_factor() {
+                                let sf_col = if sf >= 2.0 { GREEN } else if sf >= 1.2 { GOLD } else { RED };
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("SF {sf:.2}")).monospace().strong().size(9.8).color(sf_col));
+                                });
+                            }
+                        });
                         if !self.eng.fea.modal_freqs_hz.is_empty() {
                             let fstr: Vec<String> = self
                                 .eng
@@ -604,6 +710,19 @@ impl StudioApp {
 
         hairline(ui, theme);
         section_header(ui, "Feature Recognition, Defeature & Mold", None);
+        ui.horizontal(|ui| {
+            let draft_on = self.shader_mode == 11;
+            if toggle_button(ui, theme, "Live GPU Draft (+Z)", draft_on, GREEN).clicked() {
+                self.shader_mode = if draft_on { 0 } else { 11 };
+            }
+            ui.add(
+                egui::DragValue::new(&mut self.eng.inspect.min_draft_deg)
+                    .range(0.5..=15.0)
+                    .speed(0.1)
+                    .prefix("Min: ")
+                    .suffix("°"),
+            );
+        });
         ui.columns(2, |c| {
             if soft_button(&mut c[0], "Scan Features/Mold", GOLD).clicked()
                 && let Some(id) = target_id
@@ -705,6 +824,91 @@ impl StudioApp {
         self.show_hlr_blueprint_window(ctx, &theme);
         self.show_sheet_metal_2d_window(ctx, &theme);
         self.show_tolerance_histogram_window(ctx, &theme);
+    }
+
+    /// Renders a floating CAD/CAE Engineering Color-Bar Legend in the bottom-left viewport corner
+    /// whenever GPU Mold Draft Analysis (`shader_mode == 11`) or a shaded 3D FEA/Thermal contour is active.
+    pub fn show_engineering_contour_legend(&self, ctx: &egui::Context) {
+        let Some(info) = self.eng.active_contour_legend(self.shader_mode) else {
+            return;
+        };
+        let theme = self.theme();
+        egui::Area::new(egui::Id::unique("aether_eng_contour_legend"))
+            .anchor(
+                Align2::LEFT_BOTTOM,
+                Vec2::new(12.0, -(crate::ribbon::HISTORY_BAR_H + 12.0)),
+            )
+            .interactable(false)
+            .show(ctx, |ui| {
+                theme.modal_frame(8).show(ui, |ui| {
+                    ui.set_width(198.0);
+                    let badge_ref = info.badge.as_ref().map(|(s, c)| (s.as_str(), *c));
+                    section_header(ui, &info.title, badge_ref);
+
+                    if info.is_draft {
+                        let d = info.draft_min_deg;
+                        for (col, lbl) in [
+                            (Color32::from_rgb(46, 209, 117), format!("≥ +{d:.1}°  Positive Draft")),
+                            (Color32::from_rgb(245, 189, 41), format!("±{d:.1}°    Vertical / Risk")),
+                            (Color32::from_rgb(235, 61, 66), format!("≤ −{d:.1}°  Undercut")),
+                        ] {
+                            ui.horizontal(|ui| {
+                                let (sw, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                ui.painter().rect_filled(sw, CornerRadius::same(2), col);
+                                ui.label(RichText::new(lbl).monospace().size(9.6).color(theme.text));
+                            });
+                        }
+                    } else {
+                        // Smooth 24-band scientific Turbo or Thermal color gradient bar
+                        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(192.0, 14.0), Sense::hover());
+                        let p = ui.painter();
+                        let bands = 24usize;
+                        let bw = bar_rect.width() / bands as f32;
+                        for i in 0..bands {
+                            let t = (i as f64 + 0.5) / bands as f64;
+                            let rgba = if info.is_thermal {
+                                thermal_rgba(t, 1.0)
+                            } else {
+                                turbo_rgba(t, 1.0)
+                            };
+                            let col = Color32::from_rgb(
+                                (rgba[0] * 255.0) as u8,
+                                (rgba[1] * 255.0) as u8,
+                                (rgba[2] * 255.0) as u8,
+                            );
+                            let seg = Rect::from_min_max(
+                                Pos2::new(bar_rect.left() + i as f32 * bw, bar_rect.top()),
+                                Pos2::new(bar_rect.left() + (i + 1) as f32 * bw + 0.5, bar_rect.bottom()),
+                            );
+                            p.rect_filled(seg, CornerRadius::ZERO, col);
+                        }
+                        p.rect_stroke(bar_rect, CornerRadius::same(3), Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
+
+                        let mid = 0.5 * (info.min_val + info.max_val);
+                        let fmt_v = |v: f64| {
+                            if v.abs() > 0.0 && v.abs() < 1e-2 {
+                                format!("{v:.2e}")
+                            } else {
+                                format!("{v:.2}")
+                            }
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(fmt_v(info.min_val)).monospace().size(9.2).color(theme.muted));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{} {}", fmt_v(info.max_val), info.unit_label))
+                                        .monospace()
+                                        .strong()
+                                        .size(9.2)
+                                        .color(theme.text),
+                                );
+                                ui.add_space(16.0);
+                                ui.label(RichText::new(fmt_v(mid)).monospace().size(9.2).color(theme.muted));
+                            });
+                        });
+                    }
+                });
+            });
     }
 
     fn show_formula_sheet_window(&mut self, ctx: &egui::Context, theme: &StudioTheme) {

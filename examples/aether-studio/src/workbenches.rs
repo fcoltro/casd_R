@@ -52,7 +52,7 @@ use kernel_sketch::ParamSheet;
 use crate::camera::MAT4_IDENTITY;
 use crate::document::{BodyKind, SceneBody, StudioDoc};
 use crate::theme::{ACCENT, GOLD, GREEN, ORANGE, RED, TEAL, VIOLET};
-use crate::viewport::{DynamicLineBatch, DynamicPointBatch};
+use crate::viewport::{DynamicColorTri, DynamicLineBatch, DynamicPointBatch};
 
 /// Active high-level CAD / CAE / CAM desktop workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -833,6 +833,9 @@ pub struct CamState {
     pub active_layer: usize,
     pub show_all_layers: bool,
     pub show_overlay: bool,
+    pub sim_playing: bool,
+    pub sim_progress: f64,
+    pub sim_speed: f64,
     // Results
     pub toolpath: Option<Toolpath>,
     pub indexed: Option<IndexedToolpath>,
@@ -857,6 +860,9 @@ impl Default for CamState {
             active_layer: 0,
             show_all_layers: false,
             show_overlay: true,
+            sim_playing: false,
+            sim_progress: 1.0,
+            sim_speed: 0.14,
             toolpath: None,
             indexed: None,
             gouge: None,
@@ -885,6 +891,8 @@ impl CamState {
         self.indexed = None;
         self.gouge = None;
         self.additive_plan = None;
+        self.sim_playing = false;
+        self.sim_progress = 1.0;
 
         match self.mode {
             CamSubMode::Pocket25D => {
@@ -1048,6 +1056,76 @@ impl CamState {
             }
         }
     }
+
+    /// Advances active CNC toolpath or 3D-print layer playback by `dt_sec`. Returns `true` if animating.
+    pub fn step_simulation(&mut self, dt_sec: f64) -> bool {
+        if !self.sim_playing {
+            return false;
+        }
+        self.sim_progress = (self.sim_progress + dt_sec.max(0.0) * self.sim_speed).clamp(0.0, 1.0);
+        if let Some(plan) = &self.additive_plan
+            && !plan.layers.is_empty()
+        {
+            let max_l = plan.layers.len() - 1;
+            self.active_layer = ((self.sim_progress * max_l as f64).round() as usize).min(max_l);
+        }
+        if self.sim_progress >= 1.0 {
+            self.sim_playing = false;
+        }
+        true
+    }
+
+    /// Returns the interpolated active 3D cutter / print-head position and active motion tag.
+    pub fn active_tool_pos(&self) -> Option<(DVec3, &'static str)> {
+        if let Some(tp) = &self.toolpath {
+            return sample_moves_at(&tp.moves, self.sim_progress);
+        }
+        if let Some(idx) = &self.indexed {
+            return sample_moves_at(&idx.world_moves, self.sim_progress);
+        }
+        if let Some(plan) = &self.additive_plan
+            && !plan.layers.is_empty()
+        {
+            let li = self.active_layer.min(plan.layers.len() - 1);
+            let layer = &plan.layers[li];
+            if let Some(lp) = layer.perimeters.first()
+                && !lp.is_empty()
+            {
+                let frac = (self.sim_progress * plan.layers.len() as f64).fract();
+                let seg_f = frac * lp.len() as f64;
+                let idx = (seg_f.floor() as usize) % lp.len();
+                let next = (idx + 1) % lp.len();
+                let t = seg_f.fract();
+                let p = lp[idx] * (1.0 - t) + lp[next] * t;
+                return Some((DVec3::new(p.x, p.y, layer.z), "EXTRUDE"));
+            }
+        }
+        None
+    }
+}
+
+fn sample_moves_at(moves: &[kernel_cam::ToolpathMove], progress: f64) -> Option<(DVec3, &'static str)> {
+    if moves.is_empty() {
+        return None;
+    }
+    if moves.len() == 1 {
+        let tag = match moves[0].kind {
+            MoveKind::Rapid => "G0 RAPID",
+            MoveKind::Plunge => "G1 PLUNGE",
+            MoveKind::LinearCut => "G1 CUT",
+        };
+        return Some((moves[0].target, tag));
+    }
+    let f = progress.clamp(0.0, 1.0) * (moves.len() - 1) as f64;
+    let i0 = (f.floor() as usize).min(moves.len() - 2);
+    let t = f - i0 as f64;
+    let p = moves[i0].target * (1.0 - t) + moves[i0 + 1].target * t;
+    let tag = match moves[i0 + 1].kind {
+        MoveKind::Rapid => "G0 RAPID",
+        MoveKind::Plunge => "G1 PLUNGE",
+        MoveKind::LinearCut => "G1 CUT",
+    };
+    Some((p, tag))
 }
 
 /// Active FEA / Thermal / Topology Optimization sub-mode.
@@ -1058,10 +1136,33 @@ pub enum FeaSubMode {
     TopOpt,
 }
 
+/// Scalar field rendered on the shaded 3D FEA contour mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FeaContourField {
+    #[default]
+    VonMises,
+    Displacement,
+    Thermal,
+}
+
+/// Metadata for the floating 3D Engineering Color-Bar Legend (FEA Stress/Disp/Thermal or Mold Draft).
+#[derive(Debug, Clone)]
+pub struct ContourLegendInfo {
+    pub title: String,
+    pub unit_label: String,
+    pub min_val: f64,
+    pub max_val: f64,
+    pub is_thermal: bool,
+    pub is_draft: bool,
+    pub draft_min_deg: f32,
+    pub badge: Option<(String, Color32)>,
+}
+
 /// Interactive 3D FEA, Thermal & Generative SIMP Topology Optimization state.
 #[derive(Debug, Clone)]
 pub struct FeaState {
     pub mode: FeaSubMode,
+    pub contour_field: FeaContourField,
     pub material_idx: usize, // 0 = Steel, 1 = Al 6061, 2 = Ti-6Al-4V
     pub use_tet10: bool,
     pub traction_mpa: f64,
@@ -1070,6 +1171,8 @@ pub struct FeaState {
     pub simp_vol_frac: f64,
     pub simp_iters: usize,
     pub show_overlay: bool,
+    pub show_contour_mesh: bool,
+    pub animate_load: bool,
     pub deform_scale: f64,
     // Results
     pub tet_mesh: Option<TetMesh>,
@@ -1084,6 +1187,7 @@ impl Default for FeaState {
     fn default() -> Self {
         Self {
             mode: FeaSubMode::StaticModal,
+            contour_field: FeaContourField::VonMises,
             material_idx: 0,
             use_tet10: false,
             traction_mpa: 25.0,
@@ -1092,6 +1196,8 @@ impl Default for FeaState {
             simp_vol_frac: 0.40,
             simp_iters: 10,
             show_overlay: true,
+            show_contour_mesh: true,
+            animate_load: false,
             deform_scale: 400.0,
             tet_mesh: None,
             static_res: None,
@@ -1110,6 +1216,22 @@ impl FeaState {
             2 => IsotropicMaterial::TITANIUM_TI6AL4V,
             _ => IsotropicMaterial::STRUCTURAL_STEEL,
         }
+    }
+
+    pub fn yield_strength_mpa(&self) -> f64 {
+        match self.material_idx {
+            1 => 276.0, // Aluminum 6061-T6
+            2 => 880.0, // Ti-6Al-4V
+            _ => 250.0, // A36 / S235 Structural Steel
+        }
+    }
+
+    pub fn safety_factor(&self) -> Option<f64> {
+        let vm_mpa = self.static_res.as_ref()?.max_von_mises / 1.0e6;
+        if vm_mpa <= 1e-6 {
+            return None;
+        }
+        Some((self.yield_strength_mpa() / vm_mpa).min(99.9))
     }
 
     pub fn material_label(idx: usize) -> &'static str {
@@ -1162,6 +1284,8 @@ impl FeaState {
             self.tet_mesh = Some(mesh);
             self.static_res = Some(stat);
             self.modal_freqs_hz = freqs;
+            self.contour_field = FeaContourField::VonMises;
+            self.show_contour_mesh = true;
             self.last_summary = msg.clone();
             Ok(msg)
         } else {
@@ -1189,6 +1313,8 @@ impl FeaState {
             self.tet_mesh = Some(mesh);
             self.static_res = Some(stat);
             self.modal_freqs_hz = freqs;
+            self.contour_field = FeaContourField::VonMises;
+            self.show_contour_mesh = true;
             self.last_summary = msg.clone();
             Ok(msg)
         }
@@ -1230,6 +1356,8 @@ impl FeaState {
         );
         self.tet_mesh = Some(mesh);
         self.thermal_res = Some(res);
+        self.contour_field = FeaContourField::Thermal;
+        self.show_contour_mesh = true;
         self.last_summary = msg.clone();
         Ok(msg)
     }
@@ -1516,77 +1644,127 @@ pub struct EngineeringState {
 }
 
 impl EngineeringState {
-    /// Emits live 3D engineering overlays (CNC toolpaths, additive slicer layers/infill/supports,
-    /// FEA tet/deformed wireframes, Assembly wireframe, Principal Inertia Axes, Shortest-Distance
-    /// calipers, Section Slice contours, and Mold Parting Lines) directly into the `wgpu` viewport.
+    /// Returns the active floating Engineering Color-Bar Legend metadata (if FEA contour or Mold Draft is active).
+    pub fn active_contour_legend(&self, shader_mode: i32) -> Option<ContourLegendInfo> {
+        if shader_mode == 11 {
+            return Some(ContourLegendInfo {
+                title: "Mold Draft Analysis (+Z Pull)".into(),
+                unit_label: "deg".into(),
+                min_val: -self.inspect.min_draft_deg,
+                max_val: self.inspect.min_draft_deg,
+                is_thermal: false,
+                is_draft: true,
+                draft_min_deg: self.inspect.min_draft_deg as f32,
+                badge: Some((format!("min {:.1}°", self.inspect.min_draft_deg), GREEN)),
+            });
+        }
+        if self.workbench == ActiveWorkbench::Fea && self.fea.show_contour_mesh && self.fea.tet_mesh.is_some() {
+            match self.fea.contour_field {
+                FeaContourField::Thermal => {
+                    if let Some(th) = &self.fea.thermal_res {
+                        return Some(ContourLegendInfo {
+                            title: "3D Fourier Temperature".into(),
+                            unit_label: "K".into(),
+                            min_val: th.min_temp_k,
+                            max_val: th.max_temp_k,
+                            is_thermal: true,
+                            is_draft: false,
+                            draft_min_deg: 0.0,
+                            badge: Some(("THERMAL".into(), ORANGE)),
+                        });
+                    }
+                }
+                FeaContourField::Displacement => {
+                    if let Some(st) = &self.fea.static_res {
+                        let u_f = self.unit.factor();
+                        return Some(ContourLegendInfo {
+                            title: "Total Displacement |u|".into(),
+                            unit_label: self.unit.suffix().into(),
+                            min_val: 0.0,
+                            max_val: st.max_displacement * u_f,
+                            is_thermal: false,
+                            is_draft: false,
+                            draft_min_deg: 0.0,
+                            badge: Some((format!("×{:.0}", self.fea.deform_scale), TEAL)),
+                        });
+                    }
+                }
+                FeaContourField::VonMises => {
+                    if let Some(st) = &self.fea.static_res {
+                        let badge = self.fea.safety_factor().map(|sf| {
+                            let col = if sf >= 2.0 { GREEN } else if sf >= 1.2 { GOLD } else { RED };
+                            (format!("SF {sf:.2}"), col)
+                        });
+                        return Some(ContourLegendInfo {
+                            title: "von Mises Stress σ_vM".into(),
+                            unit_label: "MPa".into(),
+                            min_val: 0.0,
+                            max_val: st.max_von_mises / 1.0e6,
+                            is_thermal: false,
+                            is_draft: false,
+                            draft_min_deg: 0.0,
+                            badge,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Emits live 3D engineering overlays (CNC toolpaths + live spindle playback, additive slicer
+    /// layers/infill/supports + nozzle marker, shaded FEA/Thermal contour meshes + deformed wireframes,
+    /// Assembly wireframe, Principal Inertia Axes, Shortest-Distance calipers, Section contours & Mold lines).
     pub fn emit_3d_overlays(
         &self,
+        dyn_color_tris: &mut Vec<DynamicColorTri>,
         dyn_lines: &mut Vec<DynamicLineBatch>,
         dyn_points: &mut Vec<DynamicPointBatch>,
+        elapsed_sec: f32,
     ) {
-        // 1. CAM CNC Toolpaths & Additive 3D Print Slicer Overlays
+        // 1. CAM CNC Toolpaths & Additive 3D Print Slicer Overlays + Live Tool Playback
         if self.workbench == ActiveWorkbench::Cam && self.cam.show_overlay {
             if let Some(tp) = &self.cam.toolpath {
-                let mut rapids = Vec::new();
-                let mut cuts = Vec::new();
-                let mut prev: Option<DVec3> = None;
-                for m in &tp.moves {
-                    if let Some(p0) = prev {
-                        match m.kind {
-                            MoveKind::Rapid => rapids.push([p0, m.target]),
-                            MoveKind::LinearCut | MoveKind::Plunge => cuts.push([p0, m.target]),
-                        }
-                    }
-                    prev = Some(m.target);
-                }
-                if !rapids.is_empty() {
-                    dyn_lines.push(DynamicLineBatch {
-                        segments: rapids,
-                        model: MAT4_IDENTITY,
-                        color: [0.22, 0.88, 0.48, 0.55],
-                        width_px: 1.2,
-                        depth_test: true,
-                    });
-                }
-                if !cuts.is_empty() {
-                    dyn_lines.push(DynamicLineBatch {
-                        segments: cuts,
-                        model: MAT4_IDENTITY,
-                        color: [0.18, 0.92, 1.0, 0.95],
-                        width_px: 2.0,
-                        depth_test: true,
-                    });
-                }
+                emit_simulated_cnc_moves(
+                    &tp.moves,
+                    self.cam.sim_progress,
+                    self.cam.tool_radius,
+                    [0.18, 0.94, 1.0, 0.98],
+                    dyn_lines,
+                    dyn_points,
+                );
             }
             if let Some(idx) = &self.cam.indexed {
-                let mut segs = Vec::new();
-                let mut prev: Option<DVec3> = None;
-                for mv in &idx.world_moves {
-                    if let Some(p0) = prev
-                        && mv.kind != MoveKind::Rapid
-                    {
-                        segs.push([p0, mv.target]);
-                    }
-                    prev = Some(mv.target);
-                }
-                if !segs.is_empty() {
-                    dyn_lines.push(DynamicLineBatch {
-                        segments: segs,
-                        model: MAT4_IDENTITY,
-                        color: [1.0, 0.62, 0.18, 0.95],
-                        width_px: 2.0,
-                        depth_test: true,
-                    });
-                }
+                emit_simulated_cnc_moves(
+                    &idx.world_moves,
+                    self.cam.sim_progress,
+                    self.cam.tool_radius,
+                    [1.0, 0.62, 0.18, 0.98],
+                    dyn_lines,
+                    dyn_points,
+                );
             }
             if let Some(plan) = &self.cam.additive_plan {
+                let mut prev_layers_segs = Vec::new();
                 let mut perim_segs = Vec::new();
                 let mut infill_segs = Vec::new();
                 let mut sup_segs = Vec::new();
+                let cur_li = self.cam.active_layer.min(plan.layers.len().saturating_sub(1));
                 let layer_indices: Vec<usize> = if self.cam.show_all_layers {
                     (0..plan.layers.len()).collect()
                 } else if !plan.layers.is_empty() {
-                    vec![self.cam.active_layer.min(plan.layers.len() - 1)]
+                    // Show previously printed layers dimly beneath the active printing layer!
+                    for layer in plan.layers.iter().take(cur_li) {
+                        let z = layer.z;
+                        for loop2 in &layer.perimeters {
+                            for k in 0..loop2.len() {
+                                let a = loop2[k];
+                                let b = loop2[(k + 1) % loop2.len()];
+                                prev_layers_segs.push([DVec3::new(a.x, a.y, z), DVec3::new(b.x, b.y, z)]);
+                            }
+                        }
+                    }
+                    vec![cur_li]
                 } else {
                     Vec::new()
                 };
@@ -1607,12 +1785,21 @@ impl EngineeringState {
                         sup_segs.push([DVec3::new(a.x, a.y, z), DVec3::new(b.x, b.y, z)]);
                     }
                 }
+                if !prev_layers_segs.is_empty() {
+                    dyn_lines.push(DynamicLineBatch {
+                        segments: prev_layers_segs,
+                        model: MAT4_IDENTITY,
+                        color: [0.95, 0.56, 0.22, 0.30],
+                        width_px: 1.2,
+                        depth_test: true,
+                    });
+                }
                 if !perim_segs.is_empty() {
                     dyn_lines.push(DynamicLineBatch {
                         segments: perim_segs,
                         model: MAT4_IDENTITY,
                         color: [1.0, 0.56, 0.16, 1.0],
-                        width_px: 2.4,
+                        width_px: 2.5,
                         depth_test: false,
                     });
                 }
@@ -1634,45 +1821,76 @@ impl EngineeringState {
                         depth_test: false,
                     });
                 }
+                // Live 3D Extruder Nozzle cone marker during additive preview/playback
+                if let Some((tip, _)) = self.cam.active_tool_pos() {
+                    emit_cutter_marker(tip, 0.22, 1.1, dyn_lines, dyn_points);
+                }
             }
         }
 
-        // 2. FEA Tetrahedral Wireframe & Deformed Shape Overlay
-        if self.workbench == ActiveWorkbench::Fea && self.fea.show_overlay
+        // 2. Shaded 3D FEA / Thermal Color-Mapped Contour Mesh + Deformed Wireframe Overlay
+        if self.workbench == ActiveWorkbench::Fea
             && let Some(mesh) = &self.fea.tet_mesh
         {
-            let mut undeformed = Vec::new();
-            let mut deformed = Vec::new();
-            let disp = self.fea.static_res.as_ref().map(|r| &r.displacements);
-            let scale = self.fea.deform_scale;
-            for &[a, b, c, d] in &mesh.tets {
-                for (u, v) in [(a, b), (b, c), (c, a), (a, d), (b, d), (c, d)] {
-                    undeformed.push([mesh.nodes[u], mesh.nodes[v]]);
-                    if let Some(ds) = disp
-                        && u < ds.len()
-                        && v < ds.len()
-                    {
-                        deformed.push([mesh.nodes[u] + ds[u] * scale, mesh.nodes[v] + ds[v] * scale]);
+            let anim_mult = if self.fea.animate_load {
+                0.5 + 0.5 * f64::from((elapsed_sec * 3.2).sin())
+            } else {
+                1.0
+            };
+            let eff_scale = self.fea.deform_scale * anim_mult;
+            let disp = if self.fea.contour_field != FeaContourField::Thermal {
+                self.fea.static_res.as_ref().map(|r| &r.displacements)
+            } else {
+                None
+            };
+
+            if self.fea.show_contour_mesh {
+                emit_fea_contour_mesh(
+                    mesh,
+                    self.fea.contour_field,
+                    self.fea.static_res.as_ref(),
+                    self.fea.thermal_res.as_ref(),
+                    eff_scale,
+                    dyn_color_tris,
+                );
+            }
+
+            if self.fea.show_overlay {
+                let mut undeformed = Vec::new();
+                let mut deformed = Vec::new();
+                for &[a, b, c, d] in &mesh.tets {
+                    for (u, v) in [(a, b), (b, c), (c, a), (a, d), (b, d), (c, d)] {
+                        undeformed.push([mesh.nodes[u], mesh.nodes[v]]);
+                        if let Some(ds) = disp
+                            && u < ds.len()
+                            && v < ds.len()
+                        {
+                            deformed.push([mesh.nodes[u] + ds[u] * eff_scale, mesh.nodes[v] + ds[v] * eff_scale]);
+                        }
                     }
                 }
-            }
-            if !undeformed.is_empty() {
-                dyn_lines.push(DynamicLineBatch {
-                    segments: undeformed,
-                    model: MAT4_IDENTITY,
-                    color: [0.65, 0.72, 0.85, 0.35],
-                    width_px: 1.0,
-                    depth_test: true,
-                });
-            }
-            if !deformed.is_empty() {
-                dyn_lines.push(DynamicLineBatch {
-                    segments: deformed,
-                    model: MAT4_IDENTITY,
-                    color: [0.98, 0.38, 0.42, 0.88],
-                    width_px: 1.5,
-                    depth_test: false,
-                });
+                if !undeformed.is_empty() {
+                    dyn_lines.push(DynamicLineBatch {
+                        segments: undeformed,
+                        model: MAT4_IDENTITY,
+                        color: [0.65, 0.72, 0.85, 0.28],
+                        width_px: 1.0,
+                        depth_test: true,
+                    });
+                }
+                if !deformed.is_empty() {
+                    dyn_lines.push(DynamicLineBatch {
+                        segments: deformed,
+                        model: MAT4_IDENTITY,
+                        color: if self.fea.show_contour_mesh {
+                            [0.10, 0.14, 0.22, 0.48]
+                        } else {
+                            [0.98, 0.38, 0.42, 0.88]
+                        },
+                        width_px: if self.fea.show_contour_mesh { 1.1 } else { 1.5 },
+                        depth_test: true,
+                    });
+                }
             }
         }
 
@@ -1774,5 +1992,334 @@ impl EngineeringState {
                 });
             }
         }
+    }
+}
+
+/// Computes exact 3D cross-section cut contour segments & total planar cross-section area
+/// across all visible bodies for the active interactive Section Cutaway Plane (`1=X, 2=Y, 3=Z`).
+pub fn compute_live_section_contours(
+    doc: &StudioDoc,
+    axis: i32,
+    pos: f64,
+) -> (Vec<[DVec3; 2]>, f64) {
+    let (origin, normal) = match axis {
+        1 => (DVec3::new(pos, 0.0, 0.0), DVec3::X),
+        2 => (DVec3::new(0.0, pos, 0.0), DVec3::Y),
+        3 => (DVec3::new(0.0, 0.0, pos), DVec3::Z),
+        _ => return (Vec::new(), 0.0),
+    };
+    let mut segs = Vec::new();
+    let mut area = 0.0_f64;
+    for b in &doc.bodies {
+        if !b.visible || b.cache.triangles.is_empty() || matches!(b.kind, BodyKind::Curve3D { .. }) {
+            continue;
+        }
+        let slice = section_slice_mesh(&b.cache.positions, &b.cache.triangles, origin, normal);
+        area += slice.total_area.abs();
+        for lp in &slice.loops_3d {
+            if lp.len() < 2 {
+                continue;
+            }
+            for k in 0..lp.len() {
+                segs.push([lp[k], lp[(k + 1) % lp.len()]]);
+            }
+        }
+    }
+    (segs, area)
+}
+
+/// Emits CNC toolpath segments split at `sim_progress` into completed cuts, upcoming preview cuts,
+/// rapid moves, and a crisp live 3D end-mill spindle/cutter marker at the interpolated tip!
+fn emit_simulated_cnc_moves(
+    moves: &[kernel_cam::ToolpathMove],
+    sim_progress: f64,
+    tool_radius: f64,
+    cut_color: [f32; 4],
+    dyn_lines: &mut Vec<DynamicLineBatch>,
+    dyn_points: &mut Vec<DynamicPointBatch>,
+) {
+    if moves.len() < 2 {
+        return;
+    }
+    let n_segs = moves.len() - 1;
+    let exact_pos = sim_progress.clamp(0.0, 1.0) * n_segs as f64;
+    let full_segs = exact_pos.floor() as usize;
+    let frac = exact_pos - full_segs as f64;
+
+    let mut rapids = Vec::new();
+    let mut cuts_done = Vec::new();
+    let mut cuts_todo = Vec::new();
+    let mut active_tip = moves.last().map(|m| m.target);
+
+    for i in 0..n_segs {
+        let p0 = moves[i].target;
+        let p1 = moves[i + 1].target;
+        let is_rapid = moves[i + 1].kind == MoveKind::Rapid;
+        if i < full_segs {
+            if is_rapid {
+                rapids.push([p0, p1]);
+            } else {
+                cuts_done.push([p0, p1]);
+            }
+        } else if i == full_segs && sim_progress < 1.0 {
+            let pm = p0 * (1.0 - frac) + p1 * frac;
+            active_tip = Some(pm);
+            if is_rapid {
+                rapids.push([p0, pm]);
+            } else {
+                cuts_done.push([p0, pm]);
+                cuts_todo.push([pm, p1]);
+            }
+        } else if !is_rapid {
+            cuts_todo.push([p0, p1]);
+        }
+    }
+
+    if !rapids.is_empty() {
+        dyn_lines.push(DynamicLineBatch {
+            segments: rapids,
+            model: MAT4_IDENTITY,
+            color: [0.22, 0.88, 0.48, 0.50],
+            width_px: 1.2,
+            depth_test: true,
+        });
+    }
+    if !cuts_todo.is_empty() {
+        dyn_lines.push(DynamicLineBatch {
+            segments: cuts_todo,
+            model: MAT4_IDENTITY,
+            color: [0.55, 0.64, 0.78, 0.28],
+            width_px: 1.1,
+            depth_test: true,
+        });
+    }
+    if !cuts_done.is_empty() {
+        dyn_lines.push(DynamicLineBatch {
+            segments: cuts_done,
+            model: MAT4_IDENTITY,
+            color: cut_color,
+            width_px: 2.1,
+            depth_test: true,
+        });
+    }
+    if let Some(tip) = active_tip {
+        emit_cutter_marker(tip, tool_radius.clamp(0.15, 1.2), 1.8, dyn_lines, dyn_points);
+    }
+}
+
+/// Renders a crisp 3D CAD End-Mill Cutter / Extruder Nozzle wireframe marker at `tip`.
+fn emit_cutter_marker(
+    tip: DVec3,
+    radius: f64,
+    shank_h: f64,
+    dyn_lines: &mut Vec<DynamicLineBatch>,
+    dyn_points: &mut Vec<DynamicPointBatch>,
+) {
+    let mut segs = Vec::with_capacity(28);
+    let n = 12usize;
+    let z_bot = tip.z + 0.04;
+    let z_top = tip.z + shank_h;
+    for k in 0..n {
+        let a0 = (k as f64 / n as f64) * std::f64::consts::TAU;
+        let a1 = ((k + 1) as f64 / n as f64) * std::f64::consts::TAU;
+        let b0 = DVec3::new(tip.x + a0.cos() * radius, tip.y + a0.sin() * radius, z_bot);
+        let b1 = DVec3::new(tip.x + a1.cos() * radius, tip.y + a1.sin() * radius, z_bot);
+        let t0 = DVec3::new(tip.x + a0.cos() * radius, tip.y + a0.sin() * radius, z_top);
+        let t1 = DVec3::new(tip.x + a1.cos() * radius, tip.y + a1.sin() * radius, z_top);
+        segs.push([b0, b1]);
+        segs.push([t0, t1]);
+        if k % 3 == 0 {
+            segs.push([b0, t0]);
+        }
+    }
+    // Center spindle axis line
+    segs.push([tip, DVec3::new(tip.x, tip.y, z_top + 0.5)]);
+    dyn_lines.push(DynamicLineBatch {
+        segments: segs,
+        model: MAT4_IDENTITY,
+        color: [1.0, 0.84, 0.20, 0.96],
+        width_px: 2.0,
+        depth_test: false,
+    });
+    dyn_points.push(DynamicPointBatch {
+        points: vec![tip],
+        color: [1.0, 0.36, 0.20, 1.0],
+        size_px: 10.5,
+    });
+}
+
+/// Evaluates scientific 5-stop Turbo color ramp (`0.0` deep blue → `1.0` crimson red).
+pub fn turbo_rgba(t: f64, alpha: f32) -> [f32; 4] {
+    let t = t.clamp(0.0, 1.0) as f32;
+    let stops: [[f32; 3]; 5] = [
+        [0.08, 0.25, 0.85],
+        [0.05, 0.78, 0.82],
+        [0.18, 0.82, 0.35],
+        [0.98, 0.82, 0.14],
+        [0.90, 0.16, 0.14],
+    ];
+    let s = (t * 4.0).min(3.9999);
+    let i = s.floor() as usize;
+    let f = s - i as f32;
+    let a = stops[i];
+    let b = stops[i + 1];
+    [
+        a[0] + (b[0] - a[0]) * f,
+        a[1] + (b[1] - a[1]) * f,
+        a[2] + (b[2] - a[2]) * f,
+        alpha,
+    ]
+}
+
+/// Evaluates thermal infrared color ramp (`0.0` deep indigo → `1.0` incandescent gold-white).
+pub fn thermal_rgba(t: f64, alpha: f32) -> [f32; 4] {
+    let t = t.clamp(0.0, 1.0) as f32;
+    let stops: [[f32; 3]; 5] = [
+        [0.10, 0.12, 0.56],
+        [0.52, 0.12, 0.64],
+        [0.88, 0.26, 0.22],
+        [0.98, 0.66, 0.14],
+        [1.00, 0.96, 0.72],
+    ];
+    let s = (t * 4.0).min(3.9999);
+    let i = s.floor() as usize;
+    let f = s - i as f32;
+    let a = stops[i];
+    let b = stops[i + 1];
+    [
+        a[0] + (b[0] - a[0]) * f,
+        a[1] + (b[1] - a[1]) * f,
+        a[2] + (b[2] - a[2]) * f,
+        alpha,
+    ]
+}
+
+/// Extracts outward-oriented exterior boundary triangles of `mesh` and emits per-vertex
+/// color-mapped `DynamicColorTri`s for 3D FEA von Mises stress, Displacement, or Fourier Thermal fields.
+fn emit_fea_contour_mesh(
+    mesh: &TetMesh,
+    field: FeaContourField,
+    static_res: Option<&FeaStaticResult>,
+    thermal_res: Option<&ThermalResult>,
+    deform_scale: f64,
+    out: &mut Vec<DynamicColorTri>,
+) {
+    let n_nodes = mesh.nodes.len();
+    if n_nodes == 0 || mesh.tets.is_empty() {
+        return;
+    }
+
+    // Build per-node normalized [0..1] scalar field + optional displacement array
+    let (nodal_t, is_thermal, disp_opt): (Vec<f64>, bool, Option<&[DVec3]>) = match field {
+        FeaContourField::Thermal => {
+            let Some(th) = thermal_res else { return };
+            if th.temperatures_k.len() < n_nodes {
+                return;
+            }
+            let span = (th.max_temp_k - th.min_temp_k).max(1e-6);
+            let vals = (0..n_nodes)
+                .map(|i| ((th.temperatures_k[i] - th.min_temp_k) / span).clamp(0.0, 1.0))
+                .collect();
+            (vals, true, None)
+        }
+        FeaContourField::Displacement => {
+            let Some(st) = static_res else { return };
+            if st.displacements.len() < n_nodes {
+                return;
+            }
+            let max_u = st.max_displacement.max(1e-12);
+            let vals = (0..n_nodes)
+                .map(|i| (st.displacements[i].length() / max_u).clamp(0.0, 1.0))
+                .collect();
+            (vals, false, Some(&st.displacements))
+        }
+        FeaContourField::VonMises => {
+            let Some(st) = static_res else { return };
+            let mut sum = vec![0.0_f64; n_nodes];
+            let mut cnt = vec![0usize; n_nodes];
+            for (ti, &[a, b, c, d]) in mesh.tets.iter().enumerate() {
+                let vm = st.element_von_mises.get(ti).copied().unwrap_or(0.0);
+                for ni in [a, b, c, d] {
+                    if ni < n_nodes {
+                        sum[ni] += vm;
+                        cnt[ni] += 1;
+                    }
+                }
+            }
+            let max_vm = st.max_von_mises.max(1e-6);
+            let vals = (0..n_nodes)
+                .map(|i| {
+                    let avg = if cnt[i] > 0 { sum[i] / cnt[i] as f64 } else { 0.0 };
+                    (avg / max_vm).clamp(0.0, 1.0)
+                })
+                .collect();
+            let disp = if st.displacements.len() >= n_nodes {
+                Some(st.displacements.as_slice())
+            } else {
+                None
+            };
+            (vals, false, disp)
+        }
+    };
+
+    // Exterior boundary faces belong to exactly 1 tetrahedron (store opposite 4th node for outward orientation!)
+    let mut face_map: HashMap<[usize; 3], (usize, [usize; 3], usize)> = HashMap::new();
+    for &[a, b, c, d] in &mesh.tets {
+        for (tri, opp) in [
+            ([b, c, d], a),
+            ([a, d, c], b),
+            ([a, b, d], c),
+            ([a, c, b], d),
+        ] {
+            let mut key = tri;
+            key.sort_unstable();
+            face_map
+                .entry(key)
+                .and_modify(|e| e.0 += 1)
+                .or_insert((1, tri, opp));
+        }
+    }
+
+    let node_pos = |ni: usize| -> DVec3 {
+        let base = mesh.nodes[ni];
+        if let Some(ds) = disp_opt
+            && ni < ds.len()
+        {
+            base + ds[ni] * deform_scale
+        } else {
+            base
+        }
+    };
+
+    for (_, (count, [i0, i1, i2], opp)) in face_map {
+        if count != 1 {
+            continue;
+        }
+        let p0 = node_pos(i0);
+        let p1 = node_pos(i1);
+        let p2 = node_pos(i2);
+        let p_opp = node_pos(opp);
+        let mut n = (p1 - p0).cross(p2 - p0);
+        let len = n.length();
+        if len < 1e-12 {
+            continue;
+        }
+        n = n / len;
+        if n.dot(p_opp - p0) > 0.0 {
+            n = -n;
+        }
+        let col = |ni: usize| {
+            let t = nodal_t.get(ni).copied().unwrap_or(0.0);
+            if is_thermal {
+                thermal_rgba(t, 0.96)
+            } else {
+                turbo_rgba(t, 0.96)
+            }
+        };
+        out.push(DynamicColorTri {
+            positions: [p0, p1, p2],
+            normal: n,
+            colors: [col(i0), col(i1), col(i2)],
+        });
     }
 }

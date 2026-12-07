@@ -96,6 +96,7 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Analysis", name: "Curvature Shader: Gaussian K", kbd: "", action: "sh_3" },
     PaletteCmd { cat: "Analysis", name: "Curvature Shader: Mean H", kbd: "", action: "sh_9" },
     PaletteCmd { cat: "Analysis", name: "Curvature Shader: Max Principal κ", kbd: "", action: "sh_10" },
+    PaletteCmd { cat: "Analysis", name: "Mold Draft Angle Analysis (+Z Pull)", kbd: "", action: "sh_11" },
     PaletteCmd { cat: "Analysis", name: "Shader: Zebra Reflection Stripes", kbd: "", action: "sh_1" },
     PaletteCmd { cat: "Analysis", name: "Shader: Glossy Ceramic MatCap", kbd: "", action: "sh_7" },
     PaletteCmd { cat: "Analysis", name: "Shader: Brushed Chrome MatCap", kbd: "", action: "sh_8" },
@@ -110,14 +111,14 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "View", name: "Save Named Camera View Bookmark", kbd: "", action: "save_view" },
     PaletteCmd { cat: "Inspect", name: "3D Point-to-Point Measure / Caliper", kbd: "M", action: "measure" },
     PaletteCmd { cat: "Select", name: "Toggle Box / Marquee Select (L->R Window, R->L Crossing)", kbd: "V", action: "box_select" },
-    PaletteCmd { cat: "File", name: "Open Full Project (.aetherproj)", kbd: "^⇧O", action: "open_project" },
-    PaletteCmd { cat: "File", name: "Save Full Project (.aetherproj)", kbd: "^⇧S", action: "save_project" },
+    PaletteCmd { cat: "File", name: "Open Full Project (.aetherproj)", kbd: "^O", action: "open_project" },
+    PaletteCmd { cat: "File", name: "Save Full Project (.aetherproj)", kbd: "^S", action: "save_project" },
     PaletteCmd { cat: "File", name: "Import ISO STEP AP242 (.step)", kbd: "", action: "import_step" },
     PaletteCmd { cat: "File", name: "Import IGES 5.3 NURBS (.igs)", kbd: "", action: "import_iges" },
     PaletteCmd { cat: "File", name: "Import Wavefront OBJ (.obj)", kbd: "", action: "import_obj" },
     PaletteCmd { cat: "File", name: "Import Stanford PLY (.ply)", kbd: "", action: "import_ply" },
-    PaletteCmd { cat: "File", name: "Open Native Binary Solid (.aetherb)", kbd: "^O", action: "open_aetherb" },
-    PaletteCmd { cat: "File", name: "Save Native Binary Solid (.aetherb)", kbd: "^S", action: "exp_aetherb" },
+    PaletteCmd { cat: "File", name: "Open Native Binary Solid (.aetherb)", kbd: "^⇧O", action: "open_aetherb" },
+    PaletteCmd { cat: "File", name: "Export Native Binary Solid (.aetherb)", kbd: "", action: "exp_aetherb" },
     PaletteCmd { cat: "File", name: "Export ISO STEP AP242 (.step)", kbd: "", action: "exp_step" },
     PaletteCmd { cat: "File", name: "Export IGES 5.3 NURBS (.igs)", kbd: "", action: "exp_igs" },
     PaletteCmd { cat: "File", name: "Export 3MF Print Package (.3mf)", kbd: "", action: "exp_3mf" },
@@ -344,6 +345,7 @@ impl StudioApp {
             "sh_8" => self.shader_mode = 8,
             "sh_9" => self.shader_mode = 9,
             "sh_10" => self.shader_mode = 10,
+            "sh_11" => self.shader_mode = if self.shader_mode == 11 { 0 } else { 11 },
             "toggle_rep" => self.shader_mode = if self.shader_mode == 6 { 0 } else { 6 },
             "toggle_wire" => self.show_wire = !self.show_wire,
             "toggle_tan_edges" => {
@@ -492,9 +494,18 @@ impl StudioApp {
                 2 => "Y",
                 _ => "Z",
             };
+            let sec_lbl = if self.live_section_area > 1e-6 {
+                format!(
+                    "Section {ax} = {:.2} {u_lbl} · Area {:.2} {u_lbl}²",
+                    f64::from(self.section_pos) * u_scale,
+                    self.live_section_area * u_scale * u_scale
+                )
+            } else {
+                format!("Section {ax} = {:.2} {u_lbl}", f64::from(self.section_pos) * u_scale)
+            };
             pills.push(ViewportPill {
                 id: "section",
-                label: format!("Section {ax} = {:.2} {u_lbl}", f64::from(self.section_pos) * u_scale),
+                label: sec_lbl,
                 accent: ORANGE,
                 tooltip: "Clear Section Cutaway Plane",
             });
@@ -526,6 +537,7 @@ impl StudioApp {
                 8 => "Chrome",
                 9 => "Mean H",
                 10 => "Max κ",
+                11 => "Mold Draft",
                 _ => "Shader",
             };
             pills.push(ViewportPill {
@@ -1290,11 +1302,12 @@ impl StudioApp {
                             }
                         });
 
-                        section_header(ui, "3-Mode Curvature & Normals", None);
-                        ui.columns(4, |c| {
-                            for (idx, (mode, lbl)) in [(3, "Gauss K"), (9, "Mean H"), (10, "Max κ"), (4, "Norm")].into_iter().enumerate() {
-                                if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode, theme.accent).clicked() {
-                                    self.shader_mode = mode;
+                        section_header(ui, "Curvature, Draft & Normals", None);
+                        ui.columns(5, |c| {
+                            for (idx, (mode, lbl)) in [(3, "Gauss"), (9, "Mean"), (10, "Max κ"), (11, "Draft"), (4, "Norm")].into_iter().enumerate() {
+                                let col = if mode == 11 { GREEN } else { theme.accent };
+                                if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode, col).clicked() {
+                                    self.shader_mode = if self.shader_mode == mode { 0 } else { mode };
                                 }
                             }
                         });
@@ -1327,6 +1340,12 @@ impl StudioApp {
                             Some((
                                 &if self.section_axis == 0 {
                                     "Off".into()
+                                } else if self.live_section_area > 1e-6 {
+                                    format!(
+                                        "{:.2} {u_lbl} · A={:.2} {u_lbl}²",
+                                        f64::from(self.section_pos) * u_scale,
+                                        self.live_section_area * u_scale * u_scale
+                                    )
                                 } else {
                                     format!("{:.2} {u_lbl}", f64::from(self.section_pos) * u_scale)
                                 },

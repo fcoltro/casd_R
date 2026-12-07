@@ -302,6 +302,8 @@ pub struct StudioApp {
     pub last_viewport_rect: Rect,
     pub last_pointer: Pos2,
     pub start_time: Instant,
+    pub last_frame_time: Instant,
+    pub live_section_area: f64,
 
     // Selection & Modes
     pub select_mode: SelectMode,
@@ -423,6 +425,8 @@ impl StudioApp {
             last_viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)),
             last_pointer: Pos2::new(640.0, 400.0),
             start_time: Instant::now(),
+            last_frame_time: Instant::now(),
+            live_section_area: 0.0,
             select_mode: SelectMode::Body,
             selected_ids: Vec::new(),
             picked_cv: None,
@@ -1884,9 +1888,32 @@ impl StudioApp {
             });
         }
 
-        // Live 3D Engineering Workbench Overlays (CAM toolpaths, 3D Print layers, FEA meshes,
-        // Assembly kinematic wireframe, Mass Principal Axes, Shortest Distance & Section Loops)
-        self.eng.emit_3d_overlays(&mut dyn_lines, &mut dyn_points);
+        // Live 3D Engineering Workbench Overlays (CAM playback + spindle marker, 3D Print layers + nozzle,
+        // Shaded FEA/Thermal contour meshes, Assembly wireframe, Principal Axes, Distance & Mold lines)
+        let mut dyn_color_tris = Vec::new();
+        self.eng
+            .emit_3d_overlays(&mut dyn_color_tris, &mut dyn_lines, &mut dyn_points, elapsed);
+
+        // Live 3D Section Cutaway Plane Contour Highlight & Cross-Section Area Computation
+        if self.section_axis != 0 {
+            let (sec_segs, sec_area) = crate::workbenches::compute_live_section_contours(
+                &self.doc,
+                self.section_axis,
+                f64::from(self.section_pos),
+            );
+            self.live_section_area = sec_area;
+            if !sec_segs.is_empty() {
+                dyn_lines.push(DynamicLineBatch {
+                    segments: sec_segs,
+                    model: MAT4_IDENTITY,
+                    color: [1.0, 0.56, 0.16, 1.0],
+                    width_px: 2.6,
+                    depth_test: false,
+                });
+            }
+        } else {
+            self.live_section_area = 0.0;
+        }
 
         // Interactive 3D Measure / Caliper Tool beams, ΔX/ΔY/ΔZ legs & snap dots
         self.measure.emit_3d_overlays(&mut dyn_lines, &mut dyn_points);
@@ -1933,11 +1960,13 @@ impl StudioApp {
             clip_axis: self.section_axis,
             clip_pos: self.section_pos,
             clip_sign: self.section_sign,
+            draft_min_deg: self.eng.inspect.min_draft_deg as f32,
             backdrop_center: theme.viewport_center,
             backdrop_edge: theme.viewport_edge,
             grid_color: theme.grid_col,
             shadow_disk,
             bodies,
+            dyn_color_tris,
             dyn_lines,
             dyn_points,
         }
@@ -3019,7 +3048,11 @@ impl eframe::App for StudioApp {
             apply_studio_preset(&ctx, self.theme_preset);
             self.theme_dirty = false;
         }
+        let now = Instant::now();
+        let dt_sec = now.duration_since(self.last_frame_time).as_secs_f64().clamp(0.0, 0.1);
+        self.last_frame_time = now;
         let cam_animating = self.cam.step_animation();
+        let cam_sim_active = self.eng.cam.step_simulation(dt_sec);
         if self.sketch.open {
             if self.sketch.request_look_at {
                 let dist = if self.sketch.target_face.is_some() {
@@ -3065,15 +3098,18 @@ impl eframe::App for StudioApp {
             }
         });
 
-        // Dynamic Metric Scale Bar (bottom-left architectural ruler)
+        // Dynamic Metric Scale Bar (bottom-left architectural ruler; shifts right if Rep or Contour Legend is open)
+        let has_left_legend =
+            self.shader_mode == 6 || self.eng.active_contour_legend(self.shader_mode).is_some();
         show_viewport_scale_bar(
             &ctx,
             &self.cam,
             self.last_viewport_rect,
             self.eng.unit,
             &theme,
-            self.shader_mode == 6,
+            has_left_legend,
         );
+        self.show_engineering_contour_legend(&ctx);
 
         // Floating HUD Panels (swap Ribbon for dedicated Sketch Ribbon & Palette while Sketching)
         if self.sketch.open {
@@ -3113,8 +3149,17 @@ impl eframe::App for StudioApp {
         self.show_close_tab_confirm_modal(&ctx);
         self.show_help_modals(&ctx);
 
-        // Keep camera easing, pulsing failure highlight, live modals & sketch preview smooth
-        if cam_animating || self.cam.is_animating() || self.fail_flash.is_some() || self.modal.is_some() || self.sketch.open {
+        // Keep camera easing, pulsing failure highlight, live modals, FEA load anim, CAM playback & sketch preview smooth
+        let fea_animating =
+            self.eng.workbench == ActiveWorkbench::Fea && self.eng.fea.animate_load;
+        if cam_animating
+            || self.cam.is_animating()
+            || cam_sim_active
+            || fea_animating
+            || self.fail_flash.is_some()
+            || self.modal.is_some()
+            || self.sketch.open
+        {
             ctx.request_repaint();
         } else if self.toast_until.is_some() && !self.toast.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -3950,6 +3995,108 @@ mod tests {
             app.show_engineering_windows(&c);
         });
         assert!(!out.shapes.is_empty(), "P2 interactive overlays must emit shapes cleanly");
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn engineering_viz_shaded_fea_thermal_contours_gpu_draft_cam_playback_and_live_section_area() {
+        use crate::workbenches::{CamSubMode, FeaContourField, compute_live_section_contours};
+
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        // Create exact 3 x 3 x 2 B-Rep box centered at (0, 0, 1) -> Z in [0, 2], X in [-1.5, 1.5], Y in [-1.5, 1.5]
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":3.0,"d":3.0,"h":2.0,"x":0,"y":0,"z":0}"#, false));
+        let box_body = app.doc.bodies[0].clone();
+        app.select_body(box_body.id, false);
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+
+        // 1. Live Section Cutaway Plane Contour & Exact Cross-Section Area
+        let (z_segs, z_area) = compute_live_section_contours(&app.doc, 3, 1.0);
+        assert!(!z_segs.is_empty(), "Z=1.0 section cut must emit closed contour segments");
+        assert!(
+            (z_area - 9.0).abs() < 1e-4,
+            "3x3 box sliced at Z=1.0 must have exact area 9.0, got {z_area}"
+        );
+        let (x_segs, x_area) = compute_live_section_contours(&app.doc, 1, 0.0);
+        assert!(!x_segs.is_empty());
+        assert!(
+            (x_area - 6.0).abs() < 1e-4,
+            "3x2 YZ cross-section at X=0.0 must have exact area 6.0, got {x_area}"
+        );
+        app.section_axis = 3;
+        app.section_pos = 1.0;
+        let sec_frame = app.build_viewport_frame(vp_rect);
+        assert!((app.live_section_area - 9.0).abs() < 1e-4);
+        assert!(!sec_frame.dyn_lines.is_empty());
+        app.section_axis = 0;
+
+        // 2. Shaded 3D FEA von Mises, Displacement & Fourier Thermal Contour Meshes + Safety Factor
+        app.set_workbench(ActiveWorkbench::Fea);
+        app.eng.fea.run_static_and_modal(&box_body).expect("static FEA");
+        assert!(app.eng.fea.safety_factor().is_some_and(|sf| sf > 0.5));
+        let vm_frame = app.build_viewport_frame(vp_rect);
+        assert!(
+            !vm_frame.dyn_color_tris.is_empty(),
+            "FEA von Mises contour must emit shaded boundary triangles"
+        );
+        assert!(vm_frame.dyn_color_tris.iter().all(|t| t.normal.length() > 0.99));
+        let legend_vm = app.eng.active_contour_legend(app.shader_mode).expect("von Mises legend");
+        assert!(legend_vm.max_val > 0.0 && legend_vm.badge.is_some());
+
+        app.eng.fea.contour_field = FeaContourField::Displacement;
+        app.eng.fea.animate_load = true;
+        let disp_frame = app.build_viewport_frame(vp_rect);
+        assert!(!disp_frame.dyn_color_tris.is_empty());
+
+        app.eng.fea.run_thermal(&box_body).expect("thermal FEA");
+        assert_eq!(app.eng.fea.contour_field, FeaContourField::Thermal);
+        let th_frame = app.build_viewport_frame(vp_rect);
+        assert!(!th_frame.dyn_color_tris.is_empty());
+        let legend_th = app.eng.active_contour_legend(app.shader_mode).expect("thermal legend");
+        assert!(legend_th.is_thermal && legend_th.max_val > legend_th.min_val);
+
+        // 3. CAM CNC Toolpath & 3D-Print Extruder Simulation Playback + Live 3D Spindle Marker
+        app.set_workbench(ActiveWorkbench::Cam);
+        app.eng.cam.mode = CamSubMode::Surface3Axis;
+        app.eng.cam.generate_for_body(&box_body).expect("3-axis CAM");
+        app.eng.cam.sim_progress = 0.0;
+        app.eng.cam.sim_playing = true;
+        assert!(app.eng.cam.step_simulation(0.5));
+        assert!(app.eng.cam.sim_progress > 0.01 && app.eng.cam.sim_progress < 1.0);
+        let (tip, tag) = app.eng.cam.active_tool_pos().expect("active CNC tool tip");
+        assert!(tip.x.is_finite() && !tag.is_empty());
+        let cam_frame = app.build_viewport_frame(vp_rect);
+        assert!(!cam_frame.dyn_lines.is_empty() && !cam_frame.dyn_points.is_empty());
+
+        app.eng.cam.mode = CamSubMode::Additive3DPrint;
+        app.eng.cam.generate_for_body(&box_body).expect("3D print slicer");
+        app.eng.cam.sim_progress = 0.0;
+        app.eng.cam.sim_playing = true;
+        assert!(app.eng.cam.step_simulation(2.0));
+        assert!(app.eng.cam.active_layer > 0);
+        let print_frame = app.build_viewport_frame(vp_rect);
+        assert!(!print_frame.dyn_lines.is_empty() && !print_frame.dyn_points.is_empty());
+
+        // 4. GPU Mold Draft Analysis (shader_mode = 11) + Floating Engineering Legends headless egui pass
+        app.run_action("sh_11");
+        assert_eq!(app.shader_mode, 11);
+        let draft_legend = app.eng.active_contour_legend(app.shader_mode).expect("draft legend");
+        assert!(draft_legend.is_draft);
+
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            app.show_viewport_status_bar(&c);
+            app.show_engineering_contour_legend(&c);
+            app.show_inspector(&c);
+        });
+        assert!(!out.shapes.is_empty());
         out.textures_delta.clear();
     }
 }

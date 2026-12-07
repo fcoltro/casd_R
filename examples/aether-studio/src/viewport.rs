@@ -132,6 +132,14 @@ pub struct DynamicPointBatch {
     pub size_px: f32,
 }
 
+/// Single per-vertex color-mapped triangle for 3D FEA stress / thermal contour meshes.
+#[derive(Debug, Clone, Copy)]
+pub struct DynamicColorTri {
+    pub positions: [DVec3; 3],
+    pub normal: DVec3,
+    pub colors: [[f32; 4]; 3],
+}
+
 /// Complete immutable per-frame render description passed to `egui_wgpu::Callback`.
 #[derive(Debug, Clone)]
 pub struct ViewportFrame {
@@ -146,11 +154,13 @@ pub struct ViewportFrame {
     pub clip_axis: i32,
     pub clip_pos: f32,
     pub clip_sign: f32,
+    pub draft_min_deg: f32,
     pub backdrop_center: [f32; 3],
     pub backdrop_edge: [f32; 3],
     pub grid_color: [f32; 4],
     pub shadow_disk: [f32; 4],
     pub bodies: Vec<BodyDrawCmd>,
+    pub dyn_color_tris: Vec<DynamicColorTri>,
     pub dyn_lines: Vec<DynamicLineBatch>,
     pub dyn_points: Vec<DynamicPointBatch>,
 }
@@ -249,6 +259,7 @@ struct CadGpuRenderer {
     floor_pipeline: wgpu::RenderPipeline,
     surf_opaque_pipeline: wgpu::RenderPipeline,
     surf_blend_pipeline: wgpu::RenderPipeline,
+    color_mesh_pipeline: wgpu::RenderPipeline,
     line_depth_pipeline: wgpu::RenderPipeline,
     line_overlay_pipeline: wgpu::RenderPipeline,
     point_overlay_pipeline: wgpu::RenderPipeline,
@@ -258,6 +269,8 @@ struct CadGpuRenderer {
     backdrop_bg: wgpu::BindGroup,
     floor_ub: wgpu::Buffer,
     floor_bg: wgpu::BindGroup,
+    color_mesh_ub: wgpu::Buffer,
+    color_mesh_bg: wgpu::BindGroup,
     surf_bgl: wgpu::BindGroupLayout,
     line_bgl: wgpu::BindGroupLayout,
     point_bgl: wgpu::BindGroupLayout,
@@ -274,7 +287,9 @@ struct CadGpuRenderer {
     point_cap_slots: usize,
     // Static vertical Z axis
     axis_z_vb: wgpu::Buffer,
-    // Dynamic per-frame line & point vertex buffers
+    // Dynamic per-frame color mesh, line & point vertex buffers
+    dyn_mesh_vb: wgpu::Buffer,
+    dyn_mesh_cap_bytes: usize,
     dyn_line_vb: wgpu::Buffer,
     dyn_line_cap_bytes: usize,
     dyn_point_vb: wgpu::Buffer,
@@ -305,6 +320,10 @@ impl CadGpuRenderer {
         let shader_surf = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("aether_surface_wgsl"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_SURFACE)),
+        });
+        let shader_color_mesh = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aether_color_mesh_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_COLOR_MESH)),
         });
         let shader_line = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("aether_thick_line_wgsl"),
@@ -584,6 +603,101 @@ impl CadGpuRenderer {
         let surf_opaque_pipeline = make_surf_pipe("surf_opaque_pipe", false);
         let surf_blend_pipeline = make_surf_pipe("surf_blend_pipe", true);
 
+        // 2b. Per-vertex Color-Mapped 3D Engineering Contour Mesh pipeline (FEA von Mises / Thermal)
+        let color_mesh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("color_mesh_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(80),
+                },
+                count: None,
+            }],
+        });
+        let color_mesh_ub = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("color_mesh_ub"),
+            size: 80,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let color_mesh_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("color_mesh_bg"),
+            layout: &color_mesh_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: color_mesh_ub.as_entire_binding(),
+            }],
+        });
+        let color_mesh_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("color_mesh_pl"),
+            bind_group_layouts: &[Some(&color_mesh_bgl)],
+            immediate_size: 0,
+        });
+        let color_mesh_attrs = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 12,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 24,
+                shader_location: 2,
+            },
+        ];
+        let color_mesh_vb_layout = wgpu::VertexBufferLayout {
+            array_stride: 40,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &color_mesh_attrs,
+        };
+        let color_mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("color_mesh_pipe"),
+            layout: Some(&color_mesh_pl),
+            vertex: wgpu::VertexState {
+                module: &shader_color_mesh,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(color_mesh_vb_layout)],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_fmt,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: -2,
+                    slope_scale: -1.5,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: msaa,
+            fragment: Some(wgpu::FragmentState {
+                module: &shader_color_mesh,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_fmt,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         // 3. Screen-Space Anti-Aliased Variable-Width Line pipelines (Depth + Overlay)
         let line_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("line_pl"),
@@ -750,6 +864,13 @@ impl CadGpuRenderer {
             &pack_segments(&[[DVec3::ZERO, DVec3::new(0.0, 0.0, 5.0)]]),
         );
 
+        let dyn_mesh_cap_bytes = 64 * 1024;
+        let dyn_mesh_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dyn_mesh_vb"),
+            size: dyn_mesh_cap_bytes as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let dyn_line_cap_bytes = 64 * 1024;
         let dyn_line_vb = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dyn_line_vb"),
@@ -770,6 +891,7 @@ impl CadGpuRenderer {
             floor_pipeline,
             surf_opaque_pipeline,
             surf_blend_pipeline,
+            color_mesh_pipeline,
             line_depth_pipeline,
             line_overlay_pipeline,
             point_overlay_pipeline,
@@ -778,6 +900,8 @@ impl CadGpuRenderer {
             backdrop_bg,
             floor_ub,
             floor_bg,
+            color_mesh_ub,
+            color_mesh_bg,
             surf_bgl,
             line_bgl,
             point_bgl,
@@ -793,6 +917,8 @@ impl CadGpuRenderer {
             point_bg,
             point_cap_slots: 64,
             axis_z_vb,
+            dyn_mesh_vb,
+            dyn_mesh_cap_bytes,
             dyn_line_vb,
             dyn_line_cap_bytes,
             dyn_point_vb,
@@ -961,6 +1087,7 @@ impl CadGpuRenderer {
                 frame.clip_axis,
                 frame.clip_pos,
                 frame.clip_sign,
+                (frame.draft_min_deg * 10.0).round() as i32,
             );
             surf_draws.push((b.id, slot, is_blend));
         }
@@ -1156,6 +1283,46 @@ impl CadGpuRenderer {
             queue.write_buffer(&self.point_ub, 0, &pt_u_bytes);
         }
 
+        // Upload dynamic per-vertex color-mapped FEA/Thermal 3D contour mesh if present
+        let mut dyn_mesh_bytes: Vec<u8> = Vec::with_capacity(frame.dyn_color_tris.len() * 120);
+        for tri in &frame.dyn_color_tris {
+            for k in 0..3 {
+                let p = tri.positions[k];
+                let c = tri.colors[k];
+                push_f32(&mut dyn_mesh_bytes, p.x as f32);
+                push_f32(&mut dyn_mesh_bytes, p.y as f32);
+                push_f32(&mut dyn_mesh_bytes, p.z as f32);
+                push_f32(&mut dyn_mesh_bytes, tri.normal.x as f32);
+                push_f32(&mut dyn_mesh_bytes, tri.normal.y as f32);
+                push_f32(&mut dyn_mesh_bytes, tri.normal.z as f32);
+                push_f32(&mut dyn_mesh_bytes, c[0]);
+                push_f32(&mut dyn_mesh_bytes, c[1]);
+                push_f32(&mut dyn_mesh_bytes, c[2]);
+                push_f32(&mut dyn_mesh_bytes, c[3]);
+            }
+        }
+        let dyn_mesh_vert_count = (frame.dyn_color_tris.len() * 3) as u32;
+        if dyn_mesh_vert_count > 0 {
+            let mut cm_u = Vec::with_capacity(80);
+            push_mat4(&mut cm_u, &frame.vp);
+            push_f32(&mut cm_u, frame.eye[0]);
+            push_f32(&mut cm_u, frame.eye[1]);
+            push_f32(&mut cm_u, frame.eye[2]);
+            push_f32(&mut cm_u, 1.0);
+            queue.write_buffer(&self.color_mesh_ub, 0, &cm_u);
+
+            if dyn_mesh_bytes.len() > self.dyn_mesh_cap_bytes {
+                self.dyn_mesh_cap_bytes = dyn_mesh_bytes.len().next_power_of_two();
+                self.dyn_mesh_vb = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("dyn_mesh_vb"),
+                    size: self.dyn_mesh_cap_bytes as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            queue.write_buffer(&self.dyn_mesh_vb, 0, &dyn_mesh_bytes);
+        }
+
         if dyn_line_bytes.len() > self.dyn_line_cap_bytes {
             self.dyn_line_cap_bytes = dyn_line_bytes.len().next_power_of_two();
             self.dyn_line_vb = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1236,7 +1403,15 @@ impl CadGpuRenderer {
             }
         }
 
-        // Pass 1b: Procedural Anti-Aliased Multi-Scale Studio Floor Grid + Soft Contact Shadow
+        // Pass 1b: Dynamic Per-Vertex Color-Mapped 3D Engineering Contour Mesh (FEA / Thermal)
+        if dyn_mesh_vert_count > 0 {
+            rpass.set_pipeline(&self.color_mesh_pipeline);
+            rpass.set_bind_group(0, &self.color_mesh_bg, &[]);
+            rpass.set_vertex_buffer(0, self.dyn_mesh_vb.slice(..));
+            rpass.draw(0..dyn_mesh_vert_count, 0..1);
+        }
+
+        // Pass 1c: Procedural Anti-Aliased Multi-Scale Studio Floor Grid + Soft Contact Shadow
         rpass.set_pipeline(&self.floor_pipeline);
         rpass.set_bind_group(0, &self.floor_bg, &[]);
         rpass.draw(0..6, 0..1);
@@ -1467,6 +1642,7 @@ fn pack_surface_uniform(
     clip_axis: i32,
     clip_pos: f32,
     clip_sign: f32,
+    draft_min_tenths_deg: i32,
 ) {
     let start = out.len();
     push_mat4(out, vp); // 0..64
@@ -1486,7 +1662,7 @@ fn pack_surface_uniform(
     push_i32(out, mode);
     push_i32(out, sel_state);
     push_i32(out, clip_axis);
-    push_i32(out, 0); // 176..192
+    push_i32(out, draft_min_tenths_deg); // 176..192
     out.resize(start + UNIFORM_STRIDE, 0);
 }
 
@@ -1760,10 +1936,65 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
         return vec4<f32>(turbo(max_k * 2.2 - 1.0) * (0.68 + 0.32 * ndl1), alpha);
     } else if (mode == 4) {
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), alpha);
+    } else if (mode == 11) {
+        // Real-time GPU Mold Draft-Angle Analysis (+Z pull direction)
+        let draft_deg = degrees(asin(clamp(n.z, -1.0, 1.0)));
+        let min_d = max(f32(u.flags.w) * 0.1, 0.25);
+        var dcol = vec3<f32>(0.96, 0.74, 0.16);
+        if (draft_deg >= min_d) {
+            dcol = vec3<f32>(0.18, 0.82, 0.46);
+        } else if (draft_deg <= -min_d) {
+            dcol = vec3<f32>(0.92, 0.24, 0.26);
+        }
+        return vec4<f32>(dcol * (0.54 + 0.16 * hemi + 0.34 * ndl1), alpha);
     } else {
         let col = base * (0.35 + 0.55 * ndl1) + vec3<f32>(0.20, 0.50, 0.80) * fres;
         return vec4<f32>(col, 0.40);
     }
+}
+"#;
+
+const WGSL_COLOR_MESH: &str = r#"
+struct ColorMeshUniform {
+    vp: mat4x4<f32>,
+    eye: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: ColorMeshUniform;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+    @location(2) col: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) w_pos: vec3<f32>,
+    @location(1) w_nrm: vec3<f32>,
+    @location(2) col: vec4<f32>,
+};
+
+@vertex
+fn vs_main(v: VsIn) -> VsOut {
+    var out: VsOut;
+    out.w_pos = v.pos;
+    out.w_nrm = normalize(v.nrm);
+    out.col = v.col;
+    out.clip_pos = u.vp * vec4<f32>(v.pos, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    let n = normalize(select(-in.w_nrm, in.w_nrm, is_front));
+    let l1 = normalize(vec3<f32>(0.55, 0.72, 0.92));
+    let l2 = normalize(vec3<f32>(-0.70, -0.45, 0.45));
+    let ndl1 = max(dot(n, l1), 0.0);
+    let ndl2 = max(dot(n, l2), 0.0);
+    let hemi = 0.5 + 0.5 * n.z;
+    let lit = in.col.rgb * (0.50 + 0.16 * hemi + 0.36 * ndl1 + 0.14 * ndl2);
+    return vec4<f32>(lit, in.col.a);
 }
 "#;
 
@@ -1972,6 +2203,7 @@ mod tests {
             0,
             0.0,
             1.0,
+            20,
         );
         assert_eq!(su.len(), UNIFORM_STRIDE);
 
@@ -2068,11 +2300,25 @@ mod tests {
             clip_axis: 3,
             clip_pos: 1.5,
             clip_sign: 1.0,
+            draft_min_deg: 2.0,
             backdrop_center: [0.195, 0.222, 0.272],
             backdrop_edge: [0.122, 0.140, 0.178],
             grid_color: [0.30, 0.35, 0.44, 0.34],
             shadow_disk: [0.0, 0.0, 4.0, 0.30],
             bodies,
+            dyn_color_tris: vec![DynamicColorTri {
+                positions: [
+                    DVec3::new(0.0, 0.0, 0.0),
+                    DVec3::new(1.0, 0.0, 0.0),
+                    DVec3::new(0.0, 1.0, 0.0),
+                ],
+                normal: DVec3::Z,
+                colors: [
+                    [0.08, 0.25, 0.85, 0.95],
+                    [0.18, 0.82, 0.35, 0.95],
+                    [0.90, 0.16, 0.14, 0.95],
+                ],
+            }],
             dyn_lines: vec![DynamicLineBatch {
                 segments: vec![[DVec3::ZERO, DVec3::new(1.0, 1.0, 1.0)]],
                 model: MAT4_IDENTITY,
@@ -2091,8 +2337,9 @@ mod tests {
             label: Some("headless_test_enc"),
         });
         renderer.render_offscreen(&device, &queue, &mut enc, 320, 240, &frame);
-        // Also verify Daylight Light theme backdrop + grid uniform upload on the same GPU pipelines
+        // Also verify Daylight Light theme + GPU Mold Draft Analysis (mode 11) on the same pipelines
         let mut light_frame = frame.clone();
+        light_frame.shader_mode = 11;
         light_frame.backdrop_center = [0.945, 0.958, 0.976];
         light_frame.backdrop_edge = [0.835, 0.862, 0.902];
         light_frame.grid_color = [0.56, 0.62, 0.70, 0.36];

@@ -1271,6 +1271,9 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::MoldSplit, Some(IconAccent::Orange), "Mold & Feat", false, "Recognize Holes/Fillets & Draft/Moldability").clicked() {
                                                         pending_wb_op = Some("insp_mold");
                                                     }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatDisplay, Some(IconAccent::Green), "Draft Map", self.shader_mode == 11, "Toggle Real-Time GPU Mold Draft Angle Map (+Z Pull)").clicked() {
+                                                        pending_action = Some("sh_11");
+                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Remesh, Some(IconAccent::Blue), "Remesh", false, "Run Botsch–Kobbelt Isotropic Remeshing").clicked() {
                                                         pending_wb_op = Some("insp_remesh");
                                                     }
@@ -1526,6 +1529,9 @@ impl StudioApp {
                             }
                             if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Max Principal Curvature κ", "") {
                                 *pending_action = Some("sh_10");
+                            }
+                            if dropdown_cmd_row(ui, theme, StudioIcon::MoldSplit, "Mold Draft Angle (+Z Pull)", "") {
+                                *pending_action = Some("sh_11");
                             }
                             if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Reset Studio Shading", "") {
                                 *pending_action = Some("sh_0");
