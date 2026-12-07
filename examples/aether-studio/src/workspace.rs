@@ -14,7 +14,7 @@ use crate::camera::Camera;
 use crate::document::StudioDoc;
 use crate::project_io::{NamedCameraView, decode_project_bytes, encode_project_bytes};
 use crate::ribbon::RibbonTab;
-use crate::theme::{StudioTheme, ThemePreset};
+use crate::theme::{ORANGE, RED, StudioTheme, ThemePreset, accent_button, card_header_band};
 use crate::widgets::NavWidgetMode;
 use crate::workbenches::{EngineeringState, LengthUnit};
 
@@ -297,6 +297,98 @@ impl StudioApp {
         self.bg_tabs.push(prev);
         self.restore_tab(target);
         self.set_toast(format!("Switched to '{}'", self.active_tab_title), false);
+    }
+
+    /// Requests closing a document tab: closes immediately if clean, or opens an unsaved-changes
+    /// confirmation modal if the tab has uncommitted modeling edits (`undo_depth > 0`).
+    pub fn request_close_tab(&mut self, id: u64) {
+        let is_dirty = if id == self.active_tab_id {
+            self.doc.undo_depth() > 0
+        } else {
+            self.bg_tabs
+                .iter()
+                .find(|t| t.id == id)
+                .is_some_and(|t| t.doc.undo_depth() > 0)
+        };
+        if is_dirty {
+            self.pending_close_tab = Some(id);
+        } else {
+            self.close_tab(id);
+        }
+    }
+
+    /// Renders a centered unsaved-changes confirmation modal when closing a modified document tab.
+    pub fn show_close_tab_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(tid) = self.pending_close_tab else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.pending_close_tab = None;
+            return;
+        }
+        let (title, body_count) = if tid == self.active_tab_id {
+            (self.active_tab_title.clone(), self.doc.bodies.len())
+        } else if let Some(t) = self.bg_tabs.iter().find(|t| t.id == tid) {
+            (t.title.clone(), t.doc.bodies.len())
+        } else {
+            self.pending_close_tab = None;
+            return;
+        };
+
+        let theme = self.theme();
+        let mut do_save = false;
+        let mut do_discard = false;
+        let mut do_cancel = false;
+
+        egui::Area::new(egui::Id::unique("aether_close_tab_confirm"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                theme.modal_frame(12).show(ui, |ui| {
+                    ui.set_width(360.0);
+                    card_header_band(ui, &theme, "Unsaved Changes", Some(("MODIFIED", ORANGE)));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Document '{title}' ({body_count} bodies) has unsaved edits. Save before closing?"
+                        ))
+                        .size(11.0)
+                        .color(theme.text),
+                    );
+                    ui.add_space(10.0);
+                    ui.columns(3, |c| {
+                        if accent_button(&mut c[0], "Save Project…", theme.accent, theme.accent_ink).clicked() {
+                            do_save = true;
+                        }
+                        if accent_button(
+                            &mut c[1],
+                            "Discard & Close",
+                            Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 36),
+                            RED,
+                        )
+                        .clicked()
+                        {
+                            do_discard = true;
+                        }
+                        if accent_button(&mut c[2], "Cancel", theme.control_fill, theme.text).clicked() {
+                            do_cancel = true;
+                        }
+                    });
+                });
+            });
+
+        if do_cancel {
+            self.pending_close_tab = None;
+        } else if do_discard {
+            self.pending_close_tab = None;
+            self.close_tab(tid);
+        } else if do_save {
+            self.pending_close_tab = None;
+            if tid != self.active_tab_id {
+                self.switch_to_tab(tid);
+            }
+            self.save_project_quick();
+        }
     }
 
     /// Closes an open document tab (resets to a fresh empty part if it is the last open tab).

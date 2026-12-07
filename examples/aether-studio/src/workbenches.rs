@@ -159,6 +159,45 @@ impl LengthUnit {
     }
 }
 
+/// Interactive 2D vector canvas camera (cursor-anchored zoom + pan) shared by the
+/// 4-View HLR Technical Drawing and Sheet Metal Flat Pattern / Nesting viewers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Canvas2DView {
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
+impl Default for Canvas2DView {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        }
+    }
+}
+
+impl Canvas2DView {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn zoom_by(&mut self, factor: f32, pivot_rel: [f32; 2]) {
+        let old = self.zoom;
+        let next = (old * factor).clamp(0.25, 16.0);
+        let ratio = next / old;
+        self.pan_x = pivot_rel[0] - (pivot_rel[0] - self.pan_x) * ratio;
+        self.pan_y = pivot_rel[1] - (pivot_rel[1] - self.pan_y) * ratio;
+        self.zoom = next;
+    }
+
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        self.pan_x += dx;
+        self.pan_y += dy;
+    }
+}
+
 /// One row in the interactive `fx` Symbolic Formula Sheet (`ParamSheet`).
 #[derive(Debug, Clone)]
 pub struct FormulaRow {
@@ -224,6 +263,37 @@ impl FormulaSheetState {
             }
         }
     }
+
+    /// Evaluates an arbitrary algebraic expression (`=base_w * 0.5`, `wall_t + 1.5`, etc.)
+    /// against all current `ParamSheet` variables.
+    pub fn eval_expr(&self, expr: &str) -> Result<f64, String> {
+        let cleaned = expr.trim().trim_start_matches('=').trim();
+        if cleaned.is_empty() {
+            return Err("Empty expression".into());
+        }
+        if let Ok(v) = cleaned.parse::<f64>() {
+            return Ok(v);
+        }
+        let mut sheet = ParamSheet::new();
+        for row in &self.rows {
+            let name = row.name.trim();
+            let ex = row.expr.trim();
+            if name.is_empty() || ex.is_empty() {
+                continue;
+            }
+            if let Ok(v) = ex.parse::<f64>() {
+                sheet.set_value(name, v);
+            } else {
+                sheet.set_formula(name, ex);
+            }
+        }
+        sheet.set_formula("__eval_tmp", cleaned);
+        let vals = sheet.evaluate_all().map_err(|e| e.to_string())?;
+        vals.get("__eval_tmp")
+            .copied()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| "Expression did not evaluate to a finite number".into())
+    }
 }
 
 /// Interactive Sheet Metal & 2D True-Shape Nesting workbench state.
@@ -246,6 +316,7 @@ pub struct SheetMetalState {
     pub nesting: Option<NestingReport>,
     pub preview_open: bool,
     pub show_nesting_tab: bool,
+    pub view: Canvas2DView,
     pub last_summary: String,
 }
 
@@ -269,6 +340,7 @@ impl Default for SheetMetalState {
             nesting: None,
             preview_open: false,
             show_nesting_tab: false,
+            view: Canvas2DView::default(),
             last_summary: "Configure flanges and click Fold 3D or Unfold 2D".into(),
         }
     }
@@ -658,6 +730,7 @@ pub struct DrawingState {
     pub views: Vec<HlrDrawing>,
     pub show_hidden: bool,
     pub preview_open: bool,
+    pub view: Canvas2DView,
     pub part_title: String,
     pub last_summary: String,
 }
@@ -668,6 +741,7 @@ impl Default for DrawingState {
             views: Vec::new(),
             show_hidden: true,
             preview_open: false,
+            view: Canvas2DView::default(),
             part_title: "Aether Part".into(),
             last_summary: "Select a B-Rep or Curved Solid and click Generate 4-View Drawing".into(),
         }

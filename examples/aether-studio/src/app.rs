@@ -330,6 +330,7 @@ pub struct StudioApp {
     pub active_tab_title: String,
     pub active_file_path: Option<String>,
     pub next_tab_id: u64,
+    pub pending_close_tab: Option<u64>,
     pub prefs: StudioPrefs,
     pub persist_enabled: bool,
 
@@ -444,6 +445,7 @@ impl StudioApp {
             active_tab_title: "Starter Mechanical".into(),
             active_file_path: None,
             next_tab_id: 2,
+            pending_close_tab: None,
             prefs: StudioPrefs::default(),
             persist_enabled: false,
             hover_body_id: None,
@@ -614,6 +616,27 @@ impl StudioApp {
         self.picked_cv = None;
         self.picked_face = None;
         self.picked_edges = None;
+    }
+
+    /// Selects every visible, unlocked body in the active document (`Ctrl+A`).
+    pub fn select_all_bodies(&mut self) {
+        self.cancel_modal(true);
+        self.create_tool = None;
+        self.picked_cv = None;
+        self.picked_face = None;
+        self.picked_edges = None;
+        self.selected_ids = self
+            .doc
+            .bodies
+            .iter()
+            .filter(|b| b.visible && !b.locked)
+            .map(|b| b.id)
+            .collect();
+        if self.selected_ids.is_empty() {
+            self.set_toast("No selectable bodies in scene", false);
+        } else {
+            self.set_toast(format!("Selected all {} body(s) (Ctrl+A)", self.selected_ids.len()), false);
+        }
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, err: bool) {
@@ -2677,6 +2700,14 @@ impl StudioApp {
                 self.new_document_tab("empty");
                 continue;
             }
+            if mods.ctrl && key == egui::Key::W {
+                self.request_close_tab(self.active_tab_id);
+                continue;
+            }
+            if mods.ctrl && key == egui::Key::A {
+                self.select_all_bodies();
+                continue;
+            }
             if key == egui::Key::F2 && !self.selected_ids.is_empty() {
                 let bid = self.selected_ids[0];
                 self.start_rename_body(bid);
@@ -3057,7 +3088,7 @@ impl eframe::App for StudioApp {
                 y_axis: cp.v,
                 z_axis: cp.n,
             });
-            if let Some(act) = show_sketch_hud(&ctx, &mut self.sketch, cp_axis, &theme, self.eng.unit) {
+            if let Some(act) = show_sketch_hud(&ctx, &mut self.sketch, cp_axis, &theme, self.eng.unit, &self.eng.formulas) {
                 self.apply_sketch_submit(act);
             } else if was_open && !self.sketch.open {
                 // User clicked Cancel Sketch -> restore previous 3D camera cleanly!
@@ -3079,6 +3110,7 @@ impl eframe::App for StudioApp {
             self.show_engineering_windows(&ctx);
         }
         self.handle_file_drops(&ctx);
+        self.show_close_tab_confirm_modal(&ctx);
         self.show_help_modals(&ctx);
 
         // Keep camera easing, pulsing failure highlight, live modals & sketch preview smooth
@@ -3243,7 +3275,7 @@ mod tests {
         let mut out = ctx.run_ui(input, |ui| {
             let c = ui.ctx().clone();
             app.sketch.paint_viewport_overlay(ui.painter(), &app.last_vp, vp_rect, &theme);
-            let _ = show_sketch_hud(&c, &mut app.sketch, None, &theme, app.eng.unit);
+            let _ = show_sketch_hud(&c, &mut app.sketch, None, &theme, app.eng.unit, &app.eng.formulas);
         });
         assert!(!out.shapes.is_empty(), "sketch ribbon, palette & overlay must paint cleanly");
         out.textures_delta.clear();
@@ -3838,10 +3870,86 @@ mod tests {
             app.show_outliner(&c);
             app.show_top_right_rig(&c);
             app.show_viewport_nav_bar(&c);
-            let _ = show_sketch_hud(&c, &mut app.sketch, None, &theme, app.eng.unit);
+            let _ = show_sketch_hud(&c, &mut app.sketch, None, &theme, app.eng.unit, &app.eng.formulas);
             app.show_history_timeline_bar(&c);
         });
         assert!(!out.shapes.is_empty(), "unified HiDPI Sketch Ribbon must render cleanly on 1024x720");
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn ui_p2_2d_viewer_zoom_pan_fx_eval_select_all_dirty_tab_guard_modal_strip_and_pie_mesh() {
+        use crate::workbenches::Canvas2DView;
+
+        // 1. Canvas2DView cursor-anchored zoom, pan & reset math
+        let mut v = Canvas2DView::default();
+        assert!((v.zoom - 1.0).abs() < 1e-6);
+        v.zoom_by(2.0, [40.0, -20.0]);
+        assert!((v.zoom - 2.0).abs() < 1e-6);
+        assert!((v.pan_x - (-40.0)).abs() < 1e-5);
+        assert!((v.pan_y - 20.0).abs() < 1e-5);
+        v.pan_by(15.0, -5.0);
+        assert!((v.pan_x - (-25.0)).abs() < 1e-5);
+        v.reset();
+        assert_eq!(v, Canvas2DView::default());
+
+        // 2. FormulaSheetState::eval_expr algebraic evaluation against ParamSheet vars
+        let mut app = StudioApp::new_headless();
+        let val = app.eng.formulas.eval_expr("=base_w / 10 + wall_t").expect("eval formula");
+        assert!((val - 6.0).abs() < 1e-9, "40/10 + 2.0 = 6.0, got {val}");
+        assert!(app.eng.formulas.eval_expr("unknown_var + 1").is_err());
+
+        // 3. Ctrl+A Select All respects visibility & lock state
+        let total_starter = app.doc.bodies.len();
+        assert!(total_starter >= 1);
+        app.doc.bodies[0].locked = true;
+        app.select_all_bodies();
+        assert_eq!(app.selected_ids.len(), total_starter - 1);
+        app.doc.bodies[0].locked = false;
+        app.select_all_bodies();
+        assert_eq!(app.selected_ids.len(), total_starter);
+
+        // 4. Dirty-Tab Close Guard: clean tab closes directly; dirty tab opens confirmation modal!
+        app.new_document_tab("empty");
+        let clean_tab = app.active_tab_id;
+        app.request_close_tab(clean_tab);
+        assert!(app.pending_close_tab.is_none(), "clean tab should close without prompting");
+        assert_eq!(app.tab_summaries().len(), 1);
+
+        app.new_document_tab("empty");
+        let dirty_tab = app.active_tab_id;
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":4,"d":3,"h":2}"#, false));
+        app.request_close_tab(dirty_tab);
+        assert_eq!(app.pending_close_tab, Some(dirty_tab), "dirty tab must trigger confirmation modal");
+
+        // 5. Headless egui pass rendering: Dirty-Tab Confirm Modal, Interactive Live Modal Strip
+        //    (Move / Rotate / Bevel), Quad-Strip Radial Pie Menu, and 2D HLR + Sheet Metal Zoom/Pan Viewers!
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+
+        let body = app.doc.bodies[0].clone();
+        app.select_body(body.id, false);
+        app.eng.drawing.generate_for_body(&body).expect("4-view HLR");
+        app.eng.drawing.view.zoom_by(1.5, [10.0, 5.0]);
+        app.eng.sheet_metal.unfold_now().expect("sheet metal unfold");
+        app.eng.sheet_metal.view.zoom_by(1.4, [0.0, 0.0]);
+        app.start_modal_move();
+        app.pie_open = true;
+
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            app.show_viewport_nav_bar(&c);
+            app.show_close_tab_confirm_modal(&c);
+            app.show_pie_menu(&c);
+            app.show_engineering_windows(&c);
+        });
+        assert!(!out.shapes.is_empty(), "P2 interactive overlays must emit shapes cleanly");
         out.textures_delta.clear();
     }
 }

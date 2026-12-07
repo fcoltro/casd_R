@@ -14,6 +14,7 @@ use crate::theme::{
     ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, ThemePreset, VIOLET,
     accent_button, card_header_band, dialog_footer, hairline, prop_row, rep_colors, rep_pill,
     section_header, selection_banner, soft_button, toggle_button, unit_drag, unit_slider,
+    unit_slider_fx,
 };
 use crate::widgets::{
     NavAction, PieItem, ViewportPill, show_radial_pie_menu, show_view_navigator,
@@ -36,6 +37,8 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Transform", name: "Rectangular / Radial Array", kbd: "", action: "tool_array" },
     PaletteCmd { cat: "Transform", name: "Curve Path Array (Body + Curve)", kbd: "", action: "array_curve" },
     PaletteCmd { cat: "Transform", name: "Duplicate Selected", kbd: "⇧D", action: "duplicate" },
+    PaletteCmd { cat: "Select", name: "Select All Visible Bodies", kbd: "Ctrl+A", action: "select_all" },
+    PaletteCmd { cat: "File", name: "Close Active Document Tab", kbd: "Ctrl+W", action: "close_tab" },
     PaletteCmd { cat: "Curves", name: "Create 3D PolySpline Curve", kbd: "", action: "tool_spline" },
     PaletteCmd { cat: "Curves", name: "Create Exact Rational NURBS Circle", kbd: "", action: "tool_circle" },
     PaletteCmd { cat: "Curves", name: "Create Rounded Slot Region", kbd: "", action: "tool_slot" },
@@ -397,7 +400,9 @@ impl StudioApp {
                 );
             }
             "open_project" => self.open_project_dialog(),
-            "save_project" => self.save_project_dialog(),
+            "save_project" => self.save_project_quick(),
+            "select_all" => self.select_all_bodies(),
+            "close_tab" => self.request_close_tab(self.active_tab_id),
             "frame" => self.cam.frame_scene_animated(&self.doc, &self.selected_ids),
             "import_step" => self.import_step_dialog(),
             "import_iges" => self.import_iges_dialog(),
@@ -1674,14 +1679,15 @@ impl StudioApp {
         }
         let cp_str = self.cplane_json_fields();
         let unit = self.eng.unit;
+        let formulas = &self.eng.formulas;
         let mut submit_json: Option<(String, bool)> = None; // (cmd, select_last)
         let cancel_tool;
 
         match tool {
             CreateTool::CurveSpline => {
                 card_header_band(ui, theme, "3D PolySpline Curve", Some(("CURVE · 3D", TEAL)));
-                prop_row(ui, theme, "Span", |ui| unit_slider(ui, &mut self.params.curve_len, 1.0..=14.0, unit));
-                prop_row(ui, theme, "Wave Amp", |ui| unit_slider(ui, &mut self.params.curve_amp, 0.0..=3.0, unit));
+                prop_row(ui, theme, "Span", |ui| unit_slider_fx(ui, &mut self.params.curve_len, 1.0..=14.0, unit, formulas, "spline_len"));
+                prop_row(ui, theme, "Wave Amp", |ui| unit_slider_fx(ui, &mut self.params.curve_amp, 0.0..=3.0, unit, formulas, "spline_amp"));
                 let (c, ok) = dialog_footer(ui, theme, "Create Spline", theme.accent);
                 cancel_tool = c;
                 if ok {
@@ -1690,7 +1696,7 @@ impl StudioApp {
             }
             CreateTool::CurveCircle => {
                 card_header_band(ui, theme, "Rational NURBS Circle", Some(("CURVE · REGION", TEAL)));
-                prop_row(ui, theme, "Radius", |ui| unit_slider(ui, &mut self.params.curve_r, 0.2..=10.0, unit));
+                prop_row(ui, theme, "Radius", |ui| unit_slider_fx(ui, &mut self.params.curve_r, 0.2..=10.0, unit, formulas, "circle_r"));
                 let (c, ok) = dialog_footer(ui, theme, "Create Circle", theme.accent);
                 cancel_tool = c;
                 if ok {
@@ -1699,8 +1705,8 @@ impl StudioApp {
             }
             CreateTool::CurveSlot => {
                 card_header_band(ui, theme, "Rounded Slot Curve", Some(("CURVE · REGION", TEAL)));
-                prop_row(ui, theme, "Length", |ui| unit_slider(ui, &mut self.params.curve_len, 1.0..=14.0, unit));
-                prop_row(ui, theme, "Width", |ui| unit_slider(ui, &mut self.params.curve_w, 0.3..=5.0, unit));
+                prop_row(ui, theme, "Length", |ui| unit_slider_fx(ui, &mut self.params.curve_len, 1.0..=14.0, unit, formulas, "slot_len"));
+                prop_row(ui, theme, "Width", |ui| unit_slider_fx(ui, &mut self.params.curve_w, 0.3..=5.0, unit, formulas, "slot_w"));
                 let (c, ok) = dialog_footer(ui, theme, "Create Slot", theme.accent);
                 cancel_tool = c;
                 if ok {
@@ -1720,7 +1726,7 @@ impl StudioApp {
                             ui.selectable_value(&mut self.params.curve_subkind, "line".into(), "Straight Line");
                         });
                 });
-                prop_row(ui, theme, "Size / R", |ui| unit_slider(ui, &mut self.params.curve_r, 0.4..=8.0, unit));
+                prop_row(ui, theme, "Size / R", |ui| unit_slider_fx(ui, &mut self.params.curve_r, 0.4..=8.0, unit, formulas, "line_r"));
                 prop_row(ui, theme, "Turns", |ui| ui.add(egui::Slider::new(&mut self.params.curve_turns, 0.5..=5.0)));
                 let (c, ok) = dialog_footer(ui, theme, "Create Curve", theme.accent);
                 cancel_tool = c;
@@ -1734,9 +1740,9 @@ impl StudioApp {
             }
             CreateTool::Box => {
                 card_header_band(ui, theme, "Create B-Rep Box", Some(("Live Preview", ACCENT)));
-                prop_row(ui, theme, "Width (X)", |ui| unit_slider(ui, &mut self.params.box_w, 0.4..=12.0, unit));
-                prop_row(ui, theme, "Depth (Y)", |ui| unit_slider(ui, &mut self.params.box_d, 0.4..=12.0, unit));
-                prop_row(ui, theme, "Height (Z)", |ui| unit_slider(ui, &mut self.params.box_h, 0.4..=12.0, unit));
+                prop_row(ui, theme, "Width (X)", |ui| unit_slider_fx(ui, &mut self.params.box_w, 0.4..=12.0, unit, formulas, "box_w"));
+                prop_row(ui, theme, "Depth (Y)", |ui| unit_slider_fx(ui, &mut self.params.box_d, 0.4..=12.0, unit, formulas, "box_d"));
+                prop_row(ui, theme, "Height (Z)", |ui| unit_slider_fx(ui, &mut self.params.box_h, 0.4..=12.0, unit, formulas, "box_h"));
                 prop_row(ui, theme, "Origin XYZ", |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
@@ -1756,8 +1762,8 @@ impl StudioApp {
             }
             CreateTool::Cylinder => {
                 card_header_band(ui, theme, "Create Cylinder", Some(("Live Preview", GREEN)));
-                prop_row(ui, theme, "Radius", |ui| unit_slider(ui, &mut self.params.cyl_r, 0.2..=6.0, unit));
-                prop_row(ui, theme, "Height", |ui| unit_slider(ui, &mut self.params.cyl_h, 0.4..=12.0, unit));
+                prop_row(ui, theme, "Radius", |ui| unit_slider_fx(ui, &mut self.params.cyl_r, 0.2..=6.0, unit, formulas, "cyl_r"));
+                prop_row(ui, theme, "Height", |ui| unit_slider_fx(ui, &mut self.params.cyl_h, 0.4..=12.0, unit, formulas, "cyl_h"));
                 prop_row(ui, theme, "Origin XYZ", |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
@@ -1777,7 +1783,7 @@ impl StudioApp {
             }
             CreateTool::Sphere => {
                 card_header_band(ui, theme, "Create Sphere", Some(("Live Preview", GREEN)));
-                prop_row(ui, theme, "Radius", |ui| unit_slider(ui, &mut self.params.sph_r, 0.3..=8.0, unit));
+                prop_row(ui, theme, "Radius", |ui| unit_slider_fx(ui, &mut self.params.sph_r, 0.3..=8.0, unit, formulas, "sph_r"));
                 prop_row(ui, theme, "Center XYZ", |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
@@ -2023,7 +2029,7 @@ impl StudioApp {
                 });
                 prop_row(ui, theme, "Instances", |ui| ui.add(egui::Slider::new(&mut self.params.array_count, 2..=16)));
                 if !self.params.array_radial {
-                    prop_row(ui, theme, "Step dX", |ui| unit_slider(ui, &mut self.params.array_step, 0.5..=10.0, unit));
+                    prop_row(ui, theme, "Step dX", |ui| unit_slider_fx(ui, &mut self.params.array_step, 0.5..=10.0, unit, formulas, "array_step"));
                 }
                 let (c, ok) = dialog_footer(ui, theme, "Apply Pattern", theme.accent);
                 cancel_tool = c;
@@ -2065,7 +2071,7 @@ impl StudioApp {
             }
             CreateTool::Thicken => {
                 card_header_band(ui, theme, "Thicken Open Surface", Some(("6-Patch NURBS", ORANGE)));
-                prop_row(ui, theme, "Thickness", |ui| unit_slider(ui, &mut self.params.thicken_val, 0.05..=2.0, unit));
+                prop_row(ui, theme, "Thickness", |ui| unit_slider_fx(ui, &mut self.params.thicken_val, 0.05..=2.0, unit, formulas, "thicken_t"));
                 let (c, ok) = dialog_footer(ui, theme, "Thicken Solid", ORANGE);
                 cancel_tool = c;
                 if ok {

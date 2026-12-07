@@ -528,17 +528,7 @@ pub fn show_radial_pie_menu(
                 let am = 0.5 * (a0 + a1);
                 let is_hov = hovered_idx == Some(i);
 
-                let segs = 10usize;
-                let mut poly = Vec::with_capacity((segs + 1) * 2);
-                for k in 0..=segs {
-                    let a = a0 + (a1 - a0) * (k as f32 / segs as f32);
-                    poly.push(Pos2::new(c.x + a.cos() * r_out, c.y + a.sin() * r_out));
-                }
-                for k in (0..=segs).rev() {
-                    let a = a0 + (a1 - a0) * (k as f32 / segs as f32);
-                    poly.push(Pos2::new(c.x + a.cos() * r_in, c.y + a.sin() * r_in));
-                }
-
+                let segs = 12usize;
                 let fill = if is_hov {
                     theme.accent
                 } else {
@@ -548,7 +538,32 @@ pub fn show_radial_pie_menu(
                     1.2,
                     if is_hov { theme.accent } else { theme.border },
                 );
-                painter.add(Shape::convex_polygon(poly, fill, stroke));
+
+                // Exact quad-strip annular mesh (concave inner arc never clips or self-intersects)
+                let mut mesh = egui::Mesh::default();
+                let mut outline = Vec::with_capacity((segs + 1) * 2);
+                for k in 0..=segs {
+                    let a = a0 + (a1 - a0) * (k as f32 / segs as f32);
+                    let po = Pos2::new(c.x + a.cos() * r_out, c.y + a.sin() * r_out);
+                    let pi = Pos2::new(c.x + a.cos() * r_in, c.y + a.sin() * r_in);
+                    mesh.colored_vertex(po, fill);
+                    mesh.colored_vertex(pi, fill);
+                    outline.push(po);
+                }
+                for k in (0..=segs).rev() {
+                    let a = a0 + (a1 - a0) * (k as f32 / segs as f32);
+                    outline.push(Pos2::new(c.x + a.cos() * r_in, c.y + a.sin() * r_in));
+                }
+                for k in 0..segs {
+                    let o0 = (k * 2) as u32;
+                    let i0 = o0 + 1;
+                    let o1 = o0 + 2;
+                    let i1 = o0 + 3;
+                    mesh.add_triangle(o0, o1, i1);
+                    mesh.add_triangle(o0, i1, i0);
+                }
+                painter.add(Shape::mesh(mesh));
+                painter.add(Shape::closed_line(outline, stroke));
 
                 let lr = (r_in + r_out) * 0.54;
                 let lx = c.x + am.cos() * lr;

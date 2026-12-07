@@ -7,7 +7,7 @@ use eframe::egui::{
 
 use crate::document::RepInfo;
 use crate::icons::{CadIcon, icon_button};
-use crate::workbenches::LengthUnit;
+use crate::workbenches::{FormulaSheetState, LengthUnit};
 
 /// Temporary `egui::Context` key caching the active `ThemePreset` so helper widgets
 /// (`StudioTheme::from_ctx`) stay faithful in Dark Slate, Daylight, Graphite & Blueprint.
@@ -661,18 +661,131 @@ pub fn unit_slider(
     unit: LengthUnit,
 ) -> egui::Response {
     let f = unit.factor().max(1e-9);
+    let k_lo = (*kernel_range.start()).min(*kernel_val);
+    let k_hi = (*kernel_range.end()).max(*kernel_val);
     let mut disp = *kernel_val * f;
-    let lo = *kernel_range.start() * f;
-    let hi = *kernel_range.end() * f;
+    let lo = k_lo * f;
+    let hi = k_hi * f;
     let resp = ui.add(
         egui::Slider::new(&mut disp, lo..=hi)
             .suffix(format!(" {}", unit.suffix()))
             .max_decimals(3),
     );
     if resp.changed() {
-        *kernel_val = (disp / f).clamp(*kernel_range.start(), *kernel_range.end());
+        *kernel_val = (disp / f).clamp(k_lo, k_hi);
     }
     resp
+}
+
+/// Unit-aware CAD slider paired with a compact `fx` popover picker & inline algebraic expression
+/// evaluator powered directly by `FormulaSheetState` (`ParamSheet`).
+pub fn unit_slider_fx(
+    ui: &mut egui::Ui,
+    kernel_val: &mut f64,
+    kernel_range: std::ops::RangeInclusive<f64>,
+    unit: LengthUnit,
+    formulas: &FormulaSheetState,
+    id_salt: &str,
+) -> egui::Response {
+    let f = unit.factor().max(1e-9);
+    let u_lbl = unit.suffix();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let prev_w = ui.spacing().slider_width;
+        ui.spacing_mut().slider_width = 76.0;
+        let mut resp = unit_slider(ui, kernel_val, kernel_range.clone(), unit);
+        ui.spacing_mut().slider_width = prev_w;
+
+        let expr_id = egui::Id::unique(("aether_fx_expr", id_salt));
+        let err_id = egui::Id::unique(("aether_fx_err", id_salt));
+        let menu_resp = ui.menu_button(
+            egui::RichText::new("fx").monospace().strong().size(9.4).color(TEAL),
+            |ui| {
+                ui.set_min_width(214.0);
+                ui.label(
+                    egui::RichText::new("DRIVE FROM fx FORMULA SHEET")
+                        .size(9.0)
+                        .strong()
+                        .color(StudioTheme::from_ctx(ui.ctx()).muted),
+                );
+                let mut expr_buf: String = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<String>(expr_id))
+                    .unwrap_or_default();
+                let mut err_msg: Option<String> = ui.ctx().data(|d| d.get_temp::<String>(err_id));
+
+                let mut apply_expr = false;
+                ui.horizontal(|ui| {
+                    let te = ui.add(
+                        egui::TextEdit::singleline(&mut expr_buf)
+                            .desired_width(148.0)
+                            .hint_text("=base_w / 10"),
+                    );
+                    if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        apply_expr = true;
+                    }
+                    if ui.small_button("=").on_hover_text("Evaluate & Apply Expression").clicked() {
+                        apply_expr = true;
+                    }
+                });
+                if apply_expr {
+                    match formulas.eval_expr(&expr_buf) {
+                        Ok(v) => {
+                            let clamped = if *kernel_range.start() >= 0.0 {
+                                v.max((*kernel_range.start()).min(0.05))
+                            } else {
+                                v
+                            };
+                            *kernel_val = clamped;
+                            err_msg = None;
+                            resp.mark_changed();
+                            ui.close();
+                        }
+                        Err(e) => {
+                            err_msg = Some(e);
+                        }
+                    }
+                }
+                if let Some(ref err) = err_msg {
+                    ui.label(egui::RichText::new(err).size(9.2).color(RED));
+                }
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(expr_id, expr_buf);
+                    if let Some(e) = err_msg {
+                        d.insert_temp(err_id, e);
+                    } else {
+                        d.remove_temp::<String>(err_id);
+                    }
+                });
+
+                if !formulas.rows.is_empty() {
+                    ui.separator();
+                    for row in &formulas.rows {
+                        let name = row.name.trim();
+                        if let Some(&val) = formulas.evaluated.get(name) {
+                            let lbl = format!("{name}  =  {:.2} {u_lbl}", val * f);
+                            if ui
+                                .button(egui::RichText::new(lbl).monospace().size(10.0))
+                                .on_hover_text(format!("{} = {}", name, row.expr))
+                                .clicked()
+                            {
+                                *kernel_val = if *kernel_range.start() >= 0.0 {
+                                    val.max((*kernel_range.start()).min(0.05))
+                                } else {
+                                    val
+                                };
+                                resp.mark_changed();
+                                ui.close();
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        menu_resp.response.on_hover_text("Bind variable or algebraic formula from fx Parameter Sheet");
+        resp
+    })
+    .inner
 }
 
 /// Unit-aware CAD `DragValue`: displays `kernel_val * unit.factor()` with optional prefix & unit

@@ -12,7 +12,9 @@ use crate::theme::{
     ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, VIOLET, accent_button,
     card_header_band, hairline, section_header, soft_button, toggle_button,
 };
-use crate::workbenches::{ActiveWorkbench, CamSubMode, FeaState, FeaSubMode, FormulaRow};
+use crate::workbenches::{
+    ActiveWorkbench, CamSubMode, Canvas2DView, FeaState, FeaSubMode, FormulaRow,
+};
 
 impl StudioApp {
     /// Returns the currently selected body (or first visible body if none selected).
@@ -721,7 +723,7 @@ impl StudioApp {
             .default_pos(Pos2::new(290.0, crate::ribbon::TOP_CHROME_H + 14.0))
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("Pure-Rust topological equation evaluator (+, -, *, /, ^, sin/cos/tan/sqrt/min/max/rad/deg/pi)")
+                    RichText::new("Live equation solver (+, -, *, /, ^, sin/cos/tan/sqrt/min/max/rad/deg/pi) — click `fx` in Modeling, Sketch, or Sheet Metal")
                         .size(9.8)
                         .color(theme.muted),
                 );
@@ -813,6 +815,9 @@ impl StudioApp {
         let show_hidden = self.eng.drawing.show_hidden;
         let title = self.eng.drawing.part_title.clone();
         let views = self.eng.drawing.views.clone();
+        let u_scale = self.eng.unit.factor();
+        let u_lbl = self.eng.unit.suffix();
+        let mut view_cam = self.eng.drawing.view;
         let mut do_svg = false;
         let mut do_dxf = false;
 
@@ -829,16 +834,35 @@ impl StudioApp {
                     if soft_button(ui, "Export .DXF", TEAL).clicked() {
                         do_dxf = true;
                     }
-                    ui.label(RichText::new("Solid = Visible · Dashed = Hidden · Cyan = Silhouette").size(10.0).color(theme.muted));
+                    ui.separator();
+                    if ui.small_button("−").on_hover_text("Zoom Out").clicked() {
+                        view_cam.zoom_by(0.8, [0.0, 0.0]);
+                    }
+                    if ui
+                        .small_button(format!("Fit ({:.0}%)", view_cam.zoom * 100.0))
+                        .on_hover_text("Reset 2D Zoom & Pan (Double-Click canvas)")
+                        .clicked()
+                    {
+                        view_cam.reset();
+                    }
+                    if ui.small_button("+").on_hover_text("Zoom In").clicked() {
+                        view_cam.zoom_by(1.25, [0.0, 0.0]);
+                    }
+                    ui.label(
+                        RichText::new("Solid=Visible · Dashed=Hidden · Scroll=Zoom · Drag=Pan")
+                            .size(9.6)
+                            .color(theme.muted),
+                    );
                 });
-                let avail = ui.available_size().max(Vec2::new(320.0, 240.0));
-                let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
-                let p = ui.painter_at(rect);
-                let paper = match theme.mode {
-                    ThemeMode::Dark => Color32::from_rgb(20, 24, 32),
-                    ThemeMode::Light => Color32::from_rgb(252, 253, 255),
-                };
-                p.rect(rect, CornerRadius::same(4), paper, Stroke::new(1.2, theme.border), egui::StrokeKind::Inside);
+                let avail = (ui.available_size() - Vec2::new(0.0, 18.0)).max(Vec2::new(320.0, 220.0));
+                let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+                if resp.double_clicked() {
+                    view_cam.reset();
+                }
+                if resp.dragged() {
+                    let d = resp.drag_delta();
+                    view_cam.pan_by(d.x, d.y);
+                }
 
                 let hw = rect.width() * 0.5;
                 let hh = rect.height() * 0.5;
@@ -848,9 +872,44 @@ impl StudioApp {
                     Rect::from_min_size(Pos2::new(rect.left(), rect.top() + hh), Vec2::new(hw, hh)),
                     Rect::from_min_size(Pos2::new(rect.left() + hw, rect.top() + hh), Vec2::new(hw, hh)),
                 ];
+                let hover_pos = resp.hover_pos();
+                if resp.hovered() {
+                    let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                    if scroll_y.abs() > 0.1 {
+                        let pivot = hover_pos
+                            .and_then(|hp| cells.iter().find(|c| c.contains(hp)).map(|c| [hp.x - c.center().x, hp.y - c.center().y]))
+                            .unwrap_or([0.0, 0.0]);
+                        let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
+                        view_cam.zoom_by(factor, pivot);
+                    }
+                }
+
+                let p = ui.painter_at(rect);
+                let paper = match theme.mode {
+                    ThemeMode::Dark => Color32::from_rgb(20, 24, 32),
+                    ThemeMode::Light => Color32::from_rgb(252, 253, 255),
+                };
+                p.rect(rect, CornerRadius::same(4), paper, Stroke::new(1.2, theme.border), egui::StrokeKind::Inside);
+
                 let labels = ["TOP", "FRONT", "RIGHT", "ISOMETRIC"];
+                let mut cursor_world: Option<(&str, DVec2)> = None;
                 for (i, cell) in cells.iter().enumerate() {
                     p.rect_stroke(*cell, CornerRadius::ZERO, Stroke::new(0.8, theme.divider), egui::StrokeKind::Inside);
+                    if let Some(view) = views.get(i) {
+                        let cell_painter = ui.painter_at(cell.shrink(1.0));
+                        let cell_hover = hover_pos.filter(|hp| cell.contains(*hp));
+                        if let Some(pt2) = paint_hlr_view(
+                            &cell_painter,
+                            cell.shrink(18.0),
+                            view,
+                            show_hidden,
+                            theme,
+                            view_cam,
+                            cell_hover,
+                        ) {
+                            cursor_world = Some((labels[i], pt2));
+                        }
+                    }
                     p.text(
                         Pos2::new(cell.left() + 8.0, cell.top() + 6.0),
                         Align2::LEFT_TOP,
@@ -858,11 +917,36 @@ impl StudioApp {
                         FontId::monospace(10.0),
                         theme.accent,
                     );
-                    if let Some(view) = views.get(i) {
-                        paint_hlr_view(&p, cell.shrink(18.0), view, show_hidden, theme);
-                    }
                 }
+
+                // Bottom live 2D cursor coordinate strip
+                ui.horizontal(|ui| {
+                    if let Some((vname, pt)) = cursor_world {
+                        ui.label(
+                            RichText::new(format!(
+                                "{vname}  ·  U: {:+.3} {u_lbl}   V: {:+.3} {u_lbl}   ·  Zoom {:.0}%",
+                                pt.x * u_scale,
+                                pt.y * u_scale,
+                                view_cam.zoom * 100.0
+                            ))
+                            .monospace()
+                            .size(9.8)
+                            .color(TEAL),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "Hover any quadrant for 2D coordinates ({u_lbl})  ·  Zoom {:.0}%",
+                                view_cam.zoom * 100.0
+                            ))
+                            .monospace()
+                            .size(9.6)
+                            .color(theme.muted),
+                        );
+                    }
+                });
             });
+        self.eng.drawing.view = view_cam;
         self.eng.drawing.preview_open = open;
         if do_svg {
             self.export_hlr_dialog(false);
@@ -877,6 +961,7 @@ impl StudioApp {
             return;
         }
         let mut open = self.eng.sheet_metal.preview_open;
+        let mut view_cam = self.eng.sheet_metal.view;
         let mut do_dxf = false;
 
         egui::Window::new("Sheet Metal 2D Flat Pattern & Concave Nesting")
@@ -888,31 +973,94 @@ impl StudioApp {
                 ui.horizontal(|ui| {
                     if toggle_button(ui, theme, "Flat Pattern", !self.eng.sheet_metal.show_nesting_tab, TEAL).clicked() {
                         self.eng.sheet_metal.show_nesting_tab = false;
+                        view_cam.reset();
                     }
                     if toggle_button(ui, theme, "2D Nested Sheet", self.eng.sheet_metal.show_nesting_tab, ACCENT).clicked() {
                         self.eng.sheet_metal.show_nesting_tab = true;
+                        view_cam.reset();
                     }
                     if soft_button(ui, "Export .DXF", GOLD).clicked() {
                         do_dxf = true;
                     }
+                    ui.separator();
+                    if ui.small_button("−").on_hover_text("Zoom Out").clicked() {
+                        view_cam.zoom_by(0.8, [0.0, 0.0]);
+                    }
+                    if ui
+                        .small_button(format!("Fit ({:.0}%)", view_cam.zoom * 100.0))
+                        .on_hover_text("Reset 2D Zoom & Pan (Double-Click canvas)")
+                        .clicked()
+                    {
+                        view_cam.reset();
+                    }
+                    if ui.small_button("+").on_hover_text("Zoom In").clicked() {
+                        view_cam.zoom_by(1.25, [0.0, 0.0]);
+                    }
                 });
-                let avail = ui.available_size().max(Vec2::new(300.0, 220.0));
-                let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+                let avail = (ui.available_size() - Vec2::new(0.0, 18.0)).max(Vec2::new(300.0, 200.0));
+                let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+                if resp.double_clicked() {
+                    view_cam.reset();
+                }
+                if resp.dragged() {
+                    let d = resp.drag_delta();
+                    view_cam.pan_by(d.x, d.y);
+                }
+                let hover_pos = resp.hover_pos();
+                if resp.hovered() {
+                    let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                    if scroll_y.abs() > 0.1 {
+                        let pivot = hover_pos
+                            .map(|hp| [hp.x - rect.center().x, hp.y - rect.center().y])
+                            .unwrap_or([0.0, 0.0]);
+                        let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
+                        view_cam.zoom_by(factor, pivot);
+                    }
+                }
                 let p = ui.painter_at(rect);
                 p.rect(rect, CornerRadius::same(4), theme.card_bg, Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
 
-                if self.eng.sheet_metal.show_nesting_tab {
+                let cursor_mm = if self.eng.sheet_metal.show_nesting_tab {
                     if let Some(nest) = &self.eng.sheet_metal.nesting {
-                        paint_nesting_2d(&p, rect.shrink(16.0), nest, theme);
+                        paint_nesting_2d(&p, rect.shrink(16.0), nest, theme, view_cam, hover_pos)
                     } else {
                         p.text(rect.center(), Align2::CENTER_CENTER, "Click 'Run 2D Nesting' in Inspector", FontId::proportional(12.0), theme.muted);
+                        None
                     }
                 } else if let Some(flat) = &self.eng.sheet_metal.flat_pattern {
-                    paint_flat_pattern_2d(&p, rect.shrink(16.0), flat, theme);
+                    paint_flat_pattern_2d(&p, rect.shrink(16.0), flat, theme, view_cam, hover_pos)
                 } else {
                     p.text(rect.center(), Align2::CENTER_CENTER, "Click 'Unfold 2D Flat' in Inspector", FontId::proportional(12.0), theme.muted);
-                }
+                    None
+                };
+
+                ui.horizontal(|ui| {
+                    if let Some(pt) = cursor_mm {
+                        ui.label(
+                            RichText::new(format!(
+                                "X: {:.2} mm   Y: {:.2} mm   ·  Scroll=Zoom  Drag=Pan  Dbl-Click=Fit ({:.0}%)",
+                                pt.x,
+                                pt.y,
+                                view_cam.zoom * 100.0
+                            ))
+                            .monospace()
+                            .size(9.6)
+                            .color(TEAL),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "Scroll=Zoom · Drag=Pan · Double-Click=Fit ({:.0}%)",
+                                view_cam.zoom * 100.0
+                            ))
+                            .monospace()
+                            .size(9.6)
+                            .color(theme.muted),
+                        );
+                    }
+                });
             });
+        self.eng.sheet_metal.view = view_cam;
         self.eng.sheet_metal.preview_open = open;
         if do_dxf {
             self.export_sheet_metal_dxf_dialog();
@@ -979,9 +1127,11 @@ fn paint_hlr_view(
     view: &HlrDrawing,
     show_hidden: bool,
     theme: &StudioTheme,
-) {
+    cam: Canvas2DView,
+    hover_pos: Option<Pos2>,
+) -> Option<DVec2> {
     if view.segments.is_empty() {
-        return;
+        return None;
     }
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -997,13 +1147,14 @@ fn paint_hlr_view(
     }
     let span_x = (max_x - min_x).max(1e-4);
     let span_y = (max_y - min_y).max(1e-4);
-    let scale = ((rect.width() as f64) / span_x).min((rect.height() as f64) / span_y) * 0.92;
+    let scale = ((rect.width() as f64) / span_x).min((rect.height() as f64) / span_y) * 0.92 * f64::from(cam.zoom);
     let cx = 0.5 * (min_x + max_x);
     let cy = 0.5 * (min_y + max_y);
+    let origin = Pos2::new(rect.center().x + cam.pan_x, rect.center().y + cam.pan_y);
     let map = |pt: DVec2| {
         Pos2::new(
-            rect.center().x + ((pt.x - cx) * scale) as f32,
-            rect.center().y - ((pt.y - cy) * scale) as f32,
+            origin.x + ((pt.x - cx) * scale) as f32,
+            origin.y - ((pt.y - cy) * scale) as f32,
         )
     };
 
@@ -1023,6 +1174,13 @@ fn paint_hlr_view(
             }
         }
     }
+
+    hover_pos.map(|hp| {
+        DVec2::new(
+            cx + f64::from(hp.x - origin.x) / scale.max(1e-6),
+            cy - f64::from(hp.y - origin.y) / scale.max(1e-6),
+        )
+    })
 }
 
 fn paint_flat_pattern_2d(
@@ -1030,7 +1188,9 @@ fn paint_flat_pattern_2d(
     rect: Rect,
     flat: &kernel_sheetmetal::FlatPattern2D,
     theme: &StudioTheme,
-) {
+    cam: Canvas2DView,
+    hover_pos: Option<Pos2>,
+) -> Option<DVec2> {
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
@@ -1051,17 +1211,19 @@ fn paint_flat_pattern_2d(
         touch(bl.end);
     }
     if !min_x.is_finite() {
-        return;
+        return None;
     }
     let scale = ((rect.width() as f64) / (max_x - min_x).max(1.0))
         .min((rect.height() as f64) / (max_y - min_y).max(1.0))
-        * 0.90;
+        * 0.90
+        * f64::from(cam.zoom);
     let cx = 0.5 * (min_x + max_x);
     let cy = 0.5 * (min_y + max_y);
+    let origin = Pos2::new(rect.center().x + cam.pan_x, rect.center().y + cam.pan_y);
     let map = |pt: DVec2| {
         Pos2::new(
-            rect.center().x + ((pt.x - cx) * scale) as f32,
-            rect.center().y - ((pt.y - cy) * scale) as f32,
+            origin.x + ((pt.x - cx) * scale) as f32,
+            origin.y - ((pt.y - cy) * scale) as f32,
         )
     };
 
@@ -1098,6 +1260,13 @@ fn paint_flat_pattern_2d(
         FontId::monospace(9.8),
         theme.muted,
     );
+
+    hover_pos.map(|hp| {
+        DVec2::new(
+            cx + f64::from(hp.x - origin.x) / scale.max(1e-6),
+            cy - f64::from(hp.y - origin.y) / scale.max(1e-6),
+        )
+    })
 }
 
 fn paint_nesting_2d(
@@ -1105,14 +1274,17 @@ fn paint_nesting_2d(
     rect: Rect,
     nest: &kernel_sheetmetal::NestingReport,
     theme: &StudioTheme,
-) {
+    cam: Canvas2DView,
+    hover_pos: Option<Pos2>,
+) -> Option<DVec2> {
     let sw = nest.sheet_width.max(1.0);
     let sh = nest.sheet_height.max(1.0);
-    let scale = ((rect.width() as f64) / sw).min((rect.height() as f64) / sh) * 0.90;
+    let scale = ((rect.width() as f64) / sw).min((rect.height() as f64) / sh) * 0.90 * f64::from(cam.zoom);
+    let origin = Pos2::new(rect.center().x + cam.pan_x, rect.center().y + cam.pan_y);
     let map = |pt: DVec2| {
         Pos2::new(
-            rect.center().x + ((pt.x - sw * 0.5) * scale) as f32,
-            rect.center().y - ((pt.y - sh * 0.5) * scale) as f32,
+            origin.x + ((pt.x - sw * 0.5) * scale) as f32,
+            origin.y - ((pt.y - sh * 0.5) * scale) as f32,
         )
     };
     let sheet_rect = Rect::from_two_pos(map(DVec2::ZERO), map(DVec2::new(sw, sh)));
@@ -1147,6 +1319,13 @@ fn paint_nesting_2d(
         FontId::monospace(9.8),
         theme.muted,
     );
+
+    hover_pos.map(|hp| {
+        DVec2::new(
+            sw * 0.5 + f64::from(hp.x - origin.x) / scale.max(1e-6),
+            sh * 0.5 - f64::from(hp.y - origin.y) / scale.max(1e-6),
+        )
+    })
 }
 
 fn draw_dashed_line(

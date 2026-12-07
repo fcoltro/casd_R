@@ -16,8 +16,9 @@ use crate::svg_icons::{IconAccent, StudioIcon, paint_studio_icon};
 use crate::theme::{
     ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, VIOLET, accent_button,
     card_header_band, hairline, prop_row, section_header, soft_button, toggle_button, unit_slider,
+    unit_slider_fx,
 };
-use crate::workbenches::LengthUnit;
+use crate::workbenches::{FormulaSheetState, LengthUnit};
 
 /// Active 2D sketch plane preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2606,6 +2607,7 @@ pub fn show_sketch_hud(
     cplane: Option<Axis3>,
     theme: &StudioTheme,
     unit: LengthUnit,
+    formulas: &FormulaSheetState,
 ) -> Option<SketchSubmitAction> {
     if !st.open {
         return None;
@@ -2954,11 +2956,11 @@ pub fn show_sketch_hud(
                             }
                             SketchTool::Fillet => {
                                 section_header(ui, "Corner Fillet Options", None);
-                                prop_row(ui, theme, "Radius", |ui| unit_slider(ui, &mut st.fillet_r, 0.05..=2.0, unit));
+                                prop_row(ui, theme, "Radius", |ui| unit_slider_fx(ui, &mut st.fillet_r, 0.05..=2.0, unit, formulas, "sk_fillet_r"));
                             }
                             SketchTool::Offset => {
                                 section_header(ui, "Offset Profile Options", None);
-                                prop_row(ui, theme, "Offset", |ui| unit_slider(ui, &mut st.offset_dist, -2.0..=2.0, unit));
+                                prop_row(ui, theme, "Offset", |ui| unit_slider_fx(ui, &mut st.offset_dist, -2.0..=2.0, unit, formulas, "sk_offset"));
                                 if soft_button(ui, "Offset Closed Profile Now", TEAL).clicked() {
                                     st.apply_offset_profile(None);
                                 }
@@ -3043,7 +3045,7 @@ pub fn show_sketch_hud(
                                 }
                             });
                         }
-                        prop_row(ui, theme, "Extrude Depth", |ui| unit_slider(ui, &mut st.depth, 0.1..=12.0, unit));
+                        prop_row(ui, theme, "Extrude Depth", |ui| unit_slider_fx(ui, &mut st.depth, 0.1..=12.0, unit, formulas, "sk_depth"));
                         prop_row(ui, theme, "Draft Angle", |ui| ui.add(egui::Slider::new(&mut st.draft_deg, 0.0..=15.0).suffix("°")));
                         if st.target_face.is_none() {
                             ui.checkbox(&mut st.symmetric, "Symmetric Both Sides");
