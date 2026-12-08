@@ -4,8 +4,8 @@
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use kernel_hlr::{
-    CenterMark2D, DrawingAnnotations, EdgeKind, EdgeVisibility, HlrDrawing, LinearDim2D,
-    SheetStandard, layout_linear_dim,
+    CenterMark2D, DetailView2D, DrawingAnnotations, EdgeKind, EdgeVisibility, GdtSymbol,
+    HlrDrawing, LinearDim2D, SectionView2D, SheetStandard, layout_linear_dim,
 };
 use kernel_math::DVec2;
 use kernel_sheetmetal::BendDirection;
@@ -603,8 +603,106 @@ impl StudioApp {
         ui.checkbox(&mut self.eng.drawing.annotations.show_border, "Sheet Border & Title Block");
         ui.checkbox(&mut self.eng.drawing.annotations.show_auto_dims, "Auto Overall Dims (W × D × H)");
         ui.checkbox(&mut self.eng.drawing.annotations.show_center_marks, "Circular Center Marks (+)");
+        ui.checkbox(&mut self.eng.drawing.annotations.show_radial_dims, "Diameter / Radius Callouts (Ø / R)");
+        ui.checkbox(&mut self.eng.drawing.annotations.show_gdt_callouts, "GD&T Frames & Surface Finish (Ra)");
 
         if !self.eng.drawing.views.is_empty() {
+            section_header(ui, "Section A-A & Detail B Views", None);
+            let mut aux_dirty = false;
+            if ui.checkbox(&mut self.eng.drawing.section_enabled, "Section View A-A (45° ANSI Hatch)").changed() {
+                aux_dirty = true;
+            }
+            if self.eng.drawing.section_enabled {
+                ui.columns(3, |c| {
+                    for (ax, lbl) in [(0usize, "Cut X"), (1, "Cut Y"), (2, "Cut Z")] {
+                        if toggle_button(&mut c[ax], theme, lbl, self.eng.drawing.section_axis == ax, RED).clicked() {
+                            self.eng.drawing.section_axis = ax;
+                            aux_dirty = true;
+                        }
+                    }
+                });
+                let mut pct = self.eng.drawing.section_pos_frac * 100.0;
+                if ui.add(egui::Slider::new(&mut pct, 5.0..=95.0).suffix("%").text("Cut Pos")).changed() {
+                    self.eng.drawing.section_pos_frac = pct / 100.0;
+                    aux_dirty = true;
+                }
+                if ui.add(egui::DragValue::new(&mut self.eng.drawing.section_hatch_spacing).range(0.08..=1.5).speed(0.02).prefix("Hatch: ")).changed() {
+                    aux_dirty = true;
+                }
+            }
+
+            if ui.checkbox(&mut self.eng.drawing.detail_enabled, "Magnified Detail View B").changed() {
+                aux_dirty = true;
+            }
+            if self.eng.drawing.detail_enabled {
+                ui.columns(3, |c| {
+                    for (vi, lbl) in [(0usize, "TOP"), (1, "FRONT"), (2, "RIGHT")] {
+                        if toggle_button(&mut c[vi], theme, lbl, self.eng.drawing.detail_view_idx == vi, VIOLET).clicked() {
+                            self.eng.drawing.detail_view_idx = vi;
+                            aux_dirty = true;
+                        }
+                    }
+                });
+                ui.columns(2, |c| {
+                    if c[0].add(egui::DragValue::new(&mut self.eng.drawing.detail_scale).range(1.5..=4.5).speed(0.1).prefix("Scale: ").suffix(":1")).changed() {
+                        aux_dirty = true;
+                    }
+                    if c[1].add(egui::DragValue::new(&mut self.eng.drawing.detail_radius_frac).range(0.12..=0.50).speed(0.02).prefix("Rad: ")).changed() {
+                        aux_dirty = true;
+                    }
+                });
+                ui.columns(2, |c| {
+                    if c[0].add(egui::Slider::new(&mut self.eng.drawing.detail_u_frac, 0.1..=0.9).text("U")).changed() {
+                        aux_dirty = true;
+                    }
+                    if c[1].add(egui::Slider::new(&mut self.eng.drawing.detail_v_frac, 0.1..=0.9).text("V")).changed() {
+                        aux_dirty = true;
+                    }
+                });
+            }
+            if aux_dirty {
+                self.eng.drawing.rebuild_auxiliary_views();
+            }
+
+            section_header(
+                ui,
+                "GD&T & Surface Finish (ASME Y14.5)",
+                Some((&format!("{} FCF", self.eng.drawing.annotations.gdt_callouts.len()), ACCENT)),
+            );
+            egui::ComboBox::from_id_salt("draw_gdt_sym")
+                .width(268.0)
+                .selected_text(self.eng.drawing.draft_gdt_symbol.label())
+                .show_ui(ui, |ui| {
+                    for s in GdtSymbol::ALL {
+                        ui.selectable_value(&mut self.eng.drawing.draft_gdt_symbol, s, s.label());
+                    }
+                });
+            ui.columns(3, |c| {
+                c[0].add(egui::TextEdit::singleline(&mut self.eng.drawing.draft_gdt_tol).hint_text("Tol"));
+                c[1].add(egui::TextEdit::singleline(&mut self.eng.drawing.draft_gdt_datum_a).hint_text("Dat A"));
+                c[2].add(egui::TextEdit::singleline(&mut self.eng.drawing.draft_gdt_datum_b).hint_text("Dat B"));
+            });
+            ui.columns(3, |c| {
+                if soft_button(&mut c[0], "+ Add FCF", ACCENT).clicked() {
+                    match self.eng.drawing.add_gdt_callout() {
+                        Ok(msg) => self.set_toast(msg, false),
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                if soft_button(&mut c[1], "⚡ Auto GD&T", VIOLET).clicked() {
+                    match self.eng.drawing.populate_auto_gdt() {
+                        Ok(msg) => self.set_toast(msg, false),
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                if c[2]
+                    .add_enabled(!self.eng.drawing.annotations.gdt_callouts.is_empty(), egui::Button::new("Clear"))
+                    .clicked()
+                {
+                    self.eng.drawing.annotations.gdt_callouts.clear();
+                }
+            });
+
             section_header(ui, "Interactive 2D Dimensions", None);
             let user_cnt = self.eng.drawing.annotations.user_dims.len();
             ui.columns(2, |c| {
@@ -677,7 +775,7 @@ impl StudioApp {
                 if soft_button(&mut c[0], "Export Sheet .SVG", GOLD).clicked() {
                     self.export_hlr_dialog(false);
                 }
-                if soft_button(&mut c[1], "Export 5-Layer .DXF", TEAL).clicked() {
+                if soft_button(&mut c[1], "Export 6-Layer .DXF", TEAL).clicked() {
                     self.export_hlr_dialog(true);
                 }
             });
@@ -2154,13 +2252,25 @@ impl StudioApp {
                     rect.shrink(4.0)
                 };
 
-                let hw = views_rect.width() * 0.5;
-                let hh = views_rect.height() * 0.5;
+                let has_aux = ann.section_view.is_some() || ann.detail_view.is_some();
+                let main_w = if has_aux {
+                    views_rect.width() * 0.72
+                } else {
+                    views_rect.width()
+                };
+                let main_rect = Rect::from_min_size(views_rect.min, Vec2::new(main_w, views_rect.height()));
+                let aux_rect = Rect::from_min_max(
+                    Pos2::new(main_rect.right(), views_rect.top()),
+                    views_rect.max,
+                );
+
+                let hw = main_rect.width() * 0.5;
+                let hh = main_rect.height() * 0.5;
                 let cells = [
-                    Rect::from_min_size(views_rect.min, Vec2::new(hw, hh)),
-                    Rect::from_min_size(Pos2::new(views_rect.left() + hw, views_rect.top()), Vec2::new(hw, hh)),
-                    Rect::from_min_size(Pos2::new(views_rect.left(), views_rect.top() + hh), Vec2::new(hw, hh)),
-                    Rect::from_min_size(Pos2::new(views_rect.left() + hw, views_rect.top() + hh), Vec2::new(hw, hh)),
+                    Rect::from_min_size(main_rect.min, Vec2::new(hw, hh)),
+                    Rect::from_min_size(Pos2::new(main_rect.left() + hw, main_rect.top()), Vec2::new(hw, hh)),
+                    Rect::from_min_size(Pos2::new(main_rect.left(), main_rect.top() + hh), Vec2::new(hw, hh)),
+                    Rect::from_min_size(Pos2::new(main_rect.left() + hw, main_rect.top() + hh), Vec2::new(hw, hh)),
                 ];
                 let hover_pos = resp.hover_pos();
                 if resp.hovered() {
@@ -2234,6 +2344,40 @@ impl StudioApp {
                         FontId::monospace(9.8),
                         theme.accent,
                     );
+                }
+
+                // Auxiliary right-hand strip: Hatched Section View A-A & Magnified Circular Detail View B
+                if has_aux {
+                    let both = ann.section_view.is_some() && ann.detail_view.is_some();
+                    let slot_h = if both { aux_rect.height() * 0.5 } else { aux_rect.height() };
+                    let mut sy = aux_rect.top();
+                    if let Some(sec) = &ann.section_view {
+                        let srect = Rect::from_min_size(Pos2::new(aux_rect.left(), sy), Vec2::new(aux_rect.width(), slot_h));
+                        p.rect_stroke(srect, CornerRadius::ZERO, Stroke::new(0.8, theme.divider), egui::StrokeKind::Inside);
+                        let sp = ui.painter_at(srect.shrink(1.0));
+                        paint_section_view_2d(&sp, srect.shrink(18.0), sec, theme);
+                        p.text(
+                            Pos2::new(srect.left() + 7.0, srect.top() + 5.0),
+                            Align2::LEFT_TOP,
+                            &sec.label,
+                            FontId::monospace(9.8),
+                            RED,
+                        );
+                        sy += slot_h;
+                    }
+                    if let Some(det) = &ann.detail_view {
+                        let drect = Rect::from_min_size(Pos2::new(aux_rect.left(), sy), Vec2::new(aux_rect.width(), slot_h));
+                        p.rect_stroke(drect, CornerRadius::ZERO, Stroke::new(0.8, theme.divider), egui::StrokeKind::Inside);
+                        let dp = ui.painter_at(drect.shrink(1.0));
+                        paint_detail_view_2d(&dp, drect.shrink(14.0), det, show_hidden, paper, theme);
+                        p.text(
+                            Pos2::new(drect.left() + 7.0, drect.top() + 5.0),
+                            Align2::LEFT_TOP,
+                            &det.label,
+                            FontId::monospace(9.8),
+                            VIOLET,
+                        );
+                    }
                 }
 
                 // Bottom live 2D cursor coordinate & tool status strip
@@ -2742,6 +2886,80 @@ fn paint_hlr_view(
         paint_linear_dim_2d(p, &map, dim, GOLD, paper);
     }
 
+    // 3b. Diameter / Radius (`Ø` / `R`) leader callouts
+    if ann.show_radial_dims {
+        for rd in ann.radial_dims.iter().filter(|r| r.view_idx == view_idx) {
+            let dir = DVec2::new(rd.angle_rad.cos(), rd.angle_rad.sin());
+            let s_rim = map(rd.center + dir * rd.radius);
+            let s_elb = map(rd.center + dir * (rd.radius * 1.45 + 0.35));
+            let shelf_dx = if dir.x >= 0.0 { 22.0 } else { -22.0 };
+            let s_end = Pos2::new(s_elb.x + shelf_dx, s_elb.y);
+            p.line_segment([s_rim, s_elb], Stroke::new(1.0, TEAL));
+            p.line_segment([s_elb, s_end], Stroke::new(1.0, TEAL));
+            paint_arrowhead(p, s_rim, s_elb - s_rim, TEAL);
+            let galley = p.layout_no_wrap(rd.label.clone(), FontId::monospace(9.2), TEAL);
+            let tx = if dir.x >= 0.0 { s_end.x + 2.0 } else { s_end.x - galley.size().x - 2.0 };
+            let bg = Rect::from_min_size(Pos2::new(tx - 2.0, s_end.y - galley.size().y * 0.5 - 1.0), galley.size() + Vec2::new(4.0, 2.0));
+            p.rect_filled(bg, CornerRadius::same(2), paper.gamma_multiply(0.92));
+            p.galley(Pos2::new(tx, s_end.y - galley.size().y * 0.5), galley, TEAL);
+        }
+    }
+
+    // 3c. ASME Y14.5 GD&T Feature Control Frames & Surface Finish Callouts
+    if ann.show_gdt_callouts {
+        let fcf_col = match theme.mode {
+            ThemeMode::Dark => Color32::from_rgb(165, 180, 252),
+            ThemeMode::Light => Color32::from_rgb(67, 56, 202),
+        };
+        let fcf_bg = match theme.mode {
+            ThemeMode::Dark => Color32::from_rgb(30, 32, 54),
+            ThemeMode::Light => Color32::from_rgb(238, 242, 255),
+        };
+        for gdt in ann.gdt_callouts.iter().filter(|g| g.view_idx == view_idx) {
+            let sa = map(gdt.anchor);
+            let se = map(gdt.leader_elbow);
+            p.line_segment([sa, se], Stroke::new(1.0, fcf_col));
+            paint_arrowhead(p, sa, se - sa, fcf_col);
+            let txt = gdt.display_text();
+            let galley = p.layout_no_wrap(txt, FontId::monospace(8.8), fcf_col);
+            let bw = galley.size().x + 10.0;
+            let bh = galley.size().y + 5.0;
+            let bx = if se.x >= sa.x { se.x } else { se.x - bw };
+            let box_r = Rect::from_min_size(Pos2::new(bx, se.y - bh * 0.5), Vec2::new(bw, bh));
+            p.rect(box_r, CornerRadius::same(2), fcf_bg, Stroke::new(1.0, fcf_col), egui::StrokeKind::Inside);
+            p.galley(box_r.min + Vec2::new(5.0, 2.5), galley, fcf_col);
+        }
+    }
+
+    // 3d. Section Cut Plane Line (`A — · · — A`) on Parent View
+    if let Some(sec) = &ann.section_view
+        && sec.parent_view_idx == view_idx
+    {
+        let a = map(sec.cut_line_a);
+        let b = map(sec.cut_line_b);
+        draw_dashdot_line(p, a, b, Stroke::new(1.6, RED));
+        p.circle_filled(a, 2.8, RED);
+        p.circle_filled(b, 2.8, RED);
+        p.text(Pos2::new(a.x - 4.0, a.y - 4.0), Align2::RIGHT_BOTTOM, &sec.cut_letter, FontId::monospace(10.5), RED);
+        p.text(Pos2::new(b.x + 4.0, b.y - 4.0), Align2::LEFT_BOTTOM, &sec.cut_letter, FontId::monospace(10.5), RED);
+    }
+
+    // 3e. Detail Callout Ring (`B`) on Parent View
+    if let Some(det) = &ann.detail_view
+        && det.parent_view_idx == view_idx
+    {
+        let dc = map(det.center);
+        let dr = ((det.radius * scale) as f32).max(6.0);
+        p.circle_stroke(dc, dr, Stroke::new(1.3, VIOLET));
+        p.text(
+            Pos2::new(dc.x + dr * 0.78 + 3.0, dc.y - dr * 0.78),
+            Align2::LEFT_BOTTOM,
+            &det.call_letter,
+            FontId::monospace(10.5),
+            VIOLET,
+        );
+    }
+
     // 4. Interactive 2D Dimension Tool endpoint snapping + live golden rubber-band preview
     if let Some(p1) = dim_pick_first {
         let s1 = map(p1);
@@ -2814,6 +3032,71 @@ fn paint_hlr_view(
             is_snapped: snapped,
         }
     })
+}
+
+fn paint_section_view_2d(
+    p: &egui::Painter,
+    rect: Rect,
+    sec: &SectionView2D,
+    theme: &StudioTheme,
+) {
+    let dx = (sec.bounds_max.x - sec.bounds_min.x).max(1e-4);
+    let dy = (sec.bounds_max.y - sec.bounds_min.y).max(1e-4);
+    let scale = ((rect.width() as f64) / dx).min((rect.height() as f64) / dy) * 0.84;
+    let cx = 0.5 * (sec.bounds_min.x + sec.bounds_max.x);
+    let cy = 0.5 * (sec.bounds_min.y + sec.bounds_max.y);
+    let origin = rect.center();
+    let map = |pt: DVec2| {
+        Pos2::new(
+            origin.x + ((pt.x - cx) * scale) as f32,
+            origin.y - ((pt.y - cy) * scale) as f32,
+        )
+    };
+    let hatch_stroke = Stroke::new(0.85, theme.muted);
+    for &[a, b] in &sec.hatch_segments {
+        p.line_segment([map(a), map(b)], hatch_stroke);
+    }
+    let out_stroke = Stroke::new(1.7, theme.text);
+    for &[a, b] in &sec.outline_segments {
+        p.line_segment([map(a), map(b)], out_stroke);
+    }
+}
+
+fn paint_detail_view_2d(
+    p: &egui::Painter,
+    rect: Rect,
+    det: &DetailView2D,
+    show_hidden: bool,
+    paper: Color32,
+    theme: &StudioTheme,
+) {
+    let center = Pos2::new(rect.center().x, rect.center().y + 4.0);
+    let disp_r = (rect.width().min(rect.height()) * 0.42).max(18.0);
+    let scale = f64::from(disp_r) / det.radius.max(1e-4);
+    p.circle_filled(center, disp_r, paper);
+    p.circle_stroke(center, disp_r, Stroke::new(1.3, VIOLET));
+    let map = |pt: DVec2| {
+        Pos2::new(
+            center.x + (pt.x * scale) as f32,
+            center.y - (pt.y * scale) as f32,
+        )
+    };
+    for s in &det.clipped_segments {
+        if s.visibility == EdgeVisibility::Hidden && !show_hidden {
+            continue;
+        }
+        let a = map(s.start);
+        let b = map(s.end);
+        match s.visibility {
+            EdgeVisibility::Visible => {
+                let col = if s.kind == EdgeKind::Silhouette { TEAL } else { theme.text };
+                p.line_segment([a, b], Stroke::new(1.6, col));
+            }
+            EdgeVisibility::Hidden => {
+                draw_dashed_line(p, a, b, 5.0, 4.0, Stroke::new(1.0, theme.muted));
+            }
+        }
+    }
 }
 
 fn paint_flat_pattern_2d(

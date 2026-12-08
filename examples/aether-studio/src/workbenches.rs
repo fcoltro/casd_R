@@ -36,9 +36,11 @@ use kernel_fea::{
     solve_tet10_static, solve_thermo_mechanical_static,
 };
 use kernel_hlr::{
-    CenterMark2D, DrawingAnnotations, HlrDrawing, LinearDim2D, OrthoCamera, ProjectionView,
-    SheetStandard, compute_auto_overall_dims, compute_hlr_brep, compute_hlr_trimmed,
-    detect_view_center_marks, export_annotated_sheet_dxf, export_annotated_sheet_svg,
+    CenterMark2D, DrawingAnnotations, GdtCallout2D, GdtSymbol, HlrDrawing, LinearDim2D,
+    OrthoCamera, ProjectionView, SheetStandard, compute_auto_overall_dims,
+    compute_auto_radial_dims, compute_detail_view_2d, compute_hlr_brep, compute_hlr_trimmed,
+    compute_section_view_2d, detect_view_center_marks, export_annotated_sheet_dxf,
+    export_annotated_sheet_svg,
 };
 use kernel_math::{DVec2, DVec3};
 use kernel_mesh::{
@@ -1306,8 +1308,9 @@ impl AssemblyState {
 }
 
 /// Interactive 4-View Production HLR Technical Drawing workbench state
-/// (ISO/ANSI Sheet Border, Editable Title Block, Auto Overall Dimensions, Circular Center Marks,
-/// Interactive 2D Dimension Placement Tool, and annotated SVG + 5-layer DXF export).
+/// (ISO/ANSI Sheet Border, Editable Title Block, Auto Overall & Ø Radial Dimensions, Circular
+/// Center Marks, Interactive 2D Dimension Tool, Hatched Section View A-A, Magnified Detail View B,
+/// ASME Y14.5 GD&T Feature Control Frames, and annotated SVG + 6-layer DXF export).
 #[derive(Debug, Clone)]
 pub struct DrawingState {
     pub views: Vec<HlrDrawing>,
@@ -1320,6 +1323,29 @@ pub struct DrawingState {
     pub dim_tool_active: bool,
     /// First picked 2D point `(view_idx, model_pt_2d)` while placing an interactive 2D dimension.
     pub dim_pick_first: Option<(usize, DVec2)>,
+    // Cached 3D solid mesh for live Section View A-A slicing
+    pub source_positions: Vec<DVec3>,
+    pub source_triangles: Vec<[u32; 3]>,
+    pub source_aabb_min: DVec3,
+    pub source_aabb_max: DVec3,
+    // Interactive Section View A-A controls
+    pub section_enabled: bool,
+    pub section_axis: usize, // 0=X, 1=Y, 2=Z
+    pub section_pos_frac: f64,
+    pub section_hatch_spacing: f64,
+    // Interactive Detail View B controls
+    pub detail_enabled: bool,
+    pub detail_view_idx: usize,
+    pub detail_u_frac: f64,
+    pub detail_v_frac: f64,
+    pub detail_radius_frac: f64,
+    pub detail_scale: f64,
+    // Interactive GD&T FCF draft fields
+    pub draft_gdt_symbol: GdtSymbol,
+    pub draft_gdt_tol: String,
+    pub draft_gdt_datum_a: String,
+    pub draft_gdt_datum_b: String,
+    pub draft_gdt_view_idx: usize,
     pub last_unit_factor: f64,
     pub last_unit_suffix: String,
     pub last_summary: String,
@@ -1336,6 +1362,25 @@ impl Default for DrawingState {
             annotations: DrawingAnnotations::default(),
             dim_tool_active: false,
             dim_pick_first: None,
+            source_positions: Vec::new(),
+            source_triangles: Vec::new(),
+            source_aabb_min: DVec3::ZERO,
+            source_aabb_max: DVec3::ZERO,
+            section_enabled: false,
+            section_axis: 1, // Y-plane cut (horizontal cut line across TOP view)
+            section_pos_frac: 0.5,
+            section_hatch_spacing: 0.28,
+            detail_enabled: false,
+            detail_view_idx: 0,
+            detail_u_frac: 0.65,
+            detail_v_frac: 0.65,
+            detail_radius_frac: 0.26,
+            detail_scale: 2.5,
+            draft_gdt_symbol: GdtSymbol::Position,
+            draft_gdt_tol: "Ø0.05".into(),
+            draft_gdt_datum_a: "A".into(),
+            draft_gdt_datum_b: "B".into(),
+            draft_gdt_view_idx: 0,
             last_unit_factor: LengthUnit::Mm.factor(),
             last_unit_suffix: LengthUnit::Mm.suffix().into(),
             last_summary: "Select a B-Rep or Curved Solid and click Generate 4-View Drawing".into(),
@@ -1569,29 +1614,194 @@ impl DrawingState {
         self.annotations.title_block.units_label = unit.suffix().to_string();
         self.annotations.title_block.scale_label = suggest_nominal_scale(&views);
         self.annotations.auto_dims = auto_dims;
+        self.annotations.radial_dims =
+            compute_auto_radial_dims(&center_marks, unit.factor(), unit.suffix());
         self.annotations.center_marks = center_marks;
         self.annotations.user_dims.clear();
+        self.annotations.gdt_callouts.clear();
         self.dim_pick_first = None;
         self.last_unit_factor = unit.factor();
         self.last_unit_suffix = unit.suffix().to_string();
+
+        // Cache 3D solid mesh for live Section View A-A slicing
+        self.source_positions = body.cache.positions.clone();
+        self.source_triangles = body.cache.triangles.clone();
+        self.source_aabb_min = body.cache.aabb_min;
+        self.source_aabb_max = body.cache.aabb_max;
 
         let vis: usize = views.iter().map(HlrDrawing::visible_count).sum();
         let hid: usize = views.iter().map(HlrDrawing::hidden_count).sum();
         let sil: usize = views.iter().map(HlrDrawing::silhouette_count).sum();
         let ndims = self.annotations.auto_dims.len();
         let ncent = self.annotations.center_marks.len();
+        let nrad = self.annotations.radial_dims.len();
         self.part_title = body.name.clone();
         self.views = views;
+        self.rebuild_auxiliary_views();
         self.preview_open = true;
         let msg = format!(
-            "HLR 4-View '{}': {} vis, {} hid, {} sil · {} auto dims · {} center marks",
-            body.name, vis, hid, sil, ndims, ncent
+            "HLR 4-View '{}': {} vis, {} hid, {} sil · {} auto dims · {} Ø/center marks",
+            body.name, vis, hid, sil, ndims, ncent.max(nrad)
         );
         self.last_summary = msg.clone();
         Ok(msg)
     }
 
-    /// Re-formats automatic and user dimension labels if the active workspace `LengthUnit` changed.
+    /// Recomputes live **Section View A-A** (45° ANSI/ISO hatching) and **Detail View B**
+    /// (magnified circular clip) from cached geometry & current inspector parameters.
+    pub fn rebuild_auxiliary_views(&mut self) {
+        if self.section_enabled && !self.source_positions.is_empty() && !self.source_triangles.is_empty() {
+            let (lo, hi) = match self.section_axis {
+                0 => (self.source_aabb_min.x, self.source_aabb_max.x),
+                1 => (self.source_aabb_min.y, self.source_aabb_max.y),
+                _ => (self.source_aabb_min.z, self.source_aabb_max.z),
+            };
+            let pos = lo + (hi - lo) * self.section_pos_frac.clamp(0.05, 0.95);
+            self.annotations.section_view = compute_section_view_2d(
+                &self.source_positions,
+                &self.source_triangles,
+                self.section_axis,
+                pos,
+                "A",
+                self.section_hatch_spacing.max(0.06),
+            );
+        } else {
+            self.annotations.section_view = None;
+        }
+
+        if self.detail_enabled && !self.views.is_empty() {
+            let vi = self.detail_view_idx.min(self.views.len().saturating_sub(1));
+            let v = &self.views[vi];
+            let dx = (v.bounds_max.x - v.bounds_min.x).max(0.1);
+            let dy = (v.bounds_max.y - v.bounds_min.y).max(0.1);
+            let cx = v.bounds_min.x + dx * self.detail_u_frac.clamp(0.05, 0.95);
+            let cy = v.bounds_min.y + dy * self.detail_v_frac.clamp(0.05, 0.95);
+            let r = dx.max(dy) * self.detail_radius_frac.clamp(0.10, 0.55);
+            self.annotations.detail_view = compute_detail_view_2d(
+                &self.views,
+                vi,
+                DVec2::new(cx, cy),
+                r,
+                self.detail_scale,
+                "B",
+            );
+        } else {
+            self.annotations.detail_view = None;
+        }
+    }
+
+    /// Adds a custom ASME Y14.5 GD&T Feature Control Frame or Surface Finish callout on `draft_gdt_view_idx`.
+    pub fn add_gdt_callout(&mut self) -> Result<String, String> {
+        let vi = self.draft_gdt_view_idx.min(self.views.len().saturating_sub(1));
+        let Some(v) = self.views.get(vi) else {
+            return Err("Generate a 4-View HLR drawing first".into());
+        };
+        let n_existing = self
+            .annotations
+            .gdt_callouts
+            .iter()
+            .filter(|g| g.view_idx == vi)
+            .count();
+        let dx = (v.bounds_max.x - v.bounds_min.x).max(0.5);
+        let dy = (v.bounds_max.y - v.bounds_min.y).max(0.5);
+        let anchor = if matches!(
+            self.draft_gdt_symbol,
+            GdtSymbol::Position | GdtSymbol::Concentricity | GdtSymbol::Cylindricity
+        ) && let Some(cm) = self
+            .annotations
+            .center_marks
+            .iter()
+            .find(|c| c.view_idx == vi)
+        {
+            cm.center + DVec2::new(cm.radius, 0.0)
+        } else {
+            DVec2::new(
+                v.bounds_min.x + dx * (0.25 + 0.25 * (n_existing % 3) as f64),
+                v.bounds_max.y,
+            )
+        };
+        let elbow = DVec2::new(
+            v.bounds_max.x + dx * 0.16,
+            v.bounds_max.y - dy * (0.18 * (n_existing as f64)) + dy * 0.22,
+        );
+        let callout = GdtCallout2D {
+            view_idx: vi,
+            anchor,
+            leader_elbow: elbow,
+            symbol: self.draft_gdt_symbol,
+            tolerance: self.draft_gdt_tol.trim().to_string(),
+            datum_a: self.draft_gdt_datum_a.trim().to_string(),
+            datum_b: self.draft_gdt_datum_b.trim().to_string(),
+        };
+        let txt = callout.display_text();
+        self.annotations.gdt_callouts.push(callout);
+        self.annotations.show_gdt_callouts = true;
+        Ok(format!("Added GD&T FCF: {txt}"))
+    }
+
+    /// Populates standard ASME Y14.5 manufacturing GD&T callouts (Flatness Datum A, Perpendicularity,
+    /// True Position on circular features, and Ra 1.6 µm machined surface finish).
+    pub fn populate_auto_gdt(&mut self) -> Result<String, String> {
+        if self.views.len() < 2 {
+            return Err("Generate a 4-View HLR drawing first".into());
+        }
+        self.annotations.gdt_callouts.clear();
+        // 1. Flatness Datum A on FRONT view base
+        let front = &self.views[1];
+        let fdx = (front.bounds_max.x - front.bounds_min.x).max(0.5);
+        let fdy = (front.bounds_max.y - front.bounds_min.y).max(0.5);
+        self.annotations.gdt_callouts.push(GdtCallout2D {
+            view_idx: 1,
+            anchor: DVec2::new(0.5 * (front.bounds_min.x + front.bounds_max.x), front.bounds_min.y),
+            leader_elbow: DVec2::new(front.bounds_max.x + fdx * 0.16, front.bounds_min.y - fdy * 0.12),
+            symbol: GdtSymbol::Flatness,
+            tolerance: "0.02".into(),
+            datum_a: "A".into(),
+            datum_b: String::new(),
+        });
+        // 2. Machined surface finish Ra 1.6 on FRONT view top surface
+        self.annotations.gdt_callouts.push(GdtCallout2D {
+            view_idx: 1,
+            anchor: DVec2::new(front.bounds_min.x + fdx * 0.3, front.bounds_max.y),
+            leader_elbow: DVec2::new(front.bounds_min.x - fdx * 0.12, front.bounds_max.y + fdy * 0.22),
+            symbol: GdtSymbol::SurfaceRoughness,
+            tolerance: "1.6".into(),
+            datum_a: String::new(),
+            datum_b: String::new(),
+        });
+        // 3. True Position on TOP view circular hole/boss (or Perpendicularity if prismatic)
+        let top = &self.views[0];
+        let tdx = (top.bounds_max.x - top.bounds_min.x).max(0.5);
+        let tdy = (top.bounds_max.y - top.bounds_min.y).max(0.5);
+        if let Some(cm) = self.annotations.center_marks.iter().find(|c| c.view_idx == 0) {
+            self.annotations.gdt_callouts.push(GdtCallout2D {
+                view_idx: 0,
+                anchor: cm.center + DVec2::new(cm.radius * 0.707, cm.radius * 0.707),
+                leader_elbow: DVec2::new(top.bounds_max.x + tdx * 0.14, top.bounds_max.y + tdy * 0.16),
+                symbol: GdtSymbol::Position,
+                tolerance: "Ø0.05".into(),
+                datum_a: "A".into(),
+                datum_b: "B".into(),
+            });
+        } else {
+            self.annotations.gdt_callouts.push(GdtCallout2D {
+                view_idx: 0,
+                anchor: DVec2::new(top.bounds_max.x, 0.5 * (top.bounds_min.y + top.bounds_max.y)),
+                leader_elbow: DVec2::new(top.bounds_max.x + tdx * 0.18, top.bounds_max.y + tdy * 0.14),
+                symbol: GdtSymbol::Perpendicularity,
+                tolerance: "0.05".into(),
+                datum_a: "A".into(),
+                datum_b: String::new(),
+            });
+        }
+        self.annotations.show_gdt_callouts = true;
+        Ok(format!(
+            "Applied {} ASME Y14.5 GD&T / Surface Finish callouts",
+            self.annotations.gdt_callouts.len()
+        ))
+    }
+
+    /// Re-formats automatic, radial, and user dimension labels if the active workspace `LengthUnit` changed.
     pub fn sync_units(&mut self, unit: LengthUnit) {
         if (self.last_unit_factor - unit.factor()).abs() < 1e-12
             && self.last_unit_suffix == unit.suffix()
@@ -1604,6 +1814,11 @@ impl DrawingState {
         if !self.views.is_empty() {
             self.annotations.auto_dims =
                 compute_auto_overall_dims(&self.views, unit.factor(), unit.suffix());
+        }
+        for r in &mut self.annotations.radial_dims {
+            let val = if r.is_diameter { 2.0 * r.radius } else { r.radius };
+            let prefix = if r.is_diameter { "Ø" } else { "R" };
+            r.label = format!("{prefix}{:.2} {}", val * unit.factor(), unit.suffix());
         }
         for d in &mut self.annotations.user_dims {
             let dist = (d.p2 - d.p1).length();

@@ -5173,4 +5173,90 @@ mod tests {
         assert!(!out.shapes.is_empty(), "CAM Setup Inspector must emit shapes cleanly");
         out.textures_delta.clear();
     }
+
+    #[test]
+    fn drawing_section_view_ansi_hatching_detail_view_radial_dims_and_gdt_fcf_export() {
+        use crate::workbenches::{ActiveWorkbench, BOM_MATERIALS, LengthUnit};
+        use kernel_hlr::GdtSymbol;
+
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        assert!(app.exec_cmd(r#"{"op":"create_cylinder","r":1.5,"h":3.0,"x":0,"y":0,"z":0}"#, false));
+        let cyl_body = app.doc.bodies[0].clone();
+        app.set_workbench(ActiveWorkbench::Drawing);
+
+        let (mat, dens) = BOM_MATERIALS[0];
+        app.eng
+            .drawing
+            .generate_for_body_annotated(&cyl_body, LengthUnit::Mm, mat, dens)
+            .expect("annotated drawing");
+        assert!(
+            !app.eng.drawing.annotations.radial_dims.is_empty()
+                && app.eng.drawing.annotations.radial_dims.iter().any(|r| r.label.starts_with("Ø3.00")),
+            "Auto radial dims must emit Ø3.00 mm diameter callout for R=1.5 cylinder"
+        );
+
+        // 1. Enable live Section View A-A (Y-cut with 45° ANSI hatching) & Magnified Detail View B
+        app.eng.drawing.section_enabled = true;
+        app.eng.drawing.section_axis = 1;
+        app.eng.drawing.section_pos_frac = 0.5;
+        app.eng.drawing.detail_enabled = true;
+        app.eng.drawing.detail_view_idx = 0;
+        app.eng.drawing.detail_u_frac = 0.5;
+        app.eng.drawing.detail_v_frac = 0.5;
+        app.eng.drawing.detail_radius_frac = 0.50;
+        app.eng.drawing.detail_scale = 2.5;
+        app.eng.drawing.rebuild_auxiliary_views();
+
+        let sec = app.eng.drawing.annotations.section_view.as_ref().expect("Section A-A");
+        assert!(!sec.outline_segments.is_empty() && !sec.hatch_segments.is_empty(), "Section A-A must have outline + 45° hatch");
+        let det = app.eng.drawing.annotations.detail_view.as_ref().expect("Detail B");
+        assert!(!det.clipped_segments.is_empty(), "Detail B must clip visible geometry");
+
+        // 2. Populate Auto GD&T Feature Control Frames + custom Cylindricity FCF
+        let gdt_msg = app.eng.drawing.populate_auto_gdt().expect("auto GD&T");
+        assert!(gdt_msg.contains("ASME Y14.5"));
+        app.eng.drawing.draft_gdt_symbol = GdtSymbol::Cylindricity;
+        app.eng.drawing.draft_gdt_tol = "0.015".into();
+        app.eng.drawing.add_gdt_callout().expect("custom FCF");
+        assert!(app.eng.drawing.annotations.gdt_callouts.len() >= 4);
+
+        // 3. Export Annotated SVG & 6-Layer DXF verifying Section Hatch, Detail View, Ø Dim & GD&T FCFs
+        let (_, svg) = app.eng.drawing.export_svg().expect("annotated SVG");
+        for needle in [
+            "id=\"section-view\"",
+            "id=\"section-hatch\"",
+            "id=\"detail-view\"",
+            "SECTION A-A",
+            "DETAIL B (2.5:1)",
+            "Ø3.00 mm",
+            "⏥ | 0.02 | A",
+            "⌭ | 0.015",
+            "√ Ra 1.6",
+        ] {
+            assert!(svg.contains(needle), "Milestone 5 SVG missing `{needle}`");
+        }
+        let (_, dxf) = app.eng.drawing.export_dxf().expect("6-layer DXF");
+        for needle in ["VISIBLE", "HIDDEN", "CENTER", "DIMENSIONS", "HATCH", "TITLEBLOCK", "SECTION A-A", "DETAIL B (2.5:1)", "[FLAT|0.02|A]", "[CYL|0.015"] {
+            assert!(dxf.contains(needle), "Milestone 5 6-layer DXF missing `{needle}`");
+        }
+
+        // 4. Headless egui pass rendering upgraded Drawing Inspector + Blueprint Window with Section A-A, Detail B & GD&T
+        app.eng.drawing.preview_open = true;
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            app.show_inspector(&c);
+            app.show_engineering_windows(&c);
+        });
+        assert!(!out.shapes.is_empty(), "Upgraded Drawing Inspector & Blueprint Sheet must emit shapes cleanly");
+        out.textures_delta.clear();
+    }
 }

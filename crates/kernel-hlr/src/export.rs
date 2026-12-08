@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
-use kernel_math::DVec2;
+use kernel_math::{DVec2, DVec3};
 
-use crate::hlr::{EdgeVisibility, HlrDrawing};
+use crate::hlr::{EdgeVisibility, HlrDrawing, ProjectedSegment2D};
 
 /// Engineering drawing sheet standard (`ISO A3` or `ANSI B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -78,16 +78,174 @@ pub struct CenterMark2D {
     pub radius: f64,
 }
 
-/// Complete production engineering sheet annotations (Title Block, auto/user dimensions, center marks).
+/// Diameter (`Ø`) or Radius (`R`) leader callout attached to a circular feature in a 2D view.
+#[derive(Debug, Clone)]
+pub struct RadialDim2D {
+    pub view_idx: usize,
+    pub center: DVec2,
+    pub radius: f64,
+    pub is_diameter: bool,
+    pub angle_rad: f64,
+    pub label: String,
+}
+
+/// Standard ASME Y14.5 / ISO 1101 geometric tolerance & surface-finish callout symbols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GdtSymbol {
+    Flatness,
+    Perpendicularity,
+    Parallelism,
+    Concentricity,
+    Position,
+    Cylindricity,
+    SurfaceRoughness,
+}
+
+impl GdtSymbol {
+    pub const ALL: [Self; 7] = [
+        Self::Flatness,
+        Self::Perpendicularity,
+        Self::Parallelism,
+        Self::Concentricity,
+        Self::Position,
+        Self::Cylindricity,
+        Self::SurfaceRoughness,
+    ];
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::Flatness => "⏥",
+            Self::Perpendicularity => "⊥",
+            Self::Parallelism => "∥",
+            Self::Concentricity => "◎",
+            Self::Position => "⌖",
+            Self::Cylindricity => "⌭",
+            Self::SurfaceRoughness => "Ra",
+        }
+    }
+
+    pub fn ascii_code(self) -> &'static str {
+        match self {
+            Self::Flatness => "FLAT",
+            Self::Perpendicularity => "PERP",
+            Self::Parallelism => "PARA",
+            Self::Concentricity => "CONC",
+            Self::Position => "POS",
+            Self::Cylindricity => "CYL",
+            Self::SurfaceRoughness => "RA",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flatness => "⏥ Flatness",
+            Self::Perpendicularity => "⊥ Perpendicularity",
+            Self::Parallelism => "∥ Parallelism",
+            Self::Concentricity => "◎ Concentricity",
+            Self::Position => "⌖ True Position",
+            Self::Cylindricity => "⌭ Cylindricity",
+            Self::SurfaceRoughness => "√ Surface Finish (Ra)",
+        }
+    }
+}
+
+/// ASME Y14.5 / ISO 1101 Feature Control Frame or Surface Finish callout on a 2D view.
+#[derive(Debug, Clone)]
+pub struct GdtCallout2D {
+    pub view_idx: usize,
+    pub anchor: DVec2,
+    pub leader_elbow: DVec2,
+    pub symbol: GdtSymbol,
+    pub tolerance: String,
+    pub datum_a: String,
+    pub datum_b: String,
+}
+
+impl GdtCallout2D {
+    /// Formats a clean human-readable frame string (`[ ⌖ | Ø0.05 | A | B ]` or `√ Ra 1.6`).
+    pub fn display_text(&self) -> String {
+        if self.symbol == GdtSymbol::SurfaceRoughness {
+            format!("√ Ra {}", self.tolerance)
+        } else {
+            let mut s = format!("{} | {}", self.symbol.glyph(), self.tolerance);
+            if !self.datum_a.trim().is_empty() {
+                s.push_str(" | ");
+                s.push_str(self.datum_a.trim());
+            }
+            if !self.datum_b.trim().is_empty() {
+                s.push_str(" | ");
+                s.push_str(self.datum_b.trim());
+            }
+            s
+        }
+    }
+
+    pub fn dxf_ascii_text(&self) -> String {
+        if self.symbol == GdtSymbol::SurfaceRoughness {
+            format!("Ra {}", self.tolerance)
+        } else {
+            let mut s = format!("[{}|{}", self.symbol.ascii_code(), self.tolerance);
+            if !self.datum_a.trim().is_empty() {
+                s.push('|');
+                s.push_str(self.datum_a.trim());
+            }
+            if !self.datum_b.trim().is_empty() {
+                s.push('|');
+                s.push_str(self.datum_b.trim());
+            }
+            s.push(']');
+            s
+        }
+    }
+}
+
+/// True 2D Cross-Section View with ANSI/ISO 45° diagonal hatching and parent cutting-plane line.
+#[derive(Debug, Clone)]
+pub struct SectionView2D {
+    pub label: String,
+    pub cut_letter: String,
+    /// Parent orthographic view on which the cutting-plane line `A—A` is drawn (`0=TOP`, `1=FRONT`).
+    pub parent_view_idx: usize,
+    pub cut_line_a: DVec2,
+    pub cut_line_b: DVec2,
+    pub axis: usize,
+    pub plane_pos: f64,
+    pub outline_segments: Vec<[DVec2; 2]>,
+    pub hatch_segments: Vec<[DVec2; 2]>,
+    pub bounds_min: DVec2,
+    pub bounds_max: DVec2,
+}
+
+/// Magnified Circular Detail View clipped analytically from a parent HLR orthographic view.
+#[derive(Debug, Clone)]
+pub struct DetailView2D {
+    pub label: String,
+    pub call_letter: String,
+    pub parent_view_idx: usize,
+    pub center: DVec2,
+    pub radius: f64,
+    pub scale_mult: f64,
+    /// Clipped segments in local coordinates centered at `(0, 0)` with `|p| <= radius`.
+    pub clipped_segments: Vec<ProjectedSegment2D>,
+}
+
+/// Complete production engineering sheet annotations (Title Block, auto/user/radial dimensions,
+/// center marks, GD&T Feature Control Frames, Section View A-A, and Detail View B).
 #[derive(Debug, Clone)]
 pub struct DrawingAnnotations {
     pub title_block: TitleBlock,
     pub show_border: bool,
     pub show_auto_dims: bool,
     pub show_center_marks: bool,
+    pub show_radial_dims: bool,
+    pub show_gdt_callouts: bool,
     pub auto_dims: Vec<LinearDim2D>,
     pub user_dims: Vec<LinearDim2D>,
     pub center_marks: Vec<CenterMark2D>,
+    pub radial_dims: Vec<RadialDim2D>,
+    pub gdt_callouts: Vec<GdtCallout2D>,
+    pub section_view: Option<SectionView2D>,
+    pub detail_view: Option<DetailView2D>,
 }
 
 impl Default for DrawingAnnotations {
@@ -97,11 +255,250 @@ impl Default for DrawingAnnotations {
             show_border: true,
             show_auto_dims: true,
             show_center_marks: true,
+            show_radial_dims: true,
+            show_gdt_callouts: true,
             auto_dims: Vec::new(),
             user_dims: Vec::new(),
             center_marks: Vec::new(),
+            radial_dims: Vec::new(),
+            gdt_callouts: Vec::new(),
+            section_view: None,
+            detail_view: None,
         }
     }
+}
+
+/// Computes a true 2D Cross-Section View (`SECTION A-A`) with exact 45° ANSI/ISO diagonal hatching
+/// (leaving internal bores/pockets cleanly un-hatched via scanline even-odd parity!).
+pub fn compute_section_view_2d(
+    positions: &[DVec3],
+    triangles: &[[u32; 3]],
+    axis: usize,
+    plane_pos: f64,
+    cut_letter: &str,
+    hatch_spacing: f64,
+) -> Option<SectionView2D> {
+    if positions.is_empty() || triangles.is_empty() {
+        return None;
+    }
+    let coord = |p: DVec3| -> f64 {
+        match axis {
+            0 => p.x,
+            1 => p.y,
+            _ => p.z,
+        }
+    };
+    let proj_2d = |p: DVec3| -> DVec2 {
+        match axis {
+            0 => DVec2::new(p.y, p.z),
+            1 => DVec2::new(p.x, p.z),
+            _ => DVec2::new(p.x, p.y),
+        }
+    };
+
+    let mut bmin3 = DVec3::splat(f64::INFINITY);
+    let mut bmax3 = DVec3::splat(f64::NEG_INFINITY);
+    for &p in positions {
+        bmin3 = DVec3::new(bmin3.x.min(p.x), bmin3.y.min(p.y), bmin3.z.min(p.z));
+        bmax3 = DVec3::new(bmax3.x.max(p.x), bmax3.y.max(p.y), bmax3.z.max(p.z));
+    }
+
+    let mut outline: Vec<[DVec2; 2]> = Vec::new();
+    let eps = 1e-7;
+    for &[i0, i1, i2] in triangles {
+        let (a, b, c) = (
+            positions[i0 as usize],
+            positions[i1 as usize],
+            positions[i2 as usize],
+        );
+        let d = [coord(a) - plane_pos, coord(b) - plane_pos, coord(c) - plane_pos];
+        let pts = [a, b, c];
+        let mut hits: Vec<DVec2> = Vec::with_capacity(2);
+        for &(e0, e1) in &[(0usize, 1usize), (1, 2), (2, 0)] {
+            let d0 = d[e0];
+            let d1 = d[e1];
+            if (d0 > eps && d1 < -eps) || (d0 < -eps && d1 > eps) {
+                let t = d0 / (d0 - d1);
+                let p = pts[e0] + (pts[e1] - pts[e0]) * t;
+                hits.push(proj_2d(p));
+            } else if d0.abs() <= eps && d1.abs() > eps {
+                hits.push(proj_2d(pts[e0]));
+            }
+        }
+        // Deduplicate vertex hits
+        let mut uniq: Vec<DVec2> = Vec::with_capacity(2);
+        for h in hits {
+            if !uniq.iter().any(|&u| (u - h).length() < 1e-6) {
+                uniq.push(h);
+            }
+        }
+        if uniq.len() == 2 && (uniq[1] - uniq[0]).length() > 1e-6 {
+            outline.push([uniq[0], uniq[1]]);
+        }
+    }
+    if outline.is_empty() {
+        return None;
+    }
+
+    let mut bounds_min = DVec2::new(f64::INFINITY, f64::INFINITY);
+    let mut bounds_max = DVec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &[p0, p1] in &outline {
+        for p in [p0, p1] {
+            bounds_min = DVec2::new(bounds_min.x.min(p.x), bounds_min.y.min(p.y));
+            bounds_max = DVec2::new(bounds_max.x.max(p.x), bounds_max.y.max(p.y));
+        }
+    }
+
+    // 45° ANSI/ISO scanline hatching: diagonal lines `u - v = c` clipped by even-odd parity
+    let span = (bounds_max.x - bounds_min.x)
+        .max(bounds_max.y - bounds_min.y)
+        .max(0.2);
+    let step = (hatch_spacing.max(span * 0.03)).min(span * 0.25) * std::f64::consts::SQRT_2;
+    let c_min = bounds_min.x - bounds_max.y;
+    let c_max = bounds_max.x - bounds_min.y;
+    let mut hatch_segments = Vec::new();
+    let mut c_val = c_min + step * 0.5;
+    let mut guard = 0usize;
+    while c_val < c_max && guard < 240 {
+        guard += 1;
+        let mut ts: Vec<f64> = Vec::new();
+        for &[p0, p1] in &outline {
+            let f0 = (p0.x - p0.y) - c_val;
+            let f1 = (p1.x - p1.y) - c_val;
+            if (f0 <= 0.0 && f1 > 0.0) || (f1 <= 0.0 && f0 > 0.0) {
+                let alpha = f0 / (f0 - f1);
+                let q = p0 + (p1 - p0) * alpha;
+                ts.push(q.x + q.y);
+            }
+        }
+        ts.sort_by(f64::total_cmp);
+        for &[t0, t1] in ts.as_chunks::<2>().0 {
+            if t1 - t0 > 1e-5 {
+                let qa = DVec2::new(0.5 * (t0 + c_val), 0.5 * (t0 - c_val));
+                let qb = DVec2::new(0.5 * (t1 + c_val), 0.5 * (t1 - c_val));
+                hatch_segments.push([qa, qb]);
+            }
+        }
+        c_val += step;
+    }
+
+    // Parent orthographic view & cutting-plane endpoints
+    let (parent_view_idx, cut_line_a, cut_line_b) = match axis {
+        0 => {
+            let pad = ((bmax3.y - bmin3.y) * 0.14).max(0.25);
+            (
+                0,
+                DVec2::new(plane_pos, bmin3.y - pad),
+                DVec2::new(plane_pos, bmax3.y + pad),
+            )
+        }
+        1 => {
+            let pad = ((bmax3.x - bmin3.x) * 0.14).max(0.25);
+            (
+                0,
+                DVec2::new(bmin3.x - pad, plane_pos),
+                DVec2::new(bmax3.x + pad, plane_pos),
+            )
+        }
+        _ => {
+            let pad = ((bmax3.x - bmin3.x) * 0.14).max(0.25);
+            (
+                1,
+                DVec2::new(bmin3.x - pad, plane_pos),
+                DVec2::new(bmax3.x + pad, plane_pos),
+            )
+        }
+    };
+
+    Some(SectionView2D {
+        label: format!("SECTION {cut_letter}-{cut_letter}"),
+        cut_letter: cut_letter.to_string(),
+        parent_view_idx,
+        cut_line_a,
+        cut_line_b,
+        axis,
+        plane_pos,
+        outline_segments: outline,
+        hatch_segments,
+        bounds_min,
+        bounds_max,
+    })
+}
+
+/// Analytically clips a parent HLR orthographic view against a circular callout disk `(center, radius)`
+/// to produce a magnified **Detail View (`DETAIL B`)**.
+pub fn compute_detail_view_2d(
+    views: &[HlrDrawing],
+    parent_view_idx: usize,
+    center: DVec2,
+    radius: f64,
+    scale_mult: f64,
+    call_letter: &str,
+) -> Option<DetailView2D> {
+    let parent = views.get(parent_view_idx)?;
+    let r = radius.max(0.05);
+    let r2 = r * r;
+    let mut clipped = Vec::new();
+
+    for s in &parent.segments {
+        let f = s.start - center;
+        let d = s.end - s.start;
+        let a = d.length_squared();
+        if a < 1e-14 {
+            continue;
+        }
+        let b = 2.0 * f.dot(d);
+        let c = f.length_squared() - r2;
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            continue;
+        }
+        let sd = disc.sqrt();
+        let t0 = ((-b - sd) / (2.0 * a)).clamp(0.0, 1.0);
+        let t1 = ((-b + sd) / (2.0 * a)).clamp(0.0, 1.0);
+        if t1 - t0 > 1e-6 {
+            clipped.push(ProjectedSegment2D {
+                start: f + d * t0,
+                end: f + d * t1,
+                visibility: s.visibility,
+                kind: s.kind,
+            });
+        }
+    }
+
+    let mult = scale_mult.clamp(1.2, 6.0);
+    Some(DetailView2D {
+        label: format!("DETAIL {call_letter} ({mult:.1}:1)"),
+        call_letter: call_letter.to_string(),
+        parent_view_idx,
+        center,
+        radius: r,
+        scale_mult: mult,
+        clipped_segments: clipped,
+    })
+}
+
+/// Generates automatic `Ø` Diameter leader callouts for all detected circular features.
+pub fn compute_auto_radial_dims(
+    center_marks: &[CenterMark2D],
+    unit_scale: f64,
+    unit_suffix: &str,
+) -> Vec<RadialDim2D> {
+    center_marks
+        .iter()
+        .enumerate()
+        .map(|(i, cm)| {
+            let angle = 0.65 + (i % 4) as f64 * 0.45;
+            RadialDim2D {
+                view_idx: cm.view_idx,
+                center: cm.center,
+                radius: cm.radius,
+                is_diameter: true,
+                angle_rad: angle,
+                label: format!("Ø{:.2} {unit_suffix}", 2.0 * cm.radius * unit_scale),
+            }
+        })
+        .collect()
 }
 
 /// Computes automatic overall bounding dimensions (`W`, `D`, `H`) for all orthographic views
@@ -282,7 +679,11 @@ pub fn export_annotated_sheet_svg(
     } else {
         inner_h
     };
-    let cell_w = inner_w * 0.5;
+    let has_aux = ann.section_view.is_some() || ann.detail_view.is_some();
+    let main_w = if has_aux { inner_w * 0.72 } else { inner_w };
+    let aux_x = inner_x + main_w;
+    let aux_w = (inner_w - main_w).max(120.0);
+    let cell_w = main_w * 0.5;
     let cell_h = views_h * 0.5;
     let pad = 44.0;
 
@@ -440,6 +841,81 @@ pub fn export_annotated_sheet_svg(
         }
         let _ = writeln!(out, "    </g>");
 
+        // Radial / Diameter (`Ø` / `R`) leader callouts
+        if ann.show_radial_dims {
+            let _ = writeln!(out, "    <g stroke=\"#0f766e\" stroke-width=\"0.9\" fill=\"#0f766e\">");
+            for rd in ann.radial_dims.iter().filter(|r| r.view_idx == idx) {
+                let dir = DVec2::new(rd.angle_rad.cos(), rd.angle_rad.sin());
+                let p_rim = rd.center + dir * rd.radius;
+                let p_elbow = rd.center + dir * (rd.radius * 1.45 + 0.35);
+                let (rx, ry) = (sx(p_rim.x), sy(p_rim.y));
+                let (ex, ey) = (sx(p_elbow.x), sy(p_elbow.y));
+                let shelf_x = if dir.x >= 0.0 { ex + 26.0 } else { ex - 26.0 };
+                let _ = writeln!(out, "      <line x1=\"{rx:.2}\" y1=\"{ry:.2}\" x2=\"{ex:.2}\" y2=\"{ey:.2}\"/>");
+                let _ = writeln!(out, "      <line x1=\"{ex:.2}\" y1=\"{ey:.2}\" x2=\"{shelf_x:.2}\" y2=\"{ey:.2}\"/>");
+                let _ = writeln!(out, "      <circle cx=\"{rx:.2}\" cy=\"{ry:.2}\" r=\"2.2\"/>");
+                let _ = writeln!(
+                    out,
+                    "      <text x=\"{:.2}\" y=\"{:.2}\" text-anchor=\"{}\" font-family=\"monospace\" font-size=\"9.5\" stroke=\"none\">{}</text>",
+                    shelf_x,
+                    ey - 3.0,
+                    if dir.x >= 0.0 { "start" } else { "end" },
+                    xml_escape(&rd.label)
+                );
+            }
+            let _ = writeln!(out, "    </g>");
+        }
+
+        // GD&T Feature Control Frames & Surface Finish Callouts (ASME Y14.5)
+        if ann.show_gdt_callouts {
+            let _ = writeln!(out, "    <g id=\"gdt-view-{idx}\" stroke=\"#4338ca\" stroke-width=\"0.9\" fill=\"none\">");
+            for gdt in ann.gdt_callouts.iter().filter(|g| g.view_idx == idx) {
+                let (ax, ay) = (sx(gdt.anchor.x), sy(gdt.anchor.y));
+                let (ex, ey) = (sx(gdt.leader_elbow.x), sy(gdt.leader_elbow.y));
+                let txt = gdt.display_text();
+                let box_w = (txt.chars().count() as f64 * 6.4 + 14.0).max(58.0);
+                let box_h = 16.0;
+                let bx = if ex >= ax { ex } else { ex - box_w };
+                let by = ey - box_h * 0.5;
+                let _ = writeln!(out, "      <line x1=\"{ax:.2}\" y1=\"{ay:.2}\" x2=\"{ex:.2}\" y2=\"{ey:.2}\"/>");
+                let _ = writeln!(out, "      <circle cx=\"{ax:.2}\" cy=\"{ay:.2}\" r=\"2.2\" fill=\"#4338ca\"/>");
+                let _ = writeln!(out, "      <rect x=\"{bx:.2}\" y=\"{by:.2}\" width=\"{box_w:.1}\" height=\"{box_h:.1}\" fill=\"#eef2ff\"/>");
+                let _ = writeln!(
+                    out,
+                    "      <text x=\"{:.2}\" y=\"{:.2}\" text-anchor=\"middle\" font-family=\"monospace\" font-size=\"9.0\" fill=\"#1e1b4b\" stroke=\"none\">{}</text>",
+                    bx + box_w * 0.5,
+                    ey + 3.2,
+                    xml_escape(&txt)
+                );
+            }
+            let _ = writeln!(out, "    </g>");
+        }
+
+        // Section Cutting-Plane Line (`A — · · — A`) on parent view
+        if let Some(sec) = &ann.section_view
+            && sec.parent_view_idx == idx
+        {
+            let (x0, y0) = (sx(sec.cut_line_a.x), sy(sec.cut_line_a.y));
+            let (x1, y1) = (sx(sec.cut_line_b.x), sy(sec.cut_line_b.y));
+            let _ = writeln!(out, "    <g id=\"section-cut-line\" stroke=\"#b91c1c\" stroke-width=\"1.4\">");
+            let _ = writeln!(out, "      <line x1=\"{x0:.2}\" y1=\"{y0:.2}\" x2=\"{x1:.2}\" y2=\"{y1:.2}\" stroke-dasharray=\"10,3,2,3,2,3\"/>");
+            let _ = writeln!(out, "      <text x=\"{:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"11\" font-weight=\"bold\" fill=\"#b91c1c\" stroke=\"none\">{}</text>", x0 - 4.0, y0 - 5.0, xml_escape(&sec.cut_letter));
+            let _ = writeln!(out, "      <text x=\"{:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"11\" font-weight=\"bold\" fill=\"#b91c1c\" stroke=\"none\">{}</text>", x1 + 4.0, y1 - 5.0, xml_escape(&sec.cut_letter));
+            let _ = writeln!(out, "    </g>");
+        }
+
+        // Detail Callout Circle (`B`) on parent view
+        if let Some(det) = &ann.detail_view
+            && det.parent_view_idx == idx
+        {
+            let (dcx, dcy) = (sx(det.center.x), sy(det.center.y));
+            let dr = (det.radius * scale).max(6.0);
+            let _ = writeln!(out, "    <g id=\"detail-callout-ring\" fill=\"none\" stroke=\"#7c3aed\" stroke-width=\"1.2\" stroke-dasharray=\"5,3\">");
+            let _ = writeln!(out, "      <circle cx=\"{dcx:.2}\" cy=\"{dcy:.2}\" r=\"{dr:.2}\"/>");
+            let _ = writeln!(out, "      <text x=\"{:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"11\" font-weight=\"bold\" fill=\"#7c3aed\" stroke=\"none\">{}</text>", dcx + dr + 4.0, dcy - dr * 0.5, xml_escape(&det.call_letter));
+            let _ = writeln!(out, "    </g>");
+        }
+
         let _ = writeln!(
             out,
             "    <text x=\"{:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"11\" font-weight=\"bold\" fill=\"#334155\">{}</text>",
@@ -448,6 +924,95 @@ pub fn export_annotated_sheet_svg(
             xml_escape(&v.view_name)
         );
         let _ = writeln!(out, "  </g>");
+    }
+
+    // 2b. Auxiliary Right-Side Column: Hatched Section View A-A & Magnified Detail View B
+    if has_aux {
+        let slot_h = if ann.section_view.is_some() && ann.detail_view.is_some() {
+            views_h * 0.5
+        } else {
+            views_h
+        };
+        let mut slot_y = inner_y;
+
+        if let Some(sec) = &ann.section_view {
+            let _ = writeln!(out, "  <g id=\"section-view\">");
+            let _ = writeln!(
+                out,
+                "    <rect x=\"{aux_x:.1}\" y=\"{slot_y:.1}\" width=\"{aux_w:.1}\" height=\"{slot_h:.1}\" fill=\"none\" stroke=\"#cbd5e1\" stroke-width=\"0.9\"/>"
+            );
+            let sdx = (sec.bounds_max.x - sec.bounds_min.x).max(1e-4);
+            let sdy = (sec.bounds_max.y - sec.bounds_min.y).max(1e-4);
+            let sc = (((aux_w - 56.0) / sdx).min((slot_h - 56.0) / sdy)).min(scale * 1.15);
+            let sox = aux_x + 0.5 * (aux_w - sdx * sc) - sec.bounds_min.x * sc;
+            let soy = slot_y + 0.5 * (slot_h + sdy * sc) + sec.bounds_min.y * sc;
+            let _ = writeln!(out, "    <g id=\"section-hatch\" stroke=\"#64748b\" stroke-width=\"0.75\">");
+            for &[a, b] in &sec.hatch_segments {
+                let _ = writeln!(
+                    out,
+                    "      <line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\"/>",
+                    sox + a.x * sc, soy - a.y * sc, sox + b.x * sc, soy - b.y * sc
+                );
+            }
+            let _ = writeln!(out, "    </g>");
+            let _ = writeln!(out, "    <g stroke=\"#0f172a\" stroke-width=\"1.7\" stroke-linecap=\"round\">");
+            for &[a, b] in &sec.outline_segments {
+                let _ = writeln!(
+                    out,
+                    "      <line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\"/>",
+                    sox + a.x * sc, soy - a.y * sc, sox + b.x * sc, soy - b.y * sc
+                );
+            }
+            let _ = writeln!(out, "    </g>");
+            let _ = writeln!(
+                out,
+                "    <text x=\"{:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"11\" font-weight=\"bold\" fill=\"#b91c1c\">{}</text>",
+                aux_x + 10.0,
+                slot_y + 18.0,
+                xml_escape(&sec.label)
+            );
+            let _ = writeln!(out, "  </g>");
+            slot_y += slot_h;
+        }
+
+        if let Some(det) = &ann.detail_view {
+            let _ = writeln!(out, "  <g id=\"detail-view\">");
+            let _ = writeln!(
+                out,
+                "    <rect x=\"{aux_x:.1}\" y=\"{slot_y:.1}\" width=\"{aux_w:.1}\" height=\"{slot_h:.1}\" fill=\"none\" stroke=\"#cbd5e1\" stroke-width=\"0.9\"/>"
+            );
+            let dcx = aux_x + aux_w * 0.5;
+            let dcy = slot_y + slot_h * 0.52;
+            let disp_r = (aux_w.min(slot_h) * 0.36).max(24.0);
+            let dsc = disp_r / det.radius.max(1e-4);
+            let _ = writeln!(
+                out,
+                "    <circle cx=\"{dcx:.1}\" cy=\"{dcy:.1}\" r=\"{disp_r:.1}\" fill=\"#faf5ff\" stroke=\"#7c3aed\" stroke-width=\"1.2\" stroke-dasharray=\"6,3\"/>"
+            );
+            for s in &det.clipped_segments {
+                let (col, sw, dash) = if s.visibility == EdgeVisibility::Visible {
+                    ("#0f172a", "1.6", "")
+                } else {
+                    ("#94a3b8", "0.9", " stroke-dasharray=\"5,3\"")
+                };
+                let _ = writeln!(
+                    out,
+                    "    <line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{col}\" stroke-width=\"{sw}\"{dash}/>",
+                    dcx + s.start.x * dsc,
+                    dcy - s.start.y * dsc,
+                    dcx + s.end.x * dsc,
+                    dcy - s.end.y * dsc
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    <text x=\"{:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"11\" font-weight=\"bold\" fill=\"#7c3aed\">{}</text>",
+                aux_x + 10.0,
+                slot_y + 18.0,
+                xml_escape(&det.label)
+            );
+            let _ = writeln!(out, "  </g>");
+        }
     }
 
     // 3. Production Title Block (bottom-right inside sheet border)
@@ -534,16 +1099,18 @@ pub fn export_annotated_sheet_dxf(views: &[HlrDrawing], ann: &DrawingAnnotations
             .max(v.bounds_max.y - v.bounds_min.y);
     }
     let cell = max_span * 1.55;
-    let sheet_w = cell * 2.15;
+    let has_aux = ann.section_view.is_some() || ann.detail_view.is_some();
+    let sheet_w = if has_aux { cell * 3.15 } else { cell * 2.15 };
     let sheet_h = cell * 2.25;
 
     let mut out = String::with_capacity(8192);
     let _ = writeln!(out, "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC");
-    let _ = writeln!(out, "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n5");
+    let _ = writeln!(out, "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n6");
     let _ = writeln!(out, "0\nLAYER\n2\nVISIBLE\n70\n0\n62\n7\n6\nCONTINUOUS");
     let _ = writeln!(out, "0\nLAYER\n2\nHIDDEN\n70\n0\n62\n8\n6\nDASHED");
     let _ = writeln!(out, "0\nLAYER\n2\nCENTER\n70\n0\n62\n1\n6\nCENTER");
     let _ = writeln!(out, "0\nLAYER\n2\nDIMENSIONS\n70\n0\n62\n3\n6\nCONTINUOUS");
+    let _ = writeln!(out, "0\nLAYER\n2\nHATCH\n70\n0\n62\n9\n6\nCONTINUOUS");
     let _ = writeln!(out, "0\nLAYER\n2\nTITLEBLOCK\n70\n0\n62\n5\n6\nCONTINUOUS");
     let _ = writeln!(out, "0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES");
 
@@ -651,12 +1218,78 @@ pub fn export_annotated_sheet_dxf(views: &[HlrDrawing], ann: &DrawingAnnotations
             emit_text(&mut out, "DIMENSIONS", map(tp), text_h, &dim.label);
         }
 
+        if ann.show_radial_dims {
+            for rd in ann.radial_dims.iter().filter(|r| r.view_idx == idx) {
+                let dir = DVec2::new(rd.angle_rad.cos(), rd.angle_rad.sin());
+                let p_rim = rd.center + dir * rd.radius;
+                let p_elb = rd.center + dir * (rd.radius * 1.45 + 0.35);
+                emit_line(&mut out, "DIMENSIONS", map(p_rim), map(p_elb));
+                emit_text(&mut out, "DIMENSIONS", map(p_elb), text_h, &rd.label);
+            }
+        }
+
+        if ann.show_gdt_callouts {
+            for gdt in ann.gdt_callouts.iter().filter(|g| g.view_idx == idx) {
+                emit_line(&mut out, "DIMENSIONS", map(gdt.anchor), map(gdt.leader_elbow));
+                emit_text(&mut out, "DIMENSIONS", map(gdt.leader_elbow), text_h, &gdt.dxf_ascii_text());
+            }
+        }
+
+        if let Some(sec) = &ann.section_view
+            && sec.parent_view_idx == idx
+        {
+            emit_line(&mut out, "CENTER", map(sec.cut_line_a), map(sec.cut_line_b));
+            emit_text(&mut out, "DIMENSIONS", map(sec.cut_line_a), text_h, &sec.cut_letter);
+            emit_text(&mut out, "DIMENSIONS", map(sec.cut_line_b), text_h, &sec.cut_letter);
+        }
+
         emit_text(
             &mut out,
             "TITLEBLOCK",
             DVec2::new(cell_cx - cell * 0.42, cell_cy + cell * 0.42),
             text_h * 1.05,
             &v.view_name,
+        );
+    }
+
+    // 3. Auxiliary Section View A-A (with HATCH layer) & Magnified Detail View B in right column
+    if let Some(sec) = &ann.section_view {
+        let scx = cell * 2.58;
+        let scy = sheet_h - cell * 0.52;
+        let vc = (sec.bounds_min + sec.bounds_max) * 0.5;
+        let smap = |pt: DVec2| DVec2::new(scx + (pt.x - vc.x), scy + (pt.y - vc.y));
+        for &[a, b] in &sec.outline_segments {
+            emit_line(&mut out, "VISIBLE", smap(a), smap(b));
+        }
+        for &[a, b] in &sec.hatch_segments {
+            emit_line(&mut out, "HATCH", smap(a), smap(b));
+        }
+        emit_text(
+            &mut out,
+            "TITLEBLOCK",
+            DVec2::new(scx - cell * 0.40, scy + cell * 0.42),
+            text_h * 1.05,
+            &sec.label,
+        );
+    }
+    if let Some(det) = &ann.detail_view {
+        let dcx = cell * 2.58;
+        let dcy = sheet_h - cell * 1.52;
+        let m = det.scale_mult;
+        let dmap = |pt: DVec2| DVec2::new(dcx + pt.x * m, dcy + pt.y * m);
+        for s in &det.clipped_segments {
+            let layer = match s.visibility {
+                EdgeVisibility::Visible => "VISIBLE",
+                EdgeVisibility::Hidden => "HIDDEN",
+            };
+            emit_line(&mut out, layer, dmap(s.start), dmap(s.end));
+        }
+        emit_text(
+            &mut out,
+            "TITLEBLOCK",
+            DVec2::new(dcx - cell * 0.40, dcy + cell * 0.42),
+            text_h * 1.05,
+            &det.label,
         );
     }
 

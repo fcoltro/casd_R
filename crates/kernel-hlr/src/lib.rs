@@ -12,10 +12,11 @@ pub mod silhouettes;
 
 pub use camera::{OrthoCamera, ProjectionView};
 pub use export::{
-    CenterMark2D, DrawingAnnotations, LinearDim2D, SheetStandard, TitleBlock,
-    compute_auto_overall_dims, detect_view_center_marks, export_annotated_sheet_dxf,
-    export_annotated_sheet_svg, export_hlr_dxf, export_hlr_svg, export_multiview_svg,
-    layout_linear_dim,
+    CenterMark2D, DetailView2D, DrawingAnnotations, GdtCallout2D, GdtSymbol, LinearDim2D,
+    RadialDim2D, SectionView2D, SheetStandard, TitleBlock, compute_auto_overall_dims,
+    compute_auto_radial_dims, compute_detail_view_2d, compute_section_view_2d,
+    detect_view_center_marks, export_annotated_sheet_dxf, export_annotated_sheet_svg,
+    export_hlr_dxf, export_hlr_svg, export_multiview_svg, layout_linear_dim,
 };
 pub use hlr::{
     EdgeKind, EdgeVisibility, HlrDrawing, ProjectedSegment2D, compute_hlr_brep,
@@ -170,6 +171,8 @@ mod tests {
             show_border: true,
             show_auto_dims: true,
             show_center_marks: true,
+            show_radial_dims: true,
+            show_gdt_callouts: true,
             auto_dims,
             user_dims: vec![LinearDim2D {
                 view_idx: 0,
@@ -179,14 +182,65 @@ mod tests {
                 label: "1.80 mm".into(),
                 is_auto: false,
             }],
+            radial_dims: compute_auto_radial_dims(&center_marks, 1.0, "mm"),
+            gdt_callouts: vec![
+                GdtCallout2D {
+                    view_idx: 0,
+                    anchor: kernel_math::DVec2::new(0.9, 0.0),
+                    leader_elbow: kernel_math::DVec2::new(2.4, 1.4),
+                    symbol: GdtSymbol::Position,
+                    tolerance: "Ø0.05".into(),
+                    datum_a: "A".into(),
+                    datum_b: "B".into(),
+                },
+                GdtCallout2D {
+                    view_idx: 1,
+                    anchor: kernel_math::DVec2::new(0.0, 2.0),
+                    leader_elbow: kernel_math::DVec2::new(2.2, 2.5),
+                    symbol: GdtSymbol::SurfaceRoughness,
+                    tolerance: "1.6".into(),
+                    datum_a: String::new(),
+                    datum_b: String::new(),
+                },
+            ],
+            section_view: {
+                let mesh = kernel_brep::tessellate_trimmed_solid(&tbrep, &drilled, 20, 14);
+                compute_section_view_2d(&mesh.positions, &mesh.triangles, 1, 0.0, "A", 0.35)
+            },
+            detail_view: compute_detail_view_2d(
+                &views,
+                0,
+                kernel_math::DVec2::new(0.9, 0.0),
+                0.75,
+                2.5,
+                "B",
+            ),
             center_marks,
         };
+        assert!(
+            ann.section_view.as_ref().is_some_and(|s| !s.hatch_segments.is_empty() && s.outline_segments.len() >= 8),
+            "Section A-A across drilled block must emit outline + 45° hatch segments"
+        );
+        assert!(
+            ann.detail_view.as_ref().is_some_and(|d| !d.clipped_segments.is_empty()),
+            "Detail B circular clip must retain geometry segments"
+        );
 
         let svg = export_annotated_sheet_svg(&views, &ann, 1292.0, 836.0);
         for needle in [
             "id=\"sheet-border\"",
             "id=\"title-block\"",
             "id=\"third-angle-symbol\"",
+            "id=\"section-cut-line\"",
+            "id=\"section-view\"",
+            "id=\"section-hatch\"",
+            "id=\"detail-callout-ring\"",
+            "id=\"detail-view\"",
+            "SECTION A-A",
+            "DETAIL B (2.5:1)",
+            "Ø1.80 mm",
+            "⌖ | Ø0.05 | A | B",
+            "√ Ra 1.6",
             "Bearing Housing",
             "BH-402",
             "ANSI B",
@@ -208,14 +262,19 @@ mod tests {
             "HIDDEN",
             "CENTER",
             "DIMENSIONS",
+            "HATCH",
             "TITLEBLOCK",
+            "SECTION A-A",
+            "DETAIL B (2.5:1)",
+            "[POS|Ø0.05|A|B]",
+            "Ra 1.6",
             "Bearing Housing",
             "BH-402",
             "ANSI B",
             "4.00 mm",
             "1.80 mm",
         ] {
-            assert!(dxf.contains(needle), "5-layer annotated DXF missing `{needle}`");
+            assert!(dxf.contains(needle), "6-layer annotated DXF missing `{needle}`");
         }
     }
 }
