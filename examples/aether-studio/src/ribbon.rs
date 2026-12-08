@@ -1264,20 +1264,39 @@ impl StudioApp {
                                             }
                                             RibbonTab::Fea => {
                                                 ribbon_group(ui, &theme, None, "Finite Element & Generative", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FeaMesh, Some(IconAccent::Red), "Static/Modal", self.eng.fea.mode == FeaSubMode::StaticModal, "Solve TET4/TET10 Static Von Mises & Modal Freq").clicked() {
+                                                    let fix_on = self.eng.fea.bc_pick_mode == crate::workbenches::FeaBcPickMode::FixedSupport;
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::PushPull, Some(IconAccent::Green), "Pick Fixed", fix_on, "Click 3D faces to assign Fixed Support clamps").clicked() {
+                                                        self.eng.fea.bc_pick_mode = if fix_on {
+                                                            crate::workbenches::FeaBcPickMode::None
+                                                        } else {
+                                                            crate::workbenches::FeaBcPickMode::FixedSupport
+                                                        };
+                                                    }
+                                                    let load_on = matches!(
+                                                        self.eng.fea.bc_pick_mode,
+                                                        crate::workbenches::FeaBcPickMode::PressureLoad | crate::workbenches::FeaBcPickMode::ForceLoad
+                                                    );
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Draft, Some(IconAccent::Orange), "Pick Load", load_on, "Click 3D faces to apply Surface Pressure or Force Traction").clicked() {
+                                                        self.eng.fea.bc_pick_mode = if load_on {
+                                                            crate::workbenches::FeaBcPickMode::None
+                                                        } else {
+                                                            crate::workbenches::FeaBcPickMode::PressureLoad
+                                                        };
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FeaMesh, Some(IconAccent::Red), "Static/Modal", self.eng.fea.mode == FeaSubMode::StaticModal, "Solve TET4/TET10 Static Von Mises, Safety Factor & 3 Modal Modes").clicked() {
                                                         self.eng.fea.mode = FeaSubMode::StaticModal;
                                                         pending_wb_op = Some("fea_static");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FeaMesh, Some(IconAccent::Orange), "Thermal", self.eng.fea.mode == FeaSubMode::Thermal, "Solve Steady-State 3D Fourier Heat Conduction").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FeaMesh, Some(IconAccent::Orange), "Thermal", self.eng.fea.mode == FeaSubMode::Thermal, "Solve Steady-State 3D Fourier Heat & Coupled Thermo-Mechanical").clicked() {
                                                         self.eng.fea.mode = FeaSubMode::Thermal;
                                                         pending_wb_op = Some("fea_thermal");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SimpTopOpt, Some(IconAccent::Red), "SIMP TopOpt", self.eng.fea.mode == FeaSubMode::TopOpt, "Run 3D SIMP Generative Topology Optimization").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SimpTopOpt, Some(IconAccent::Red), "SIMP TopOpt", self.eng.fea.mode == FeaSubMode::TopOpt, "Run 3D SIMP Generative Topology Optimization on Active Solid").clicked() {
                                                         self.eng.fea.mode = FeaSubMode::TopOpt;
                                                         pending_wb_op = Some("fea_simp");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SdfMesh, Some(IconAccent::Green), "Insert Mesh", false, "Extract Organic SDF Mesh from SIMP into Scene").clicked() {
-                                                        pending_wb_op = Some("fea_insert");
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SdfMesh, Some(IconAccent::Green), "To B-Rep", false, "Export Taubin-Smoothed SIMP TopOpt as Editable B-Rep Solid").clicked() {
+                                                        pending_wb_op = Some("fea_insert_brep");
                                                     }
                                                 });
                                             }
@@ -1680,11 +1699,19 @@ impl StudioApp {
                     self.set_toast("Create or select a 3D body first", true);
                 }
             }
-            "fea_simp" => match self.eng.fea.run_simp_topopt() {
+            "fea_simp" => match self.eng.fea.run_simp_topopt_for_body(target.as_ref()) {
                 Ok(msg) => self.set_toast(msg, false),
                 Err(e) => self.set_toast(e, true),
             },
             "fea_insert" => match self.eng.fea.insert_topopt_mesh_into_doc(&mut self.doc) {
+                Ok((id, msg)) => {
+                    self.sync_doc_changed();
+                    self.select_body(id, false);
+                    self.set_toast(msg, false);
+                }
+                Err(e) => self.set_toast(e, true),
+            },
+            "fea_insert_brep" => match self.eng.fea.insert_topopt_as_brep_into_doc(&mut self.doc) {
                 Ok((id, msg)) => {
                     self.sync_doc_changed();
                     self.select_body(id, false);

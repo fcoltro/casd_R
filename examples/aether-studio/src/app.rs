@@ -2666,6 +2666,21 @@ impl StudioApp {
         }
 
         if let Some((bid, fidx)) = pick_surface(&self.doc, &self.cam, rect, pos) {
+            if self.eng.workbench == ActiveWorkbench::Fea
+                && self.eng.fea.bc_pick_mode != crate::workbenches::FeaBcPickMode::None
+                && fidx >= 0
+            {
+                let mode = self.eng.fea.bc_pick_mode;
+                self.selected_ids = vec![bid];
+                self.picked_face = Some(PickedFace { body_id: bid, face_index: fidx as usize });
+                if let Some(body) = self.doc.bodies.iter().find(|b| b.id == bid).cloned() {
+                    match self.eng.fea.assign_face_bc_from_body(&body, fidx as usize, mode) {
+                        Ok(msg) => self.set_toast(msg, false),
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                return;
+            }
             if (self.select_mode == SelectMode::Face || (self.select_mode == SelectMode::All && fidx >= 0))
                 && fidx >= 0
             {
@@ -2855,6 +2870,7 @@ impl StudioApp {
                     self.box_select_mode = false;
                     self.marquee_drag = None;
                     self.create_tool = None;
+                    self.eng.fea.bc_pick_mode = crate::workbenches::FeaBcPickMode::None;
                     self.selected_ids.clear();
                     self.picked_face = None;
                     self.picked_edges = None;
@@ -3423,9 +3439,11 @@ impl eframe::App for StudioApp {
         self.show_close_tab_confirm_modal(&ctx);
         self.show_help_modals(&ctx);
 
-        // Keep camera easing, pulsing failure highlight, live modals, FEA load anim, CAM playback & sketch preview smooth
-        let fea_animating =
-            self.eng.workbench == ActiveWorkbench::Fea && self.eng.fea.animate_load;
+        // Keep camera easing, pulsing failure highlight, live modals, FEA load/modal anim, CAM playback & sketch preview smooth
+        let fea_animating = self.eng.workbench == ActiveWorkbench::Fea
+            && (self.eng.fea.animate_load
+                || (self.eng.fea.contour_field == crate::workbenches::FeaContourField::ModalMode
+                    && !self.eng.fea.modal_results.is_empty()));
         if cam_animating
             || self.cam.is_animating()
             || cam_sim_active
@@ -4987,5 +5005,110 @@ mod tests {
         app.eng.drawing.clear_user_dims();
         assert!(app.eng.drawing.annotations.user_dims.is_empty());
         assert!(app.eng.drawing.dim_pick_first.is_none());
+    }
+
+    #[test]
+    fn structural_fea_face_picked_bcs_safety_factor_modal_animation_coupled_thermal_and_topopt_brep() {
+        use crate::document::BodyKind;
+        use crate::workbenches::{ActiveWorkbench, FeaBcPickMode, FeaContourField, FeaSubMode};
+
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":1.5,"h":1.5,"x":0,"y":0,"z":0}"#, false));
+        let body = app.doc.bodies[0].clone();
+        app.set_workbench(ActiveWorkbench::Fea);
+
+        // 1. Assign real interactive Face-Picked Boundary Conditions (Fixed -X, Pressure +Z, Force +X)
+        let f_neg_x = body.cache.faces_meta.iter().find(|f| f.normal.x < -0.9).expect("-X face").face_index;
+        let f_pos_z = body.cache.faces_meta.iter().find(|f| f.normal.z > 0.9).expect("+Z face").face_index;
+        let f_pos_x = body.cache.faces_meta.iter().find(|f| f.normal.x > 0.9).expect("+X face").face_index;
+
+        app.eng.fea.traction_mpa = 20.0;
+        app.eng.fea.assign_face_bc_from_body(&body, f_neg_x, FeaBcPickMode::FixedSupport).unwrap();
+        app.eng.fea.assign_face_bc_from_body(&body, f_pos_z, FeaBcPickMode::PressureLoad).unwrap();
+        app.eng.fea.draft_load_dir = 6; // -Z shear
+        app.eng.fea.assign_face_bc_from_body(&body, f_pos_x, FeaBcPickMode::ForceLoad).unwrap();
+        assert_eq!(app.eng.fea.fixed_faces.len(), 1);
+        assert_eq!(app.eng.fea.load_faces.len(), 2);
+
+        // 2. Solve Static + 3-Mode Modal FEA using the face-picked BCs
+        let msg = app.eng.fea.run_static_and_modal(&body).expect("face-BC FEA solve");
+        assert!(msg.contains("face-BCs"), "Expected custom face-BC solve, got {msg}");
+        assert_eq!(app.eng.fea.modal_results.len(), 3, "Must compute 3 natural vibration modes");
+        assert_eq!(app.eng.fea.modal_freqs_hz.len(), 3);
+        assert!(app.eng.fea.safety_factor().is_some_and(|sf| sf > 0.1));
+
+        // 3. Emit 3D BC Glyphs + Safety Factor Contour + Harmonic Modal Mode Animation
+        let mut tris_sf = Vec::new();
+        let mut lines_sf = Vec::new();
+        let mut pts_sf = Vec::new();
+        app.eng.fea.contour_field = FeaContourField::SafetyFactor;
+        let sf_leg = app.eng.active_contour_legend(0).expect("Safety Factor legend");
+        assert!(sf_leg.is_safety_factor && sf_leg.title.contains("Safety Factor"));
+        app.eng.emit_3d_overlays(&app.doc, &mut tris_sf, &mut lines_sf, &mut pts_sf, 0.25);
+        assert!(!tris_sf.is_empty(), "Safety Factor contour mesh must emit triangles");
+        assert!(!lines_sf.is_empty() && !pts_sf.is_empty(), "3D Fixed/Pressure/Force BC glyphs must emit");
+
+        let mut tris_m1 = Vec::new();
+        let mut tris_m2 = Vec::new();
+        let mut lines_m = Vec::new();
+        let mut pts_m = Vec::new();
+        app.eng.fea.contour_field = FeaContourField::ModalMode;
+        app.eng.fea.active_mode_idx = 1;
+        app.eng.fea.animate_load = true;
+        let mod_leg = app.eng.active_contour_legend(0).expect("Modal legend");
+        assert!(mod_leg.title.contains("Modal Mode 2"));
+        app.eng.emit_3d_overlays(&app.doc, &mut tris_m1, &mut lines_m, &mut pts_m, 0.2);
+        app.eng.emit_3d_overlays(&app.doc, &mut tris_m2, &mut lines_m, &mut pts_m, 0.8);
+        assert!(!tris_m1.is_empty() && tris_m1.len() == tris_m2.len());
+        assert!(
+            tris_m1.iter().zip(tris_m2.iter()).any(|(a, b)| (a.positions[0] - b.positions[0]).length() > 1e-4),
+            "Modal harmonic animation must displace triangles over time"
+        );
+
+        // 4. Face-Picked Coupled Thermo-Mechanical Thermal FEA
+        app.eng.fea.assign_face_bc_from_body(&body, f_neg_x, FeaBcPickMode::ThermalCold).unwrap();
+        app.eng.fea.assign_face_bc_from_body(&body, f_pos_x, FeaBcPickMode::ThermalHot).unwrap();
+        app.eng.fea.coupled_thermo_mech = true;
+        let th_msg = app.eng.fea.run_thermal(&body).expect("coupled thermal FEA");
+        assert!(th_msg.contains("σ_th="), "Coupled thermo-mechanical must report thermal stress: {th_msg}");
+
+        // 5. Real-Body SIMP 3D Generative Design + Export to Editable Smooth B-Rep Solid
+        app.eng.fea.simp_iters = 7;
+        app.eng.fea.topopt_use_body_domain = true;
+        app.eng.fea.topopt_taubin_iters = 3;
+        let simp_msg = app.eng.fea.run_simp_topopt_for_body(Some(&body)).expect("body-domain SIMP");
+        assert!(simp_msg.contains("SIMP 3D"), "msg={simp_msg}");
+        let (brep_id, brep_msg) = app
+            .eng
+            .fea
+            .insert_topopt_as_brep_into_doc(&mut app.doc)
+            .expect("SIMP export to editable B-Rep");
+        assert!(brep_msg.contains("SIMP Generative"), "msg={brep_msg}");
+        let gen_body = app.doc.bodies.iter().find(|b| b.id == brep_id).expect("inserted SIMP body");
+        assert!(
+            matches!(gen_body.kind, BodyKind::SolidBRep { .. } | BodyKind::PolygonMesh { .. }),
+            "Exported SIMP geometry must be valid SolidBRep or smooth mesh"
+        );
+
+        // 6. Headless egui pass across StaticModal, Thermal, and TopOpt inspector panels + contour legend
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        for mode in [FeaSubMode::StaticModal, FeaSubMode::Thermal, FeaSubMode::TopOpt] {
+            app.eng.fea.mode = mode;
+            let input = egui::RawInput {
+                screen_rect: Some(vp_rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let c = ui.ctx().clone();
+                app.show_inspector(&c);
+                app.show_engineering_contour_legend(&c);
+            });
+            assert!(!out.shapes.is_empty(), "FEA inspector mode {mode:?} must emit shapes cleanly");
+            out.textures_delta.clear();
+        }
     }
 }

@@ -16,8 +16,8 @@ use crate::theme::{
     card_header_band, hairline, prop_row, section_header, soft_button, toggle_button, unit_drag,
 };
 use crate::workbenches::{
-    ActiveWorkbench, BOM_MATERIALS, CamSubMode, Canvas2DView, FeaContourField, FeaState,
-    FeaSubMode, FormulaRow, SceneMateKind, thermal_rgba, turbo_rgba,
+    ActiveWorkbench, BOM_MATERIALS, CamSubMode, Canvas2DView, FeaBcPickMode, FeaContourField,
+    FeaState, FeaSubMode, FormulaRow, SceneMateKind, safety_factor_rgba, thermal_rgba, turbo_rgba,
 };
 
 impl StudioApp {
@@ -942,6 +942,158 @@ impl StudioApp {
         hairline(ui, theme);
         let target_id = self.active_target_body_id();
 
+        // Shared Interactive 3D Face Boundary Conditions Panel (Fixed Supports / Pressure / Force / Thermal)
+        let n_fix = self.eng.fea.fixed_faces.iter().filter(|b| Some(b.body_id) == target_id).count();
+        let n_load = self.eng.fea.load_faces.iter().filter(|b| Some(b.body_id) == target_id).count();
+        let n_th = self.eng.fea.thermal_faces.iter().filter(|b| Some(b.body_id) == target_id).count();
+        section_header(
+            ui,
+            "Face Boundary Conditions",
+            Some((&format!("{n_fix}F · {n_load}L · {n_th}T"), GREEN)),
+        );
+
+        if self.eng.fea.mode == FeaSubMode::Thermal {
+            ui.columns(2, |c| {
+                let on_c = self.eng.fea.bc_pick_mode == FeaBcPickMode::ThermalCold;
+                if toggle_button(&mut c[0], theme, if on_c { "Picking Cold..." } else { "❄ Pick Cold" }, on_c, TEAL).clicked() {
+                    self.eng.fea.bc_pick_mode = if on_c { FeaBcPickMode::None } else { FeaBcPickMode::ThermalCold };
+                }
+                let on_h = self.eng.fea.bc_pick_mode == FeaBcPickMode::ThermalHot;
+                if toggle_button(&mut c[1], theme, if on_h { "Picking Hot..." } else { "🔥 Pick Hot" }, on_h, ORANGE).clicked() {
+                    self.eng.fea.bc_pick_mode = if on_h { FeaBcPickMode::None } else { FeaBcPickMode::ThermalHot };
+                }
+            });
+        } else {
+            ui.columns(3, |c| {
+                let on_fix = self.eng.fea.bc_pick_mode == FeaBcPickMode::FixedSupport;
+                if toggle_button(&mut c[0], theme, if on_fix { "Pick Fixed*" } else { "📌 Fixed" }, on_fix, GREEN).clicked() {
+                    self.eng.fea.bc_pick_mode = if on_fix { FeaBcPickMode::None } else { FeaBcPickMode::FixedSupport };
+                }
+                let on_p = self.eng.fea.bc_pick_mode == FeaBcPickMode::PressureLoad;
+                if toggle_button(&mut c[1], theme, if on_p { "Pick Press*" } else { "⬇ Pressure" }, on_p, RED).clicked() {
+                    self.eng.fea.bc_pick_mode = if on_p { FeaBcPickMode::None } else { FeaBcPickMode::PressureLoad };
+                }
+                let on_f = self.eng.fea.bc_pick_mode == FeaBcPickMode::ForceLoad;
+                if toggle_button(&mut c[2], theme, if on_f { "Pick Force*" } else { "➡ Force" }, on_f, GOLD).clicked() {
+                    self.eng.fea.bc_pick_mode = if on_f { FeaBcPickMode::None } else { FeaBcPickMode::ForceLoad };
+                }
+            });
+            if self.eng.fea.bc_pick_mode == FeaBcPickMode::ForceLoad {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Force Dir:").size(9.8).color(theme.muted));
+                    egui::ComboBox::from_id_salt("fea_force_dir_combo")
+                        .width(120.0)
+                        .selected_text(FeaState::load_dir_name(self.eng.fea.draft_load_dir))
+                        .show_ui(ui, |ui| {
+                            for di in 0..7 {
+                                ui.selectable_value(
+                                    &mut self.eng.fea.draft_load_dir,
+                                    di,
+                                    FeaState::load_dir_name(di),
+                                );
+                            }
+                        });
+                });
+            }
+        }
+
+        if self.eng.fea.bc_pick_mode != FeaBcPickMode::None {
+            ui.label(
+                RichText::new(format!(
+                    "Viewport Pick Active ({}) — Click any 3D B-Rep face · Esc stops",
+                    self.eng.fea.bc_pick_mode.label()
+                ))
+                .size(9.4)
+                .color(GOLD),
+            );
+        }
+
+        // Quick 1-click assign if a face is already picked in the 3D viewport
+        if let Some(pf) = self.picked_face.clone()
+            && self.eng.fea.bc_pick_mode != FeaBcPickMode::None
+            && ui
+                .small_button(format!("+ Assign Selected Face #{}", pf.face_index))
+                .clicked()
+            && let Some(body) = self.doc.bodies.iter().find(|b| b.id == pf.body_id).cloned()
+        {
+            match self.eng.fea.assign_face_bc_from_body(&body, pf.face_index, self.eng.fea.bc_pick_mode) {
+                Ok(msg) => self.set_toast(msg, false),
+                Err(e) => self.set_toast(e, true),
+            }
+        }
+
+        // Compact active BC list with per-item removal
+        let mut rm_fix: Option<usize> = None;
+        let mut rm_load: Option<usize> = None;
+        let mut rm_th: Option<usize> = None;
+        let any_bc = n_fix + n_load + n_th > 0;
+        if any_bc {
+            theme.metric_frame().show(ui, |ui| {
+                for (i, bc) in self.eng.fea.fixed_faces.iter().enumerate() {
+                    if Some(bc.body_id) != target_id {
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("● {}", bc.label)).size(9.4).color(GREEN));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                rm_fix = Some(i);
+                            }
+                        });
+                    });
+                }
+                for (i, bc) in self.eng.fea.load_faces.iter().enumerate() {
+                    if Some(bc.body_id) != target_id {
+                        continue;
+                    }
+                    let col = match bc.kind {
+                        crate::workbenches::FeaLoadKind::PressureNormal { .. } => RED,
+                        crate::workbenches::FeaLoadKind::ForceVector { .. } => GOLD,
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("● {}", bc.label)).size(9.4).color(col));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                rm_load = Some(i);
+                            }
+                        });
+                    });
+                }
+                for (i, bc) in self.eng.fea.thermal_faces.iter().enumerate() {
+                    if Some(bc.body_id) != target_id {
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("● {}", bc.label)).size(9.4).color(ORANGE));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                rm_th = Some(i);
+                            }
+                        });
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.eng.fea.show_bc_glyphs, "3D Glyphs");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Clear BCs").clicked() {
+                            self.eng.fea.clear_bcs(target_id);
+                        }
+                    });
+                });
+            });
+            if let Some(i) = rm_fix {
+                self.eng.fea.fixed_faces.remove(i);
+            }
+            if let Some(i) = rm_load {
+                self.eng.fea.load_faces.remove(i);
+            }
+            if let Some(i) = rm_th {
+                self.eng.fea.thermal_faces.remove(i);
+            }
+        }
+
+        hairline(ui, theme);
+
         match self.eng.fea.mode {
             FeaSubMode::StaticModal => {
                 egui::ComboBox::from_id_salt("fea_mat_combo")
@@ -960,7 +1112,7 @@ impl StudioApp {
                         self.eng.fea.use_tet10 = true;
                     }
                 });
-                ui.add(egui::DragValue::new(&mut self.eng.fea.traction_mpa).range(1.0..=500.0).speed(1.0).prefix("Axial Load: ").suffix(" MPa"));
+                ui.add(egui::DragValue::new(&mut self.eng.fea.traction_mpa).range(0.5..=500.0).speed(1.0).prefix("Load Mag: ").suffix(" MPa"));
                 ui.add(egui::Slider::new(&mut self.eng.fea.deform_scale, 1.0..=2000.0).text("Deform ×"));
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.eng.fea.show_contour_mesh, "3D Contour");
@@ -985,6 +1137,37 @@ impl StudioApp {
                         self.eng.fea.contour_field = FeaContourField::Displacement;
                     }
                 });
+                ui.columns(2, |c| {
+                    if toggle_button(&mut c[0], theme, "Safety Factor", self.eng.fea.contour_field == FeaContourField::SafetyFactor, GREEN).clicked() {
+                        self.eng.fea.contour_field = FeaContourField::SafetyFactor;
+                    }
+                    if toggle_button(&mut c[1], theme, "Modal Mode", self.eng.fea.contour_field == FeaContourField::ModalMode, VIOLET).clicked() {
+                        self.eng.fea.contour_field = FeaContourField::ModalMode;
+                        self.eng.fea.animate_load = true;
+                    }
+                });
+
+                if self.eng.fea.contour_field == FeaContourField::ModalMode
+                    && !self.eng.fea.modal_freqs_hz.is_empty()
+                {
+                    let n_m = self.eng.fea.modal_freqs_hz.len().min(3);
+                    ui.columns(n_m, |c| {
+                        for mi in 0..n_m {
+                            let f = self.eng.fea.modal_freqs_hz[mi];
+                            if toggle_button(
+                                &mut c[mi],
+                                theme,
+                                &format!("M{} ({f:.0}Hz)", mi + 1),
+                                self.eng.fea.active_mode_idx == mi,
+                                VIOLET,
+                            )
+                            .clicked()
+                            {
+                                self.eng.fea.active_mode_idx = mi;
+                            }
+                        }
+                    });
+                }
 
                 if accent_button(ui, "Solve 3D Static + Modal FEA", RED, StudioTheme::contrast_ink(RED)).clicked() {
                     if let Some(id) = target_id
@@ -1019,7 +1202,7 @@ impl StudioApp {
                                 .enumerate()
                                 .map(|(i, f)| format!("f{}={f:.1} Hz", i + 1))
                                 .collect();
-                            ui.label(RichText::new(format!("Modes: {}", fstr.join(" · "))).monospace().size(9.8).color(TEAL));
+                            ui.label(RichText::new(format!("Modes: {}", fstr.join(" · "))).monospace().size(9.6).color(TEAL));
                         }
                     });
                 }
@@ -1029,6 +1212,7 @@ impl StudioApp {
                     c[0].add(egui::DragValue::new(&mut self.eng.fea.temp_cold_k).range(200.0..=800.0).prefix("T_cold: ").suffix(" K"));
                     c[1].add(egui::DragValue::new(&mut self.eng.fea.temp_hot_k).range(200.0..=1200.0).prefix("T_hot: ").suffix(" K"));
                 });
+                ui.checkbox(&mut self.eng.fea.coupled_thermo_mech, "Coupled Thermo-Mechanical Stress (σ_th)");
                 if accent_button(ui, "Solve 3D Fourier Thermal", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
                     if let Some(id) = target_id
                         && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
@@ -1043,18 +1227,35 @@ impl StudioApp {
                 }
             }
             FeaSubMode::TopOpt => {
-                section_header(ui, "3D SIMP Generative Cantilever", None);
+                section_header(ui, "3D SIMP Generative Design", None);
+                ui.checkbox(&mut self.eng.fea.topopt_use_body_domain, "Use Target Solid Envelope & Face BCs");
                 ui.add(egui::Slider::new(&mut self.eng.fea.simp_vol_frac, 0.25..=0.70).text("Target Mass Frac"));
                 ui.add(egui::Slider::new(&mut self.eng.fea.simp_iters, 6..=15).text("OC Iterations"));
                 ui.columns(2, |c| {
-                    if accent_button(&mut c[0], "Run 3D SIMP", RED, StudioTheme::contrast_ink(RED)).clicked() {
-                        match self.eng.fea.run_simp_topopt() {
-                            Ok(msg) => self.set_toast(msg, false),
+                    c[0].add(egui::DragValue::new(&mut self.eng.fea.topopt_iso_threshold).range(0.20..=0.80).speed(0.02).prefix("Iso: "));
+                    c[1].add(egui::DragValue::new(&mut self.eng.fea.topopt_taubin_iters).range(0..=12).prefix("Smooth: "));
+                });
+                if accent_button(ui, "Run 3D SIMP Optimization", RED, StudioTheme::contrast_ink(RED)).clicked() {
+                    let body = target_id.and_then(|id| self.doc.bodies.iter().find(|b| b.id == id).cloned());
+                    match self.eng.fea.run_simp_topopt_for_body(body.as_ref()) {
+                        Ok(msg) => self.set_toast(msg, false),
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                ui.columns(2, |c| {
+                    if soft_button(&mut c[0], "Insert Smooth Mesh", TEAL).clicked() {
+                        match self.eng.fea.insert_topopt_mesh_into_doc(&mut self.doc) {
+                            Ok((id, msg)) => {
+                                self.sync_doc_changed();
+                                self.select_body(id, false);
+                                self.cam.frame_scene(&self.doc, &self.selected_ids);
+                                self.set_toast(msg, false);
+                            }
                             Err(e) => self.set_toast(e, true),
                         }
                     }
-                    if soft_button(&mut c[1], "Insert Smooth Mesh", TEAL).clicked() {
-                        match self.eng.fea.insert_topopt_mesh_into_doc(&mut self.doc) {
+                    if soft_button(&mut c[1], "Export Editable B-Rep", GREEN).clicked() {
+                        match self.eng.fea.insert_topopt_as_brep_into_doc(&mut self.doc) {
                             Ok((id, msg)) => {
                                 self.sync_doc_changed();
                                 self.select_body(id, false);
@@ -1470,6 +1671,8 @@ impl StudioApp {
                             let t = (i as f64 + 0.5) / bands as f64;
                             let rgba = if info.is_thermal {
                                 thermal_rgba(t, 1.0)
+                            } else if info.is_safety_factor {
+                                safety_factor_rgba(t, 1.0)
                             } else {
                                 turbo_rgba(t, 1.0)
                             };

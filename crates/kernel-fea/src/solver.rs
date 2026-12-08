@@ -472,3 +472,112 @@ pub fn compute_fundamental_frequency_hz(
         iterations: iters,
     })
 }
+
+/// Computes the lowest `num_modes` structural natural vibration modes (`K φ = ω² M φ`)
+/// on a `TET4` tetrahedral mesh using M-orthogonalized deflated Inverse Power Iteration.
+pub fn compute_tet4_modal_modes(
+    mesh: &TetMesh,
+    material: IsotropicMaterial,
+    supports: &[FixedSupport],
+    num_modes: usize,
+    max_iters_per_mode: usize,
+) -> Result<Vec<ModalResult>, &'static str> {
+    let (k_ff, dof_to_free, m_diag) = assemble_free_system(mesh, material, supports)?;
+    let n_free = k_ff.dim();
+    let n_nodes = mesh.nodes.len();
+    let k_modes = num_modes.clamp(1, n_free.min(8));
+
+    let m_dot = |a: &[f64], b: &[f64]| -> f64 {
+        a.iter()
+            .zip(b.iter())
+            .zip(m_diag.iter())
+            .map(|((&ai, &bi), &mi)| ai * mi * bi)
+            .sum()
+    };
+
+    let mut converged_vecs: Vec<Vec<f64>> = Vec::with_capacity(k_modes);
+    let mut results = Vec::with_capacity(k_modes);
+    let mut rhs = vec![0.0; n_free];
+
+    for mode_idx in 0..k_modes {
+        let mut v = vec![0.0; n_free];
+        for (i, slot) in v.iter_mut().enumerate() {
+            let phase = ((i + 1) * (mode_idx + 2)) as f64;
+            *slot = (phase * 0.37).sin() + 0.25 * (phase * 0.71).cos();
+        }
+        for prev in &converged_vecs {
+            let proj = m_dot(&v, prev);
+            for i in 0..n_free {
+                v[i] -= proj * prev[i];
+            }
+        }
+        let n0 = m_dot(&v, &v).max(1e-30).sqrt();
+        for x in &mut v {
+            *x /= n0;
+        }
+
+        let mut omega_sq = 0.0_f64;
+        let mut iters = 0usize;
+
+        for iter in 1..=max_iters_per_mode.max(8) {
+            iters = iter;
+            for i in 0..n_free {
+                rhs[i] = m_diag[i] * v[i];
+            }
+            let pcg = k_ff.solve_pcg_ic0(&rhs, 1e-11, (n_free * 4).max(400))?;
+            let mut w = if pcg.converged {
+                pcg.solution
+            } else {
+                k_ff.solve_skyline_cholesky(&rhs)?
+            };
+
+            for prev in &converged_vecs {
+                let proj = m_dot(&w, prev);
+                for i in 0..n_free {
+                    w[i] -= proj * prev[i];
+                }
+            }
+
+            let w_m_v: f64 = w.iter().zip(rhs.iter()).map(|(&wi, &ri)| wi * ri).sum();
+            let w_m_w = m_dot(&w, &w).max(1e-30);
+            let next_omega_sq = (w_m_v / w_m_w).max(0.0);
+
+            let nw = w_m_w.sqrt();
+            for i in 0..n_free {
+                v[i] = w[i] / nw;
+            }
+            if iter > 2 && (next_omega_sq - omega_sq).abs() / next_omega_sq.max(1e-12) < 1e-6 {
+                omega_sq = next_omega_sq;
+                break;
+            }
+            omega_sq = next_omega_sq;
+        }
+
+        converged_vecs.push(v.clone());
+
+        let mut mode_shape = vec![DVec3::ZERO; n_nodes];
+        let mut max_amp = 0.0_f64;
+        for (i, slot) in mode_shape.iter_mut().enumerate() {
+            let ux = dof_to_free[3 * i].map(|k| v[k]).unwrap_or(0.0);
+            let uy = dof_to_free[3 * i + 1].map(|k| v[k]).unwrap_or(0.0);
+            let uz = dof_to_free[3 * i + 2].map(|k| v[k]).unwrap_or(0.0);
+            *slot = DVec3::new(ux, uy, uz);
+            max_amp = max_amp.max(slot.length());
+        }
+        if max_amp > 1e-18 {
+            for slot in &mut mode_shape {
+                *slot = *slot / max_amp;
+            }
+        }
+
+        results.push(ModalResult {
+            fundamental_freq_hz: omega_sq.sqrt() / TAU,
+            eigenvalue_omega_sq: omega_sq,
+            mode_shape,
+            iterations: iters,
+        });
+    }
+
+    results.sort_by(|a, b| a.fundamental_freq_hz.total_cmp(&b.fundamental_freq_hz));
+    Ok(results)
+}

@@ -87,6 +87,78 @@ impl TopOptResult {
         let bounds = IntervalBox3::from_points(&[self.domain_min - pad, self.domain_max + pad]);
         extract_isosurface(&field, bounds, res_x.max(4), res_y.max(4), res_z.max(4))
     }
+
+    /// Extracts a closed organic 3D CAD mesh and applies volume-preserving **Taubin `λ/μ` low-pass
+    /// fairing** (`λ = 0.50`, `μ = -0.53`, zero shrinkage!) with smooth area-weighted vertex normals,
+    /// ideal for converting generative topology optimization results back into editable CAD geometry.
+    pub fn extract_taubin_smoothed_mesh(
+        &self,
+        iso_threshold: f64,
+        res_x: usize,
+        res_y: usize,
+        res_z: usize,
+        smooth_iters: usize,
+    ) -> SdfMesh {
+        let mut mesh = self.extract_smooth_mesh(iso_threshold, res_x, res_y, res_z);
+        let n = mesh.positions.len();
+        if n == 0 || mesh.triangles.is_empty() || smooth_iters == 0 {
+            return mesh;
+        }
+
+        let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &[a, b, c] in &mesh.triangles {
+            let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+            if ia < n && ib < n && ic < n {
+                for (u, v) in [(ia, ib), (ib, ic), (ic, ia)] {
+                    if !neighbors[u].contains(&v) {
+                        neighbors[u].push(v);
+                    }
+                    if !neighbors[v].contains(&u) {
+                        neighbors[v].push(u);
+                    }
+                }
+            }
+        }
+
+        let mut scratch = vec![DVec3::ZERO; n];
+        let taubin_pass = |pos: &mut [DVec3], tmp: &mut [DVec3], factor: f64| {
+            for i in 0..n {
+                let nbrs = &neighbors[i];
+                if nbrs.is_empty() {
+                    tmp[i] = pos[i];
+                    continue;
+                }
+                let avg = nbrs.iter().fold(DVec3::ZERO, |acc, &j| acc + pos[j])
+                    / (nbrs.len() as f64);
+                tmp[i] = pos[i] + (avg - pos[i]) * factor;
+            }
+            pos.copy_from_slice(tmp);
+        };
+
+        for _ in 0..smooth_iters.min(24) {
+            taubin_pass(&mut mesh.positions, &mut scratch, 0.50);
+            taubin_pass(&mut mesh.positions, &mut scratch, -0.53);
+        }
+
+        // Recompute smooth area-weighted vertex normals
+        let mut normals = vec![DVec3::ZERO; n];
+        for &[a, b, c] in &mesh.triangles {
+            let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+            if ia < n && ib < n && ic < n {
+                let fnrm = (mesh.positions[ib] - mesh.positions[ia])
+                    .cross(mesh.positions[ic] - mesh.positions[ia]);
+                normals[ia] += fnrm;
+                normals[ib] += fnrm;
+                normals[ic] += fnrm;
+            }
+        }
+        for nrm in &mut normals {
+            let len = nrm.length();
+            *nrm = if len > 1e-12 { *nrm / len } else { DVec3::Z };
+        }
+        mesh.normals = normals;
+        mesh
+    }
 }
 
 /// Smooth trilinearly-interpolated implicit field derived from a 3D SIMP voxel density grid.

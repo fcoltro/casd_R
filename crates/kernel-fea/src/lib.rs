@@ -16,7 +16,7 @@ pub mod topopt;
 pub use material::IsotropicMaterial;
 pub use solver::{
     FeaStaticResult, FixedSupport, ModalResult, NodalForce, compute_fundamental_frequency_hz,
-    consistent_traction_forces, solve_linear_static, von_mises_stress,
+    compute_tet4_modal_modes, consistent_traction_forces, solve_linear_static, von_mises_stress,
 };
 pub use tet10::{
     Tet10Mesh, compute_tet10_modal_modes, consistent_traction_forces_tet10, solve_tet10_static,
@@ -328,5 +328,37 @@ mod tests {
         // Smooth watertight CAD mesh extraction via kernel-sdf!
         let mesh = top.extract_smooth_mesh(0.5, 22, 10, 10);
         assert!(mesh.positions.len() > 100 && mesh.triangles.len() > 200);
+
+        // Volume-preserving Taubin low-pass fairing keeps organic mesh smooth with unit normals
+        let taubin = top.extract_taubin_smoothed_mesh(0.48, 20, 10, 10, 4);
+        assert!(taubin.positions.len() > 100 && taubin.triangles.len() > 200);
+        assert!(taubin.normals.iter().all(|n| n.x.is_finite() && n.y.is_finite() && n.z.is_finite() && (n.length() - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn tet4_multi_mode_modal_extracts_three_ordered_natural_frequencies_and_mode_shapes() {
+        let mesh = generate_box_tet_mesh(DVec3::ZERO, DVec3::new(1.0, 0.16, 0.12), 8, 2, 2);
+        let supports: Vec<FixedSupport> = mesh
+            .nodes_where(|p| p.x < 1e-9)
+            .into_iter()
+            .map(FixedSupport::clamp_all)
+            .collect();
+        let modes = compute_tet4_modal_modes(
+            &mesh,
+            IsotropicMaterial::STRUCTURAL_STEEL,
+            &supports,
+            3,
+            24,
+        )
+        .expect("TET4 multi-mode modal");
+        assert_eq!(modes.len(), 3);
+        assert!(modes[0].fundamental_freq_hz > 10.0);
+        assert!(modes[0].fundamental_freq_hz <= modes[1].fundamental_freq_hz + 1e-6);
+        assert!(modes[1].fundamental_freq_hz <= modes[2].fundamental_freq_hz + 1e-6);
+        for m in &modes {
+            assert_eq!(m.mode_shape.len(), mesh.nodes.len());
+            let max_a = m.mode_shape.iter().map(|v| v.length()).fold(0.0_f64, f64::max);
+            assert!((max_a - 1.0).abs() < 1e-6, "mode shape must be unit-normalized");
+        }
     }
 }

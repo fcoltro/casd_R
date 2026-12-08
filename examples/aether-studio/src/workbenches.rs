@@ -24,11 +24,12 @@ use kernel_cam::{
     generate_indexed_5axis_finishing, slice_brep_for_3d_printing, verify_toolpath_gouge_free,
 };
 use kernel_fea::{
-    FeaStaticResult, FixedSupport, FixedTemperature, IsotropicMaterial, SimpConfig, Tet10Mesh,
-    TetMesh, ThermalMaterial, ThermalResult, TopOptResult, compute_fundamental_frequency_hz,
-    compute_tet10_modal_modes, consistent_traction_forces, consistent_traction_forces_tet10,
-    generate_box_tet_mesh, generate_brep_tet_mesh, run_simp_topology_optimization,
-    solve_linear_static, solve_steady_state_thermal, solve_tet10_static,
+    FeaStaticResult, FixedSupport, FixedTemperature, IsotropicMaterial, ModalResult, NodalForce,
+    SimpConfig, Tet10Mesh, TetMesh, ThermalMaterial, ThermalResult, TopOptResult,
+    compute_tet4_modal_modes, compute_tet10_modal_modes, consistent_traction_forces,
+    consistent_traction_forces_tet10, generate_box_tet_mesh, generate_brep_tet_mesh,
+    run_simp_topology_optimization, solve_linear_static, solve_steady_state_thermal,
+    solve_tet10_static, solve_thermo_mechanical_static,
 };
 use kernel_hlr::{
     CenterMark2D, DrawingAnnotations, HlrDrawing, LinearDim2D, OrthoCamera, ProjectionView,
@@ -2005,16 +2006,87 @@ pub enum FeaSubMode {
     TopOpt,
 }
 
+/// Interactive 3D viewport face-picking mode for assigning FEA boundary conditions directly on a B-Rep solid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FeaBcPickMode {
+    #[default]
+    None,
+    FixedSupport,
+    ForceLoad,
+    PressureLoad,
+    ThermalCold,
+    ThermalHot,
+}
+
+impl FeaBcPickMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::FixedSupport => "Pick Fixed Face",
+            Self::ForceLoad => "Pick Force Face",
+            Self::PressureLoad => "Pick Pressure Face",
+            Self::ThermalCold => "Pick Cold Face",
+            Self::ThermalHot => "Pick Hot Face",
+        }
+    }
+}
+
+/// Mechanical surface load type applied to a picked 3D B-Rep face.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FeaLoadKind {
+    /// Uniform normal pressure pushing inward (`traction = -normal * mpa * 1e6`).
+    PressureNormal { mpa: f64 },
+    /// Uniform directional surface traction vector in MPa (`traction = traction_mpa * 1e6`).
+    ForceVector { traction_mpa: DVec3 },
+}
+
+/// Face-picked Dirichlet clamped support (`u_x = u_y = u_z = 0`).
+#[derive(Debug, Clone)]
+pub struct FeaFixedFaceBc {
+    pub body_id: u64,
+    pub face_index: usize,
+    pub centroid: DVec3,
+    pub normal: DVec3,
+    pub boundary_segments: Vec<[DVec3; 2]>,
+    pub label: String,
+}
+
+/// Face-picked surface force / normal pressure load.
+#[derive(Debug, Clone)]
+pub struct FeaLoadFaceBc {
+    pub body_id: u64,
+    pub face_index: usize,
+    pub centroid: DVec3,
+    pub normal: DVec3,
+    pub boundary_segments: Vec<[DVec3; 2]>,
+    pub kind: FeaLoadKind,
+    pub label: String,
+}
+
+/// Face-picked Dirichlet temperature boundary condition (`T = temp_k`).
+#[derive(Debug, Clone)]
+pub struct FeaThermalFaceBc {
+    pub body_id: u64,
+    pub face_index: usize,
+    pub centroid: DVec3,
+    pub normal: DVec3,
+    pub boundary_segments: Vec<[DVec3; 2]>,
+    pub temp_k: f64,
+    pub label: String,
+}
+
 /// Scalar field rendered on the shaded 3D FEA contour mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FeaContourField {
     #[default]
     VonMises,
     Displacement,
+    SafetyFactor,
+    ModalMode,
     Thermal,
 }
 
-/// Metadata for the floating 3D Engineering Color-Bar Legend (FEA Stress/Disp/Thermal or Mold Draft).
+/// Metadata for the floating 3D Engineering Color-Bar Legend (FEA Stress/Disp/SF/Modal/Thermal or Mold Draft).
 #[derive(Debug, Clone)]
 pub struct ContourLegendInfo {
     pub title: String,
@@ -2022,6 +2094,7 @@ pub struct ContourLegendInfo {
     pub min_val: f64,
     pub max_val: f64,
     pub is_thermal: bool,
+    pub is_safety_factor: bool,
     pub is_draft: bool,
     pub draft_min_deg: f32,
     pub badge: Option<(String, Color32)>,
@@ -2037,16 +2110,29 @@ pub struct FeaState {
     pub traction_mpa: f64,
     pub temp_cold_k: f64,
     pub temp_hot_k: f64,
+    pub coupled_thermo_mech: bool,
     pub simp_vol_frac: f64,
     pub simp_iters: usize,
+    pub topopt_use_body_domain: bool,
+    pub topopt_iso_threshold: f64,
+    pub topopt_taubin_iters: usize,
     pub show_overlay: bool,
     pub show_contour_mesh: bool,
+    pub show_bc_glyphs: bool,
     pub animate_load: bool,
     pub deform_scale: f64,
+    // Interactive face-picked Boundary Conditions
+    pub bc_pick_mode: FeaBcPickMode,
+    pub draft_load_dir: usize, // 0 = -Face Normal, 1 = +X, 2 = -X, 3 = +Y, 4 = -Y, 5 = +Z, 6 = -Z
+    pub fixed_faces: Vec<FeaFixedFaceBc>,
+    pub load_faces: Vec<FeaLoadFaceBc>,
+    pub thermal_faces: Vec<FeaThermalFaceBc>,
     // Results
     pub tet_mesh: Option<TetMesh>,
     pub static_res: Option<FeaStaticResult>,
+    pub modal_results: Vec<ModalResult>,
     pub modal_freqs_hz: Vec<f64>,
+    pub active_mode_idx: usize,
     pub thermal_res: Option<ThermalResult>,
     pub topopt_res: Option<TopOptResult>,
     pub last_summary: String,
@@ -2062,19 +2148,112 @@ impl Default for FeaState {
             traction_mpa: 25.0,
             temp_cold_k: 300.0,
             temp_hot_k: 450.0,
+            coupled_thermo_mech: true,
             simp_vol_frac: 0.40,
             simp_iters: 10,
+            topopt_use_body_domain: true,
+            topopt_iso_threshold: 0.48,
+            topopt_taubin_iters: 4,
             show_overlay: true,
             show_contour_mesh: true,
+            show_bc_glyphs: true,
             animate_load: false,
             deform_scale: 400.0,
+            bc_pick_mode: FeaBcPickMode::None,
+            draft_load_dir: 6, // -Z downward load default for Force Vector
+            fixed_faces: Vec::new(),
+            load_faces: Vec::new(),
+            thermal_faces: Vec::new(),
             tet_mesh: None,
             static_res: None,
+            modal_results: Vec::new(),
             modal_freqs_hz: Vec::new(),
+            active_mode_idx: 0,
             thermal_res: None,
             topopt_res: None,
-            last_summary: "Select a B-Rep solid to run 3D FEA, Thermal, or Generative SIMP TopOpt".into(),
+            last_summary: "Pick faces for Fixed Supports / Loads (or use auto-cantilever) and click Solve".into(),
         }
+    }
+}
+
+fn face_normal_tag(n: DVec3) -> &'static str {
+    let ax = n.x.abs();
+    let ay = n.y.abs();
+    let az = n.z.abs();
+    if ax >= ay && ax >= az && ax > 0.85 {
+        if n.x >= 0.0 { "+X" } else { "-X" }
+    } else if ay >= ax && ay >= az && ay > 0.85 {
+        if n.y >= 0.0 { "+Y" } else { "-Y" }
+    } else if az > 0.85 {
+        if n.z >= 0.0 { "+Z" } else { "-Z" }
+    } else {
+        "Inclined"
+    }
+}
+
+/// Checks whether a 3D mesh node `p` lies on a picked B-Rep face patch `(centroid, normal, boundary_segments)`.
+fn point_on_face_bc(
+    p: DVec3,
+    centroid: DVec3,
+    normal: DVec3,
+    segs: &[[DVec3; 2]],
+    tol: f64,
+) -> bool {
+    let n = if normal.length_squared() > 1e-12 {
+        normal.normalize()
+    } else {
+        DVec3::Z
+    };
+    if (p - centroid).dot(n).abs() > tol {
+        return false;
+    }
+    if segs.is_empty() {
+        return true;
+    }
+    let mut bmin = DVec3::splat(f64::INFINITY);
+    let mut bmax = DVec3::splat(f64::NEG_INFINITY);
+    for &[a, b] in segs {
+        for q in [a, b] {
+            bmin = DVec3::new(bmin.x.min(q.x), bmin.y.min(q.y), bmin.z.min(q.z));
+            bmax = DVec3::new(bmax.x.max(q.x), bmax.y.max(q.y), bmax.z.max(q.z));
+        }
+    }
+    let pad = tol * 2.2;
+    p.x >= bmin.x - pad
+        && p.x <= bmax.x + pad
+        && p.y >= bmin.y - pad
+        && p.y <= bmax.y + pad
+        && p.z >= bmin.z - pad
+        && p.z <= bmax.z + pad
+}
+
+fn load_dir_unit(dir_idx: usize, face_normal: DVec3) -> DVec3 {
+    match dir_idx {
+        1 => DVec3::X,
+        2 => -DVec3::X,
+        3 => DVec3::Y,
+        4 => -DVec3::Y,
+        5 => DVec3::Z,
+        6 => -DVec3::Z,
+        _ => {
+            if face_normal.length_squared() > 1e-12 {
+                -face_normal.normalize()
+            } else {
+                -DVec3::Z
+            }
+        }
+    }
+}
+
+fn load_dir_label(dir_idx: usize) -> &'static str {
+    match dir_idx {
+        1 => "+X",
+        2 => "-X",
+        3 => "+Y",
+        4 => "-Y",
+        5 => "+Z",
+        6 => "-Z",
+        _ => "-Normal",
     }
 }
 
@@ -2111,6 +2290,125 @@ impl FeaState {
         }
     }
 
+    pub fn load_dir_name(idx: usize) -> &'static str {
+        load_dir_label(idx)
+    }
+
+    /// Assigns an interactive face-picked Boundary Condition (Fixed Support, Force Vector,
+    /// Normal Pressure, Cold Temp, or Hot Temp) on `(body.id, face_index)`.
+    pub fn assign_face_bc_from_body(
+        &mut self,
+        body: &SceneBody,
+        face_index: usize,
+        mode: FeaBcPickMode,
+    ) -> Result<String, String> {
+        let fm = body
+            .cache
+            .faces_meta
+            .iter()
+            .find(|f| f.face_index == face_index)
+            .ok_or_else(|| format!("Face #{face_index} not found on '{}'", body.name))?;
+        let nrm = if fm.normal.length_squared() > 1e-12 {
+            fm.normal.normalize()
+        } else {
+            DVec3::Z
+        };
+        let ntag = face_normal_tag(nrm);
+        match mode {
+            FeaBcPickMode::None => Err("Select a Boundary Condition pick mode first".into()),
+            FeaBcPickMode::FixedSupport => {
+                self.fixed_faces
+                    .retain(|b| !(b.body_id == body.id && b.face_index == face_index));
+                let label = format!("Face #{face_index} ({ntag}) Fixed");
+                self.fixed_faces.push(FeaFixedFaceBc {
+                    body_id: body.id,
+                    face_index,
+                    centroid: fm.centroid,
+                    normal: nrm,
+                    boundary_segments: fm.boundary_segments.clone(),
+                    label: label.clone(),
+                });
+                let msg = format!("Pinned Fixed Support on '{}' {label}", body.name);
+                self.last_summary = msg.clone();
+                Ok(msg)
+            }
+            FeaBcPickMode::PressureLoad => {
+                self.load_faces
+                    .retain(|b| !(b.body_id == body.id && b.face_index == face_index));
+                let mpa = self.traction_mpa.max(0.1);
+                let label = format!("Face #{face_index} ({ntag}) P={mpa:.1} MPa");
+                self.load_faces.push(FeaLoadFaceBc {
+                    body_id: body.id,
+                    face_index,
+                    centroid: fm.centroid,
+                    normal: nrm,
+                    boundary_segments: fm.boundary_segments.clone(),
+                    kind: FeaLoadKind::PressureNormal { mpa },
+                    label: label.clone(),
+                });
+                let msg = format!("Applied Normal Pressure on '{}' {label}", body.name);
+                self.last_summary = msg.clone();
+                Ok(msg)
+            }
+            FeaBcPickMode::ForceLoad => {
+                self.load_faces
+                    .retain(|b| !(b.body_id == body.id && b.face_index == face_index));
+                let mpa = self.traction_mpa.max(0.1);
+                let dir = load_dir_unit(self.draft_load_dir, nrm);
+                let dtag = load_dir_label(self.draft_load_dir);
+                let label = format!("Face #{face_index} F={mpa:.1} MPa ({dtag})");
+                self.load_faces.push(FeaLoadFaceBc {
+                    body_id: body.id,
+                    face_index,
+                    centroid: fm.centroid,
+                    normal: nrm,
+                    boundary_segments: fm.boundary_segments.clone(),
+                    kind: FeaLoadKind::ForceVector {
+                        traction_mpa: dir * mpa,
+                    },
+                    label: label.clone(),
+                });
+                let msg = format!("Applied Force Traction on '{}' {label}", body.name);
+                self.last_summary = msg.clone();
+                Ok(msg)
+            }
+            FeaBcPickMode::ThermalCold | FeaBcPickMode::ThermalHot => {
+                self.thermal_faces
+                    .retain(|b| !(b.body_id == body.id && b.face_index == face_index));
+                let temp_k = if mode == FeaBcPickMode::ThermalCold {
+                    self.temp_cold_k
+                } else {
+                    self.temp_hot_k
+                };
+                let label = format!("Face #{face_index} ({ntag}) T={temp_k:.0} K");
+                self.thermal_faces.push(FeaThermalFaceBc {
+                    body_id: body.id,
+                    face_index,
+                    centroid: fm.centroid,
+                    normal: nrm,
+                    boundary_segments: fm.boundary_segments.clone(),
+                    temp_k,
+                    label: label.clone(),
+                });
+                let msg = format!("Assigned Thermal BC on '{}' {label}", body.name);
+                self.last_summary = msg.clone();
+                Ok(msg)
+            }
+        }
+    }
+
+    pub fn clear_bcs(&mut self, body_id: Option<u64>) {
+        if let Some(bid) = body_id {
+            self.fixed_faces.retain(|b| b.body_id != bid);
+            self.load_faces.retain(|b| b.body_id != bid);
+            self.thermal_faces.retain(|b| b.body_id != bid);
+        } else {
+            self.fixed_faces.clear();
+            self.load_faces.clear();
+            self.thermal_faces.clear();
+        }
+    }
+
     pub fn run_static_and_modal(&mut self, body: &SceneBody) -> Result<String, String> {
         let mat = self.material();
         let mesh = match &body.kind {
@@ -2121,30 +2419,76 @@ impl FeaState {
             }
             _ => generate_box_tet_mesh(body.cache.aabb_min, body.cache.aabb_max, 6, 2, 2),
         };
+        let diag = (body.cache.aabb_max - body.cache.aabb_min).length().max(0.5);
         let x_min = body.cache.aabb_min.x;
         let x_max = body.cache.aabb_max.x;
-        let tol = ((x_max - x_min) * 0.03).max(1e-4);
-        let traction = DVec3::new(self.traction_mpa * 1.0e6, 0.0, 0.0);
+        let tol = ((x_max - x_min) * 0.03).max(diag * 0.02).max(1e-3);
+        let default_traction = DVec3::new(self.traction_mpa * 1.0e6, 0.0, 0.0);
+
+        let body_fixed: Vec<&FeaFixedFaceBc> = self
+            .fixed_faces
+            .iter()
+            .filter(|b| b.body_id == body.id)
+            .collect();
+        let body_loads: Vec<&FeaLoadFaceBc> = self
+            .load_faces
+            .iter()
+            .filter(|b| b.body_id == body.id)
+            .collect();
+        let using_custom_bcs = !body_fixed.is_empty() || !body_loads.is_empty();
 
         if self.use_tet10 {
             let t10 = Tet10Mesh::from_tet4(&mesh);
-            let supports: Vec<_> = t10
-                .nodes_where(|p| (p.x - x_min).abs() < tol)
-                .into_iter()
-                .map(FixedSupport::clamp_all)
-                .collect();
-            let forces = consistent_traction_forces_tet10(
-                &t10,
-                |p| (p.x - x_max).abs() < tol,
-                traction,
-            );
+            let mut sup_nodes: HashSet<usize> = HashSet::new();
+            for bc in &body_fixed {
+                for ni in t10.nodes_where(|p| {
+                    point_on_face_bc(p, bc.centroid, bc.normal, &bc.boundary_segments, tol)
+                }) {
+                    sup_nodes.insert(ni);
+                }
+            }
+            if sup_nodes.is_empty() {
+                for ni in t10.nodes_where(|p| (p.x - x_min).abs() < tol) {
+                    sup_nodes.insert(ni);
+                }
+            }
+            let supports: Vec<_> = sup_nodes.into_iter().map(FixedSupport::clamp_all).collect();
+
+            let mut force_accum: HashMap<usize, DVec3> = HashMap::new();
+            for lbc in &body_loads {
+                let trac = match lbc.kind {
+                    FeaLoadKind::PressureNormal { mpa } => -lbc.normal * (mpa * 1.0e6),
+                    FeaLoadKind::ForceVector { traction_mpa } => traction_mpa * 1.0e6,
+                };
+                for nf in consistent_traction_forces_tet10(
+                    &t10,
+                    |p| point_on_face_bc(p, lbc.centroid, lbc.normal, &lbc.boundary_segments, tol),
+                    trac,
+                ) {
+                    *force_accum.entry(nf.node).or_insert(DVec3::ZERO) += nf.force;
+                }
+            }
+            let forces: Vec<NodalForce> = if force_accum.is_empty() {
+                consistent_traction_forces_tet10(
+                    &t10,
+                    |p| (p.x - x_max).abs() < tol,
+                    default_traction,
+                )
+            } else {
+                force_accum
+                    .into_iter()
+                    .map(|(node, force)| NodalForce { node, force })
+                    .collect()
+            };
+
             let stat = solve_tet10_static(&t10, mat, &supports, &forces)
                 .map_err(|e| format!("TET10 FEA failed: {e}"))?;
-            let modes = compute_tet10_modal_modes(&t10, mat, &supports, 2, 18)
+            let modes = compute_tet10_modal_modes(&t10, mat, &supports, 3, 18)
                 .unwrap_or_default();
             let freqs: Vec<f64> = modes.iter().map(|m| m.fundamental_freq_hz).collect();
+            let bc_tag = if using_custom_bcs { "face-BCs" } else { "auto-cantilever" };
             let msg = format!(
-                "TET10 Static ({} tets): max_u={:.3e} · σ_vM={:.1} MPa · f1={:.1} Hz",
+                "TET10 Static ({} tets, {bc_tag}): max_u={:.3e} · σ_vM={:.1} MPa · f1={:.1} Hz",
                 t10.tets.len(),
                 stat.max_displacement,
                 stat.max_von_mises / 1.0e6,
@@ -2152,28 +2496,66 @@ impl FeaState {
             );
             self.tet_mesh = Some(mesh);
             self.static_res = Some(stat);
+            self.modal_results = modes;
             self.modal_freqs_hz = freqs;
-            self.contour_field = FeaContourField::VonMises;
+            self.active_mode_idx = 0;
+            if self.contour_field == FeaContourField::Thermal {
+                self.contour_field = FeaContourField::VonMises;
+            }
             self.show_contour_mesh = true;
             self.last_summary = msg.clone();
             Ok(msg)
         } else {
-            let supports: Vec<_> = mesh
-                .nodes_where(|p| (p.x - x_min).abs() < tol)
-                .into_iter()
-                .map(FixedSupport::clamp_all)
-                .collect();
-            let forces = consistent_traction_forces(
-                &mesh,
-                |p| (p.x - x_max).abs() < tol,
-                traction,
-            );
+            let mut sup_nodes: HashSet<usize> = HashSet::new();
+            for bc in &body_fixed {
+                for ni in mesh.nodes_where(|p| {
+                    point_on_face_bc(p, bc.centroid, bc.normal, &bc.boundary_segments, tol)
+                }) {
+                    sup_nodes.insert(ni);
+                }
+            }
+            if sup_nodes.is_empty() {
+                for ni in mesh.nodes_where(|p| (p.x - x_min).abs() < tol) {
+                    sup_nodes.insert(ni);
+                }
+            }
+            let supports: Vec<_> = sup_nodes.into_iter().map(FixedSupport::clamp_all).collect();
+
+            let mut force_accum: HashMap<usize, DVec3> = HashMap::new();
+            for lbc in &body_loads {
+                let trac = match lbc.kind {
+                    FeaLoadKind::PressureNormal { mpa } => -lbc.normal * (mpa * 1.0e6),
+                    FeaLoadKind::ForceVector { traction_mpa } => traction_mpa * 1.0e6,
+                };
+                for nf in consistent_traction_forces(
+                    &mesh,
+                    |p| point_on_face_bc(p, lbc.centroid, lbc.normal, &lbc.boundary_segments, tol),
+                    trac,
+                ) {
+                    *force_accum.entry(nf.node).or_insert(DVec3::ZERO) += nf.force;
+                }
+            }
+            let forces: Vec<NodalForce> = if force_accum.is_empty() {
+                consistent_traction_forces(
+                    &mesh,
+                    |p| (p.x - x_max).abs() < tol,
+                    default_traction,
+                )
+            } else {
+                force_accum
+                    .into_iter()
+                    .map(|(node, force)| NodalForce { node, force })
+                    .collect()
+            };
+
             let stat = solve_linear_static(&mesh, mat, &supports, &forces)
                 .map_err(|e| format!("TET4 FEA failed: {e}"))?;
-            let modal = compute_fundamental_frequency_hz(&mesh, mat, &supports, 20).ok();
-            let freqs = modal.map(|m| vec![m.fundamental_freq_hz]).unwrap_or_default();
+            let modes = compute_tet4_modal_modes(&mesh, mat, &supports, 3, 18)
+                .unwrap_or_default();
+            let freqs: Vec<f64> = modes.iter().map(|m| m.fundamental_freq_hz).collect();
+            let bc_tag = if using_custom_bcs { "face-BCs" } else { "auto-cantilever" };
             let msg = format!(
-                "TET4 Static ({} tets): max_u={:.3e} · σ_vM={:.1} MPa · f1={:.1} Hz",
+                "TET4 Static ({} tets, {bc_tag}): max_u={:.3e} · σ_vM={:.1} MPa · f1={:.1} Hz",
                 mesh.tets.len(),
                 stat.max_displacement,
                 stat.max_von_mises / 1.0e6,
@@ -2181,8 +2563,12 @@ impl FeaState {
             );
             self.tet_mesh = Some(mesh);
             self.static_res = Some(stat);
+            self.modal_results = modes;
             self.modal_freqs_hz = freqs;
-            self.contour_field = FeaContourField::VonMises;
+            self.active_mode_idx = 0;
+            if self.contour_field == FeaContourField::Thermal {
+                self.contour_field = FeaContourField::VonMises;
+            }
             self.show_contour_mesh = true;
             self.last_summary = msg.clone();
             Ok(msg)
@@ -2190,22 +2576,54 @@ impl FeaState {
     }
 
     pub fn run_thermal(&mut self, body: &SceneBody) -> Result<String, String> {
-        let mesh = generate_box_tet_mesh(body.cache.aabb_min, body.cache.aabb_max, 8, 2, 2);
+        let mesh = match &body.kind {
+            BodyKind::SolidBRep { brep, solid } => {
+                let diag = (body.cache.aabb_max - body.cache.aabb_min).length().max(0.5);
+                generate_brep_tet_mesh(brep, *solid, (diag / 7.5).max(0.25))
+                    .unwrap_or_else(|| generate_box_tet_mesh(body.cache.aabb_min, body.cache.aabb_max, 8, 2, 2))
+            }
+            _ => generate_box_tet_mesh(body.cache.aabb_min, body.cache.aabb_max, 8, 2, 2),
+        };
+        let diag = (body.cache.aabb_max - body.cache.aabb_min).length().max(0.5);
         let x_min = body.cache.aabb_min.x;
         let x_max = body.cache.aabb_max.x;
-        let tol = ((x_max - x_min) * 0.03).max(1e-4);
+        let tol = ((x_max - x_min) * 0.03).max(diag * 0.02).max(1e-3);
+
+        let body_therm: Vec<&FeaThermalFaceBc> = self
+            .thermal_faces
+            .iter()
+            .filter(|b| b.body_id == body.id)
+            .collect();
         let mut bcs = Vec::new();
-        for ni in mesh.nodes_where(|p| (p.x - x_min).abs() < tol) {
-            bcs.push(FixedTemperature {
-                node: ni,
-                temp_k: self.temp_cold_k,
-            });
+        let mut assigned_nodes: HashSet<usize> = HashSet::new();
+        if body_therm.len() >= 2 {
+            for tbc in &body_therm {
+                for ni in mesh.nodes_where(|p| {
+                    point_on_face_bc(p, tbc.centroid, tbc.normal, &tbc.boundary_segments, tol)
+                }) {
+                    if assigned_nodes.insert(ni) {
+                        bcs.push(FixedTemperature {
+                            node: ni,
+                            temp_k: tbc.temp_k,
+                        });
+                    }
+                }
+            }
         }
-        for ni in mesh.nodes_where(|p| (p.x - x_max).abs() < tol) {
-            bcs.push(FixedTemperature {
-                node: ni,
-                temp_k: self.temp_hot_k,
-            });
+        if bcs.len() < 2 {
+            bcs.clear();
+            for ni in mesh.nodes_where(|p| (p.x - x_min).abs() < tol) {
+                bcs.push(FixedTemperature {
+                    node: ni,
+                    temp_k: self.temp_cold_k,
+                });
+            }
+            for ni in mesh.nodes_where(|p| (p.x - x_max).abs() < tol) {
+                bcs.push(FixedTemperature {
+                    node: ni,
+                    temp_k: self.temp_hot_k,
+                });
+            }
         }
         let tmat = match self.material_idx {
             1 => ThermalMaterial::ALUMINUM_6061,
@@ -2219,8 +2637,39 @@ impl FeaState {
             .iter()
             .map(|q| q.length())
             .fold(0.0_f64, f64::max);
+
+        // Optional coupled thermo-mechanical thermal expansion & thermal stress solve
+        let mut coupled_note = String::new();
+        if self.coupled_thermo_mech {
+            let mut sup_nodes: HashSet<usize> = HashSet::new();
+            for bc in self.fixed_faces.iter().filter(|b| b.body_id == body.id) {
+                for ni in mesh.nodes_where(|p| {
+                    point_on_face_bc(p, bc.centroid, bc.normal, &bc.boundary_segments, tol)
+                }) {
+                    sup_nodes.insert(ni);
+                }
+            }
+            if sup_nodes.is_empty() {
+                for ni in mesh.nodes_where(|p| (p.x - x_min).abs() < tol) {
+                    sup_nodes.insert(ni);
+                }
+            }
+            let supports: Vec<_> = sup_nodes.into_iter().map(FixedSupport::clamp_all).collect();
+            if let Ok(tm_stat) = solve_thermo_mechanical_static(
+                &mesh,
+                self.material(),
+                tmat,
+                &res.temperatures_k,
+                &supports,
+                &[],
+            ) {
+                coupled_note = format!(" · σ_th={:.1} MPa", tm_stat.max_von_mises / 1.0e6);
+                self.static_res = Some(tm_stat);
+            }
+        }
+
         let msg = format!(
-            "Thermal 3D: T=[{:.1}..{:.1}] K · max |q|={:.1} W/m²",
+            "Thermal 3D: T=[{:.1}..{:.1}] K · max |q|={:.1} W/m²{coupled_note}",
             res.min_temp_k, res.max_temp_k, max_flux
         );
         self.tet_mesh = Some(mesh);
@@ -2231,8 +2680,87 @@ impl FeaState {
         Ok(msg)
     }
 
+    #[cfg(test)]
     pub fn run_simp_topopt(&mut self) -> Result<String, String> {
-        let (nx, ny, nz) = (10, 4, 4);
+        self.run_simp_topopt_for_body(None)
+    }
+
+    pub fn run_simp_topopt_for_body(&mut self, body: Option<&SceneBody>) -> Result<String, String> {
+        let (dmin, dmax, nx, ny, nz, custom_body_id) = if let Some(b) = body
+            && self.topopt_use_body_domain
+        {
+            let size = b.cache.aabb_max - b.cache.aabb_min;
+            let max_s = size.x.max(size.y).max(size.z).max(1e-3);
+            let nx = ((size.x / max_s) * 10.0).round().clamp(4.0, 10.0) as usize;
+            let ny = ((size.y / max_s) * 10.0).round().clamp(3.0, 6.0) as usize;
+            let nz = ((size.z / max_s) * 10.0).round().clamp(3.0, 6.0) as usize;
+            (b.cache.aabb_min, b.cache.aabb_max, nx, ny, nz, Some(b.id))
+        } else {
+            (
+                DVec3::new(-4.0, -1.6, 0.0),
+                DVec3::new(4.0, 1.6, 3.2),
+                10usize,
+                4usize,
+                4usize,
+                None,
+            )
+        };
+
+        let size = dmax - dmin;
+        let voxel_tol = (size.x / nx as f64)
+            .max(size.y / ny as f64)
+            .max(size.z / nz as f64)
+            * 0.65;
+        let node_pt = |ix: usize, iy: usize, iz: usize| -> DVec3 {
+            DVec3::new(
+                dmin.x + size.x * (ix as f64 / nx as f64),
+                dmin.y + size.y * (iy as f64 / ny as f64),
+                dmin.z + size.z * (iz as f64 / nz as f64),
+            )
+        };
+
+        let body_fixed: Vec<FeaFixedFaceBc> = custom_body_id
+            .map(|bid| {
+                self.fixed_faces
+                    .iter()
+                    .filter(|b| b.body_id == bid)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let body_loads: Vec<FeaLoadFaceBc> = custom_body_id
+            .map(|bid| {
+                self.load_faces
+                    .iter()
+                    .filter(|b| b.body_id == bid)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Check whether face-picked BCs actually hit voxel grid nodes; otherwise gracefully fall back
+        let mut custom_fixed_hits = 0usize;
+        let mut custom_load_hits = 0usize;
+        for iz in 0..=nz {
+            for iy in 0..=ny {
+                for ix in 0..=nx {
+                    let p = node_pt(ix, iy, iz);
+                    if body_fixed.iter().any(|bc| {
+                        point_on_face_bc(p, bc.centroid, bc.normal, &bc.boundary_segments, voxel_tol)
+                    }) {
+                        custom_fixed_hits += 1;
+                    }
+                    if body_loads.iter().any(|bc| {
+                        point_on_face_bc(p, bc.centroid, bc.normal, &bc.boundary_segments, voxel_tol)
+                    }) {
+                        custom_load_hits += 1;
+                    }
+                }
+            }
+        }
+        let use_custom_fixed = custom_fixed_hits >= 4;
+        let use_custom_loads = custom_load_hits >= 1;
+
         let cfg = SimpConfig {
             volume_fraction: self.simp_vol_frac.clamp(0.20, 0.75),
             iterations: self.simp_iters.clamp(5, 16),
@@ -2242,11 +2770,40 @@ impl FeaState {
             nx,
             ny,
             nz,
-            DVec3::new(-4.0, -1.6, 0.0),
-            DVec3::new(4.0, 1.6, 3.2),
-            |ix, _, _| ix == 0,
-            |ix, _, iz| {
-                if ix == nx && iz == 0 {
+            dmin,
+            dmax,
+            |ix, iy, iz| {
+                if use_custom_fixed {
+                    let p = node_pt(ix, iy, iz);
+                    body_fixed.iter().any(|bc| {
+                        point_on_face_bc(p, bc.centroid, bc.normal, &bc.boundary_segments, voxel_tol)
+                    })
+                } else {
+                    ix == 0
+                }
+            },
+            |ix, iy, iz| {
+                if use_custom_loads {
+                    let p = node_pt(ix, iy, iz);
+                    let mut sum = DVec3::ZERO;
+                    let mut hit = false;
+                    for bc in &body_loads {
+                        if point_on_face_bc(p, bc.centroid, bc.normal, &bc.boundary_segments, voxel_tol)
+                        {
+                            let f = match bc.kind {
+                                FeaLoadKind::PressureNormal { mpa } => -bc.normal * mpa.max(0.1),
+                                FeaLoadKind::ForceVector { traction_mpa } => traction_mpa,
+                            };
+                            sum += f;
+                            hit = true;
+                        }
+                    }
+                    if hit && sum.length_squared() > 1e-12 {
+                        Some(sum.normalize())
+                    } else {
+                        None
+                    }
+                } else if ix == nx && iz == 0 {
                     Some(DVec3::new(0.0, 0.0, -1.0))
                 } else {
                     None
@@ -2257,7 +2814,7 @@ impl FeaState {
         .map_err(|e| format!("SIMP TopOpt failed: {e}"))?;
         let drop_pct = (1.0 - res.final_compliance / res.initial_compliance.max(1e-12)) * 100.0;
         let msg = format!(
-            "SIMP 3D ({} iters): compliance -{drop_pct:.1}% · vol frac {:.2}",
+            "SIMP 3D ({nx}×{ny}×{nz}, {} iters): compliance -{drop_pct:.1}% · vol frac {:.2}",
             res.compliance_history.len(),
             res.realized_volume_fraction
         );
@@ -2270,16 +2827,64 @@ impl FeaState {
         let Some(top) = &self.topopt_res else {
             return Err("Run 3D SIMP Topology Optimization first".into());
         };
-        let mesh = top.extract_smooth_mesh(0.5, 22, 10, 10);
+        let mesh = top.extract_taubin_smoothed_mesh(
+            self.topopt_iso_threshold,
+            24,
+            12,
+            12,
+            self.topopt_taubin_iters,
+        );
         let n_tris = mesh.triangles.len();
         let id = doc.insert_polygon_mesh(
             "SIMP Generative Bracket",
             mesh.positions,
             mesh.normals,
             mesh.triangles,
-            "3D SIMP TopOpt SDF",
+            "3D SIMP TopOpt Taubin-Smoothed SDF",
         );
-        Ok((id, format!("Inserted smooth organic SIMP bracket (#{id}, {n_tris} tris)")))
+        Ok((
+            id,
+            format!(
+                "Inserted Taubin-smoothed SIMP mesh (#{id}, {n_tris} tris, {} smooth passes)",
+                self.topopt_taubin_iters
+            ),
+        ))
+    }
+
+    /// Exports the Taubin-smoothed organic SIMP topology optimization result directly as a
+    /// watertight smooth-grouped editable **B-Rep solid** ready for Booleans, HLR Drawings & CAM!
+    pub fn insert_topopt_as_brep_into_doc(&self, doc: &mut StudioDoc) -> Result<(u64, String), String> {
+        let Some(top) = &self.topopt_res else {
+            return Err("Run 3D SIMP Topology Optimization first".into());
+        };
+        let raw = top.extract_taubin_smoothed_mesh(
+            self.topopt_iso_threshold,
+            20,
+            10,
+            10,
+            self.topopt_taubin_iters,
+        );
+        let (mut pos, mut tris, _) = repair_mesh(&raw.positions, &raw.triangles, 1e-5);
+        if tris.len() > 1400 {
+            let (qp, qt) = simplify_mesh_qem(&pos, &tris, 1200);
+            let (rp, rt, diag) = repair_mesh(&qp, &qt, 1e-5);
+            if diag.is_watertight_manifold && rt.len() >= 12 {
+                pos = rp;
+                tris = rt;
+            }
+        }
+        let mut brep = BRep::new();
+        let sg = brep.alloc_surface_group();
+        if let Some(sid) = brep.from_closed_mesh(&pos, &tris, sg, FeatureId(997)) {
+            let n_faces = tris.len();
+            let id = doc.insert_brep_solid("SIMP Generative B-Rep", brep, sid);
+            Ok((
+                id,
+                format!("Exported Taubin-smoothed SIMP Generative B-Rep (#{id}, {n_faces} faces)"),
+            ))
+        } else {
+            self.insert_topopt_mesh_into_doc(doc)
+        }
     }
 }
 
@@ -2522,6 +3127,7 @@ impl EngineeringState {
                 min_val: -self.inspect.min_draft_deg,
                 max_val: self.inspect.min_draft_deg,
                 is_thermal: false,
+                is_safety_factor: false,
                 is_draft: true,
                 draft_min_deg: self.inspect.min_draft_deg as f32,
                 badge: Some((format!("min {:.1}°", self.inspect.min_draft_deg), GREEN)),
@@ -2537,6 +3143,7 @@ impl EngineeringState {
                             min_val: th.min_temp_k,
                             max_val: th.max_temp_k,
                             is_thermal: true,
+                            is_safety_factor: false,
                             is_draft: false,
                             draft_min_deg: 0.0,
                             badge: Some(("THERMAL".into(), ORANGE)),
@@ -2552,9 +3159,50 @@ impl EngineeringState {
                             min_val: 0.0,
                             max_val: st.max_displacement * u_f,
                             is_thermal: false,
+                            is_safety_factor: false,
                             is_draft: false,
                             draft_min_deg: 0.0,
                             badge: Some((format!("×{:.0}", self.fea.deform_scale), TEAL)),
+                        });
+                    }
+                }
+                FeaContourField::SafetyFactor => {
+                    if let Some(sf) = self.fea.safety_factor() {
+                        let col = if sf >= 2.0 { GREEN } else if sf >= 1.2 { GOLD } else { RED };
+                        return Some(ContourLegendInfo {
+                            title: "Safety Factor (σ_y / σ_vM)".into(),
+                            unit_label: "SF".into(),
+                            min_val: 0.0,
+                            max_val: 10.0,
+                            is_thermal: false,
+                            is_safety_factor: true,
+                            is_draft: false,
+                            draft_min_deg: 0.0,
+                            badge: Some((format!("Min {sf:.2}"), col)),
+                        });
+                    }
+                }
+                FeaContourField::ModalMode => {
+                    if let Some(m) = self
+                        .fea
+                        .modal_results
+                        .get(self.fea.active_mode_idx)
+                        .or_else(|| self.fea.modal_results.first())
+                    {
+                        let idx = self
+                            .fea
+                            .active_mode_idx
+                            .min(self.fea.modal_results.len().saturating_sub(1));
+                        return Some(ContourLegendInfo {
+                            title: format!("Modal Mode {} Vibration", idx + 1),
+                            unit_label: "|φ|".into(),
+                            min_val: 0.0,
+                            max_val: 1.0,
+                            is_thermal: false,
+                            is_safety_factor: false,
+                            is_draft: false,
+                            draft_min_deg: 0.0,
+                            badge: Some((format!("f{}={:.1} Hz", idx + 1, m.fundamental_freq_hz), VIOLET)),
                         });
                     }
                 }
@@ -2570,6 +3218,7 @@ impl EngineeringState {
                             min_val: 0.0,
                             max_val: st.max_von_mises / 1.0e6,
                             is_thermal: false,
+                            is_safety_factor: false,
                             is_draft: false,
                             draft_min_deg: 0.0,
                             badge,
@@ -2698,68 +3347,118 @@ impl EngineeringState {
             }
         }
 
-        // 2. Shaded 3D FEA / Thermal Color-Mapped Contour Mesh + Deformed Wireframe Overlay
-        if self.workbench == ActiveWorkbench::Fea
-            && let Some(mesh) = &self.fea.tet_mesh
-        {
-            let anim_mult = if self.fea.animate_load {
-                0.5 + 0.5 * f64::from((elapsed_sec * 3.2).sin())
-            } else {
-                1.0
-            };
-            let eff_scale = self.fea.deform_scale * anim_mult;
-            let disp = if self.fea.contour_field != FeaContourField::Thermal {
-                self.fea.static_res.as_ref().map(|r| &r.displacements)
-            } else {
-                None
-            };
-
-            if self.fea.show_contour_mesh {
-                emit_fea_contour_mesh(
-                    mesh,
-                    self.fea.contour_field,
-                    self.fea.static_res.as_ref(),
-                    self.fea.thermal_res.as_ref(),
-                    eff_scale,
-                    dyn_color_tris,
-                );
+        // 2. FEA 3D Boundary Condition Glyphs + Shaded Contour Mesh (von Mises / Disp / Safety Factor / Modal / Thermal)
+        if self.workbench == ActiveWorkbench::Fea {
+            if self.fea.show_bc_glyphs {
+                emit_fea_bc_glyphs(&self.fea, doc, dyn_lines, dyn_points);
             }
 
-            if self.fea.show_overlay {
-                let mut undeformed = Vec::new();
-                let mut deformed = Vec::new();
-                for &[a, b, c, d] in &mesh.tets {
-                    for (u, v) in [(a, b), (b, c), (c, a), (a, d), (b, d), (c, d)] {
-                        undeformed.push([mesh.nodes[u], mesh.nodes[v]]);
-                        if let Some(ds) = disp
-                            && u < ds.len()
-                            && v < ds.len()
-                        {
-                            deformed.push([mesh.nodes[u] + ds[u] * eff_scale, mesh.nodes[v] + ds[v] * eff_scale]);
+            if let Some(mesh) = &self.fea.tet_mesh {
+                let active_modal = self
+                    .fea
+                    .modal_results
+                    .get(self.fea.active_mode_idx)
+                    .or_else(|| self.fea.modal_results.first());
+
+                let (disp_slice, eff_scale): (Option<&[DVec3]>, f64) = match self.fea.contour_field {
+                    FeaContourField::ModalMode => {
+                        let mut bmin = DVec3::splat(f64::INFINITY);
+                        let mut bmax = DVec3::splat(f64::NEG_INFINITY);
+                        for &p in &mesh.nodes {
+                            bmin = DVec3::new(bmin.x.min(p.x), bmin.y.min(p.y), bmin.z.min(p.z));
+                            bmax = DVec3::new(bmax.x.max(p.x), bmax.y.max(p.y), bmax.z.max(p.z));
+                        }
+                        let diag = (bmax - bmin).length().max(0.5);
+                        let phase = if self.fea.animate_load {
+                            f64::from((elapsed_sec * 5.2).sin())
+                        } else {
+                            1.0
+                        };
+                        (
+                            active_modal.map(|m| m.mode_shape.as_slice()),
+                            diag * 0.14 * phase,
+                        )
+                    }
+                    FeaContourField::Thermal => {
+                        if self.fea.coupled_thermo_mech {
+                            let anim_mult = if self.fea.animate_load {
+                                0.5 + 0.5 * f64::from((elapsed_sec * 3.2).sin())
+                            } else {
+                                1.0
+                            };
+                            (
+                                self.fea.static_res.as_ref().map(|r| r.displacements.as_slice()),
+                                self.fea.deform_scale * 0.25 * anim_mult,
+                            )
+                        } else {
+                            (None, 0.0)
                         }
                     }
-                }
-                if !undeformed.is_empty() {
-                    dyn_lines.push(DynamicLineBatch {
-                        segments: undeformed,
-                        model: MAT4_IDENTITY,
-                        color: [0.65, 0.72, 0.85, 0.28],
-                        width_px: 1.0,
-                        depth_test: true,
-                    });
-                }
-                if !deformed.is_empty() {
-                    dyn_lines.push(DynamicLineBatch {
-                        segments: deformed,
-                        model: MAT4_IDENTITY,
-                        color: if self.fea.show_contour_mesh {
-                            [0.10, 0.14, 0.22, 0.48]
+                    _ => {
+                        let anim_mult = if self.fea.animate_load {
+                            0.5 + 0.5 * f64::from((elapsed_sec * 3.2).sin())
                         } else {
-                            [0.98, 0.38, 0.42, 0.88]
-                        },
-                        width_px: if self.fea.show_contour_mesh { 1.1 } else { 1.5 },
-                        depth_test: true,
-                    });
+                            1.0
+                        };
+                        (
+                            self.fea.static_res.as_ref().map(|r| r.displacements.as_slice()),
+                            self.fea.deform_scale * anim_mult,
+                        )
+                    }
+                };
+
+                if self.fea.show_contour_mesh {
+                    emit_fea_contour_mesh(
+                        mesh,
+                        self.fea.contour_field,
+                        self.fea.static_res.as_ref(),
+                        active_modal,
+                        self.fea.thermal_res.as_ref(),
+                        self.fea.yield_strength_mpa(),
+                        eff_scale,
+                        dyn_color_tris,
+                    );
+                }
+
+                if self.fea.show_overlay {
+                    let mut undeformed = Vec::new();
+                    let mut deformed = Vec::new();
+                    for &[a, b, c, d] in &mesh.tets {
+                        for (u, v) in [(a, b), (b, c), (c, a), (a, d), (b, d), (c, d)] {
+                            undeformed.push([mesh.nodes[u], mesh.nodes[v]]);
+                            if let Some(ds) = disp_slice
+                                && u < ds.len()
+                                && v < ds.len()
+                            {
+                                deformed.push([
+                                    mesh.nodes[u] + ds[u] * eff_scale,
+                                    mesh.nodes[v] + ds[v] * eff_scale,
+                                ]);
+                            }
+                        }
+                    }
+                    if !undeformed.is_empty() {
+                        dyn_lines.push(DynamicLineBatch {
+                            segments: undeformed,
+                            model: MAT4_IDENTITY,
+                            color: [0.65, 0.72, 0.85, 0.28],
+                            width_px: 1.0,
+                            depth_test: true,
+                        });
+                    }
+                    if !deformed.is_empty() {
+                        dyn_lines.push(DynamicLineBatch {
+                            segments: deformed,
+                            model: MAT4_IDENTITY,
+                            color: if self.fea.show_contour_mesh {
+                                [0.10, 0.14, 0.22, 0.48]
+                            } else {
+                                [0.98, 0.38, 0.42, 0.88]
+                            },
+                            width_px: if self.fea.show_contour_mesh { 1.1 } else { 1.5 },
+                            depth_test: true,
+                        });
+                    }
                 }
             }
         }
@@ -3208,13 +3907,244 @@ pub fn thermal_rgba(t: f64, alpha: f32) -> [f32; 4] {
     ]
 }
 
+/// Evaluates inverted engineering Safety Factor color ramp (`0.0` critical crimson → `1.0` safe deep blue).
+pub fn safety_factor_rgba(t: f64, alpha: f32) -> [f32; 4] {
+    let t = t.clamp(0.0, 1.0) as f32;
+    let stops: [[f32; 3]; 5] = [
+        [0.92, 0.12, 0.14], // SF ~ 0..1 (Yielding / Critical)
+        [0.98, 0.56, 0.12], // SF ~ 1.5..2.5 (Marginal)
+        [0.96, 0.86, 0.18], // SF ~ 3..5 (Caution)
+        [0.16, 0.84, 0.44], // SF ~ 5..8 (Safe)
+        [0.12, 0.42, 0.92], // SF >= 10 (Over-designed)
+    ];
+    let s = (t * 4.0).min(3.9999);
+    let i = s.floor() as usize;
+    let f = s - i as f32;
+    let a = stops[i];
+    let b = stops[i + 1];
+    [
+        a[0] + (b[0] - a[0]) * f,
+        a[1] + (b[1] - a[1]) * f,
+        a[2] + (b[2] - a[2]) * f,
+        alpha,
+    ]
+}
+
+fn orthonormal_basis(dir: DVec3) -> (DVec3, DVec3) {
+    let n = if dir.length_squared() > 1e-12 {
+        dir.normalize()
+    } else {
+        DVec3::Z
+    };
+    let ref_v = if n.x.abs() < 0.85 { DVec3::X } else { DVec3::Y };
+    let u = n.cross(ref_v).normalize();
+    let v = n.cross(u).normalize();
+    (u, v)
+}
+
+fn push_3d_arrow(segs: &mut Vec<[DVec3; 2]>, tip: DVec3, dir: DVec3, len: f64) {
+    let d = if dir.length_squared() > 1e-12 {
+        dir.normalize()
+    } else {
+        -DVec3::Z
+    };
+    let tail = tip - d * len;
+    let (u, v) = orthonormal_basis(d);
+    let head = len * 0.28;
+    let rad = len * 0.12;
+    let base = tip - d * head;
+    segs.push([tail, tip]);
+    segs.push([tip, base + u * rad]);
+    segs.push([tip, base - u * rad]);
+    segs.push([tip, base + v * rad]);
+    segs.push([tip, base - v * rad]);
+}
+
+/// Emits crisp 3D CAD/CAE Boundary Condition glyphs directly on picked scene B-Rep faces:
+/// - Emerald green clamp tripods & outlines for Fixed Supports
+/// - Crimson/gold 3D Force/Pressure arrows distributed on loaded faces
+/// - Cyan (cold) / incandescent orange (hot) outlines & pins for Thermal BCs
+fn emit_fea_bc_glyphs(
+    fea: &FeaState,
+    doc: &StudioDoc,
+    dyn_lines: &mut Vec<DynamicLineBatch>,
+    dyn_points: &mut Vec<DynamicPointBatch>,
+) {
+    let glyph_len = |bid: u64| -> f64 {
+        doc.bodies
+            .iter()
+            .find(|b| b.id == bid)
+            .map(|b| ((b.cache.aabb_max - b.cache.aabb_min).length() * 0.16).clamp(0.35, 1.4))
+            .unwrap_or(0.65)
+    };
+
+    // 1. Fixed Supports (Emerald Green clamp anchor pyramids + face border)
+    let mut fix_segs = Vec::new();
+    let mut fix_pts = Vec::new();
+    for bc in &fea.fixed_faces {
+        if !doc.bodies.iter().any(|b| b.id == bc.body_id && b.visible) {
+            continue;
+        }
+        fix_segs.extend_from_slice(&bc.boundary_segments);
+        let len = glyph_len(bc.body_id) * 0.55;
+        let (u, v) = orthonormal_basis(bc.normal);
+        let mut anchors = vec![bc.centroid];
+        for seg in bc.boundary_segments.iter().step_by((bc.boundary_segments.len() / 4).max(1)).take(4) {
+            anchors.push((seg[0] + seg[1]) * 0.5);
+        }
+        for c in anchors {
+            let base = c + bc.normal * len;
+            let r = len * 0.45;
+            let k0 = base + u * r;
+            let k1 = base - u * r;
+            let k2 = base + v * r;
+            let k3 = base - v * r;
+            fix_segs.push([c, k0]);
+            fix_segs.push([c, k1]);
+            fix_segs.push([c, k2]);
+            fix_segs.push([c, k3]);
+            fix_segs.push([k0, k2]);
+            fix_segs.push([k2, k1]);
+            fix_segs.push([k1, k3]);
+            fix_segs.push([k3, k0]);
+            fix_pts.push(c);
+        }
+    }
+    if !fix_segs.is_empty() {
+        dyn_lines.push(DynamicLineBatch {
+            segments: fix_segs,
+            model: MAT4_IDENTITY,
+            color: [0.16, 0.92, 0.54, 0.96],
+            width_px: 2.3,
+            depth_test: false,
+        });
+        dyn_points.push(DynamicPointBatch {
+            points: fix_pts,
+            color: [0.16, 0.92, 0.54, 1.0],
+            size_px: 7.5,
+        });
+    }
+
+    // 2. Mechanical Force / Normal Pressure Loads (Bold 3D distributed arrows)
+    let mut press_segs = Vec::new();
+    let mut press_pts = Vec::new();
+    let mut force_segs = Vec::new();
+    let mut force_pts = Vec::new();
+    for bc in &fea.load_faces {
+        if !doc.bodies.iter().any(|b| b.id == bc.body_id && b.visible) {
+            continue;
+        }
+        let len = glyph_len(bc.body_id);
+        let (dir, is_press) = match bc.kind {
+            FeaLoadKind::PressureNormal { .. } => (-bc.normal, true),
+            FeaLoadKind::ForceVector { traction_mpa } => (traction_mpa, false),
+        };
+        let (segs, pts) = if is_press {
+            (&mut press_segs, &mut press_pts)
+        } else {
+            (&mut force_segs, &mut force_pts)
+        };
+        segs.extend_from_slice(&bc.boundary_segments);
+        let mut tips = vec![bc.centroid];
+        for seg in bc.boundary_segments.iter().step_by((bc.boundary_segments.len() / 4).max(1)).take(4) {
+            let mid = (seg[0] + seg[1]) * 0.5;
+            tips.push(bc.centroid * 0.45 + mid * 0.55);
+        }
+        for tip in tips {
+            push_3d_arrow(segs, tip, dir, len);
+            pts.push(tip);
+        }
+    }
+    if !press_segs.is_empty() {
+        dyn_lines.push(DynamicLineBatch {
+            segments: press_segs,
+            model: MAT4_IDENTITY,
+            color: [1.0, 0.28, 0.28, 0.98],
+            width_px: 2.6,
+            depth_test: false,
+        });
+        dyn_points.push(DynamicPointBatch {
+            points: press_pts,
+            color: [1.0, 0.28, 0.28, 1.0],
+            size_px: 7.0,
+        });
+    }
+    if !force_segs.is_empty() {
+        dyn_lines.push(DynamicLineBatch {
+            segments: force_segs,
+            model: MAT4_IDENTITY,
+            color: [1.0, 0.78, 0.16, 0.98],
+            width_px: 2.6,
+            depth_test: false,
+        });
+        dyn_points.push(DynamicPointBatch {
+            points: force_pts,
+            color: [1.0, 0.78, 0.16, 1.0],
+            size_px: 7.0,
+        });
+    }
+
+    // 3. Thermal Face BCs (Cold Cyan vs Hot Incandescent Orange)
+    let mut cold_segs = Vec::new();
+    let mut cold_pts = Vec::new();
+    let mut hot_segs = Vec::new();
+    let mut hot_pts = Vec::new();
+    for bc in &fea.thermal_faces {
+        if !doc.bodies.iter().any(|b| b.id == bc.body_id && b.visible) {
+            continue;
+        }
+        let is_hot = bc.temp_k >= 0.5 * (fea.temp_cold_k + fea.temp_hot_k);
+        let (segs, pts) = if is_hot {
+            (&mut hot_segs, &mut hot_pts)
+        } else {
+            (&mut cold_segs, &mut cold_pts)
+        };
+        segs.extend_from_slice(&bc.boundary_segments);
+        let len = glyph_len(bc.body_id) * 0.45;
+        segs.push([bc.centroid, bc.centroid + bc.normal * len]);
+        pts.push(bc.centroid);
+    }
+    if !cold_segs.is_empty() {
+        dyn_lines.push(DynamicLineBatch {
+            segments: cold_segs,
+            model: MAT4_IDENTITY,
+            color: [0.16, 0.86, 1.0, 0.96],
+            width_px: 2.5,
+            depth_test: false,
+        });
+        dyn_points.push(DynamicPointBatch {
+            points: cold_pts,
+            color: [0.16, 0.86, 1.0, 1.0],
+            size_px: 8.5,
+        });
+    }
+    if !hot_segs.is_empty() {
+        dyn_lines.push(DynamicLineBatch {
+            segments: hot_segs,
+            model: MAT4_IDENTITY,
+            color: [1.0, 0.44, 0.14, 0.96],
+            width_px: 2.5,
+            depth_test: false,
+        });
+        dyn_points.push(DynamicPointBatch {
+            points: hot_pts,
+            color: [1.0, 0.44, 0.14, 1.0],
+            size_px: 8.5,
+        });
+    }
+}
+
 /// Extracts outward-oriented exterior boundary triangles of `mesh` and emits per-vertex
-/// color-mapped `DynamicColorTri`s for 3D FEA von Mises stress, Displacement, or Fourier Thermal fields.
+/// color-mapped `DynamicColorTri`s for 3D FEA von Mises stress, Displacement, Safety Factor,
+/// Modal Vibration Mode, or Fourier Thermal fields.
+#[allow(clippy::too_many_arguments)]
 fn emit_fea_contour_mesh(
     mesh: &TetMesh,
     field: FeaContourField,
     static_res: Option<&FeaStaticResult>,
+    modal_res: Option<&ModalResult>,
     thermal_res: Option<&ThermalResult>,
+    yield_mpa: f64,
     deform_scale: f64,
     out: &mut Vec<DynamicColorTri>,
 ) {
@@ -3223,8 +4153,8 @@ fn emit_fea_contour_mesh(
         return;
     }
 
-    // Build per-node normalized [0..1] scalar field + optional displacement array
-    let (nodal_t, is_thermal, disp_opt): (Vec<f64>, bool, Option<&[DVec3]>) = match field {
+    // Build per-node normalized [0..1] scalar field + ramp kind (0=Turbo, 1=Thermal, 2=SafetyFactor) + disp
+    let (nodal_t, ramp_kind, disp_opt): (Vec<f64>, u8, Option<&[DVec3]>) = match field {
         FeaContourField::Thermal => {
             let Some(th) = thermal_res else { return };
             if th.temperatures_k.len() < n_nodes {
@@ -3234,7 +4164,14 @@ fn emit_fea_contour_mesh(
             let vals = (0..n_nodes)
                 .map(|i| ((th.temperatures_k[i] - th.min_temp_k) / span).clamp(0.0, 1.0))
                 .collect();
-            (vals, true, None)
+            let disp = if deform_scale.abs() > 1e-12 {
+                static_res
+                    .filter(|st| st.displacements.len() >= n_nodes)
+                    .map(|st| st.displacements.as_slice())
+            } else {
+                None
+            };
+            (vals, 1, disp)
         }
         FeaContourField::Displacement => {
             let Some(st) = static_res else { return };
@@ -3245,7 +4182,52 @@ fn emit_fea_contour_mesh(
             let vals = (0..n_nodes)
                 .map(|i| (st.displacements[i].length() / max_u).clamp(0.0, 1.0))
                 .collect();
-            (vals, false, Some(&st.displacements))
+            (vals, 0, Some(&st.displacements))
+        }
+        FeaContourField::ModalMode => {
+            let Some(m) = modal_res else { return };
+            if m.mode_shape.len() < n_nodes {
+                return;
+            }
+            let vals = (0..n_nodes)
+                .map(|i| m.mode_shape[i].length().clamp(0.0, 1.0))
+                .collect();
+            (vals, 0, Some(&m.mode_shape))
+        }
+        FeaContourField::SafetyFactor => {
+            let Some(st) = static_res else { return };
+            let mut sum = vec![0.0_f64; n_nodes];
+            let mut cnt = vec![0usize; n_nodes];
+            for (ti, &[a, b, c, d]) in mesh.tets.iter().enumerate() {
+                let vm = st.element_von_mises.get(ti).copied().unwrap_or(0.0);
+                for ni in [a, b, c, d] {
+                    if ni < n_nodes {
+                        sum[ni] += vm;
+                        cnt[ni] += 1;
+                    }
+                }
+            }
+            let vals = (0..n_nodes)
+                .map(|i| {
+                    let avg_mpa = if cnt[i] > 0 {
+                        (sum[i] / cnt[i] as f64) / 1.0e6
+                    } else {
+                        0.0
+                    };
+                    let sf = if avg_mpa > 1e-6 {
+                        (yield_mpa / avg_mpa).min(10.0)
+                    } else {
+                        10.0
+                    };
+                    (sf / 10.0).clamp(0.0, 1.0)
+                })
+                .collect();
+            let disp = if st.displacements.len() >= n_nodes {
+                Some(st.displacements.as_slice())
+            } else {
+                None
+            };
+            (vals, 2, disp)
         }
         FeaContourField::VonMises => {
             let Some(st) = static_res else { return };
@@ -3272,7 +4254,7 @@ fn emit_fea_contour_mesh(
             } else {
                 None
             };
-            (vals, false, disp)
+            (vals, 0, disp)
         }
     };
 
@@ -3324,10 +4306,10 @@ fn emit_fea_contour_mesh(
         }
         let col = |ni: usize| {
             let t = nodal_t.get(ni).copied().unwrap_or(0.0);
-            if is_thermal {
-                thermal_rgba(t, 0.96)
-            } else {
-                turbo_rgba(t, 0.96)
+            match ramp_kind {
+                1 => thermal_rgba(t, 0.96),
+                2 => safety_factor_rgba(t, 0.96),
+                _ => turbo_rgba(t, 0.96),
             }
         };
         out.push(DynamicColorTri {
