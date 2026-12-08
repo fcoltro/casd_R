@@ -1196,9 +1196,19 @@ impl StudioApp {
                                                 });
                                             }
                                             RibbonTab::Assembly => {
-                                                ribbon_group(ui, &theme, None, "SE(3) Assembly & GD&T", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Assembly, Some(IconAccent::Gold), "Solve Mates", false, "Solve SE(3) Lie-Algebra Gearbox Mates & Sweep").clicked() {
+                                                ribbon_group(ui, &theme, None, "Real Scene SE(3) Assembly", &mut open_group, &mut open_x, |ui| {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Assembly, Some(IconAccent::Gold), "Solve Mates", false, "Solve Real Scene SE(3) Multi-Body Mates").clicked() {
                                                         pending_wb_op = Some("asm_solve");
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::BooleanCut, Some(IconAccent::Red), "BVH Check", false, "Run All-Pairs BVH Interference & Minimum Clearance Check").clicked() {
+                                                        pending_wb_op = Some("asm_bvh");
+                                                    }
+                                                    let exp_on = self.eng.assembly.explode_factor > 0.01;
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Move, Some(IconAccent::Orange), "Explode", exp_on, "Toggle Live 60 FPS Exploded View (0% ↔ 70%)").clicked() {
+                                                        pending_wb_op = Some("asm_explode");
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::DrawingHlr, Some(IconAccent::Teal), "BOM Table", self.eng.assembly.bom_open, "Open Bill of Materials (BOM) Mass & Volume Table").clicked() {
+                                                        pending_wb_op = Some("asm_bom");
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::ToleranceGdt, Some(IconAccent::Gold), "GD&T Stack", false, "Run 10,000-Sample Monte-Carlo Tolerance Stack-Up").clicked() {
                                                         pending_wb_op = Some("asm_tol");
@@ -1583,14 +1593,38 @@ impl StudioApp {
             }
             "sm_dxf" => self.export_sheet_metal_dxf_dialog(),
             "asm_solve" => {
-                let msg = self.eng.assembly.solve_gearbox();
+                let msg = self.eng.assembly.solve_scene_assembly(&self.doc);
+                self.set_toast(msg, false);
+            }
+            "asm_bvh" => {
+                let msg = self.eng.assembly.check_scene_interference(&self.doc);
+                let has_hit = self.eng.assembly.scene_collisions.iter().any(|p| p.interfering);
+                self.set_toast(msg, has_hit);
+            }
+            "asm_explode" => {
+                if self.eng.assembly.explode_factor > 0.01 {
+                    self.eng.assembly.explode_factor = 0.0;
+                    self.set_toast("Collapsed Exploded View (0%)", false);
+                } else {
+                    self.eng.assembly.explode_factor = 0.70;
+                    self.set_toast("Exploded View active (70%) — adjust slider in Assembly Inspector", false);
+                }
+            }
+            "asm_bom" => {
+                let msg = self.eng.assembly.compute_bom(&self.doc);
+                self.eng.assembly.bom_open = !self.eng.assembly.bom_open;
                 self.set_toast(msg, false);
             }
             "asm_tol" => {
                 let msg = self.eng.assembly.run_tolerance_analysis();
                 self.set_toast(msg, false);
             }
-            "asm_step" => self.export_assembly_step_dialog(),
+            "asm_step" => {
+                if self.eng.assembly.assembly.is_none() {
+                    let _ = self.eng.assembly.solve_scene_assembly(&self.doc);
+                }
+                self.export_assembly_step_dialog();
+            }
             "draw_hlr" => {
                 if let Some(body) = target {
                     match self.eng.drawing.generate_for_body(&body) {

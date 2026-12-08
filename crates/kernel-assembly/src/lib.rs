@@ -14,7 +14,9 @@ pub mod step_assembly;
 pub mod tolerance;
 pub mod transform;
 
-pub use collision::{PairInterferenceReport, check_assembly_interference};
+pub use collision::{
+    PairInterferenceReport, check_assembly_interference, check_world_meshes_interference,
+};
 pub use kinematics::{KinematicStation, KinematicSweepReport, evaluate_kinematic_sweep};
 pub use solver::{
     Assembly, AssemblySolveReport, InstanceId, Mate3D, PartDefinition, PartId, PartInstance,

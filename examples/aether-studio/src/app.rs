@@ -1621,7 +1621,7 @@ impl StudioApp {
                 _ => {}
             }
         }
-        MAT4_IDENTITY
+        self.eng.assembly.body_assembly_transform(&self.doc, id)
     }
 
     /// Assembles the complete immutable `ViewportFrame` for `wgpu` rendering!
@@ -1699,12 +1699,16 @@ impl StudioApp {
             } else {
                 1.0
             };
+            let is_asm_colliding = self.eng.workbench == ActiveWorkbench::Assembly
+                && self.eng.assembly.is_body_colliding(b.id);
             let edge_color = if is_curve {
                 if s_idx.is_some() {
                     [1.0, 0.85, 0.24, 1.0]
                 } else {
                     [0.14, 0.78, 0.86, 0.96]
                 }
+            } else if is_asm_colliding {
+                [1.0, 0.18, 0.24, 1.0]
             } else if self.select_mode == SelectMode::Edge {
                 match self.theme_mode {
                     ThemeMode::Dark => [0.26, 0.62, 0.96, 0.90],
@@ -1717,7 +1721,7 @@ impl StudioApp {
             } else {
                 theme.edge_unselected
             };
-            let edge_width = if is_curve { 2.4 } else { 1.45 };
+            let edge_width = if is_curve || is_asm_colliding { 2.4 } else { 1.45 };
             let tan_edge_color = if s_idx == Some(0) {
                 theme.tan_edge_selected
             } else if s_idx.is_some() {
@@ -1923,10 +1927,15 @@ impl StudioApp {
         }
 
         // Live 3D Engineering Workbench Overlays (CAM playback + spindle marker, 3D Print layers + nozzle,
-        // Shaded FEA/Thermal contour meshes, Assembly wireframe, Principal Axes, Distance & Mold lines)
+        // Shaded FEA/Thermal contour meshes, Real-Scene Assembly Explode/BVH/Mates, Principal Axes, Distance & Mold)
         let mut dyn_color_tris = Vec::new();
-        self.eng
-            .emit_3d_overlays(&mut dyn_color_tris, &mut dyn_lines, &mut dyn_points, elapsed);
+        self.eng.emit_3d_overlays(
+            &self.doc,
+            &mut dyn_color_tris,
+            &mut dyn_lines,
+            &mut dyn_points,
+            elapsed,
+        );
 
         // Live 3D Section Cutaway Plane Contour Highlight & Cross-Section Area Computation
         if self.section_axis != 0 {
@@ -4763,6 +4772,111 @@ mod tests {
             let _ = show_sketch_hud(&c, &mut reopened.sketch, None, &theme, reopened.eng.unit, &reopened.eng.formulas);
         });
         assert!(!out.shapes.is_empty(), "Advanced 2D Sketcher HUD & previews must emit shapes cleanly");
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn real_scene_assembly_mates_bvh_interference_exploded_view_and_bom() {
+        use crate::workbenches::SceneMateKind;
+
+        // 1. Starter Scene All-Pairs BVH Interference & Minimum Clearance Check
+        //    (Starter scene has Machined Block intersecting Drill Cylinder + separated Shelled GCS Bracket!)
+        let mut app = StudioApp::new_headless();
+        app.set_workbench(ActiveWorkbench::Assembly);
+        let bvh_msg = app.eng.assembly.check_scene_interference(&app.doc);
+        assert!(bvh_msg.contains("collision"), "Starter scene must report Block↔Cylinder collision: {bvh_msg}");
+        assert_eq!(app.eng.assembly.scene_collisions.len(), 3, "3 visible bodies -> 3 distinct pairs");
+        let block_id = app.doc.bodies.iter().find(|b| b.name.contains("Block")).unwrap().id;
+        let cyl_id = app.doc.bodies.iter().find(|b| b.name.contains("Drill")).unwrap().id;
+        let bracket_id = app.doc.bodies.iter().find(|b| b.name.contains("Bracket")).unwrap().id;
+        assert!(app.eng.assembly.is_body_colliding(block_id));
+        assert!(app.eng.assembly.is_body_colliding(cyl_id));
+        assert!(!app.eng.assembly.is_body_colliding(bracket_id));
+        let cleared_pair = app
+            .eng
+            .assembly
+            .scene_collisions
+            .iter()
+            .find(|p| !p.interfering)
+            .expect("Bracket↔Block must have positive clearance");
+        assert!(cleared_pair.min_clearance > 0.5);
+
+        // 2. Live Non-Destructive Exploded View (0%–100%) + Grounded Anchor + 3D Trails
+        app.eng.assembly.toggle_ground(bracket_id);
+        assert!(app.eng.assembly.is_grounded(bracket_id));
+        app.eng.assembly.explode_factor = 0.8;
+        assert!(app.eng.assembly.explode_offset_for(&app.doc, bracket_id).length() < 1e-9);
+        assert!(app.eng.assembly.explode_offset_for(&app.doc, block_id).length() > 0.5);
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let exp_frame = app.build_viewport_frame(vp_rect);
+        // Colliding Block must get vivid crimson edge highlight & explode trails emitted!
+        let block_cmd = exp_frame.bodies.iter().find(|c| c.id == block_id).unwrap();
+        assert!(block_cmd.edge_color[0] > 0.9 && block_cmd.edge_color[1] < 0.3);
+        assert!(!exp_frame.dyn_lines.is_empty() && !exp_frame.dyn_points.is_empty());
+
+        // 3. Bill of Materials (BOM) Computation + RFC-4180 CSV Export
+        let bom_msg = app.eng.assembly.compute_bom(&app.doc);
+        assert!(bom_msg.contains("3 part(s)"));
+        assert_eq!(app.eng.assembly.bom_rows.len(), 3);
+        assert!(app.eng.assembly.bom_rows.iter().all(|r| r.volume > 0.5 && r.mass_g > 1.0));
+        let csv = app.eng.assembly.export_bom_csv();
+        assert!(csv.starts_with("Item,Part Name,Representation,Material"));
+        assert!(csv.contains("COLLISION") && csv.contains("Clear"));
+
+        // 4. Real Scene SE(3) Multi-Body Mates (Ground + Coincident + Driven Concentric Revolute + STEP Export)
+        let mut mate_app = StudioApp::new_headless();
+        assert!(mate_app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        assert!(mate_app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":1.0,"x":0,"y":0,"z":0}"#, false));
+        assert!(mate_app.exec_cmd(r#"{"op":"create_box","w":2.0,"d":2.0,"h":1.0,"x":4.0,"y":2.0,"z":3.5}"#, false));
+        let base_id = mate_app.doc.bodies[0].id;
+        let cap_id = mate_app.doc.bodies[1].id;
+        mate_app.eng.assembly.toggle_ground(base_id);
+
+        mate_app.eng.assembly.draft_mate_kind = SceneMateKind::Coincident;
+        mate_app.eng.assembly.draft_mate_axis = 2; // Z
+        mate_app.eng.assembly.draft_mate_offset = 0.0;
+        mate_app.eng.assembly.add_scene_mate(base_id, cap_id).unwrap();
+
+        mate_app.eng.assembly.draft_mate_kind = SceneMateKind::Concentric;
+        mate_app.eng.assembly.draft_mate_axis = 2; // Z
+        mate_app.eng.assembly.draft_mate_driven = true;
+        mate_app.eng.assembly.drive_angle_deg = 45.0;
+        mate_app.eng.assembly.add_scene_mate(base_id, cap_id).unwrap();
+
+        let solve_msg = mate_app.eng.assembly.solve_scene_assembly(&mate_app.doc);
+        assert!(solve_msg.contains("converged"), "SE(3) scene solve must converge: {solve_msg}");
+        let cap_tf = mate_app.eng.assembly.scene_poses[&cap_id];
+        let cap_bot_world = cap_tf.transform_point(DVec3::new(4.0, 2.0, 3.5));
+        assert!(
+            (cap_bot_world.x).abs() < 1e-4
+                && (cap_bot_world.y).abs() < 1e-4
+                && (cap_bot_world.z - 1.0).abs() < 1e-4,
+            "Coincident + Concentric mate must seat cap bottom at (0, 0, 1.0), got {cap_bot_world:?}"
+        );
+        // Driven 45° rotation around Z must rotate local X axis by 45°
+        let rx = cap_tf.transform_dir(DVec3::X);
+        assert!((rx.x - 45.0_f64.to_radians().cos()).abs() < 1e-3);
+        assert!((rx.y - 45.0_f64.to_radians().sin()).abs() < 1e-3);
+        // Seated flush on top face -> zero volumetric interference!
+        assert!(!mate_app.eng.assembly.is_body_colliding(cap_id));
+        let (_, step_txt) = mate_app.eng.assembly.export_step().expect("STEP AP242 assembly export");
+        assert!(step_txt.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE"));
+
+        // 5. Headless egui pass for upgraded Assembly Inspector & floating BOM spreadsheet window
+        app.eng.assembly.bom_open = true;
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            app.show_inspector(&c);
+            app.show_engineering_windows(&c);
+        });
+        assert!(!out.shapes.is_empty(), "Assembly Inspector & BOM window must emit shapes cleanly");
         out.textures_delta.clear();
     }
 }

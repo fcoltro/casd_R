@@ -10,11 +10,11 @@ use kernel_sheetmetal::BendDirection;
 use crate::app::StudioApp;
 use crate::theme::{
     ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, VIOLET, accent_button,
-    card_header_band, hairline, section_header, soft_button, toggle_button,
+    card_header_band, hairline, prop_row, section_header, soft_button, toggle_button, unit_drag,
 };
 use crate::workbenches::{
-    ActiveWorkbench, CamSubMode, Canvas2DView, FeaContourField, FeaState, FeaSubMode, FormulaRow,
-    thermal_rgba, turbo_rgba,
+    ActiveWorkbench, BOM_MATERIALS, CamSubMode, Canvas2DView, FeaContourField, FeaState,
+    FeaSubMode, FormulaRow, SceneMateKind, thermal_rgba, turbo_rgba,
 };
 
 impl StudioApp {
@@ -123,79 +123,426 @@ impl StudioApp {
         });
     }
 
-    // ===================== Assembly, Kinematics & GD&T Workbench =====================
+    // ===================== Assembly, Interference, Exploded View, BOM & GD&T Workbench =====================
 
     fn show_assembly_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
-        card_header_band(ui, theme, "Assembly & GD&T", Some(("SE(3)", GOLD)));
-
-        section_header(ui, "Live Gearbox Kinematic Stage", None);
-        let prev_ang = self.eng.assembly.drive_angle_deg;
-        ui.add(
-            egui::Slider::new(&mut self.eng.assembly.drive_angle_deg, -180.0..=180.0)
-                .text("Drive θ (°)"),
+        let unit = self.eng.unit;
+        let u_scale = unit.factor();
+        let u_lbl = unit.suffix();
+        let visible_n = self.doc.bodies.iter().filter(|b| b.visible).count();
+        card_header_band(
+            ui,
+            theme,
+            "Scene Assembly & BOM",
+            Some((&format!("{visible_n} PARTS"), GOLD)),
         );
-        ui.columns(2, |c| {
-            c[0].add(egui::DragValue::new(&mut self.eng.assembly.gear_ratio).range(-5.0..=5.0).speed(0.1).prefix("Ratio: "));
-            c[1].add(egui::DragValue::new(&mut self.eng.assembly.omega_rad_s).range(0.5..=100.0).speed(0.5).prefix("ω: ").suffix(" r/s"));
-        });
-        ui.checkbox(&mut self.eng.assembly.show_overlay, "Show 3D Assembly Overlay in Viewport");
 
-        // Re-solve smoothly whenever user drags the drive angle slider after solving once
-        if (self.eng.assembly.drive_angle_deg - prev_ang).abs() > 1e-4 && self.eng.assembly.assembly.is_some() {
-            let _ = self.eng.assembly.solve_gearbox();
+        // 1. Real Scene Multi-Body Mates (kernel-assembly SE(3))
+        section_header(ui, "Multi-Body Mates (SE(3))", None);
+        let sel_a = self.selected_ids.first().copied();
+        let sel_b = self.selected_ids.get(1).copied();
+        let body_names: std::collections::HashMap<u64, String> = self
+            .doc
+            .bodies
+            .iter()
+            .map(|b| (b.id, b.name.clone()))
+            .collect();
+        let name_of = |id: u64| -> String {
+            body_names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("#{id}"))
+        };
+
+        theme.metric_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let sel_txt = match (sel_a, sel_b) {
+                    (Some(a), Some(b)) => format!("{} ↔ {}", name_of(a), name_of(b)),
+                    (Some(a), None) => format!("{} (Shift-click 2nd body)", name_of(a)),
+                    _ => "Select 1 body to Ground, or 2 to Mate".into(),
+                };
+                ui.label(RichText::new(sel_txt).size(9.8).color(theme.text));
+            });
+            ui.horizontal(|ui| {
+                let g_cnt = self.eng.assembly.grounded_ids.len();
+                ui.label(
+                    RichText::new(format!("Grounded: {g_cnt}"))
+                        .monospace()
+                        .size(9.4)
+                        .color(if g_cnt > 0 { TEAL } else { theme.muted }),
+                );
+                if let Some(a) = sel_a {
+                    let is_g = self.eng.assembly.is_grounded(a);
+                    let lbl = if is_g { "Unground Selected" } else { "⚓ Ground Selected" };
+                    if ui.small_button(lbl).clicked() {
+                        let now_g = self.eng.assembly.toggle_ground(a);
+                        self.set_toast(
+                            format!(
+                                "{} '{}'",
+                                if now_g { "Grounded" } else { "Ungrounded" },
+                                name_of(a)
+                            ),
+                            false,
+                        );
+                    }
+                }
+            });
+        });
+
+        ui.columns(4, |c| {
+            for (i, k) in [
+                SceneMateKind::Coincident,
+                SceneMateKind::Concentric,
+                SceneMateKind::Offset,
+                SceneMateKind::RigidLock,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if toggle_button(
+                    &mut c[i],
+                    theme,
+                    k.label(),
+                    self.eng.assembly.draft_mate_kind == k,
+                    GOLD,
+                )
+                .clicked()
+                {
+                    self.eng.assembly.draft_mate_kind = k;
+                }
+            }
+        });
+
+        prop_row(ui, theme, "Mate Axis", |ui| {
+            ui.columns(3, |c| {
+                for (i, lbl) in ["X", "Y", "Z"].into_iter().enumerate() {
+                    if toggle_button(
+                        &mut c[i],
+                        theme,
+                        lbl,
+                        self.eng.assembly.draft_mate_axis == i,
+                        theme.accent,
+                    )
+                    .clicked()
+                    {
+                        self.eng.assembly.draft_mate_axis = i;
+                    }
+                }
+            });
+        });
+
+        if matches!(
+            self.eng.assembly.draft_mate_kind,
+            SceneMateKind::Coincident | SceneMateKind::Offset
+        ) {
+            prop_row(ui, theme, "Offset", |ui| {
+                unit_drag(
+                    ui,
+                    &mut self.eng.assembly.draft_mate_offset,
+                    0.05,
+                    Some(-25.0..=25.0),
+                    "",
+                    unit,
+                    true,
+                );
+            });
+        }
+        if self.eng.assembly.draft_mate_kind == SceneMateKind::Concentric {
+            ui.checkbox(
+                &mut self.eng.assembly.draft_mate_driven,
+                "Revolute Driven by Drive θ Slider",
+            );
         }
 
-        ui.columns(2, |c| {
-            if accent_button(&mut c[0], "Solve Mates + BVH", GOLD, StudioTheme::contrast_ink(GOLD)).clicked() {
-                let msg = self.eng.assembly.solve_gearbox();
+        ui.add_enabled_ui(sel_a.is_some() && sel_b.is_some(), |ui| {
+            if soft_button(ui, "+ Add Mate Between 2 Selected Bodies", VIOLET).clicked()
+                && let (Some(a), Some(b)) = (sel_a, sel_b)
+            {
+                match self.eng.assembly.add_scene_mate(a, b) {
+                    Ok(_) => {
+                        let msg = self.eng.assembly.solve_scene_assembly(&self.doc);
+                        self.set_toast(msg, false);
+                    }
+                    Err(e) => self.set_toast(e, true),
+                }
+            }
+        });
+
+        // List active scene mates with inline delete
+        let mut del_mate: Option<u64> = None;
+        if !self.eng.assembly.scene_mates.is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("aether_asm_mates_list")
+                .max_height(88.0)
+                .show(ui, |ui| {
+                    for m in &self.eng.assembly.scene_mates {
+                        let ax_s = ["X", "Y", "Z"][m.axis.min(2)];
+                        let drv = if m.driven { " [θ]" } else { "" };
+                        let off_s = if m.offset.abs() > 1e-4 {
+                            format!(" {:+.2}{u_lbl}", m.offset * u_scale)
+                        } else {
+                            String::new()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} ↔ {} ({ax_s}{off_s}{drv})",
+                                    m.kind.label(),
+                                    name_of(m.body_a),
+                                    name_of(m.body_b)
+                                ))
+                                .size(9.4)
+                                .color(theme.text),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button(RichText::new("×").color(RED)).clicked() {
+                                    del_mate = Some(m.id);
+                                }
+                            });
+                        });
+                    }
+                });
+        }
+        if let Some(mid) = del_mate {
+            self.eng.assembly.remove_scene_mate(mid);
+            if self.eng.assembly.scene_mates.is_empty() {
+                self.eng.assembly.reset_scene_poses();
+            } else {
+                let msg = self.eng.assembly.solve_scene_assembly(&self.doc);
                 self.set_toast(msg, false);
             }
-            if c[1].button("Export STEP Asm").clicked() {
+        }
+
+        // Live Drive Angle slider (smoothly re-solves driven scene mates or demo gearbox!)
+        let prev_ang = self.eng.assembly.drive_angle_deg;
+        prop_row(ui, theme, "Drive θ", |ui| {
+            ui.add(
+                egui::Slider::new(&mut self.eng.assembly.drive_angle_deg, -180.0..=180.0)
+                    .suffix("°"),
+            )
+        });
+        if (self.eng.assembly.drive_angle_deg - prev_ang).abs() > 1e-4 {
+            if self.eng.assembly.scene_mates.iter().any(|m| m.driven) {
+                let _ = self.eng.assembly.solve_scene_assembly(&self.doc);
+            } else if self.eng.assembly.demo_overlay_active {
+                let _ = self.eng.assembly.solve_gearbox();
+            }
+        }
+
+        ui.columns(3, |c| {
+            if accent_button(&mut c[0], "Solve Mates", GOLD, StudioTheme::contrast_ink(GOLD)).clicked() {
+                let msg = self.eng.assembly.solve_scene_assembly(&self.doc);
+                self.set_toast(msg, false);
+            }
+            if c[1].button("Reset Poses").clicked() {
+                self.eng.assembly.reset_scene_poses();
+                self.set_toast("Reset assembly poses to nominal", false);
+            }
+            if c[2].button("STEP Asm").clicked() {
+                if self.eng.assembly.assembly.is_none() {
+                    let _ = self.eng.assembly.solve_scene_assembly(&self.doc);
+                }
                 self.export_assembly_step_dialog();
             }
         });
 
-        if let Some(sweep) = &self.eng.assembly.sweep {
-            theme.metric_frame().show(ui, |ui| {
+        hairline(ui, theme);
+
+        // 2. All-Pairs BVH Interference & Minimum Clearance Check
+        section_header(ui, "BVH Interference & Clearance", None);
+        ui.horizontal(|ui| {
+            if soft_button(ui, "Check All-Pairs BVH Interference", RED).clicked() {
+                let msg = self.eng.assembly.check_scene_interference(&self.doc);
+                let has_hit = self.eng.assembly.scene_collisions.iter().any(|p| p.interfering);
+                self.set_toast(msg, has_hit);
+            }
+        });
+        ui.checkbox(&mut self.eng.assembly.show_overlay, "Show 3D Interference, Mate & Clearance Overlays");
+
+        let mut pick_pair: Option<(u64, u64)> = None;
+        if !self.eng.assembly.scene_collisions.is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("aether_asm_bvh_pairs")
+                .max_height(98.0)
+                .show(ui, |ui| {
+                    for pair in &self.eng.assembly.scene_collisions {
+                        let (badge, col) = if pair.interfering {
+                            (format!("HIT ({} tris)", pair.intersecting_tris.max(1)), RED)
+                        } else {
+                            (format!("Gap {:.2} {u_lbl}", pair.min_clearance * u_scale), GREEN)
+                        };
+                        ui.horizontal(|ui| {
+                            let lbl = format!("{} ↔ {}", pair.name_a, pair.name_b);
+                            if ui
+                                .add(
+                                    egui::Label::new(RichText::new(lbl).size(9.4).color(theme.text))
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                )
+                                .on_hover_text("Click to select both bodies")
+                                .clicked()
+                            {
+                                pick_pair = Some((pair.body_a, pair.body_b));
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(badge).monospace().strong().size(9.2).color(col));
+                            });
+                        });
+                    }
+                });
+        }
+        if let Some((a, b)) = pick_pair {
+            self.selected_ids = vec![a, b];
+            self.picked_face = None;
+            self.picked_edges = None;
+        }
+
+        hairline(ui, theme);
+
+        // 3. Live 60 FPS GPU Exploded View (`0%–100%`)
+        section_header(ui, "Exploded View (Live GPU)", None);
+        let mut pct = (self.eng.assembly.explode_factor * 100.0).clamp(0.0, 100.0);
+        prop_row(ui, theme, "Explode", |ui| {
+            let r = ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).suffix("%").fixed_decimals(0));
+            if r.changed() {
+                self.eng.assembly.explode_factor = (pct / 100.0).clamp(0.0, 1.0);
+            }
+            r
+        });
+        prop_row(ui, theme, "Spread", |ui| {
+            ui.add(egui::Slider::new(&mut self.eng.assembly.explode_scale, 0.4..=3.0).suffix("×"))
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.eng.assembly.show_explode_trails, "Trails");
+            if ui.small_button("0%").clicked() {
+                self.eng.assembly.explode_factor = 0.0;
+            }
+            if ui.small_button("50%").clicked() {
+                self.eng.assembly.explode_factor = 0.5;
+            }
+            if ui.small_button("100%").clicked() {
+                self.eng.assembly.explode_factor = 1.0;
+            }
+        });
+
+        hairline(ui, theme);
+
+        // 4. Bill of Materials (BOM)
+        section_header(ui, "Bill of Materials (BOM)", None);
+        let cur_mat = BOM_MATERIALS
+            .get(self.eng.assembly.bom_material_idx)
+            .copied()
+            .unwrap_or(BOM_MATERIALS[0]);
+        prop_row(ui, theme, "Material", |ui| {
+            egui::ComboBox::from_id_salt("aether_bom_mat")
+                .selected_text(cur_mat.0)
+                .width(154.0)
+                .show_ui(ui, |ui| {
+                    for (idx, (mname, rho)) in BOM_MATERIALS.iter().enumerate() {
+                        if ui
+                            .selectable_label(
+                                self.eng.assembly.bom_material_idx == idx,
+                                format!("{mname} ({rho:.2} g/cm³)"),
+                            )
+                            .clicked()
+                        {
+                            self.eng.assembly.bom_material_idx = idx;
+                            let _ = self.eng.assembly.compute_bom(&self.doc);
+                        }
+                    }
+                });
+        });
+        ui.columns(2, |c| {
+            let bom_lbl = if self.eng.assembly.bom_open {
+                "Hide BOM Table"
+            } else {
+                "Open BOM Table"
+            };
+            if soft_button(&mut c[0], bom_lbl, TEAL).clicked() {
+                if !self.eng.assembly.bom_open {
+                    let msg = self.eng.assembly.compute_bom(&self.doc);
+                    self.set_toast(msg, false);
+                }
+                self.eng.assembly.bom_open = !self.eng.assembly.bom_open;
+            }
+            if c[1].button("Export BOM .CSV").clicked() {
+                let _ = self.eng.assembly.compute_bom(&self.doc);
+                self.export_bom_csv_dialog();
+            }
+        });
+
+        hairline(ui, theme);
+
+        // 5. Collapsible GD&T Tolerance Stack-Up & Demo Gearbox Stage
+        ui.horizontal(|ui| {
+            let glbl = if self.eng.assembly.show_gdt_section {
+                "▾ GD&T Tolerance Stack-Up (RSS + MC)"
+            } else {
+                "▸ GD&T Tolerance Stack-Up (RSS + MC)"
+            };
+            if ui.small_button(glbl).clicked() {
+                self.eng.assembly.show_gdt_section = !self.eng.assembly.show_gdt_section;
+            }
+        });
+        if self.eng.assembly.show_gdt_section {
+            ui.columns(2, |c| {
+                c[0].add(egui::DragValue::new(&mut self.eng.assembly.pocket_nom).speed(0.1).prefix("Pocket: "));
+                c[1].add(egui::DragValue::new(&mut self.eng.assembly.pocket_tol).range(0.005..=2.0).speed(0.01).prefix("± "));
+            });
+            ui.columns(2, |c| {
+                c[0].add(egui::DragValue::new(&mut self.eng.assembly.gear_a_nom).speed(0.1).prefix("Part A: "));
+                c[1].add(egui::DragValue::new(&mut self.eng.assembly.gear_a_tol).range(0.005..=2.0).speed(0.01).prefix("± "));
+            });
+            ui.columns(2, |c| {
+                c[0].add(egui::DragValue::new(&mut self.eng.assembly.gear_b_nom).speed(0.1).prefix("Part B: "));
+                c[1].add(egui::DragValue::new(&mut self.eng.assembly.gear_b_tol).range(0.005..=2.0).speed(0.01).prefix("± "));
+            });
+            ui.columns(2, |c| {
+                c[0].add(egui::DragValue::new(&mut self.eng.assembly.lsl).speed(0.02).prefix("LSL: "));
+                c[1].add(egui::DragValue::new(&mut self.eng.assembly.usl).speed(0.02).prefix("USL: "));
+            });
+            ui.columns(2, |c| {
+                if soft_button(&mut c[0], "Run 10k Monte-Carlo", TEAL).clicked() {
+                    let msg = self.eng.assembly.run_tolerance_analysis();
+                    self.set_toast(msg, false);
+                }
+                if c[1].button(if self.eng.assembly.hist_open { "Hide Chart" } else { "Show Chart" }).clicked() {
+                    self.eng.assembly.hist_open = !self.eng.assembly.hist_open;
+                }
+            });
+        }
+
+        ui.horizontal(|ui| {
+            let dlbl = if self.eng.assembly.show_demo_gearbox {
+                "▾ Kinematic Gearbox Showcase"
+            } else {
+                "▸ Kinematic Gearbox Showcase"
+            };
+            if ui.small_button(dlbl).clicked() {
+                self.eng.assembly.show_demo_gearbox = !self.eng.assembly.show_demo_gearbox;
+            }
+        });
+        if self.eng.assembly.show_demo_gearbox {
+            ui.columns(2, |c| {
+                c[0].add(egui::DragValue::new(&mut self.eng.assembly.gear_ratio).range(-5.0..=5.0).speed(0.1).prefix("Ratio: "));
+                c[1].add(egui::DragValue::new(&mut self.eng.assembly.omega_rad_s).range(0.5..=100.0).speed(0.5).prefix("ω: ").suffix(" r/s"));
+            });
+            if ui.button("Solve Demo Gearbox Sweep").clicked() {
+                let msg = self.eng.assembly.solve_gearbox();
+                self.set_toast(msg, false);
+            }
+            if let Some(sweep) = &self.eng.assembly.sweep {
                 ui.label(
                     RichText::new(format!(
                         "Sweep: {} reachable · max |v|={:.2} · max |a|={:.1}",
                         sweep.reachable_count, sweep.max_speed, sweep.max_acceleration
                     ))
                     .monospace()
-                    .size(9.6)
-                    .color(theme.text),
+                    .size(9.4)
+                    .color(theme.muted),
                 );
-            });
+            }
         }
-
-        hairline(ui, theme);
-        section_header(ui, "GD&T Tolerance Stack-Up (RSS + MC)", None);
-        ui.columns(2, |c| {
-            c[0].add(egui::DragValue::new(&mut self.eng.assembly.pocket_nom).speed(0.1).prefix("Pocket: "));
-            c[1].add(egui::DragValue::new(&mut self.eng.assembly.pocket_tol).range(0.005..=2.0).speed(0.01).prefix("± "));
-        });
-        ui.columns(2, |c| {
-            c[0].add(egui::DragValue::new(&mut self.eng.assembly.gear_a_nom).speed(0.1).prefix("Gear A: "));
-            c[1].add(egui::DragValue::new(&mut self.eng.assembly.gear_a_tol).range(0.005..=2.0).speed(0.01).prefix("± "));
-        });
-        ui.columns(2, |c| {
-            c[0].add(egui::DragValue::new(&mut self.eng.assembly.gear_b_nom).speed(0.1).prefix("Gear B: "));
-            c[1].add(egui::DragValue::new(&mut self.eng.assembly.gear_b_tol).range(0.005..=2.0).speed(0.01).prefix("± "));
-        });
-        ui.columns(2, |c| {
-            c[0].add(egui::DragValue::new(&mut self.eng.assembly.lsl).speed(0.02).prefix("LSL: "));
-            c[1].add(egui::DragValue::new(&mut self.eng.assembly.usl).speed(0.02).prefix("USL: "));
-        });
-        ui.columns(2, |c| {
-            if soft_button(&mut c[0], "Run 10k Monte-Carlo", TEAL).clicked() {
-                let msg = self.eng.assembly.run_tolerance_analysis();
-                self.set_toast(msg, false);
-            }
-            if c[1].button(if self.eng.assembly.hist_open { "Hide Chart" } else { "Show Chart" }).clicked() {
-                self.eng.assembly.hist_open = !self.eng.assembly.hist_open;
-            }
-        });
 
         theme.metric_frame().show(ui, |ui| {
             ui.label(RichText::new(&self.eng.assembly.last_summary).size(10.0).color(theme.muted));
@@ -824,6 +1171,152 @@ impl StudioApp {
         self.show_hlr_blueprint_window(ctx, &theme);
         self.show_sheet_metal_2d_window(ctx, &theme);
         self.show_tolerance_histogram_window(ctx, &theme);
+        self.show_bom_window(ctx, &theme);
+    }
+
+    /// Exports the live Assembly Bill of Materials (BOM) to an RFC-4180 `.CSV` file.
+    pub fn export_bom_csv_dialog(&mut self) {
+        let csv = self.eng.assembly.export_bom_csv();
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name("aether_assembly_bom.csv")
+            .add_filter("CSV Bill of Materials (.csv)", &["csv"])
+            .save_file()
+        {
+            match std::fs::write(&path, csv) {
+                Ok(()) => self.set_toast(format!("Exported BOM CSV to {}", path.display()), false),
+                Err(e) => self.set_toast(format!("Failed exporting BOM CSV: {e}"), true),
+            }
+        }
+    }
+
+    fn show_bom_window(&mut self, ctx: &egui::Context, theme: &StudioTheme) {
+        if !self.eng.assembly.bom_open {
+            return;
+        }
+        let mut open = self.eng.assembly.bom_open;
+        let mut do_refresh = false;
+        let mut do_csv = false;
+        let mut pick_body: Option<u64> = None;
+        let unit = self.eng.unit;
+        let u_scale = unit.factor();
+        let u_lbl = unit.suffix();
+
+        egui::Window::new("Bill of Materials (BOM) — Scene Assembly")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(660.0)
+            .default_pos(Pos2::new(290.0, crate::ribbon::TOP_CHROME_H + 24.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let mat = BOM_MATERIALS
+                        .get(self.eng.assembly.bom_material_idx)
+                        .copied()
+                        .unwrap_or(BOM_MATERIALS[0]);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} visible part(s) · Material: {} ({:.2} g/cm³)",
+                            self.eng.assembly.bom_rows.len(),
+                            mat.0,
+                            mat.1
+                        ))
+                        .size(10.4)
+                        .strong()
+                        .color(theme.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Export .CSV").clicked() {
+                            do_csv = true;
+                        }
+                        if soft_button(ui, "↻ Refresh", TEAL).clicked() {
+                            do_refresh = true;
+                        }
+                    });
+                });
+                hairline(ui, theme);
+
+                let total_vol: f64 = self.eng.assembly.bom_rows.iter().map(|r| r.volume).sum();
+                let total_mass: f64 = self.eng.assembly.bom_rows.iter().map(|r| r.mass_g).sum();
+
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    egui::Grid::new("aether_bom_grid")
+                        .striped(true)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            for hdr in ["#", "Part Name", "Type", "Volume", "Mass (g)", &format!("Size ({u_lbl})"), "Status"] {
+                                ui.label(RichText::new(hdr).strong().size(10.0).color(theme.muted));
+                            }
+                            ui.end_row();
+
+                            for r in &self.eng.assembly.bom_rows {
+                                ui.label(RichText::new(format!("{}", r.item_no)).monospace().size(10.0));
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&r.name).size(10.2).color(theme.text),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text("Click to select body in viewport")
+                                    .clicked()
+                                {
+                                    pick_body = Some(r.body_id);
+                                }
+                                ui.label(RichText::new(r.rep_pill).monospace().size(9.2).color(theme.accent));
+                                ui.label(RichText::new(format!("{:.2}", r.volume)).monospace().size(10.0));
+                                ui.label(RichText::new(format!("{:.1} g", r.mass_g)).monospace().size(10.0).color(TEAL));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.1}×{:.1}×{:.1}",
+                                        r.size.x * u_scale,
+                                        r.size.y * u_scale,
+                                        r.size.z * u_scale
+                                    ))
+                                    .monospace()
+                                    .size(9.6)
+                                    .color(theme.muted),
+                                );
+                                let (st_txt, st_col) = if r.colliding {
+                                    ("⚠ COLLISION", RED)
+                                } else if r.grounded {
+                                    ("⚓ Grounded", GOLD)
+                                } else {
+                                    ("✓ Clear", GREEN)
+                                };
+                                ui.label(RichText::new(st_txt).size(9.6).strong().color(st_col));
+                                ui.end_row();
+                            }
+                        });
+                });
+
+                hairline(ui, theme);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "TOTALS  ·  Parts: {}  ·  Total Volume: {:.2}  ·  Total Mass: {:.1} g ({:.3} kg)",
+                            self.eng.assembly.bom_rows.len(),
+                            total_vol,
+                            total_mass,
+                            total_mass / 1000.0
+                        ))
+                        .monospace()
+                        .strong()
+                        .size(10.2)
+                        .color(GOLD),
+                    );
+                });
+            });
+
+        self.eng.assembly.bom_open = open;
+        if do_refresh {
+            let msg = self.eng.assembly.compute_bom(&self.doc);
+            self.set_toast(msg, false);
+        }
+        if do_csv {
+            self.export_bom_csv_dialog();
+        }
+        if let Some(bid) = pick_body {
+            self.select_body(bid, false);
+        }
     }
 
     /// Renders a floating CAD/CAE Engineering Color-Bar Legend in the bottom-left viewport corner

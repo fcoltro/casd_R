@@ -25,6 +25,34 @@ struct WorldSolidMesh {
     bbox: IntervalBox3,
 }
 
+fn build_world_mesh_from_buffers(
+    positions: &[DVec3],
+    indices: &[[u32; 3]],
+) -> Option<WorldSolidMesh> {
+    if positions.is_empty() || indices.is_empty() {
+        return None;
+    }
+    let mut tris = Vec::with_capacity(indices.len());
+    let mut bvh_items = Vec::with_capacity(indices.len());
+    for &[a, b, c] in indices {
+        let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+        if ia >= positions.len() || ib >= positions.len() || ic >= positions.len() {
+            continue;
+        }
+        let tri = [positions[ia], positions[ib], positions[ic]];
+        let bb = IntervalBox3::from_points(&tri);
+        let ti = tris.len();
+        tris.push(tri);
+        bvh_items.push((ti, bb));
+    }
+    if tris.is_empty() {
+        return None;
+    }
+    let bvh = Bvh3::build(&bvh_items);
+    let bbox = IntervalBox3::from_points(positions);
+    Some(WorldSolidMesh { tris, bvh, bbox })
+}
+
 fn build_world_mesh(asm: &Assembly, inst_idx: usize) -> Option<WorldSolidMesh> {
     let inst = asm.instances.get(inst_idx)?;
     let part = asm.parts.get(inst.part.0)?;
@@ -36,17 +64,7 @@ fn build_world_mesh(asm: &Assembly, inst_idx: usize) -> Option<WorldSolidMesh> {
         .iter()
         .map(|&p| inst.transform.transform_point(p))
         .collect();
-    let mut tris = Vec::with_capacity(indices.len());
-    let mut bvh_items = Vec::with_capacity(indices.len());
-    for (ti, &[a, b, c]) in indices.iter().enumerate() {
-        let tri = [world_pts[a as usize], world_pts[b as usize], world_pts[c as usize]];
-        let bb = IntervalBox3::from_points(&tri);
-        tris.push(tri);
-        bvh_items.push((ti, bb));
-    }
-    let bvh = Bvh3::build(&bvh_items);
-    let bbox = IntervalBox3::from_points(&world_pts);
-    Some(WorldSolidMesh { tris, bvh, bbox })
+    build_world_mesh_from_buffers(&world_pts, &indices)
 }
 
 /// Exact closest point on triangle `(a, b, c)` to point `p`, returning `(closest_pt, dist_sq)`.
@@ -277,8 +295,29 @@ pub fn check_assembly_interference(asm: &Assembly, touch_eps: f64) -> Vec<PairIn
     let meshes: Vec<Option<WorldSolidMesh>> = (0..asm.instances.len())
         .map(|i| build_world_mesh(asm, i))
         .collect();
+    check_world_solid_meshes(&meshes, touch_eps)
+}
+
+/// Runs BVH-accelerated pairwise interference & exact minimum clearance analysis across
+/// arbitrary world-space triangle meshes `(positions, triangles)` (e.g. mixed B-Rep, Curved,
+/// NURBS, SubD, SDF, and Polygon bodies in a live multi-body CAD scene).
+pub fn check_world_meshes_interference(
+    mesh_buffers: &[(&[DVec3], &[[u32; 3]])],
+    touch_eps: f64,
+) -> Vec<PairInterferenceReport> {
+    let meshes: Vec<Option<WorldSolidMesh>> = mesh_buffers
+        .iter()
+        .map(|&(pos, idx)| build_world_mesh_from_buffers(pos, idx))
+        .collect();
+    check_world_solid_meshes(&meshes, touch_eps)
+}
+
+fn check_world_solid_meshes(
+    meshes: &[Option<WorldSolidMesh>],
+    touch_eps: f64,
+) -> Vec<PairInterferenceReport> {
     let mut reports = Vec::new();
-    let n = asm.instances.len();
+    let n = meshes.len();
 
     for i in 0..n {
         let Some(ref ma) = meshes[i] else {
@@ -290,11 +329,19 @@ pub fn check_assembly_interference(asm: &Assembly, touch_eps: f64) -> Vec<PairIn
             };
 
             let mut intersecting = 0usize;
+            let mut hit_pt_a: Option<DVec3> = None;
+            let mut hit_pt_b: Option<DVec3> = None;
             if ma.bbox.overlaps(&mb.bbox) {
                 let mut pairs = Vec::new();
                 Bvh3::query_tree_pairs(&ma.bvh, &mb.bvh, &mut pairs);
                 for (ta, tb) in pairs {
                     if triangles_strictly_intersect(&ma.tris[ta], &mb.tris[tb], touch_eps) {
+                        if hit_pt_a.is_none() {
+                            let ca = (ma.tris[ta][0] + ma.tris[ta][1] + ma.tris[ta][2]) * (1.0 / 3.0);
+                            let cb = (mb.tris[tb][0] + mb.tris[tb][1] + mb.tris[tb][2]) * (1.0 / 3.0);
+                            hit_pt_a = Some(ca);
+                            hit_pt_b = Some(cb);
+                        }
                         intersecting += 1;
                     }
                 }
@@ -312,7 +359,9 @@ pub fn check_assembly_interference(asm: &Assembly, touch_eps: f64) -> Vec<PairIn
 
             let interfering = intersecting > 0 || enclosed;
             let (min_clearance, cp_a, cp_b) = if interfering {
-                (0.0, ma.tris[0][0], mb.tris[0][0])
+                let ca = hit_pt_a.unwrap_or_else(|| (ma.tris[0][0] + ma.tris[0][1] + ma.tris[0][2]) * (1.0 / 3.0));
+                let cb = hit_pt_b.unwrap_or_else(|| (mb.tris[0][0] + mb.tris[0][1] + mb.tris[0][2]) * (1.0 / 3.0));
+                (0.0, ca, cb)
             } else {
                 let mut best = (ma.tris[0][0], mb.tris[0][0], f64::INFINITY);
                 for ta in &ma.tris {

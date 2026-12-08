@@ -3,14 +3,14 @@
 //! `kernel-cam`, `kernel-fea`, `kernel-mesh`, `kernel-brep` recognition/mold, `kernel-sketch` formulas,
 //! and `kernel-sdk` queries) directly inside the interactive desktop studio.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use eframe::egui::Color32;
 use kernel_assembly::{
     Assembly, KinematicSweepReport, Mate3D, PairInterferenceReport, RigidTransform,
     ToleranceDimension, ToleranceStackReport, analyze_tolerance_stack, check_assembly_interference,
-    evaluate_kinematic_sweep, export_assembly_step,
+    check_world_meshes_interference, evaluate_kinematic_sweep, export_assembly_step,
 };
 use kernel_brep::{
     BRep, FeatureId, FeatureRecognitionReport, MoldAnalysisReport, analyze_moldability,
@@ -49,7 +49,7 @@ use kernel_sheetmetal::{
 };
 use kernel_sketch::ParamSheet;
 
-use crate::camera::MAT4_IDENTITY;
+use crate::camera::{MAT4_IDENTITY, Mat4, mat4_mul, mat4_translate};
 use crate::document::{BodyKind, SceneBody, StudioDoc};
 use crate::theme::{ACCENT, GOLD, GREEN, ORANGE, RED, TEAL, VIOLET};
 use crate::viewport::{DynamicColorTri, DynamicLineBatch, DynamicPointBatch};
@@ -512,9 +512,105 @@ impl SheetMetalState {
     }
 }
 
-/// Interactive 3D Assembly, Kinematics & GD&T Tolerance Stack-Up state.
+/// Mechanical mate type binding two real scene bodies inside `kernel-assembly`'s `SE(3)` solver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneMateKind {
+    Coincident,
+    Concentric,
+    Offset,
+    RigidLock,
+}
+
+impl SceneMateKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Coincident => "Coincident",
+            Self::Concentric => "Concentric",
+            Self::Offset => "Offset",
+            Self::RigidLock => "Lock",
+        }
+    }
+}
+
+/// Real scene assembly constraint linking two `StudioDoc` body IDs.
+#[derive(Debug, Clone)]
+pub struct SceneMate {
+    pub id: u64,
+    pub kind: SceneMateKind,
+    pub body_a: u64,
+    pub body_b: u64,
+    /// Primary alignment axis (`0 = X`, `1 = Y`, `2 = Z`).
+    pub axis: usize,
+    /// Axial separation offset (in kernel units).
+    pub offset: f64,
+    /// When true on `Concentric`, drives `body_b`'s rotation angle from `drive_angle_deg`.
+    pub driven: bool,
+}
+
+/// Pairwise BVH interference & exact minimum clearance result for two real `StudioDoc` bodies.
+#[derive(Debug, Clone)]
+pub struct SceneInterferencePair {
+    pub body_a: u64,
+    pub name_a: String,
+    pub body_b: u64,
+    pub name_b: String,
+    pub interfering: bool,
+    pub intersecting_tris: usize,
+    pub min_clearance: f64,
+    pub point_a: DVec3,
+    pub point_b: DVec3,
+}
+
+/// Single Bill of Materials (BOM) line item computed directly from real scene bodies.
+#[derive(Debug, Clone)]
+pub struct BomRow {
+    pub item_no: usize,
+    pub body_id: u64,
+    pub name: String,
+    pub rep_pill: &'static str,
+    pub material: String,
+    pub volume: f64,
+    pub surface_area: f64,
+    pub mass_g: f64,
+    pub size: DVec3,
+    pub grounded: bool,
+    pub colliding: bool,
+}
+
+/// Engineering material presets `(name, density_g_per_cm3)` for BOM mass calculations.
+pub const BOM_MATERIALS: [(&str, f64); 5] = [
+    ("Aluminum 6061-T6", 2.70),
+    ("Carbon Steel 1045", 7.85),
+    ("Titanium Ti-6Al-4V", 4.43),
+    ("ABS Engineering Polymer", 1.04),
+    ("Free-Machining Brass C360", 8.50),
+];
+
+/// Interactive Real-Scene Multi-Body Assembly, BVH Interference, Exploded View, BOM & GD&T state.
 #[derive(Debug, Clone)]
 pub struct AssemblyState {
+    // Real Scene Multi-Body Mates, Poses, BVH Interference, Exploded View & BOM
+    pub grounded_ids: HashSet<u64>,
+    pub scene_mates: Vec<SceneMate>,
+    next_mate_id: u64,
+    pub draft_mate_kind: SceneMateKind,
+    pub draft_mate_axis: usize,
+    pub draft_mate_offset: f64,
+    pub draft_mate_driven: bool,
+    /// Non-destructive solved `SE(3)` transforms applied live on the GPU per scene body ID.
+    pub scene_poses: HashMap<u64, RigidTransform>,
+    pub scene_collisions: Vec<SceneInterferencePair>,
+    pub explode_factor: f64,
+    pub explode_scale: f64,
+    pub show_explode_trails: bool,
+    pub bom_rows: Vec<BomRow>,
+    pub bom_open: bool,
+    pub bom_material_idx: usize,
+    pub show_gdt_section: bool,
+    pub show_demo_gearbox: bool,
+    pub demo_overlay_active: bool,
+
+    // Kinematic drive & demo gearbox / tolerance stack-up
     pub drive_angle_deg: f64,
     pub gear_ratio: f64,
     pub omega_rad_s: f64,
@@ -541,6 +637,24 @@ pub struct AssemblyState {
 impl Default for AssemblyState {
     fn default() -> Self {
         Self {
+            grounded_ids: HashSet::new(),
+            scene_mates: Vec::new(),
+            next_mate_id: 1,
+            draft_mate_kind: SceneMateKind::Coincident,
+            draft_mate_axis: 2,
+            draft_mate_offset: 0.0,
+            draft_mate_driven: false,
+            scene_poses: HashMap::new(),
+            scene_collisions: Vec::new(),
+            explode_factor: 0.0,
+            explode_scale: 1.4,
+            show_explode_trails: true,
+            bom_rows: Vec::new(),
+            bom_open: false,
+            bom_material_idx: 0,
+            show_gdt_section: false,
+            show_demo_gearbox: false,
+            demo_overlay_active: false,
             drive_angle_deg: 45.0,
             gear_ratio: -2.0,
             omega_rad_s: 10.0,
@@ -560,12 +674,472 @@ impl Default for AssemblyState {
             tol_report: None,
             tol_histogram: Vec::new(),
             hist_open: false,
-            last_summary: "Click Solve Gearbox Assembly or Run Tolerance Stack-Up".into(),
+            last_summary: "Shift-select 2 scene bodies to add a Mate, run BVH Interference, or drag Explode %".into(),
         }
     }
 }
 
 impl AssemblyState {
+    pub fn toggle_ground(&mut self, body_id: u64) -> bool {
+        if self.grounded_ids.contains(&body_id) {
+            self.grounded_ids.remove(&body_id);
+            false
+        } else {
+            self.grounded_ids.insert(body_id);
+            true
+        }
+    }
+
+    pub fn is_grounded(&self, body_id: u64) -> bool {
+        self.grounded_ids.contains(&body_id)
+    }
+
+    pub fn is_body_colliding(&self, body_id: u64) -> bool {
+        self.scene_collisions
+            .iter()
+            .any(|p| p.interfering && (p.body_a == body_id || p.body_b == body_id))
+    }
+
+    pub fn add_scene_mate(&mut self, body_a: u64, body_b: u64) -> Result<u64, String> {
+        if body_a == body_b {
+            return Err("Select two distinct scene bodies to add a 3D Mate".into());
+        }
+        let id = self.next_mate_id;
+        self.next_mate_id += 1;
+        self.scene_mates.push(SceneMate {
+            id,
+            kind: self.draft_mate_kind,
+            body_a,
+            body_b,
+            axis: self.draft_mate_axis.min(2),
+            offset: self.draft_mate_offset,
+            driven: self.draft_mate_kind == SceneMateKind::Concentric && self.draft_mate_driven,
+        });
+        Ok(id)
+    }
+
+    pub fn remove_scene_mate(&mut self, mate_id: u64) {
+        self.scene_mates.retain(|m| m.id != mate_id);
+    }
+
+    pub fn reset_scene_poses(&mut self) {
+        self.scene_poses.clear();
+        self.explode_factor = 0.0;
+        self.demo_overlay_active = false;
+        self.last_summary = "Reset scene assembly poses & collapsed Exploded View".into();
+    }
+
+    /// Builds a real `kernel-assembly` `Assembly` from all visible `StudioDoc` bodies, applies
+    /// every user-defined `SceneMate`, solves via `SE(3)` Lie-algebra LM optimization, stores
+    /// non-destructive live poses in `self.scene_poses`, and refreshes BVH interference + BOM.
+    pub fn solve_scene_assembly(&mut self, doc: &StudioDoc) -> String {
+        let visible: Vec<&SceneBody> = doc.bodies.iter().filter(|b| b.visible).collect();
+        if visible.is_empty() {
+            self.last_summary = "No visible bodies in scene to assemble".into();
+            return self.last_summary.clone();
+        }
+        let live_ids: HashSet<u64> = visible.iter().map(|b| b.id).collect();
+        self.scene_mates
+            .retain(|m| live_ids.contains(&m.body_a) && live_ids.contains(&m.body_b));
+        self.grounded_ids.retain(|id| live_ids.contains(id));
+
+        // Ensure at least one body is grounded so the SE(3) solver has a fixed datum frame
+        let auto_ground = if self.grounded_ids.is_empty() {
+            self.scene_mates
+                .first()
+                .map(|m| m.body_a)
+                .or_else(|| visible.first().map(|b| b.id))
+        } else {
+            None
+        };
+
+        let mut asm = Assembly::new("aether_scene_assembly");
+        let mut id_to_inst: HashMap<u64, kernel_assembly::InstanceId> = HashMap::new();
+        let mut id_to_body: HashMap<u64, &SceneBody> = HashMap::new();
+
+        for (i, b) in visible.iter().enumerate() {
+            let (brep, solid) = match &b.kind {
+                BodyKind::SolidBRep { brep, solid } => (brep.clone(), *solid),
+                _ => {
+                    let mut pb = BRep::new();
+                    let mn = b.cache.aabb_min;
+                    let mx = b.cache.aabb_max;
+                    let eps = DVec3::splat(0.05);
+                    let lo = DVec3::new(mn.x.min(mx.x - 0.05), mn.y.min(mx.y - 0.05), mn.z.min(mx.z - 0.05));
+                    let hi = mx.max(lo + eps);
+                    let s = pb.create_box(lo, hi, FeatureId(i as u64 + 1));
+                    (pb, s)
+                }
+            };
+            let part_id = asm.add_part(&b.name, brep, solid);
+            let grounded = self.grounded_ids.contains(&b.id) || auto_ground == Some(b.id);
+            let init_tf = self
+                .scene_poses
+                .get(&b.id)
+                .copied()
+                .unwrap_or(RigidTransform::IDENTITY);
+            let inst_id = asm.add_instance(&b.name, part_id, init_tf, grounded);
+            id_to_inst.insert(b.id, inst_id);
+            id_to_body.insert(b.id, *b);
+        }
+
+        let unit_axis = |ax: usize| -> DVec3 {
+            match ax {
+                0 => DVec3::X,
+                1 => DVec3::Y,
+                _ => DVec3::Z,
+            }
+        };
+        let ref_perp = |ax: usize| -> DVec3 {
+            match ax {
+                0 => DVec3::Y,
+                1 => DVec3::Z,
+                _ => DVec3::X,
+            }
+        };
+
+        for mate in &self.scene_mates {
+            let (Some(&ia), Some(&ib)) = (id_to_inst.get(&mate.body_a), id_to_inst.get(&mate.body_b))
+            else {
+                continue;
+            };
+            let ba = id_to_body[&mate.body_a];
+            let bb = id_to_body[&mate.body_b];
+            let ca = (ba.cache.aabb_min + ba.cache.aabb_max) * 0.5;
+            let cb = (bb.cache.aabb_min + bb.cache.aabb_max) * 0.5;
+            let ax_vec = unit_axis(mate.axis);
+
+            let top_a = match mate.axis {
+                0 => DVec3::new(ba.cache.aabb_max.x, ca.y, ca.z),
+                1 => DVec3::new(ca.x, ba.cache.aabb_max.y, ca.z),
+                _ => DVec3::new(ca.x, ca.y, ba.cache.aabb_max.z),
+            };
+            let bot_b = match mate.axis {
+                0 => DVec3::new(bb.cache.aabb_min.x, cb.y, cb.z),
+                1 => DVec3::new(cb.x, bb.cache.aabb_min.y, cb.z),
+                _ => DVec3::new(cb.x, cb.y, bb.cache.aabb_min.z),
+            };
+
+            match mate.kind {
+                SceneMateKind::Coincident | SceneMateKind::Offset => {
+                    asm.add_mate(Mate3D::CoincidentPlanes {
+                        inst_a: ia,
+                        origin_a: top_a,
+                        normal_a: ax_vec,
+                        inst_b: ib,
+                        origin_b: bot_b,
+                        normal_b: -ax_vec,
+                        anti_aligned: true,
+                        offset: mate.offset,
+                    });
+                }
+                SceneMateKind::Concentric => {
+                    asm.add_mate(Mate3D::ConcentricAxes {
+                        inst_a: ia,
+                        origin_a: ca,
+                        axis_a: ax_vec,
+                        inst_b: ib,
+                        origin_b: cb,
+                        axis_b: ax_vec,
+                        aligned: true,
+                    });
+                    if mate.driven {
+                        let r = ref_perp(mate.axis);
+                        asm.add_mate(Mate3D::DriveAngle {
+                            inst: ib,
+                            local_ref_dir: r,
+                            world_axis: ax_vec,
+                            world_ref_dir: r,
+                            angle_rad: self.drive_angle_deg.to_radians(),
+                        });
+                    }
+                }
+                SceneMateKind::RigidLock => {
+                    let sep = (cb - ca).dot(ax_vec);
+                    asm.add_mate(Mate3D::CoincidentPlanes {
+                        inst_a: ia,
+                        origin_a: ca,
+                        normal_a: ax_vec,
+                        inst_b: ib,
+                        origin_b: cb,
+                        normal_b: -ax_vec,
+                        anti_aligned: true,
+                        offset: sep,
+                    });
+                    asm.add_mate(Mate3D::ConcentricAxes {
+                        inst_a: ia,
+                        origin_a: ca,
+                        axis_a: ax_vec,
+                        inst_b: ib,
+                        origin_b: cb,
+                        axis_b: ax_vec,
+                        aligned: true,
+                    });
+                    let r = ref_perp(mate.axis);
+                    asm.add_mate(Mate3D::AngleAxes {
+                        inst_a: ia,
+                        axis_a: r,
+                        inst_b: ib,
+                        axis_b: r,
+                        radians: 0.0,
+                    });
+                }
+            }
+        }
+
+        let rep = asm.solve(80, 1e-10);
+        self.scene_poses.clear();
+        for b in &visible {
+            if let Some(&iid) = id_to_inst.get(&b.id)
+                && let Some(inst) = asm.instances.get(iid.0)
+            {
+                self.scene_poses.insert(b.id, inst.transform);
+            }
+        }
+        self.assembly = Some(asm);
+        self.demo_overlay_active = false;
+
+        let bvh_msg = self.check_scene_interference(doc);
+        let msg = format!(
+            "Scene SE(3) {} ({} mates, {} iters, res {:.1e}) · {bvh_msg}",
+            if rep.converged { "converged" } else { "partial" },
+            self.scene_mates.len(),
+            rep.iterations,
+            rep.max_residual
+        );
+        self.last_summary = msg.clone();
+        msg
+    }
+
+    /// Runs exact all-pairs BVH triangle-triangle interference & minimum clearance across every
+    /// visible solid/mesh body in `doc` (in their current solved `SE(3)` assembly poses).
+    pub fn check_scene_interference(&mut self, doc: &StudioDoc) -> String {
+        type ActiveBodyMesh<'a> = (u64, String, Vec<DVec3>, &'a [[u32; 3]]);
+        let mut active_bodies: Vec<ActiveBodyMesh<'_>> = Vec::new();
+        for b in &doc.bodies {
+            if !b.visible
+                || matches!(b.kind, BodyKind::Curve3D { .. })
+                || b.cache.triangles.is_empty()
+            {
+                continue;
+            }
+            let tf = self
+                .scene_poses
+                .get(&b.id)
+                .copied()
+                .unwrap_or(RigidTransform::IDENTITY);
+            let world_pos: Vec<DVec3> = b
+                .cache
+                .positions
+                .iter()
+                .map(|&p| tf.transform_point(p))
+                .collect();
+            active_bodies.push((b.id, b.name.clone(), world_pos, &b.cache.triangles));
+        }
+
+        if active_bodies.len() < 2 {
+            self.scene_collisions.clear();
+            self.compute_bom(doc);
+            let msg = "Need at least 2 visible 3D bodies for pairwise BVH interference".to_string();
+            self.last_summary = msg.clone();
+            return msg;
+        }
+
+        let refs: Vec<(&[DVec3], &[[u32; 3]])> = active_bodies
+            .iter()
+            .map(|(_, _, pos, tris)| (pos.as_slice(), *tris))
+            .collect();
+        let raw = check_world_meshes_interference(&refs, 1e-4);
+
+        let mut pairs: Vec<SceneInterferencePair> = raw
+            .into_iter()
+            .map(|r| {
+                let (id_a, ref na, _, _) = active_bodies[r.inst_a.0];
+                let (id_b, ref nb, _, _) = active_bodies[r.inst_b.0];
+                SceneInterferencePair {
+                    body_a: id_a,
+                    name_a: na.clone(),
+                    body_b: id_b,
+                    name_b: nb.clone(),
+                    interfering: r.interfering,
+                    intersecting_tris: r.intersecting_triangle_pairs,
+                    min_clearance: r.min_clearance,
+                    point_a: r.closest_point_a,
+                    point_b: r.closest_point_b,
+                }
+            })
+            .collect();
+        pairs.sort_by(|a, b| {
+            b.interfering
+                .cmp(&a.interfering)
+                .then_with(|| {
+                    a.min_clearance
+                        .partial_cmp(&b.min_clearance)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+
+        let hits = pairs.iter().filter(|p| p.interfering).count();
+        let min_gap = pairs
+            .iter()
+            .filter(|p| !p.interfering)
+            .map(|p| p.min_clearance)
+            .fold(f64::INFINITY, f64::min);
+        self.scene_collisions = pairs;
+        self.compute_bom(doc);
+
+        let msg = if hits > 0 {
+            format!(
+                "⚠ BVH Interference: {hits} collision(s) across {} pairs",
+                self.scene_collisions.len()
+            )
+        } else {
+            format!(
+                "✓ Zero interference across {} pairs · min clearance {:.3}",
+                self.scene_collisions.len(),
+                if min_gap.is_finite() { min_gap } else { 0.0 }
+            )
+        };
+        self.last_summary = msg.clone();
+        msg
+    }
+
+    /// Computes the non-destructive radial Exploded View translation offset for `body_id`.
+    pub fn explode_offset_for(&self, doc: &StudioDoc, body_id: u64) -> DVec3 {
+        if self.explode_factor <= 1e-5 {
+            return DVec3::ZERO;
+        }
+        let visible: Vec<&SceneBody> = doc.bodies.iter().filter(|b| b.visible).collect();
+        if visible.len() < 2 {
+            return DVec3::ZERO;
+        }
+        let has_non_grounded = visible.iter().any(|b| !self.grounded_ids.contains(&b.id));
+        if has_non_grounded && self.grounded_ids.contains(&body_id) {
+            return DVec3::ZERO;
+        }
+
+        let mut centers: Vec<(u64, DVec3, f64)> = Vec::with_capacity(visible.len());
+        let mut sum = DVec3::ZERO;
+        let mut max_rad = 1.0_f64;
+        for b in &visible {
+            let tf = self
+                .scene_poses
+                .get(&b.id)
+                .copied()
+                .unwrap_or(RigidTransform::IDENTITY);
+            let local_c = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
+            let world_c = tf.transform_point(local_c);
+            let diag = (b.cache.aabb_max - b.cache.aabb_min).length().max(0.5);
+            max_rad = max_rad.max(diag * 0.5);
+            sum += world_c;
+            centers.push((b.id, world_c, diag));
+        }
+        let asm_center = sum / (visible.len() as f64);
+
+        let Some(pos_idx) = centers.iter().position(|(id, _, _)| *id == body_id) else {
+            return DVec3::ZERO;
+        };
+        let (_, my_c, my_diag) = centers[pos_idx];
+        let delta = my_c - asm_center;
+        let dist = delta.length();
+        let dir = if dist > 1e-4 {
+            delta / dist
+        } else {
+            // Concentric/coincident parts separate cleanly along Z + radial spread
+            let ang = (pos_idx as f64) * 2.094_395_1;
+            DVec3::new(0.35 * ang.cos(), 0.35 * ang.sin(), 1.0).normalize()
+        };
+        let mag = (dist.max(my_diag * 0.55) + max_rad * 0.35)
+            * self.explode_factor.clamp(0.0, 1.0)
+            * self.explode_scale.clamp(0.25, 4.0);
+        dir * mag
+    }
+
+    /// Returns the combined non-destructive GPU model matrix `T_explode * T_SE3` for `body_id`.
+    pub fn body_assembly_transform(&self, doc: &StudioDoc, body_id: u64) -> Mat4 {
+        let pose = self.scene_poses.get(&body_id).copied();
+        let explode = self.explode_offset_for(doc, body_id);
+        let has_explode = explode.length_squared() > 1e-10;
+        match (pose, has_explode) {
+            (None, false) => MAT4_IDENTITY,
+            (None, true) => mat4_translate(explode),
+            (Some(tf), false) => rigid_transform_to_mat4(&tf),
+            (Some(tf), true) => mat4_mul(mat4_translate(explode), rigid_transform_to_mat4(&tf)),
+        }
+    }
+
+    /// Computes a real Bill of Materials (BOM) across all visible scene bodies with exact
+    /// mesh volume, surface area, mass (from selected engineering material), and collision status.
+    pub fn compute_bom(&mut self, doc: &StudioDoc) -> String {
+        let (mat_name, density_g_cm3) = BOM_MATERIALS
+            .get(self.bom_material_idx)
+            .copied()
+            .unwrap_or(BOM_MATERIALS[0]);
+        let mut rows = Vec::new();
+        let mut total_mass = 0.0_f64;
+        let mut total_vol = 0.0_f64;
+
+        for b in &doc.bodies {
+            if !b.visible {
+                continue;
+            }
+            let rep = b.kind.rep_info();
+            let size = b.cache.aabb_max - b.cache.aabb_min;
+            let (vol, area) = if !b.cache.positions.is_empty() && !b.cache.triangles.is_empty() {
+                let mp = compute_mass_properties(&b.cache.positions, &b.cache.triangles, 1.0);
+                (mp.volume.abs(), mp.surface_area.abs())
+            } else {
+                (0.0, 0.0)
+            };
+            // Kernel unit = 1 cm scale proxy for engineering BOM readability (1 unit³ = 1 cm³)
+            let mass_g = vol * density_g_cm3;
+            total_vol += vol;
+            total_mass += mass_g;
+            rows.push(BomRow {
+                item_no: rows.len() + 1,
+                body_id: b.id,
+                name: b.name.clone(),
+                rep_pill: rep.pill,
+                material: mat_name.to_string(),
+                volume: vol,
+                surface_area: area,
+                mass_g,
+                size,
+                grounded: self.grounded_ids.contains(&b.id),
+                colliding: self.is_body_colliding(b.id),
+            });
+        }
+        let n = rows.len();
+        self.bom_rows = rows;
+        format!("BOM: {n} part(s) · Total Vol {total_vol:.2} · Total Mass {total_mass:.1} g ({mat_name})")
+    }
+
+    /// Exports the current Bill of Materials (BOM) as RFC-4180 CSV text.
+    pub fn export_bom_csv(&self) -> String {
+        let mut out = String::from(
+            "Item,Part Name,Representation,Material,Volume,Surface Area,Mass (g),W,D,H,Grounded,Interference\n",
+        );
+        for r in &self.bom_rows {
+            let safe_name = r.name.replace('"', "\"\"");
+            out.push_str(&format!(
+                "{},\"{}\",\"{}\",\"{}\",{:.4},{:.4},{:.2},{:.3},{:.3},{:.3},{},{}\n",
+                r.item_no,
+                safe_name,
+                r.rep_pill,
+                r.material,
+                r.volume,
+                r.surface_area,
+                r.mass_g,
+                r.size.x,
+                r.size.y,
+                r.size.z,
+                if r.grounded { "Yes" } else { "No" },
+                if r.colliding { "COLLISION" } else { "Clear" },
+            ));
+        }
+        out
+    }
+
     pub fn solve_gearbox(&mut self) -> String {
         let mut b_base = BRep::new();
         let s_base = b_base.create_box(DVec3::ZERO, DVec3::new(6.0, 4.0, 1.0), FeatureId(1));
@@ -678,6 +1252,7 @@ impl AssemblyState {
         self.assembly = Some(asm);
         self.collisions = cols;
         self.sweep = Some(sweep);
+        self.demo_overlay_active = true;
         self.last_summary = msg.clone();
         msg
     }
@@ -1717,6 +2292,7 @@ impl EngineeringState {
     /// Assembly wireframe, Principal Inertia Axes, Shortest-Distance calipers, Section contours & Mold lines).
     pub fn emit_3d_overlays(
         &self,
+        doc: &StudioDoc,
         dyn_color_tris: &mut Vec<DynamicColorTri>,
         dyn_lines: &mut Vec<DynamicLineBatch>,
         dyn_points: &mut Vec<DynamicPointBatch>,
@@ -1894,30 +2470,174 @@ impl EngineeringState {
             }
         }
 
-        // 3. Assembly Live Kinematic Wireframe Overlay
-        if self.workbench == ActiveWorkbench::Assembly && self.assembly.show_overlay
-            && let Some(asm) = &self.assembly.assembly
-        {
-            for (idx, inst) in asm.instances.iter().enumerate() {
-                let part = &asm.parts[inst.part.0];
-                let sharp = part.brep.extract_sharp_edges(part.solid, 0.25);
-                let segs: Vec<[DVec3; 2]> = sharp
-                    .into_iter()
-                    .map(|e| [inst.transform.transform_point(e.start), inst.transform.transform_point(e.end)])
-                    .collect();
-                let col = match idx {
-                    0 => [0.55, 0.72, 0.96, 0.90],
-                    1 => [0.98, 0.78, 0.18, 1.0],
-                    _ => [0.22, 0.90, 0.76, 1.0],
+        // 3. Real Scene Assembly Overlays: Exploded View Trails, BVH Interference Highlights,
+        //    Clearance Calipers, Mate Axes & optional Demo Gearbox Wireframe
+        if self.assembly.explode_factor > 1e-3 && self.assembly.show_explode_trails {
+            let mut trail_segs = Vec::new();
+            let mut trail_pts = Vec::new();
+            for b in &doc.bodies {
+                if !b.visible {
+                    continue;
+                }
+                let off = self.assembly.explode_offset_for(doc, b.id);
+                if off.length_squared() < 1e-6 {
+                    continue;
+                }
+                let tf = self
+                    .assembly
+                    .scene_poses
+                    .get(&b.id)
+                    .copied()
+                    .unwrap_or(RigidTransform::IDENTITY);
+                let c0 = tf.transform_point((b.cache.aabb_min + b.cache.aabb_max) * 0.5);
+                let c1 = c0 + off;
+                // Subdivide into dashed segments for clean CAD explosion guide lines
+                let dashes = 9usize;
+                for k in 0..dashes {
+                    if k % 2 == 0 {
+                        let t0 = k as f64 / dashes as f64;
+                        let t1 = (k + 1) as f64 / dashes as f64;
+                        trail_segs.push([c0 + off * t0, c0 + off * t1]);
+                    }
+                }
+                trail_pts.push(c0);
+                trail_pts.push(c1);
+            }
+            if !trail_segs.is_empty() {
+                dyn_lines.push(DynamicLineBatch {
+                    segments: trail_segs,
+                    model: MAT4_IDENTITY,
+                    color: [0.98, 0.78, 0.18, 0.90],
+                    width_px: 1.8,
+                    depth_test: false,
+                });
+                dyn_points.push(DynamicPointBatch {
+                    points: trail_pts,
+                    color: [0.98, 0.78, 0.18, 1.0],
+                    size_px: 6.5,
+                });
+            }
+        }
+
+        if self.workbench == ActiveWorkbench::Assembly && self.assembly.show_overlay {
+            // 3a. BVH Collision Highlights (crimson crosshairs & contact markers) + Min Clearance Caliper
+            let mut hit_segs = Vec::new();
+            let mut hit_pts = Vec::new();
+            for pair in &self.assembly.scene_collisions {
+                let off_a = self.assembly.explode_offset_for(doc, pair.body_a);
+                let off_b = self.assembly.explode_offset_for(doc, pair.body_b);
+                let pa = pair.point_a + off_a;
+                let pb = pair.point_b + off_b;
+                if pair.interfering {
+                    let mid = (pa + pb) * 0.5;
+                    let arm = 0.28;
+                    hit_segs.push([mid - DVec3::X * arm, mid + DVec3::X * arm]);
+                    hit_segs.push([mid - DVec3::Y * arm, mid + DVec3::Y * arm]);
+                    hit_segs.push([mid - DVec3::Z * arm, mid + DVec3::Z * arm]);
+                    if (pb - pa).length_squared() > 1e-6 {
+                        hit_segs.push([pa, pb]);
+                    }
+                    hit_pts.push(pa);
+                    hit_pts.push(pb);
+                }
+            }
+            if !hit_segs.is_empty() {
+                dyn_lines.push(DynamicLineBatch {
+                    segments: hit_segs,
+                    model: MAT4_IDENTITY,
+                    color: [1.0, 0.18, 0.24, 1.0],
+                    width_px: 3.0,
+                    depth_test: false,
+                });
+                dyn_points.push(DynamicPointBatch {
+                    points: hit_pts,
+                    color: [1.0, 0.18, 0.24, 1.0],
+                    size_px: 12.0,
+                });
+            }
+            // Show crisp teal minimum-clearance caliper for the closest non-colliding pair
+            if let Some(clr) = self
+                .assembly
+                .scene_collisions
+                .iter()
+                .find(|p| !p.interfering && p.min_clearance > 1e-4)
+            {
+                let pa = clr.point_a + self.assembly.explode_offset_for(doc, clr.body_a);
+                let pb = clr.point_b + self.assembly.explode_offset_for(doc, clr.body_b);
+                dyn_lines.push(DynamicLineBatch {
+                    segments: vec![[pa, pb]],
+                    model: MAT4_IDENTITY,
+                    color: [0.16, 0.94, 0.80, 0.96],
+                    width_px: 2.6,
+                    depth_test: false,
+                });
+                dyn_points.push(DynamicPointBatch {
+                    points: vec![pa, pb],
+                    color: [0.16, 0.94, 0.80, 1.0],
+                    size_px: 8.5,
+                });
+            }
+
+            // 3b. Active Scene Mate Connectors (violet/teal link between mated body centroids)
+            let mut mate_segs = Vec::new();
+            let mut mate_pts = Vec::new();
+            for mate in &self.assembly.scene_mates {
+                let (Some(ba), Some(bb)) = (
+                    doc.bodies.iter().find(|x| x.id == mate.body_a && x.visible),
+                    doc.bodies.iter().find(|x| x.id == mate.body_b && x.visible),
+                ) else {
+                    continue;
                 };
-                if !segs.is_empty() {
-                    dyn_lines.push(DynamicLineBatch {
-                        segments: segs,
-                        model: MAT4_IDENTITY,
-                        color: col,
-                        width_px: 2.2,
-                        depth_test: false,
-                    });
+                let tfa = self.assembly.scene_poses.get(&ba.id).copied().unwrap_or(RigidTransform::IDENTITY);
+                let tfb = self.assembly.scene_poses.get(&bb.id).copied().unwrap_or(RigidTransform::IDENTITY);
+                let ca = tfa.transform_point((ba.cache.aabb_min + ba.cache.aabb_max) * 0.5)
+                    + self.assembly.explode_offset_for(doc, ba.id);
+                let cb = tfb.transform_point((bb.cache.aabb_min + bb.cache.aabb_max) * 0.5)
+                    + self.assembly.explode_offset_for(doc, bb.id);
+                mate_segs.push([ca, cb]);
+                mate_pts.push(ca);
+                mate_pts.push(cb);
+            }
+            if !mate_segs.is_empty() {
+                dyn_lines.push(DynamicLineBatch {
+                    segments: mate_segs,
+                    model: MAT4_IDENTITY,
+                    color: [0.68, 0.48, 1.0, 0.92],
+                    width_px: 2.2,
+                    depth_test: false,
+                });
+                dyn_points.push(DynamicPointBatch {
+                    points: mate_pts,
+                    color: [0.68, 0.48, 1.0, 1.0],
+                    size_px: 8.0,
+                });
+            }
+
+            // 3c. Optional Demo Gearbox Kinematic Wireframe Overlay
+            if self.assembly.demo_overlay_active
+                && let Some(asm) = &self.assembly.assembly
+            {
+                for (idx, inst) in asm.instances.iter().enumerate() {
+                    let part = &asm.parts[inst.part.0];
+                    let sharp = part.brep.extract_sharp_edges(part.solid, 0.25);
+                    let segs: Vec<[DVec3; 2]> = sharp
+                        .into_iter()
+                        .map(|e| [inst.transform.transform_point(e.start), inst.transform.transform_point(e.end)])
+                        .collect();
+                    let col = match idx {
+                        0 => [0.55, 0.72, 0.96, 0.90],
+                        1 => [0.98, 0.78, 0.18, 1.0],
+                        _ => [0.22, 0.90, 0.76, 1.0],
+                    };
+                    if !segs.is_empty() {
+                        dyn_lines.push(DynamicLineBatch {
+                            segments: segs,
+                            model: MAT4_IDENTITY,
+                            color: col,
+                            width_px: 2.2,
+                            depth_test: false,
+                        });
+                    }
                 }
             }
         }
@@ -2322,4 +3042,19 @@ fn emit_fea_contour_mesh(
             colors: [col(i0), col(i1), col(i2)],
         });
     }
+}
+
+/// Converts a `kernel_assembly::RigidTransform` (`SE(3)`) into a column-major WGSL `Mat4`.
+pub fn rigid_transform_to_mat4(tf: &RigidTransform) -> Mat4 {
+    [
+        [tf.rot[0].x as f32, tf.rot[0].y as f32, tf.rot[0].z as f32, 0.0],
+        [tf.rot[1].x as f32, tf.rot[1].y as f32, tf.rot[1].z as f32, 0.0],
+        [tf.rot[2].x as f32, tf.rot[2].y as f32, tf.rot[2].z as f32, 0.0],
+        [
+            tf.translation.x as f32,
+            tf.translation.y as f32,
+            tf.translation.z as f32,
+            1.0,
+        ],
+    ]
 }
