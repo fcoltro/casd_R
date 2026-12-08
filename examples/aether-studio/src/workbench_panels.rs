@@ -2,8 +2,11 @@
 //! Sheet Metal Flat Pattern & Concave Nesting, Tolerance Monte-Carlo Histogram), and the `fx`
 //! Symbolic Formula Sheet (`ParamSheet`) for Aether Studio.
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use kernel_hlr::{EdgeKind, EdgeVisibility, HlrDrawing};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
+use kernel_hlr::{
+    CenterMark2D, DrawingAnnotations, EdgeKind, EdgeVisibility, HlrDrawing, LinearDim2D,
+    SheetStandard, layout_linear_dim,
+};
 use kernel_math::DVec2;
 use kernel_sheetmetal::BendDirection;
 
@@ -552,21 +555,31 @@ impl StudioApp {
     // ===================== HLR Technical Drawing Workbench =====================
 
     fn show_drawing_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
-        card_header_band(ui, theme, "Technical Drawings (HLR)", Some(("4-VIEW", VIOLET)));
+        self.eng.drawing.sync_units(self.eng.unit);
+        let std_code = self.eng.drawing.annotations.title_block.standard.short_code();
+        card_header_band(ui, theme, "Technical Drawings (HLR)", Some((std_code, VIOLET)));
 
         let target_id = self.active_target_body_id();
         let target_name = target_id
             .and_then(|id| self.doc.bodies.iter().find(|b| b.id == id))
             .map(|b| b.name.clone())
             .unwrap_or_else(|| "None".into());
-        ui.label(RichText::new(format!("Target Part: {target_name}")).size(10.8).strong().color(theme.text));
-        ui.checkbox(&mut self.eng.drawing.show_hidden, "Show Occluded Hidden Lines (Dashed)");
+        ui.label(
+            RichText::new(format!("Target Part: {target_name}"))
+                .size(10.8)
+                .strong()
+                .color(theme.text),
+        );
 
         if accent_button(ui, "Generate 4-View HLR Sheet", VIOLET, StudioTheme::contrast_ink(VIOLET)).clicked() {
             if let Some(id) = target_id
                 && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
             {
-                match self.eng.drawing.generate_for_body(&body) {
+                let (mat, dens) = BOM_MATERIALS
+                    .get(self.eng.assembly.bom_material_idx)
+                    .copied()
+                    .unwrap_or(BOM_MATERIALS[0]);
+                match self.eng.drawing.generate_for_body_annotated(&body, self.eng.unit, mat, dens) {
                     Ok(msg) => self.set_toast(msg, false),
                     Err(e) => self.set_toast(e, true),
                 }
@@ -575,12 +588,95 @@ impl StudioApp {
             }
         }
 
+        section_header(ui, "Sheet Standard & Display", None);
+        ui.columns(2, |c| {
+            let cur = self.eng.drawing.annotations.title_block.standard;
+            if toggle_button(&mut c[0], theme, "ISO A3", cur == SheetStandard::IsoA3, VIOLET).clicked() {
+                self.eng.drawing.annotations.title_block.standard = SheetStandard::IsoA3;
+            }
+            if toggle_button(&mut c[1], theme, "ANSI B", cur == SheetStandard::AnsiB, VIOLET).clicked() {
+                self.eng.drawing.annotations.title_block.standard = SheetStandard::AnsiB;
+            }
+        });
+        ui.checkbox(&mut self.eng.drawing.show_hidden, "Occluded Hidden Lines (Dashed)");
+        ui.checkbox(&mut self.eng.drawing.annotations.show_border, "Sheet Border & Title Block");
+        ui.checkbox(&mut self.eng.drawing.annotations.show_auto_dims, "Auto Overall Dims (W × D × H)");
+        ui.checkbox(&mut self.eng.drawing.annotations.show_center_marks, "Circular Center Marks (+)");
+
         if !self.eng.drawing.views.is_empty() {
+            section_header(ui, "Interactive 2D Dimensions", None);
+            let user_cnt = self.eng.drawing.annotations.user_dims.len();
             ui.columns(2, |c| {
-                if soft_button(&mut c[0], "Export Multi-SVG", GOLD).clicked() {
+                if toggle_button(
+                    &mut c[0],
+                    theme,
+                    if self.eng.drawing.dim_tool_active { "2D Dim: ON" } else { "2D Dim Tool" },
+                    self.eng.drawing.dim_tool_active,
+                    GOLD,
+                )
+                .clicked()
+                {
+                    self.eng.drawing.dim_tool_active = !self.eng.drawing.dim_tool_active;
+                    if !self.eng.drawing.dim_tool_active {
+                        self.eng.drawing.dim_pick_first = None;
+                    } else {
+                        self.eng.drawing.preview_open = true;
+                    }
+                }
+                if c[1]
+                    .add_enabled(user_cnt > 0, egui::Button::new(format!("Clear ({user_cnt})")))
+                    .clicked()
+                {
+                    self.eng.drawing.clear_user_dims();
+                    self.set_toast("Cleared user 2D dimensions", false);
+                }
+            });
+            if self.eng.drawing.dim_tool_active {
+                ui.label(
+                    RichText::new("Click 2 snapped endpoints inside any Blueprint quadrant · Esc/Right-Click cancels")
+                        .size(9.6)
+                        .color(GOLD),
+                );
+            }
+        }
+
+        section_header(ui, "Title Block (Editable)", None);
+        {
+            let tb = &mut self.eng.drawing.annotations.title_block;
+            prop_row(ui, theme, "Part Name", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut tb.part_name).desired_width(f32::INFINITY));
+            });
+            prop_row(ui, theme, "Dwg No.", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut tb.part_number).desired_width(f32::INFINITY));
+            });
+            prop_row(ui, theme, "Material", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut tb.material).desired_width(f32::INFINITY));
+            });
+            prop_row(ui, theme, "Mass", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut tb.mass_label).desired_width(f32::INFINITY));
+            });
+            ui.columns(2, |c| {
+                c[0].horizontal(|ui| {
+                    ui.label(RichText::new("Scale").size(10.0).color(theme.muted));
+                    ui.add(egui::TextEdit::singleline(&mut tb.scale_label).desired_width(54.0));
+                });
+                c[1].horizontal(|ui| {
+                    ui.label(RichText::new("Rev").size(10.0).color(theme.muted));
+                    ui.add(egui::TextEdit::singleline(&mut tb.rev).desired_width(42.0));
+                });
+            });
+            prop_row(ui, theme, "Drawn By", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut tb.drawn_by).desired_width(f32::INFINITY));
+            });
+        }
+
+        if !self.eng.drawing.views.is_empty() {
+            hairline(ui, theme);
+            ui.columns(2, |c| {
+                if soft_button(&mut c[0], "Export Sheet .SVG", GOLD).clicked() {
                     self.export_hlr_dialog(false);
                 }
-                if soft_button(&mut c[1], "Export Iso .DXF", TEAL).clicked() {
+                if soft_button(&mut c[1], "Export 5-Layer .DXF", TEAL).clicked() {
                     self.export_hlr_dialog(true);
                 }
             });
@@ -598,6 +694,19 @@ impl StudioApp {
 
         theme.metric_frame().show(ui, |ui| {
             ui.label(RichText::new(&self.eng.drawing.last_summary).size(10.0).color(theme.muted));
+            if !self.eng.drawing.views.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "Auto Dims: {} · User Dims: {} · Center Marks: {}",
+                        self.eng.drawing.annotations.auto_dims.len(),
+                        self.eng.drawing.annotations.user_dims.len(),
+                        self.eng.drawing.annotations.center_marks.len()
+                    ))
+                    .size(9.6)
+                    .monospace()
+                    .color(TEAL),
+                );
+            }
         });
     }
 
@@ -1531,23 +1640,39 @@ impl StudioApp {
         if !self.eng.drawing.preview_open || self.eng.drawing.views.is_empty() {
             return;
         }
+        self.eng.drawing.sync_units(self.eng.unit);
         let mut open = self.eng.drawing.preview_open;
         let show_hidden = self.eng.drawing.show_hidden;
-        let title = self.eng.drawing.part_title.clone();
+        let title = self.eng.drawing.annotations.title_block.part_name.clone();
+        let std_code = self.eng.drawing.annotations.title_block.standard.short_code();
         let views = self.eng.drawing.views.clone();
-        let u_scale = self.eng.unit.factor();
-        let u_lbl = self.eng.unit.suffix();
+        let mut ann = self.eng.drawing.annotations.clone();
+        let mut dim_tool_active = self.eng.drawing.dim_tool_active;
+        let mut dim_pick_first = self.eng.drawing.dim_pick_first;
+        let active_unit = self.eng.unit;
+        let u_scale = active_unit.factor();
+        let u_lbl = active_unit.suffix();
         let mut view_cam = self.eng.drawing.view;
         let mut do_svg = false;
         let mut do_dxf = false;
+        let mut clear_dims = false;
+        let mut pending_new_dim: Option<(usize, DVec2, DVec2)> = None;
 
-        egui::Window::new(format!("2D Technical Drawing — {title} (4-View HLR)"))
+        if dim_tool_active && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if dim_pick_first.is_some() {
+                dim_pick_first = None;
+            } else {
+                dim_tool_active = false;
+            }
+        }
+
+        egui::Window::new(format!("2D Production Blueprint — {title} ({std_code})"))
             .open(&mut open)
             .resizable(true)
-            .default_pos(Pos2::new(296.0, crate::ribbon::TOP_CHROME_H + 18.0))
-            .default_size(Vec2::new(660.0, 480.0))
+            .default_pos(Pos2::new(288.0, crate::ribbon::TOP_CHROME_H + 14.0))
+            .default_size(Vec2::new(780.0, 560.0))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if soft_button(ui, "Export .SVG", GOLD).clicked() {
                         do_svg = true;
                     }
@@ -1568,95 +1693,200 @@ impl StudioApp {
                     if ui.small_button("+").on_hover_text("Zoom In").clicked() {
                         view_cam.zoom_by(1.25, [0.0, 0.0]);
                     }
-                    ui.label(
-                        RichText::new("Solid=Visible · Dashed=Hidden · Scroll=Zoom · Drag=Pan")
-                            .size(9.6)
-                            .color(theme.muted),
-                    );
+                    ui.separator();
+                    if toggle_button(
+                        ui,
+                        theme,
+                        if dim_tool_active { "2D Dim: ON" } else { "2D Dim Tool" },
+                        dim_tool_active,
+                        GOLD,
+                    )
+                    .on_hover_text("Click 2 snapped endpoints inside any view to place a linear dimension")
+                    .clicked()
+                    {
+                        dim_tool_active = !dim_tool_active;
+                        if !dim_tool_active {
+                            dim_pick_first = None;
+                        }
+                    }
+                    ui.checkbox(&mut ann.show_border, "Border");
+                    ui.checkbox(&mut ann.show_auto_dims, "Auto Dims");
+                    ui.checkbox(&mut ann.show_center_marks, "Centers");
+                    if !ann.user_dims.is_empty()
+                        && ui.small_button(format!("Clear Dims ({})", ann.user_dims.len())).clicked()
+                    {
+                        clear_dims = true;
+                    }
                 });
-                let avail = (ui.available_size() - Vec2::new(0.0, 18.0)).max(Vec2::new(320.0, 220.0));
+
+                let avail = (ui.available_size() - Vec2::new(0.0, 20.0)).max(Vec2::new(360.0, 260.0));
                 let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-                if resp.double_clicked() {
+                if resp.double_clicked() && !dim_tool_active {
                     view_cam.reset();
                 }
-                if resp.dragged() {
+                let pan_drag = if dim_tool_active {
+                    resp.dragged_by(egui::PointerButton::Middle)
+                        || resp.dragged_by(egui::PointerButton::Secondary)
+                } else {
+                    resp.dragged()
+                };
+                if pan_drag {
                     let d = resp.drag_delta();
                     view_cam.pan_by(d.x, d.y);
                 }
+                if dim_tool_active && resp.secondary_clicked() {
+                    dim_pick_first = None;
+                }
 
-                let hw = rect.width() * 0.5;
-                let hh = rect.height() * 0.5;
+                let p = ui.painter_at(rect);
+                let paper = match theme.mode {
+                    ThemeMode::Dark => Color32::from_rgb(18, 22, 30),
+                    ThemeMode::Light => Color32::from_rgb(252, 253, 255),
+                };
+                let ink = match theme.mode {
+                    ThemeMode::Dark => Color32::from_rgb(206, 216, 232),
+                    ThemeMode::Light => Color32::from_rgb(15, 23, 42),
+                };
+                p.rect(rect, CornerRadius::same(4), paper, Stroke::new(1.2, theme.border), egui::StrokeKind::Inside);
+
+                // Sheet border & bottom-right Title Block layout
+                let views_rect = if ann.show_border {
+                    let outer = rect.shrink(4.0);
+                    let inner = rect.shrink(14.0);
+                    paint_sheet_border(&p, outer, inner, ink, theme.muted);
+                    let tb_w = (inner.width() * 0.44).clamp(240.0, 340.0).min(inner.width() - 8.0);
+                    let tb_h = (inner.height() * 0.19).clamp(68.0, 88.0).min(inner.height() * 0.35);
+                    let tb_rect = Rect::from_min_max(
+                        Pos2::new(inner.right() - tb_w, inner.bottom() - tb_h),
+                        inner.max,
+                    );
+                    paint_title_block(&p, tb_rect, &ann, theme, ink);
+                    Rect::from_min_max(
+                        inner.min,
+                        Pos2::new(inner.right(), (inner.bottom() - tb_h - 4.0).max(inner.top() + 80.0)),
+                    )
+                } else {
+                    rect.shrink(4.0)
+                };
+
+                let hw = views_rect.width() * 0.5;
+                let hh = views_rect.height() * 0.5;
                 let cells = [
-                    Rect::from_min_size(rect.min, Vec2::new(hw, hh)),
-                    Rect::from_min_size(Pos2::new(rect.left() + hw, rect.top()), Vec2::new(hw, hh)),
-                    Rect::from_min_size(Pos2::new(rect.left(), rect.top() + hh), Vec2::new(hw, hh)),
-                    Rect::from_min_size(Pos2::new(rect.left() + hw, rect.top() + hh), Vec2::new(hw, hh)),
+                    Rect::from_min_size(views_rect.min, Vec2::new(hw, hh)),
+                    Rect::from_min_size(Pos2::new(views_rect.left() + hw, views_rect.top()), Vec2::new(hw, hh)),
+                    Rect::from_min_size(Pos2::new(views_rect.left(), views_rect.top() + hh), Vec2::new(hw, hh)),
+                    Rect::from_min_size(Pos2::new(views_rect.left() + hw, views_rect.top() + hh), Vec2::new(hw, hh)),
                 ];
                 let hover_pos = resp.hover_pos();
                 if resp.hovered() {
                     let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
                     if scroll_y.abs() > 0.1 {
                         let pivot = hover_pos
-                            .and_then(|hp| cells.iter().find(|c| c.contains(hp)).map(|c| [hp.x - c.center().x, hp.y - c.center().y]))
+                            .and_then(|hp| {
+                                cells
+                                    .iter()
+                                    .find(|c| c.contains(hp))
+                                    .map(|c| [hp.x - c.center().x, hp.y - c.center().y])
+                            })
                             .unwrap_or([0.0, 0.0]);
                         let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
                         view_cam.zoom_by(factor, pivot);
                     }
                 }
 
-                let p = ui.painter_at(rect);
-                let paper = match theme.mode {
-                    ThemeMode::Dark => Color32::from_rgb(20, 24, 32),
-                    ThemeMode::Light => Color32::from_rgb(252, 253, 255),
-                };
-                p.rect(rect, CornerRadius::same(4), paper, Stroke::new(1.2, theme.border), egui::StrokeKind::Inside);
-
                 let labels = ["TOP", "FRONT", "RIGHT", "ISOMETRIC"];
-                let mut cursor_world: Option<(&str, DVec2)> = None;
+                let mut cursor_info: Option<(&str, HlrViewHover)> = None;
+                let clicked_pos = if dim_tool_active && resp.clicked_by(egui::PointerButton::Primary) {
+                    resp.interact_pointer_pos()
+                } else {
+                    None
+                };
+
                 for (i, cell) in cells.iter().enumerate() {
-                    p.rect_stroke(*cell, CornerRadius::ZERO, Stroke::new(0.8, theme.divider), egui::StrokeKind::Inside);
+                    p.rect_stroke(*cell, CornerRadius::ZERO, Stroke::new(0.7, theme.divider), egui::StrokeKind::Inside);
                     if let Some(view) = views.get(i) {
                         let cell_painter = ui.painter_at(cell.shrink(1.0));
                         let cell_hover = hover_pos.filter(|hp| cell.contains(*hp));
-                        if let Some(pt2) = paint_hlr_view(
+                        let pick_here = dim_pick_first.and_then(|(vi, pt)| (vi == i).then_some(pt));
+                        let hover_res = paint_hlr_view(
                             &cell_painter,
                             cell.shrink(18.0),
+                            i,
                             view,
+                            &ann,
                             show_hidden,
+                            dim_tool_active,
+                            pick_here,
+                            u_scale,
+                            u_lbl,
+                            paper,
                             theme,
                             view_cam,
                             cell_hover,
-                        ) {
-                            cursor_world = Some((labels[i], pt2));
+                        );
+                        if let Some(hr) = hover_res {
+                            cursor_info = Some((labels[i], hr));
+                            if clicked_pos.is_some_and(|cp| cell.contains(cp)) {
+                                let picked = hr.snapped_pt;
+                                match dim_pick_first {
+                                    Some((vi, p1)) if vi == i => {
+                                        if (picked - p1).length() > 1e-5 {
+                                            pending_new_dim = Some((i, p1, picked));
+                                        }
+                                        dim_pick_first = None;
+                                    }
+                                    _ => {
+                                        dim_pick_first = Some((i, picked));
+                                    }
+                                }
+                            }
                         }
                     }
                     p.text(
-                        Pos2::new(cell.left() + 8.0, cell.top() + 6.0),
+                        Pos2::new(cell.left() + 7.0, cell.top() + 5.0),
                         Align2::LEFT_TOP,
                         labels[i],
-                        FontId::monospace(10.0),
+                        FontId::monospace(9.8),
                         theme.accent,
                     );
                 }
 
-                // Bottom live 2D cursor coordinate strip
+                // Bottom live 2D cursor coordinate & tool status strip
                 ui.horizontal(|ui| {
-                    if let Some((vname, pt)) = cursor_world {
+                    if let Some((vname, hr)) = cursor_info {
+                        let snap_tag = if dim_tool_active && hr.is_snapped {
+                            " · SNAP ●"
+                        } else if dim_tool_active {
+                            " · DIM TOOL"
+                        } else {
+                            ""
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "{vname}  ·  U: {:+.3} {u_lbl}   V: {:+.3} {u_lbl}   ·  Zoom {:.0}%",
-                                pt.x * u_scale,
-                                pt.y * u_scale,
+                                "{vname}  ·  U: {:+.3} {u_lbl}   V: {:+.3} {u_lbl}   ·  Zoom {:.0}%{snap_tag}",
+                                hr.snapped_pt.x * u_scale,
+                                hr.snapped_pt.y * u_scale,
                                 view_cam.zoom * 100.0
                             ))
                             .monospace()
                             .size(9.8)
-                            .color(TEAL),
+                            .color(if hr.is_snapped && dim_tool_active { GREEN } else { TEAL }),
+                        );
+                    } else if dim_tool_active {
+                        ui.label(
+                            RichText::new(if dim_pick_first.is_some() {
+                                "2D Dim Tool: Pick 2nd endpoint in same view (Right-Click / Esc to cancel)"
+                            } else {
+                                "2D Dim Tool: Click 1st endpoint in any view (green snap ring)"
+                            })
+                            .monospace()
+                            .size(9.6)
+                            .color(GOLD),
                         );
                     } else {
                         ui.label(
                             RichText::new(format!(
-                                "Hover any quadrant for 2D coordinates ({u_lbl})  ·  Zoom {:.0}%",
+                                "Hover any quadrant for 2D coordinates ({u_lbl})  ·  Scroll=Zoom · Drag=Pan · Zoom {:.0}%",
                                 view_cam.zoom * 100.0
                             ))
                             .monospace()
@@ -1666,8 +1896,22 @@ impl StudioApp {
                     }
                 });
             });
+
         self.eng.drawing.view = view_cam;
         self.eng.drawing.preview_open = open;
+        self.eng.drawing.annotations.show_border = ann.show_border;
+        self.eng.drawing.annotations.show_auto_dims = ann.show_auto_dims;
+        self.eng.drawing.annotations.show_center_marks = ann.show_center_marks;
+        self.eng.drawing.dim_tool_active = dim_tool_active;
+        self.eng.drawing.dim_pick_first = dim_pick_first;
+        if clear_dims {
+            self.eng.drawing.clear_user_dims();
+        }
+        if let Some((vi, p1, p2)) = pending_new_dim
+            && let Some(lbl) = self.eng.drawing.add_user_dim(vi, p1, p2, active_unit)
+        {
+            self.set_toast(format!("Placed 2D dimension: {lbl}"), false);
+        }
         if do_svg {
             self.export_hlr_dialog(false);
         }
@@ -1841,15 +2085,190 @@ impl StudioApp {
     }
 }
 
+#[derive(Clone, Copy)]
+struct HlrViewHover {
+    snapped_pt: DVec2,
+    is_snapped: bool,
+}
+
+fn paint_sheet_border(
+    p: &egui::Painter,
+    outer: Rect,
+    inner: Rect,
+    ink: Color32,
+    muted: Color32,
+) {
+    p.rect_stroke(outer, CornerRadius::ZERO, Stroke::new(0.8, muted), egui::StrokeKind::Inside);
+    p.rect_stroke(inner, CornerRadius::ZERO, Stroke::new(1.5, ink), egui::StrokeKind::Inside);
+    for k in 1..6 {
+        let x = inner.left() + inner.width() * (k as f32) / 6.0;
+        p.line_segment([Pos2::new(x, outer.top()), Pos2::new(x, inner.top())], Stroke::new(0.7, muted));
+        p.line_segment([Pos2::new(x, inner.bottom()), Pos2::new(x, outer.bottom())], Stroke::new(0.7, muted));
+    }
+    for k in 0..6 {
+        let x = inner.left() + inner.width() * (k as f32 + 0.5) / 6.0;
+        p.text(
+            Pos2::new(x, 0.5 * (outer.top() + inner.top())),
+            Align2::CENTER_CENTER,
+            format!("{}", k + 1),
+            FontId::monospace(7.5),
+            muted,
+        );
+    }
+    for k in 0..4 {
+        let y = inner.top() + inner.height() * (k as f32 + 0.5) / 4.0;
+        let ch = (b'A' + k as u8) as char;
+        p.text(
+            Pos2::new(0.5 * (outer.left() + inner.left()), y),
+            Align2::CENTER_CENTER,
+            ch.to_string(),
+            FontId::monospace(7.5),
+            muted,
+        );
+    }
+}
+
+fn paint_title_block(
+    p: &egui::Painter,
+    tb_rect: Rect,
+    ann: &DrawingAnnotations,
+    theme: &StudioTheme,
+    ink: Color32,
+) {
+    let tb = &ann.title_block;
+    let bg = match theme.mode {
+        ThemeMode::Dark => Color32::from_rgb(24, 30, 42),
+        ThemeMode::Light => Color32::from_rgb(244, 247, 251),
+    };
+    p.rect(tb_rect, CornerRadius::ZERO, bg, Stroke::new(1.3, ink), egui::StrokeKind::Inside);
+    let r1 = tb_rect.top() + tb_rect.height() * 0.36;
+    let r2 = tb_rect.top() + tb_rect.height() * 0.68;
+    let c1 = tb_rect.left() + tb_rect.width() * 0.56;
+    let c2 = tb_rect.left() + tb_rect.width() * 0.78;
+    let grid = Stroke::new(0.85, ink);
+    p.line_segment([Pos2::new(tb_rect.left(), r1), Pos2::new(tb_rect.right(), r1)], grid);
+    p.line_segment([Pos2::new(tb_rect.left(), r2), Pos2::new(tb_rect.right(), r2)], grid);
+    p.line_segment([Pos2::new(c1, tb_rect.top()), Pos2::new(c1, tb_rect.bottom())], grid);
+    p.line_segment([Pos2::new(c2, r1), Pos2::new(c2, tb_rect.bottom())], grid);
+
+    let lbl_font = FontId::monospace(7.2);
+    let val_font = FontId::monospace(9.2);
+    let hdr_font = FontId::proportional(10.8);
+
+    // Row 0: Part Name | Dwg No. & Standard
+    p.text(Pos2::new(tb_rect.left() + 5.0, tb_rect.top() + 2.0), Align2::LEFT_TOP, "PART NAME", lbl_font.clone(), theme.muted);
+    p.text(Pos2::new(tb_rect.left() + 5.0, tb_rect.top() + 11.5), Align2::LEFT_TOP, &tb.part_name, hdr_font, ink);
+    p.text(Pos2::new(c1 + 5.0, tb_rect.top() + 2.0), Align2::LEFT_TOP, "DWG NO. / STD", lbl_font.clone(), theme.muted);
+    p.text(
+        Pos2::new(c1 + 5.0, tb_rect.top() + 12.0),
+        Align2::LEFT_TOP,
+        format!("{} · {}", tb.part_number, tb.standard.short_code()),
+        val_font.clone(),
+        ink,
+    );
+
+    // Row 1: Material | Mass | Scale
+    p.text(Pos2::new(tb_rect.left() + 5.0, r1 + 2.0), Align2::LEFT_TOP, "MATERIAL", lbl_font.clone(), theme.muted);
+    p.text(Pos2::new(tb_rect.left() + 5.0, r1 + 11.0), Align2::LEFT_TOP, &tb.material, val_font.clone(), ink);
+    p.text(Pos2::new(c1 + 5.0, r1 + 2.0), Align2::LEFT_TOP, "MASS", lbl_font.clone(), theme.muted);
+    p.text(Pos2::new(c1 + 5.0, r1 + 11.0), Align2::LEFT_TOP, &tb.mass_label, val_font.clone(), ink);
+    p.text(Pos2::new(c2 + 5.0, r1 + 2.0), Align2::LEFT_TOP, "SCALE", lbl_font.clone(), theme.muted);
+    p.text(Pos2::new(c2 + 5.0, r1 + 11.0), Align2::LEFT_TOP, &tb.scale_label, val_font.clone(), ink);
+
+    // Row 2: Drawn By + Third-Angle Projection Symbol | Units | Rev
+    p.text(Pos2::new(tb_rect.left() + 5.0, r2 + 2.0), Align2::LEFT_TOP, "DRAWN BY", lbl_font.clone(), theme.muted);
+    p.text(Pos2::new(tb_rect.left() + 5.0, r2 + 11.0), Align2::LEFT_TOP, &tb.drawn_by, val_font.clone(), ink);
+    // Third-Angle Projection symbol (truncated cone + concentric circles)
+    let sym_cy = 0.5 * (r2 + tb_rect.bottom()) + 1.0;
+    let cone_x = c1 - 32.0;
+    let circ_x = c1 - 12.0;
+    let sym_s = Stroke::new(0.95, ink);
+    p.add(Shape::closed_line(
+        vec![
+            Pos2::new(cone_x - 6.0, sym_cy - 3.2),
+            Pos2::new(cone_x + 6.0, sym_cy - 5.6),
+            Pos2::new(cone_x + 6.0, sym_cy + 5.6),
+            Pos2::new(cone_x - 6.0, sym_cy + 3.2),
+        ],
+        sym_s,
+    ));
+    p.circle_stroke(Pos2::new(circ_x, sym_cy), 5.6, sym_s);
+    p.circle_stroke(Pos2::new(circ_x, sym_cy), 3.0, sym_s);
+    draw_dashdot_line(p, Pos2::new(cone_x - 8.5, sym_cy), Pos2::new(circ_x + 8.0, sym_cy), Stroke::new(0.65, theme.muted));
+    draw_dashdot_line(p, Pos2::new(circ_x, sym_cy - 7.5), Pos2::new(circ_x, sym_cy + 7.5), Stroke::new(0.65, theme.muted));
+
+    p.text(Pos2::new(c1 + 5.0, r2 + 2.0), Align2::LEFT_TOP, "UNITS", lbl_font.clone(), theme.muted);
+    p.text(Pos2::new(c1 + 5.0, r2 + 11.0), Align2::LEFT_TOP, &tb.units_label, val_font.clone(), ink);
+    p.text(Pos2::new(c2 + 5.0, r2 + 2.0), Align2::LEFT_TOP, "REV", lbl_font, theme.muted);
+    p.text(Pos2::new(c2 + 5.0, r2 + 11.0), Align2::LEFT_TOP, &tb.rev, val_font, theme.accent);
+}
+
+fn paint_arrowhead(p: &egui::Painter, tip: Pos2, dir_from_tip: Vec2, color: Color32) {
+    let len = dir_from_tip.length();
+    if len < 1e-4 {
+        return;
+    }
+    let u = dir_from_tip / len;
+    let perp = Vec2::new(-u.y, u.x);
+    let ah = 6.5;
+    let aw = 2.4;
+    let base = tip + u * ah;
+    p.add(Shape::convex_polygon(
+        vec![tip, base + perp * aw, base - perp * aw],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_linear_dim_2d(
+    p: &egui::Painter,
+    map: &impl Fn(DVec2) -> Pos2,
+    dim: &LinearDim2D,
+    color: Color32,
+    paper: Color32,
+) {
+    let (e1, e2, da, db, tp) = layout_linear_dim(dim.p1, dim.p2, dim.offset);
+    let s_p1 = map(dim.p1);
+    let s_p2 = map(dim.p2);
+    let s_e1 = map(e1);
+    let s_e2 = map(e2);
+    let s_a = map(da);
+    let s_b = map(db);
+    let s_t = map(tp);
+
+    let ext_stroke = Stroke::new(0.85, color.gamma_multiply(0.8));
+    let dim_stroke = Stroke::new(1.15, color);
+    p.line_segment([s_p1, s_e1], ext_stroke);
+    p.line_segment([s_p2, s_e2], ext_stroke);
+    p.line_segment([s_a, s_b], dim_stroke);
+    paint_arrowhead(p, s_a, s_b - s_a, color);
+    paint_arrowhead(p, s_b, s_a - s_b, color);
+
+    let font = FontId::monospace(9.4);
+    let galley = p.layout_no_wrap(dim.label.clone(), font, color);
+    let bg_rect = Rect::from_center_size(s_t, galley.size() + Vec2::new(6.0, 2.0));
+    p.rect_filled(bg_rect, CornerRadius::same(2), paper.gamma_multiply(0.92));
+    p.galley(bg_rect.min + Vec2::new(3.0, 1.0), galley, color);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_hlr_view(
     p: &egui::Painter,
     rect: Rect,
+    view_idx: usize,
     view: &HlrDrawing,
+    ann: &DrawingAnnotations,
     show_hidden: bool,
+    dim_tool_active: bool,
+    dim_pick_first: Option<DVec2>,
+    u_scale: f64,
+    u_lbl: &str,
+    paper: Color32,
     theme: &StudioTheme,
     cam: Canvas2DView,
     hover_pos: Option<Pos2>,
-) -> Option<DVec2> {
+) -> Option<HlrViewHover> {
     if view.segments.is_empty() {
         return None;
     }
@@ -1867,7 +2286,15 @@ fn paint_hlr_view(
     }
     let span_x = (max_x - min_x).max(1e-4);
     let span_y = (max_y - min_y).max(1e-4);
-    let scale = ((rect.width() as f64) / span_x).min((rect.height() as f64) / span_y) * 0.92 * f64::from(cam.zoom);
+    let fit_ratio = if ann.show_auto_dims || !ann.user_dims.is_empty() {
+        0.74
+    } else {
+        0.90
+    };
+    let scale = ((rect.width() as f64) / span_x)
+        .min((rect.height() as f64) / span_y)
+        * fit_ratio
+        * f64::from(cam.zoom);
     let cx = 0.5 * (min_x + max_x);
     let cy = 0.5 * (min_y + max_y);
     let origin = Pos2::new(rect.center().x + cam.pan_x, rect.center().y + cam.pan_y);
@@ -1878,6 +2305,7 @@ fn paint_hlr_view(
         )
     };
 
+    // 1. Visible & Hidden HLR Edges
     for s in &view.segments {
         if s.visibility == EdgeVisibility::Hidden && !show_hidden {
             continue;
@@ -1895,11 +2323,111 @@ fn paint_hlr_view(
         }
     }
 
+    // 2. Circular Center Marks (`+` + extended crimson dash-dot centerlines)
+    if ann.show_center_marks {
+        let cm_stroke = Stroke::new(0.95, RED);
+        for cm in ann
+            .center_marks
+            .iter()
+            .filter(|m: &&CenterMark2D| m.view_idx == view_idx)
+        {
+            let arm = (cm.radius * 1.25).max(0.25);
+            let h0 = map(cm.center - DVec2::new(arm, 0.0));
+            let h1 = map(cm.center + DVec2::new(arm, 0.0));
+            let v0 = map(cm.center - DVec2::new(0.0, arm));
+            let v1 = map(cm.center + DVec2::new(0.0, arm));
+            draw_dashdot_line(p, h0, h1, cm_stroke);
+            draw_dashdot_line(p, v0, v1, cm_stroke);
+            let c = map(cm.center);
+            p.circle_stroke(c, 2.2, Stroke::new(1.0, RED));
+        }
+    }
+
+    // 3. Automatic Overall Dimensions + User Placed Dimensions
+    let auto_col = match theme.mode {
+        ThemeMode::Dark => Color32::from_rgb(56, 189, 248),
+        ThemeMode::Light => Color32::from_rgb(3, 105, 161),
+    };
+    if ann.show_auto_dims {
+        for dim in ann.auto_dims.iter().filter(|d| d.view_idx == view_idx) {
+            paint_linear_dim_2d(p, &map, dim, auto_col, paper);
+        }
+    }
+    for dim in ann.user_dims.iter().filter(|d| d.view_idx == view_idx) {
+        paint_linear_dim_2d(p, &map, dim, GOLD, paper);
+    }
+
+    // 4. Interactive 2D Dimension Tool endpoint snapping + live golden rubber-band preview
+    if let Some(p1) = dim_pick_first {
+        let s1 = map(p1);
+        p.circle_filled(s1, 3.6, GOLD);
+        p.circle_stroke(s1, 6.0, Stroke::new(1.4, GOLD));
+    }
+
     hover_pos.map(|hp| {
-        DVec2::new(
+        let raw_pt = DVec2::new(
             cx + f64::from(hp.x - origin.x) / scale.max(1e-6),
             cy - f64::from(hp.y - origin.y) / scale.max(1e-6),
-        )
+        );
+        let mut best_pt = raw_pt;
+        let mut best_px = 14.0_f32;
+        let mut snapped = false;
+        if dim_tool_active {
+            for s in &view.segments {
+                if s.visibility == EdgeVisibility::Hidden && !show_hidden {
+                    continue;
+                }
+                for cand in [s.start, s.end] {
+                    let sp = map(cand);
+                    let d = sp.distance(hp);
+                    if d < best_px {
+                        best_px = d;
+                        best_pt = cand;
+                        snapped = true;
+                    }
+                }
+            }
+            if ann.show_center_marks {
+                for cm in ann.center_marks.iter().filter(|m| m.view_idx == view_idx) {
+                    let sp = map(cm.center);
+                    let d = sp.distance(hp);
+                    if d < best_px {
+                        best_px = d;
+                        best_pt = cm.center;
+                        snapped = true;
+                    }
+                }
+            }
+            if snapped {
+                let sp = map(best_pt);
+                p.circle_stroke(sp, 5.5, Stroke::new(1.6, GREEN));
+                p.circle_filled(sp, 2.2, GREEN);
+            }
+            if let Some(p1) = dim_pick_first {
+                let dist = (best_pt - p1).length();
+                if dist > 1e-5 {
+                    let span = span_x.max(span_y).max(1.0);
+                    let dir = (best_pt - p1) / dist;
+                    let n = DVec2::new(-dir.y, dir.x);
+                    let mid = (p1 + best_pt) * 0.5;
+                    let vcenter = DVec2::new(cx, cy);
+                    let sign = if (mid - vcenter).dot(n) >= 0.0 { 1.0 } else { -1.0 };
+                    let preview_dim = LinearDim2D {
+                        view_idx,
+                        p1,
+                        p2: best_pt,
+                        offset: span * 0.13 * sign,
+                        label: format!("{:.2} {u_lbl}", dist * u_scale),
+                        is_auto: false,
+                    };
+                    paint_linear_dim_2d(p, &map, &preview_dim, GOLD, paper);
+                }
+            }
+        }
+        HlrViewHover {
+            snapped_pt: best_pt,
+            is_snapped: snapped,
+        }
     })
 }
 
@@ -2068,5 +2596,26 @@ fn draw_dashed_line(
         let t1 = (t + dash).min(len);
         p.line_segment([a + dir * t, a + dir * t1], stroke);
         t += step;
+    }
+}
+
+fn draw_dashdot_line(p: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
+    let delta = b - a;
+    let len = delta.length();
+    if len < 0.5 {
+        return;
+    }
+    let dir = delta / len;
+    let pattern = [(8.0_f32, true), (3.0, false), (2.0, true), (3.0, false)];
+    let mut t = 0.0;
+    let mut pi = 0;
+    while t < len {
+        let (seg, draw) = pattern[pi % pattern.len()];
+        let t1 = (t + seg).min(len);
+        if draw {
+            p.line_segment([a + dir * t, a + dir * t1], stroke);
+        }
+        t = t1;
+        pi += 1;
     }
 }

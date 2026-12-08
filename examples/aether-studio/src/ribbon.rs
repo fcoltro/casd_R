@@ -1220,13 +1220,21 @@ impl StudioApp {
                                             }
                                             RibbonTab::Drawing => {
                                                 ribbon_group(ui, &theme, None, "4-View HLR Blueprints", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::DrawingHlr, Some(IconAccent::Violet), "4-View HLR", false, "Project Front/Top/Right/Iso Hidden-Line Drawing").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::DrawingHlr, Some(IconAccent::Violet), "4-View HLR", false, "Project Front/Top/Right/Iso Hidden-Line Drawing with Auto Dims & Title Block").clicked() {
                                                         pending_wb_op = Some("draw_hlr");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatSave, Some(IconAccent::Violet), "Export SVG", false, "Export Vector Multi-View Technical Blueprint (.svg)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Gold), "2D Dim Tool", self.eng.drawing.dim_tool_active, "Place Interactive Point-to-Point 2D Dimensions on the Blueprint Sheet").clicked() {
+                                                        self.eng.drawing.dim_tool_active = !self.eng.drawing.dim_tool_active;
+                                                        if !self.eng.drawing.dim_tool_active {
+                                                            self.eng.drawing.dim_pick_first = None;
+                                                        } else if !self.eng.drawing.views.is_empty() {
+                                                            self.eng.drawing.preview_open = true;
+                                                        }
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatSave, Some(IconAccent::Violet), "Export SVG", false, "Export Annotated ISO/ANSI Multi-View Blueprint (.svg)").clicked() {
                                                         pending_wb_op = Some("draw_svg");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::UnfoldFlat, Some(IconAccent::Teal), "Export DXF", false, "Export Layered Technical Drawing (.dxf)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::UnfoldFlat, Some(IconAccent::Teal), "Export DXF", false, "Export 5-Layer Production Engineering Sheet (.dxf)").clicked() {
                                                         pending_wb_op = Some("draw_dxf");
                                                     }
                                                 });
@@ -1627,7 +1635,11 @@ impl StudioApp {
             }
             "draw_hlr" => {
                 if let Some(body) = target {
-                    match self.eng.drawing.generate_for_body(&body) {
+                    let (mat, dens) = crate::workbenches::BOM_MATERIALS
+                        .get(self.eng.assembly.bom_material_idx)
+                        .copied()
+                        .unwrap_or(crate::workbenches::BOM_MATERIALS[0]);
+                    match self.eng.drawing.generate_for_body_annotated(&body, self.eng.unit, mat, dens) {
                         Ok(msg) => self.set_toast(msg, false),
                         Err(e) => self.set_toast(e, true),
                     }

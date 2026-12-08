@@ -4879,4 +4879,113 @@ mod tests {
         assert!(!out.shapes.is_empty(), "Assembly Inspector & BOM window must emit shapes cleanly");
         out.textures_delta.clear();
     }
+
+    #[test]
+    fn production_2d_drawings_title_block_auto_dims_center_marks_interactive_dim_and_svg_dxf_export() {
+        use crate::workbenches::{ActiveWorkbench, BOM_MATERIALS, LengthUnit};
+        use kernel_hlr::SheetStandard;
+        use kernel_math::DVec2;
+
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        assert!(app.exec_cmd(r#"{"op":"create_cylinder","r":1.5,"h":3.0,"x":0,"y":0,"z":0}"#, false));
+        let cyl_body = app.doc.bodies[0].clone();
+
+        // 1. Generate annotated 4-View HLR sheet with Auto Overall Dims, Center Marks & Title Block
+        let (mat, dens) = BOM_MATERIALS[1]; // Carbon Steel 1045
+        let msg = app
+            .eng
+            .drawing
+            .generate_for_body_annotated(&cyl_body, LengthUnit::Mm, mat, dens)
+            .expect("annotated 4-view HLR");
+        assert!(msg.contains("auto dims") && msg.contains("center marks"), "msg={msg}");
+        assert_eq!(app.eng.drawing.views.len(), 4);
+        assert_eq!(app.eng.drawing.annotations.auto_dims.len(), 6);
+        assert!(
+            app.eng
+                .drawing
+                .annotations
+                .center_marks
+                .iter()
+                .any(|cm| cm.view_idx == 0 && cm.center.length() < 0.05 && (cm.radius - 1.5).abs() < 0.1),
+            "Top orthographic view of cylinder must detect circular Center Mark at origin (R=1.5), got {:?}",
+            app.eng.drawing.annotations.center_marks
+        );
+        assert_eq!(app.eng.drawing.annotations.title_block.material, mat);
+        assert!(app.eng.drawing.annotations.title_block.mass_label.ends_with('g'));
+
+        // 2. Live unit switching automatically updates Title Block units and dimension labels
+        app.eng.drawing.sync_units(LengthUnit::Inch);
+        assert_eq!(app.eng.drawing.annotations.title_block.units_label, "in");
+        assert!(app.eng.drawing.annotations.auto_dims.iter().all(|d| d.label.ends_with(" in")));
+        app.eng.drawing.sync_units(LengthUnit::Mm);
+        assert_eq!(app.eng.drawing.annotations.title_block.units_label, "mm");
+
+        // 3. Interactive 2D Dimension placement & Editable Title Block + ANSI B switch
+        let placed = app
+            .eng
+            .drawing
+            .add_user_dim(0, DVec2::new(-1.5, 0.0), DVec2::new(1.5, 0.0), LengthUnit::Mm)
+            .expect("user 2D dim");
+        assert_eq!(placed, "3.00 mm");
+        assert_eq!(app.eng.drawing.annotations.user_dims.len(), 1);
+
+        app.eng.drawing.annotations.title_block.standard = SheetStandard::AnsiB;
+        app.eng.drawing.annotations.title_block.part_number = "AE-9001".into();
+        app.eng.drawing.annotations.title_block.rev = "B".into();
+        app.eng.drawing.annotations.title_block.drawn_by = "Lead Eng".into();
+
+        // 4. Annotated Vector SVG & 5-Layer DXF export verification
+        let (_, svg) = app.eng.drawing.export_svg().expect("annotated SVG");
+        for needle in [
+            "id=\"sheet-border\"",
+            "id=\"title-block\"",
+            "id=\"third-angle-symbol\"",
+            "AE-9001",
+            "ANSI B",
+            "Lead Eng",
+            "3.00 mm",
+            "stroke-dasharray=\"8,2,2,2\"",
+        ] {
+            assert!(svg.contains(needle), "Exported SVG missing `{needle}`");
+        }
+        let (_, dxf) = app.eng.drawing.export_dxf().expect("5-layer annotated DXF");
+        for needle in [
+            "VISIBLE",
+            "HIDDEN",
+            "CENTER",
+            "DIMENSIONS",
+            "TITLEBLOCK",
+            "AE-9001",
+            "ANSI B",
+            "3.00 mm",
+        ] {
+            assert!(dxf.contains(needle), "Exported 5-layer DXF missing `{needle}`");
+        }
+
+        // 5. Headless egui pass for Drawing Inspector + Production 2D Blueprint Window with active 2D Dim Tool
+        app.eng.workbench = ActiveWorkbench::Drawing;
+        app.eng.drawing.preview_open = true;
+        app.eng.drawing.dim_tool_active = true;
+        app.eng.drawing.dim_pick_first = Some((0, DVec2::new(-1.5, 0.0)));
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            app.show_inspector(&c);
+            app.show_engineering_windows(&c);
+        });
+        assert!(!out.shapes.is_empty(), "Drawing Inspector & 2D Blueprint window must emit shapes cleanly");
+        out.textures_delta.clear();
+
+        app.eng.drawing.clear_user_dims();
+        assert!(app.eng.drawing.annotations.user_dims.is_empty());
+        assert!(app.eng.drawing.dim_pick_first.is_none());
+    }
 }

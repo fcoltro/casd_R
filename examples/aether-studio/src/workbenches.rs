@@ -13,7 +13,7 @@ use kernel_assembly::{
     check_world_meshes_interference, evaluate_kinematic_sweep, export_assembly_step,
 };
 use kernel_brep::{
-    BRep, FeatureId, FeatureRecognitionReport, MoldAnalysisReport, analyze_moldability,
+    BRep, FeatureId, FeatureRecognitionReport, MoldAnalysisReport, SurfaceGeom, analyze_moldability,
     defeature_brep_solid, recognize_brep_features, split_mold_core_cavity,
 };
 use kernel_cam::{
@@ -31,8 +31,9 @@ use kernel_fea::{
     solve_linear_static, solve_steady_state_thermal, solve_tet10_static,
 };
 use kernel_hlr::{
-    HlrDrawing, OrthoCamera, ProjectionView, compute_hlr_brep, compute_hlr_trimmed,
-    export_hlr_dxf, export_multiview_svg,
+    CenterMark2D, DrawingAnnotations, HlrDrawing, LinearDim2D, OrthoCamera, ProjectionView,
+    SheetStandard, compute_auto_overall_dims, compute_hlr_brep, compute_hlr_trimmed,
+    detect_view_center_marks, export_annotated_sheet_dxf, export_annotated_sheet_svg,
 };
 use kernel_math::{DVec2, DVec3};
 use kernel_mesh::{
@@ -1299,7 +1300,9 @@ impl AssemblyState {
     }
 }
 
-/// Interactive 4-View HLR Technical Drawing workbench state.
+/// Interactive 4-View Production HLR Technical Drawing workbench state
+/// (ISO/ANSI Sheet Border, Editable Title Block, Auto Overall Dimensions, Circular Center Marks,
+/// Interactive 2D Dimension Placement Tool, and annotated SVG + 5-layer DXF export).
 #[derive(Debug, Clone)]
 pub struct DrawingState {
     pub views: Vec<HlrDrawing>,
@@ -1307,6 +1310,13 @@ pub struct DrawingState {
     pub preview_open: bool,
     pub view: Canvas2DView,
     pub part_title: String,
+    pub annotations: DrawingAnnotations,
+    /// Interactive 2D point-to-point linear dimension placement tool inside the Blueprint window.
+    pub dim_tool_active: bool,
+    /// First picked 2D point `(view_idx, model_pt_2d)` while placing an interactive 2D dimension.
+    pub dim_pick_first: Option<(usize, DVec2)>,
+    pub last_unit_factor: f64,
+    pub last_unit_suffix: String,
     pub last_summary: String,
 }
 
@@ -1318,18 +1328,75 @@ impl Default for DrawingState {
             preview_open: false,
             view: Canvas2DView::default(),
             part_title: "Aether Part".into(),
+            annotations: DrawingAnnotations::default(),
+            dim_tool_active: false,
+            dim_pick_first: None,
+            last_unit_factor: LengthUnit::Mm.factor(),
+            last_unit_suffix: LengthUnit::Mm.suffix().into(),
             last_summary: "Select a B-Rep or Curved Solid and click Generate 4-View Drawing".into(),
         }
     }
 }
 
+fn push_unique_center_mark(marks: &mut Vec<CenterMark2D>, view_idx: usize, center: DVec2, radius: f64) {
+    if !radius.is_finite() || radius < 0.04 {
+        return;
+    }
+    let dup = marks.iter().any(|m| {
+        m.view_idx == view_idx && (m.center - center).length() < (radius * 0.15).max(0.05)
+    });
+    if !dup {
+        marks.push(CenterMark2D {
+            view_idx,
+            center,
+            radius,
+        });
+    }
+}
+
+fn suggest_nominal_scale(views: &[HlrDrawing]) -> String {
+    let mut max_span = 0.0_f64;
+    for v in views.iter().take(3) {
+        max_span = max_span
+            .max(v.bounds_max.x - v.bounds_min.x)
+            .max(v.bounds_max.y - v.bounds_min.y);
+    }
+    if max_span <= 1.5 {
+        "2:1".into()
+    } else if max_span <= 15.0 {
+        "1:1".into()
+    } else if max_span <= 60.0 {
+        "1:2".into()
+    } else if max_span <= 200.0 {
+        "1:5".into()
+    } else {
+        "1:10".into()
+    }
+}
+
 impl DrawingState {
+    #[cfg(test)]
     pub fn generate_for_body(&mut self, body: &SceneBody) -> Result<String, String> {
+        self.generate_for_body_annotated(body, LengthUnit::Mm, BOM_MATERIALS[0].0, BOM_MATERIALS[0].1)
+    }
+
+    pub fn generate_for_body_annotated(
+        &mut self,
+        body: &SceneBody,
+        unit: LengthUnit,
+        material: &str,
+        density_g_cm3: f64,
+    ) -> Result<String, String> {
         let presets = [
             ProjectionView::Top,
             ProjectionView::Front,
             ProjectionView::Right,
             ProjectionView::Isometric,
+        ];
+        let ortho_cams = [
+            OrthoCamera::preset(ProjectionView::Top),
+            OrthoCamera::preset(ProjectionView::Front),
+            OrthoCamera::preset(ProjectionView::Right),
         ];
         let views: Vec<HlrDrawing> = match &body.kind {
             BodyKind::SolidBRep { brep, solid } => presets
@@ -1347,37 +1414,264 @@ impl DrawingState {
                 );
             }
         };
+
+        // 1. Automatic Overall Bounding Dimensions (W × D × H across Top / Front / Right)
+        let auto_dims = compute_auto_overall_dims(&views, unit.factor(), unit.suffix());
+
+        // 2. Circular Center Marks: 2D loop detector + exact 3D analytic/polygonal bore & boss projection
+        let mut center_marks = detect_view_center_marks(&views);
+        match &body.kind {
+            BodyKind::CurvedTrimmed { tbrep, solid } => {
+                for &fid in &solid.faces {
+                    let Some(face) = tbrep.faces.get(fid) else {
+                        continue;
+                    };
+                    match &face.surface {
+                        SurfaceGeom::Cylinder(cyl) => {
+                            let axis = cyl.frame.z_axis.normalize();
+                            for (vi, cam) in ortho_cams.iter().enumerate() {
+                                if axis.dot(cam.view_dir).abs() > 0.92 {
+                                    let (pt2, _) = cam.project(cyl.frame.origin);
+                                    push_unique_center_mark(&mut center_marks, vi, pt2, cyl.radius);
+                                }
+                            }
+                        }
+                        SurfaceGeom::Sphere(sph) => {
+                            for (vi, cam) in ortho_cams.iter().enumerate() {
+                                let (pt2, _) = cam.project(sph.frame.origin);
+                                push_unique_center_mark(&mut center_marks, vi, pt2, sph.radius);
+                            }
+                        }
+                        SurfaceGeom::Cone(cone) => {
+                            let axis = cone.frame.z_axis.normalize();
+                            let r = (cone.height * cone.half_angle.tan()).max(0.1);
+                            for (vi, cam) in ortho_cams.iter().enumerate() {
+                                if axis.dot(cam.view_dir).abs() > 0.92 {
+                                    let (pt2, _) = cam.project(cone.frame.origin);
+                                    push_unique_center_mark(&mut center_marks, vi, pt2, r);
+                                }
+                            }
+                        }
+                        SurfaceGeom::Torus(tor) => {
+                            let axis = tor.frame.z_axis.normalize();
+                            for (vi, cam) in ortho_cams.iter().enumerate() {
+                                if axis.dot(cam.view_dir).abs() > 0.92 {
+                                    let (pt2, _) = cam.project(tor.frame.origin);
+                                    push_unique_center_mark(
+                                        &mut center_marks,
+                                        vi,
+                                        pt2,
+                                        tor.major_radius,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            BodyKind::SolidBRep { brep, solid } => {
+                if let Some(sol) = brep.solids.get(*solid) {
+                    for &fid in &sol.faces {
+                        let Some(face) = brep.faces.get(fid) else {
+                            continue;
+                        };
+                        // Analytic surface tags on polyhedral B-Rep faces
+                        match &face.surface {
+                            SurfaceGeom::Cylinder(cyl) => {
+                                let axis = cyl.frame.z_axis.normalize();
+                                for (vi, cam) in ortho_cams.iter().enumerate() {
+                                    if axis.dot(cam.view_dir).abs() > 0.92 {
+                                        let (pt2, _) = cam.project(cyl.frame.origin);
+                                        push_unique_center_mark(
+                                            &mut center_marks,
+                                            vi,
+                                            pt2,
+                                            cyl.radius,
+                                        );
+                                    }
+                                }
+                            }
+                            SurfaceGeom::Sphere(sph) => {
+                                for (vi, cam) in ortho_cams.iter().enumerate() {
+                                    let (pt2, _) = cam.project(sph.frame.origin);
+                                    push_unique_center_mark(&mut center_marks, vi, pt2, sph.radius);
+                                }
+                            }
+                            _ => {}
+                        }
+                        // Also detect circular N-gon planar caps (>= 10 vertices) for extruded/polygonal cylinders
+                        if face.vertices.len() >= 10 {
+                            let pts: Vec<DVec3> = face
+                                .vertices
+                                .iter()
+                                .filter_map(|&vid| brep.vertices.get(vid).map(|v| v.point))
+                                .collect();
+                            if pts.len() >= 10 {
+                                let cen = pts.iter().copied().fold(DVec3::ZERO, |a, b| a + b)
+                                    / (pts.len() as f64);
+                                let radii: Vec<f64> =
+                                    pts.iter().map(|&p| (p - cen).length()).collect();
+                                let mean_r = radii.iter().sum::<f64>() / (radii.len() as f64);
+                                let max_dev = radii
+                                    .iter()
+                                    .map(|&r| (r - mean_r).abs())
+                                    .fold(0.0_f64, f64::max);
+                                if mean_r > 0.05 && max_dev <= mean_r * 0.05 + 1e-3 {
+                                    let nrm = face.normal.normalize();
+                                    for (vi, cam) in ortho_cams.iter().enumerate() {
+                                        if nrm.dot(cam.view_dir).abs() > 0.92 {
+                                            let (pt2, _) = cam.project(cen);
+                                            push_unique_center_mark(
+                                                &mut center_marks,
+                                                vi,
+                                                pt2,
+                                                mean_r,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // 3. Populate editable Title Block metadata (mass, material, units, scale)
+        let mass_g = if !body.cache.positions.is_empty() && !body.cache.triangles.is_empty() {
+            let mp = compute_mass_properties(&body.cache.positions, &body.cache.triangles, 1.0);
+            mp.volume.abs() * density_g_cm3
+        } else {
+            0.0
+        };
+        let mass_label = if mass_g >= 1000.0 {
+            format!("{:.3} kg", mass_g * 0.001)
+        } else if mass_g > 1e-4 {
+            format!("{mass_g:.1} g")
+        } else {
+            "—".into()
+        };
+        self.annotations.title_block.part_name = body.name.clone();
+        if self.annotations.title_block.part_number == "AE-1001"
+            || self.annotations.title_block.part_number.starts_with("AE-")
+        {
+            self.annotations.title_block.part_number = format!("AE-{:04}", 1000 + body.id);
+        }
+        self.annotations.title_block.material = material.to_string();
+        self.annotations.title_block.mass_label = mass_label;
+        self.annotations.title_block.units_label = unit.suffix().to_string();
+        self.annotations.title_block.scale_label = suggest_nominal_scale(&views);
+        self.annotations.auto_dims = auto_dims;
+        self.annotations.center_marks = center_marks;
+        self.annotations.user_dims.clear();
+        self.dim_pick_first = None;
+        self.last_unit_factor = unit.factor();
+        self.last_unit_suffix = unit.suffix().to_string();
+
         let vis: usize = views.iter().map(HlrDrawing::visible_count).sum();
         let hid: usize = views.iter().map(HlrDrawing::hidden_count).sum();
         let sil: usize = views.iter().map(HlrDrawing::silhouette_count).sum();
+        let ndims = self.annotations.auto_dims.len();
+        let ncent = self.annotations.center_marks.len();
         self.part_title = body.name.clone();
         self.views = views;
         self.preview_open = true;
         let msg = format!(
-            "HLR 4-View '{}': {} visible, {} hidden, {} silhouettes",
-            body.name, vis, hid, sil
+            "HLR 4-View '{}': {} vis, {} hid, {} sil · {} auto dims · {} center marks",
+            body.name, vis, hid, sil, ndims, ncent
         );
         self.last_summary = msg.clone();
         Ok(msg)
+    }
+
+    /// Re-formats automatic and user dimension labels if the active workspace `LengthUnit` changed.
+    pub fn sync_units(&mut self, unit: LengthUnit) {
+        if (self.last_unit_factor - unit.factor()).abs() < 1e-12
+            && self.last_unit_suffix == unit.suffix()
+        {
+            return;
+        }
+        self.last_unit_factor = unit.factor();
+        self.last_unit_suffix = unit.suffix().to_string();
+        self.annotations.title_block.units_label = unit.suffix().to_string();
+        if !self.views.is_empty() {
+            self.annotations.auto_dims =
+                compute_auto_overall_dims(&self.views, unit.factor(), unit.suffix());
+        }
+        for d in &mut self.annotations.user_dims {
+            let dist = (d.p2 - d.p1).length();
+            d.label = format!("{:.2} {}", dist * unit.factor(), unit.suffix());
+        }
+    }
+
+    /// Adds a user-placed interactive 2D point-to-point linear dimension in view `view_idx`.
+    pub fn add_user_dim(
+        &mut self,
+        view_idx: usize,
+        p1: DVec2,
+        p2: DVec2,
+        unit: LengthUnit,
+    ) -> Option<String> {
+        let dist = (p2 - p1).length();
+        if dist < 1e-5 {
+            return None;
+        }
+        let (span, vcenter) = self
+            .views
+            .get(view_idx)
+            .map(|v| {
+                let sp = (v.bounds_max.x - v.bounds_min.x)
+                    .max(v.bounds_max.y - v.bounds_min.y)
+                    .max(1.0);
+                (sp, (v.bounds_min + v.bounds_max) * 0.5)
+            })
+            .unwrap_or((4.0, DVec2::ZERO));
+        // Push the dimension line outward away from the view center
+        let dir = (p2 - p1) / dist;
+        let n = DVec2::new(-dir.y, dir.x);
+        let mid = (p1 + p2) * 0.5;
+        let sign = if (mid - vcenter).dot(n) >= 0.0 { 1.0 } else { -1.0 };
+        let offset = span * 0.13 * sign;
+        let label = format!("{:.2} {}", dist * unit.factor(), unit.suffix());
+        self.annotations.user_dims.push(LinearDim2D {
+            view_idx,
+            p1,
+            p2,
+            offset,
+            label: label.clone(),
+            is_auto: false,
+        });
+        Some(label)
+    }
+
+    pub fn clear_user_dims(&mut self) {
+        self.annotations.user_dims.clear();
+        self.dim_pick_first = None;
     }
 
     pub fn export_svg(&self) -> Result<(String, String), String> {
         if self.views.is_empty() {
             return Err("Generate a 4-View HLR drawing first".into());
         }
+        let (w, h) = match self.annotations.title_block.standard {
+            SheetStandard::IsoA3 => (1260.0, 891.0),
+            SheetStandard::AnsiB => (1292.0, 836.0),
+        };
         Ok((
-            format!("{}_4view", self.part_title.replace(' ', "_")),
-            export_multiview_svg(&self.views, 1200.0, 860.0),
+            format!("{}_sheet", self.part_title.replace(' ', "_")),
+            export_annotated_sheet_svg(&self.views, &self.annotations, w, h),
         ))
     }
 
     pub fn export_dxf(&self) -> Result<(String, String), String> {
-        let Some(iso) = self.views.last() else {
+        if self.views.is_empty() {
             return Err("Generate a 4-View HLR drawing first".into());
-        };
+        }
         Ok((
-            format!("{}_hlr", self.part_title.replace(' ', "_")),
-            export_hlr_dxf(iso),
+            format!("{}_sheet", self.part_title.replace(' ', "_")),
+            export_annotated_sheet_dxf(&self.views, &self.annotations),
         ))
     }
 }
