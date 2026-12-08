@@ -17,7 +17,9 @@ pub use additive::{
     AdditiveConfig, AdditiveLayer, AdditiveSlicePlan, InfillPattern, export_additive_gcode,
     slice_brep_for_3d_printing,
 };
-pub use gcode::export_toolpath_gcode;
+pub use gcode::{
+    PostProcessor, SetupOperationProgram, export_multi_op_setup_gcode, export_toolpath_gcode,
+};
 pub use multiaxis::{
     IndexedOrientation, IndexedToolpath, export_indexed_5axis_gcode,
     generate_constant_z_waterline, generate_constant_z_waterline_brep,
@@ -25,7 +27,8 @@ pub use multiaxis::{
 };
 pub use pocket::{
     MoveKind, Toolpath, ToolpathMove, generate_25d_pocket_toolpath, generate_25d_profile_contour,
-    offset_polygon_2d, point_in_polygon_2d, polygon_signed_area_2d,
+    generate_face_milling_toolpath, generate_peck_drilling_toolpath, offset_polygon_2d,
+    point_in_polygon_2d, polygon_signed_area_2d,
 };
 pub use surface_cam::{
     GougeCheckReport, generate_3axis_finishing_brep, generate_3axis_finishing_trimmed,
@@ -241,5 +244,69 @@ mod tests {
 
         let gcode = export_additive_gcode(&plan, cfg);
         assert!(gcode.contains("M109 S210") && gcode.contains(";LAYER:0") && gcode.contains(" E"));
+    }
+
+    #[test]
+    fn multi_op_cam_setup_face_mill_peck_drill_wcs_and_post_processors() {
+        let cfg = CamConfig {
+            safe_z: 12.0,
+            rapid_clearance_z: 5.0,
+            stepdown: 1.0,
+            stepover: 3.0,
+            spindle_rpm: 10000,
+            feed_rate_mm_min: 1400.0,
+            plunge_rate_mm_min: 350.0,
+        };
+        let face_tool = ToolGeometry::FlatEndMill { radius: 4.0, flute_length: 12.0 };
+        let drill_tool = ToolGeometry::FlatEndMill { radius: 1.0, flute_length: 16.0 };
+        let face_tp = generate_face_milling_toolpath(
+            "Top Face Mill",
+            DVec2::new(0.0, 0.0),
+            DVec2::new(20.0, 12.0),
+            3.0,
+            2.0,
+            face_tool,
+            cfg,
+        );
+        assert!(face_tp.total_cut_length > 50.0);
+
+        let holes = [DVec2::new(4.0, 6.0), DVec2::new(16.0, 6.0)];
+        let drill_tp = generate_peck_drilling_toolpath(
+            "Bolt Holes",
+            &holes,
+            2.0,
+            -2.0,
+            1.5,
+            drill_tool,
+            cfg,
+        );
+        let plunges = drill_tp.moves.iter().filter(|m| m.kind == MoveKind::Plunge).count();
+        assert_eq!(plunges, 6, "2 holes × 3 pecks (4mm / 1.5mm) must emit 6 plunge moves");
+
+        let ops = [
+            SetupOperationProgram {
+                tool_number: 5,
+                tool_label: "Face Mill D8",
+                toolpath: &face_tp,
+                cfg,
+                use_coolant: true,
+            },
+            SetupOperationProgram {
+                tool_number: 4,
+                tool_label: "Peck Drill D2",
+                toolpath: &drill_tp,
+                cfg,
+                use_coolant: true,
+            },
+        ];
+        // WCS origin at stock top center (10, 6, 2) -> holes shift to X=-6 and X=+6, Z_bottom=-4!
+        let wcs = DVec3::new(10.0, 6.0, 2.0);
+        let haas = export_multi_op_setup_gcode("Bracket Setup", wcs, "G54", PostProcessor::HaasNgc, &ops);
+        assert!(haas.contains("O1001") && haas.contains("G54") && haas.contains("T05 M06") && haas.contains("T04 M06"));
+        assert!(haas.contains("G43 H05") && haas.contains("M08") && haas.contains("M30"));
+        assert!(haas.contains("X-6.0000") && haas.contains("X6.0000") && haas.contains("Z-4.0000"));
+
+        let grbl = export_multi_op_setup_gcode("Bracket Setup", wcs, "G54", PostProcessor::Grbl, &ops);
+        assert!(!grbl.contains("M06") && grbl.contains("G54") && grbl.contains("M02"));
     }
 }

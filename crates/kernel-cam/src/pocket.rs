@@ -387,3 +387,138 @@ pub fn generate_25d_profile_contour(
     });
     Toolpath::from_moves(name, tool, moves, cfg)
 }
+
+/// Generates a multi-hole **Peck Drilling Toolpath** (`G83`-style chip-breaking peck cycle
+/// expanded into explicit verified `G00`/`G01` plunges and retracts for universal simulation
+/// and post-processing across Fanuc, Haas, GRBL, and LinuxCNC).
+pub fn generate_peck_drilling_toolpath(
+    name: impl Into<String>,
+    holes_xy: &[DVec2],
+    z_top: f64,
+    z_bottom: f64,
+    peck_depth: f64,
+    tool: ToolGeometry,
+    cfg: CamConfig,
+) -> Toolpath {
+    let mut moves = Vec::new();
+    if holes_xy.is_empty() || z_top <= z_bottom + 1e-6 {
+        return Toolpath::from_moves(name, tool, moves, cfg);
+    }
+    let retract_z = cfg.rapid_clearance_z.max(z_top + 1.0);
+    let safe_z = cfg.safe_z.max(retract_z + 1.0);
+    let peck = peck_depth.max(0.1);
+
+    for &h in holes_xy {
+        moves.push(ToolpathMove {
+            kind: MoveKind::Rapid,
+            target: DVec3::new(h.x, h.y, safe_z),
+            feed_rate: None,
+        });
+        moves.push(ToolpathMove {
+            kind: MoveKind::Rapid,
+            target: DVec3::new(h.x, h.y, retract_z),
+            feed_rate: None,
+        });
+        let mut cur_z = z_top;
+        while cur_z > z_bottom + 1e-6 {
+            cur_z = (cur_z - peck).max(z_bottom);
+            moves.push(ToolpathMove {
+                kind: MoveKind::Plunge,
+                target: DVec3::new(h.x, h.y, cur_z),
+                feed_rate: Some(cfg.plunge_rate_mm_min),
+            });
+            moves.push(ToolpathMove {
+                kind: MoveKind::Rapid,
+                target: DVec3::new(h.x, h.y, retract_z),
+                feed_rate: None,
+            });
+        }
+        moves.push(ToolpathMove {
+            kind: MoveKind::Rapid,
+            target: DVec3::new(h.x, h.y, safe_z),
+            feed_rate: None,
+        });
+    }
+    Toolpath::from_moves(name, tool, moves, cfg)
+}
+
+/// Generates a bidirectional zig-zag **Face Milling Toolpath** clearing the top stock surface
+/// `[min_xy, max_xy]` from `z_top` down to `z_target` in `cfg.stepdown` passes.
+pub fn generate_face_milling_toolpath(
+    name: impl Into<String>,
+    min_xy: DVec2,
+    max_xy: DVec2,
+    z_top: f64,
+    z_target: f64,
+    tool: ToolGeometry,
+    cfg: CamConfig,
+) -> Toolpath {
+    let mut moves = Vec::new();
+    let r = tool.radius().max(0.05);
+    let stepover = cfg.stepover.clamp(r * 0.25, r * 1.85);
+    let lead = r * 1.15;
+    let x0 = min_xy.x - lead;
+    let x1 = max_xy.x + lead;
+    let y_min = min_xy.y;
+    let y_max = max_xy.y;
+    if y_max <= y_min + 1e-6 || x1 <= x0 + 1e-6 {
+        return Toolpath::from_moves(name, tool, moves, cfg);
+    }
+
+    let depth = (z_top - z_target).max(0.0);
+    let z_passes = (depth / cfg.stepdown.max(0.05)).ceil().max(1.0) as usize;
+    let safe_z = cfg.safe_z.max(z_top + 2.0);
+    let clear_z = cfg.rapid_clearance_z.max(z_top + 1.0);
+
+    for pass in 1..=z_passes {
+        let z = (z_top - (pass as f64) * cfg.stepdown.max(0.05)).max(z_target);
+        let mut y = y_min;
+        let mut forward = true;
+        let mut first_lane = true;
+        loop {
+            let (xs, xe) = if forward { (x0, x1) } else { (x1, x0) };
+            if first_lane {
+                moves.push(ToolpathMove {
+                    kind: MoveKind::Rapid,
+                    target: DVec3::new(xs, y, safe_z),
+                    feed_rate: None,
+                });
+                moves.push(ToolpathMove {
+                    kind: MoveKind::Rapid,
+                    target: DVec3::new(xs, y, clear_z),
+                    feed_rate: None,
+                });
+                moves.push(ToolpathMove {
+                    kind: MoveKind::Plunge,
+                    target: DVec3::new(xs, y, z),
+                    feed_rate: Some(cfg.plunge_rate_mm_min),
+                });
+                first_lane = false;
+            } else {
+                moves.push(ToolpathMove {
+                    kind: MoveKind::LinearCut,
+                    target: DVec3::new(xs, y, z),
+                    feed_rate: Some(cfg.feed_rate_mm_min),
+                });
+            }
+            moves.push(ToolpathMove {
+                kind: MoveKind::LinearCut,
+                target: DVec3::new(xe, y, z),
+                feed_rate: Some(cfg.feed_rate_mm_min),
+            });
+            if y >= y_max - 1e-6 {
+                break;
+            }
+            y = (y + stepover).min(y_max);
+            forward = !forward;
+        }
+        if let Some(last) = moves.last().copied() {
+            moves.push(ToolpathMove {
+                kind: MoveKind::Rapid,
+                target: DVec3::new(last.target.x, last.target.y, safe_z),
+                feed_rate: None,
+            });
+        }
+    }
+    Toolpath::from_moves(name, tool, moves, cfg)
+}

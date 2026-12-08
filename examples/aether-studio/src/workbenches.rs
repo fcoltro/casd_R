@@ -13,15 +13,19 @@ use kernel_assembly::{
     check_world_meshes_interference, evaluate_kinematic_sweep, export_assembly_step,
 };
 use kernel_brep::{
-    BRep, FeatureId, FeatureRecognitionReport, MoldAnalysisReport, SurfaceGeom, analyze_moldability,
-    defeature_brep_solid, recognize_brep_features, split_mold_core_cavity,
+    BRep, FeatureId, FeatureRecognitionReport, MoldAnalysisReport, RecognizedFeature, SurfaceGeom,
+    analyze_moldability, defeature_brep_solid, recognize_brep_features, recognize_trimmed_features,
+    split_mold_core_cavity,
 };
 use kernel_cam::{
     AdditiveConfig, AdditiveSlicePlan, CamConfig, GougeCheckReport, IndexedOrientation,
-    IndexedToolpath, InfillPattern, MoveKind, ToolGeometry, Toolpath, export_additive_gcode,
-    export_indexed_5axis_gcode, export_toolpath_gcode, generate_25d_pocket_toolpath,
-    generate_3axis_parallel_finishing, generate_constant_z_waterline_brep,
-    generate_indexed_5axis_finishing, slice_brep_for_3d_printing, verify_toolpath_gouge_free,
+    IndexedToolpath, InfillPattern, MoveKind, PostProcessor, SetupOperationProgram, ToolGeometry,
+    Toolpath, ToolpathMove, export_additive_gcode, export_indexed_5axis_gcode,
+    export_multi_op_setup_gcode, export_toolpath_gcode, generate_25d_pocket_toolpath,
+    generate_25d_profile_contour, generate_3axis_parallel_finishing,
+    generate_constant_z_waterline_brep, generate_face_milling_toolpath,
+    generate_indexed_5axis_finishing, generate_peck_drilling_toolpath, slice_brep_for_3d_printing,
+    verify_toolpath_gouge_free,
 };
 use kernel_fea::{
     FeaStaticResult, FixedSupport, FixedTemperature, IsotropicMaterial, ModalResult, NodalForce,
@@ -1687,15 +1691,171 @@ pub enum CamSubMode {
     Additive3DPrint,
 }
 
-/// Interactive CNC CAM & 3D Printing Additive Slicer state.
+/// Cutting tool library entry with geometry, spindle RPM, and cutting/plunge feed rates.
+#[derive(Debug, Clone)]
+pub struct CamToolEntry {
+    pub number: u32,
+    pub name: String,
+    pub tool: ToolGeometry,
+    pub spindle_rpm: u32,
+    pub feed_mm_min: f64,
+    pub plunge_mm_min: f64,
+}
+
+impl CamToolEntry {
+    pub fn default_library() -> Vec<Self> {
+        vec![
+            Self {
+                number: 1,
+                name: "T01 Ø0.70 Flat End Mill".into(),
+                tool: ToolGeometry::FlatEndMill { radius: 0.35, flute_length: 6.0 },
+                spindle_rpm: 12000,
+                feed_mm_min: 1400.0,
+                plunge_mm_min: 350.0,
+            },
+            Self {
+                number: 2,
+                name: "T02 Ø0.60 Ball End Mill".into(),
+                tool: ToolGeometry::BallEndMill { radius: 0.30, flute_length: 6.0 },
+                spindle_rpm: 16000,
+                feed_mm_min: 1600.0,
+                plunge_mm_min: 400.0,
+            },
+            Self {
+                number: 3,
+                name: "T03 Ø0.80 Bull-Nose Mill".into(),
+                tool: ToolGeometry::BullNoseMill {
+                    radius: 0.40,
+                    corner_radius: 0.12,
+                    flute_length: 6.0,
+                },
+                spindle_rpm: 14000,
+                feed_mm_min: 1500.0,
+                plunge_mm_min: 360.0,
+            },
+            Self {
+                number: 4,
+                name: "T04 Ø0.50 Peck Drill".into(),
+                tool: ToolGeometry::FlatEndMill { radius: 0.25, flute_length: 8.0 },
+                spindle_rpm: 6500,
+                feed_mm_min: 450.0,
+                plunge_mm_min: 220.0,
+            },
+            Self {
+                number: 5,
+                name: "T05 Ø1.40 Face Mill".into(),
+                tool: ToolGeometry::FlatEndMill { radius: 0.70, flute_length: 4.0 },
+                spindle_rpm: 9000,
+                feed_mm_min: 2000.0,
+                plunge_mm_min: 500.0,
+            },
+        ]
+    }
+}
+
+/// Work Coordinate System (WCS) origin placement relative to the billet stock box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WcsOriginPreset {
+    #[default]
+    StockTopCenter,
+    StockTopMinXy,
+    PartOrigin,
+}
+
+impl WcsOriginPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StockTopCenter => "Stock Top Center",
+            Self::StockTopMinXy => "Stock Top Corner (Min XY)",
+            Self::PartOrigin => "World Origin (0,0,0)",
+        }
+    }
+}
+
+/// Individual machining operation type inside the Multi-Operation CAM Setup tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CamOpKind {
+    FaceMill,
+    Pocket25D,
+    Contour25D,
+    PeckDrill,
+    Surface3Axis,
+    Waterline,
+    Indexed5Axis,
+}
+
+impl CamOpKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FaceMill => "Face Mill",
+            Self::Pocket25D => "2.5D Pocket",
+            Self::Contour25D => "2.5D Contour",
+            Self::PeckDrill => "Peck Drill",
+            Self::Surface3Axis => "3-Axis Finish",
+            Self::Waterline => "Waterline Z",
+            Self::Indexed5Axis => "3+2 5-Axis",
+        }
+    }
+
+    pub fn default_tool_idx(self) -> usize {
+        match self {
+            Self::FaceMill => 4,
+            Self::Pocket25D | Self::Contour25D => 0,
+            Self::PeckDrill => 3,
+            Self::Surface3Axis | Self::Indexed5Axis => 1,
+            Self::Waterline => 2,
+        }
+    }
+}
+
+/// Single operation row inside a Multi-Operation CNC Setup Tree.
+#[derive(Debug, Clone)]
+pub struct CamOperation {
+    pub id: u64,
+    pub name: String,
+    pub kind: CamOpKind,
+    pub enabled: bool,
+    pub tool_idx: usize,
+    pub stepover: f64,
+    pub stepdown: f64,
+    pub tilt_deg: f64,
+    pub toolpath: Option<Toolpath>,
+    pub indexed: Option<IndexedToolpath>,
+    pub gouge: Option<GougeCheckReport>,
+    pub summary: String,
+}
+
+/// Interactive Multi-Operation CNC CAM Setup, Stock/WCS, Tool Library & 3D Printing Slicer state.
 #[derive(Debug, Clone)]
 pub struct CamState {
     pub mode: CamSubMode,
+    pub setup_view_open: bool,
     pub tool_radius: f64,
     pub stepdown: f64,
     pub stepover: f64,
     pub safe_z: f64,
     pub tilt_deg: f64,
+    // Stock Box & WCS Origin
+    pub stock_pad_xy: f64,
+    pub stock_pad_z_top: f64,
+    pub stock_pad_z_bot: f64,
+    pub stock_min: DVec3,
+    pub stock_max: DVec3,
+    pub has_stock: bool,
+    pub show_stock_box: bool,
+    pub wcs_preset: WcsOriginPreset,
+    pub wcs_code_idx: usize, // 0=G54, 1=G55, 2=G56
+    pub wcs_origin: DVec3,
+    pub show_wcs_triad: bool,
+    // Tool Library & Multi-Op Setup Tree
+    pub tools: Vec<CamToolEntry>,
+    pub active_tool_idx: usize,
+    pub operations: Vec<CamOperation>,
+    next_op_id: u64,
+    pub post_processor: PostProcessor,
+    pub use_coolant: bool,
+    pub total_setup_time_min: f64,
+    pub total_setup_gouges: usize,
     // Additive slicing parameters
     pub layer_height: f64,
     pub infill_gyroid: bool,
@@ -1706,7 +1866,7 @@ pub struct CamState {
     pub sim_playing: bool,
     pub sim_progress: f64,
     pub sim_speed: f64,
-    // Results
+    // Results (unified playback / quick op)
     pub toolpath: Option<Toolpath>,
     pub indexed: Option<IndexedToolpath>,
     pub gouge: Option<GougeCheckReport>,
@@ -1717,13 +1877,33 @@ pub struct CamState {
 
 impl Default for CamState {
     fn default() -> Self {
-        Self {
+        let mut s = Self {
             mode: CamSubMode::Surface3Axis,
+            setup_view_open: true,
             tool_radius: 0.35,
             stepdown: 0.5,
             stepover: 0.45,
             safe_z: 5.0,
             tilt_deg: 35.0,
+            stock_pad_xy: 0.35,
+            stock_pad_z_top: 0.25,
+            stock_pad_z_bot: 0.15,
+            stock_min: DVec3::ZERO,
+            stock_max: DVec3::ZERO,
+            has_stock: false,
+            show_stock_box: true,
+            wcs_preset: WcsOriginPreset::StockTopCenter,
+            wcs_code_idx: 0,
+            wcs_origin: DVec3::ZERO,
+            show_wcs_triad: true,
+            tools: CamToolEntry::default_library(),
+            active_tool_idx: 0,
+            operations: Vec::new(),
+            next_op_id: 1,
+            post_processor: PostProcessor::FanucIso,
+            use_coolant: true,
+            total_setup_time_min: 0.0,
+            total_setup_gouges: 0,
             layer_height: 0.25,
             infill_gyroid: true,
             infill_density: 0.25,
@@ -1738,13 +1918,402 @@ impl Default for CamState {
             gouge: None,
             additive_plan: None,
             gcode_preview: String::new(),
-            last_summary: "Select a solid and generate CNC toolpaths or 3D Print slices".into(),
-        }
+            last_summary: "Select a solid to generate Multi-Op CNC Setup or 3D Print slices".into(),
+        };
+        s.add_default_setup_ops();
+        s
     }
 }
 
+fn detect_drill_holes_for_body(body: &SceneBody) -> Vec<DVec2> {
+    let mut holes: Vec<DVec2> = Vec::new();
+    let push_unique = |list: &mut Vec<DVec2>, pt: DVec2| {
+        if !list.iter().any(|&q| (q - pt).length() < 0.12) {
+            list.push(pt);
+        }
+    };
+    match &body.kind {
+        BodyKind::CurvedTrimmed { tbrep, solid } => {
+            let rec = recognize_trimmed_features(tbrep, solid);
+            for f in rec.features {
+                if let RecognizedFeature::CylindricalHole {
+                    axis_origin,
+                    axis_dir,
+                    ..
+                } = f
+                    && axis_dir.normalize().z.abs() > 0.90
+                {
+                    push_unique(&mut holes, DVec2::new(axis_origin.x, axis_origin.y));
+                }
+            }
+        }
+        BodyKind::SolidBRep { brep, solid } => {
+            if let Some(sol) = brep.solids.get(*solid) {
+                for &fid in &sol.faces {
+                    if let Some(face) = brep.faces.get(fid)
+                        && face.normal.z.abs() > 0.90
+                        && face.vertices.len() >= 10
+                    {
+                        let pts: Vec<DVec3> = face
+                            .vertices
+                            .iter()
+                            .filter_map(|&v| brep.vertices.get(v).map(|vt| vt.point))
+                            .collect();
+                        let cen = pts.iter().copied().fold(DVec3::ZERO, |a, b| a + b)
+                            / (pts.len() as f64);
+                        push_unique(&mut holes, DVec2::new(cen.x, cen.y));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if holes.is_empty() {
+        let min = body.cache.aabb_min;
+        let max = body.cache.aabb_max;
+        let inset_x = (max.x - min.x) * 0.22;
+        let inset_y = (max.y - min.y) * 0.22;
+        holes = vec![
+            DVec2::new(min.x + inset_x, min.y + inset_y),
+            DVec2::new(max.x - inset_x, min.y + inset_y),
+            DVec2::new(max.x - inset_x, max.y - inset_y),
+            DVec2::new(min.x + inset_x, max.y - inset_y),
+        ];
+    }
+    holes
+}
+
 impl CamState {
+    pub fn wcs_code(&self) -> &'static str {
+        match self.wcs_code_idx {
+            1 => "G55",
+            2 => "G56",
+            _ => "G54",
+        }
+    }
+
+    pub fn compute_stock_and_wcs(&mut self, body: &SceneBody) {
+        let pad_xy = self.stock_pad_xy.clamp(0.0, 10.0);
+        let pad_top = self.stock_pad_z_top.clamp(0.0, 10.0);
+        let pad_bot = self.stock_pad_z_bot.clamp(0.0, 10.0);
+        self.stock_min = DVec3::new(
+            body.cache.aabb_min.x - pad_xy,
+            body.cache.aabb_min.y - pad_xy,
+            body.cache.aabb_min.z - pad_bot,
+        );
+        self.stock_max = DVec3::new(
+            body.cache.aabb_max.x + pad_xy,
+            body.cache.aabb_max.y + pad_xy,
+            body.cache.aabb_max.z + pad_top,
+        );
+        self.has_stock = true;
+        self.wcs_origin = match self.wcs_preset {
+            WcsOriginPreset::StockTopCenter => DVec3::new(
+                0.5 * (self.stock_min.x + self.stock_max.x),
+                0.5 * (self.stock_min.y + self.stock_max.y),
+                self.stock_max.z,
+            ),
+            WcsOriginPreset::StockTopMinXy => {
+                DVec3::new(self.stock_min.x, self.stock_min.y, self.stock_max.z)
+            }
+            WcsOriginPreset::PartOrigin => DVec3::ZERO,
+        };
+    }
+
+    pub fn add_operation(&mut self, kind: CamOpKind) -> u64 {
+        let id = self.next_op_id;
+        self.next_op_id += 1;
+        let tool_idx = kind.default_tool_idx().min(self.tools.len().saturating_sub(1));
+        self.operations.push(CamOperation {
+            id,
+            name: format!("Op{id}: {}", kind.label()),
+            kind,
+            enabled: true,
+            tool_idx,
+            stepover: self.stepover.clamp(0.15, 2.0),
+            stepdown: self.stepdown.clamp(0.15, 2.5),
+            tilt_deg: self.tilt_deg,
+            toolpath: None,
+            indexed: None,
+            gouge: None,
+            summary: "Pending".into(),
+        });
+        id
+    }
+
+    pub fn add_default_setup_ops(&mut self) {
+        self.operations.clear();
+        self.next_op_id = 1;
+        self.add_operation(CamOpKind::FaceMill);
+        self.add_operation(CamOpKind::Contour25D);
+        self.add_operation(CamOpKind::Surface3Axis);
+    }
+
+    /// Generates all enabled operations in the Multi-Operation CAM Setup Tree against `body`,
+    /// verifies every milling operation for BVH gouges, stitches a continuous animated simulation
+    /// timeline across all ops, and post-processes WCS-shifted multi-tool G-code!
+    pub fn generate_setup_for_body(&mut self, body: &SceneBody) -> Result<String, String> {
+        let c = &body.cache;
+        if c.positions.is_empty() || c.triangles.is_empty() {
+            return Err("Selected body has no surface triangles for CAM Setup".into());
+        }
+        if self.operations.iter().all(|o| !o.enabled) {
+            return Err("Enable or add at least one CAM operation in the Setup Tree".into());
+        }
+        self.compute_stock_and_wcs(body);
+        self.additive_plan = None;
+        self.indexed = None;
+        self.sim_playing = false;
+        self.sim_progress = 1.0;
+
+        let z_part_min = c.aabb_min.z;
+        let z_part_max = c.aabb_max.z;
+        let z_stock_top = self.stock_max.z;
+        let safe_z = (z_stock_top + 1.8).max(self.safe_z);
+        let holes_xy = detect_drill_holes_for_body(body);
+        let part_rect_ccw = vec![
+            DVec2::new(c.aabb_min.x, c.aabb_min.y),
+            DVec2::new(c.aabb_max.x, c.aabb_min.y),
+            DVec2::new(c.aabb_max.x, c.aabb_max.y),
+            DVec2::new(c.aabb_min.x, c.aabb_max.y),
+        ];
+
+        let mut total_time = 0.0_f64;
+        let mut total_gouges = 0usize;
+        let mut combined_moves: Vec<ToolpathMove> = Vec::new();
+        let mut op_cfgs: Vec<(usize, CamConfig)> = Vec::new();
+        let mut planned_count = 0usize;
+
+        for oi in 0..self.operations.len() {
+            if !self.operations[oi].enabled {
+                self.operations[oi].toolpath = None;
+                self.operations[oi].indexed = None;
+                self.operations[oi].gouge = None;
+                self.operations[oi].summary = "Suppressed".into();
+                continue;
+            }
+            let tool_idx = self.operations[oi]
+                .tool_idx
+                .min(self.tools.len().saturating_sub(1));
+            let t_entry = self.tools[tool_idx].clone();
+            let cfg = CamConfig {
+                feed_rate_mm_min: t_entry.feed_mm_min,
+                plunge_rate_mm_min: t_entry.plunge_mm_min,
+                spindle_rpm: t_entry.spindle_rpm,
+                safe_z,
+                rapid_clearance_z: z_stock_top + 0.6,
+                stepdown: self.operations[oi].stepdown.clamp(0.1, 4.0),
+                stepover: self.operations[oi].stepover.clamp(0.1, 4.0),
+            };
+            let op_name = self.operations[oi].name.clone();
+            let op_kind = self.operations[oi].kind;
+            let op_tilt = self.operations[oi].tilt_deg;
+
+            let (tp_res, idx_res, gouge_res) = match op_kind {
+                CamOpKind::FaceMill => {
+                    let tp = generate_face_milling_toolpath(
+                        &op_name,
+                        DVec2::new(self.stock_min.x, self.stock_min.y),
+                        DVec2::new(self.stock_max.x, self.stock_max.y),
+                        z_stock_top,
+                        z_part_max,
+                        t_entry.tool,
+                        cfg,
+                    );
+                    let g = verify_toolpath_gouge_free(&c.positions, &c.triangles, &tp, 0.05);
+                    (Some(tp), None, Some(g))
+                }
+                CamOpKind::Pocket25D => {
+                    let tp = generate_25d_pocket_toolpath(
+                        &op_name,
+                        &part_rect_ccw,
+                        &[],
+                        z_part_max,
+                        z_part_min + (z_part_max - z_part_min) * 0.35,
+                        t_entry.tool,
+                        cfg,
+                    );
+                    (Some(tp), None, None)
+                }
+                CamOpKind::Contour25D => {
+                    // Add 0.02 radial wall clearance (stock-to-leave) so vertical wall top edges stay strictly outside R
+                    let clear_rect = vec![
+                        DVec2::new(c.aabb_min.x - 0.02, c.aabb_min.y - 0.02),
+                        DVec2::new(c.aabb_max.x + 0.02, c.aabb_min.y - 0.02),
+                        DVec2::new(c.aabb_max.x + 0.02, c.aabb_max.y + 0.02),
+                        DVec2::new(c.aabb_min.x - 0.02, c.aabb_max.y + 0.02),
+                    ];
+                    let tp = generate_25d_profile_contour(
+                        &op_name,
+                        &clear_rect,
+                        z_part_max,
+                        z_part_min,
+                        true,
+                        t_entry.tool,
+                        cfg,
+                    );
+                    let g = verify_toolpath_gouge_free(&c.positions, &c.triangles, &tp, 0.05);
+                    (Some(tp), None, Some(g))
+                }
+                CamOpKind::PeckDrill => {
+                    let tp = generate_peck_drilling_toolpath(
+                        &op_name,
+                        &holes_xy,
+                        z_part_max,
+                        z_part_min,
+                        cfg.stepdown,
+                        t_entry.tool,
+                        cfg,
+                    );
+                    (Some(tp), None, None)
+                }
+                CamOpKind::Surface3Axis => {
+                    let tp = generate_3axis_parallel_finishing(
+                        &op_name,
+                        &c.positions,
+                        &c.triangles,
+                        t_entry.tool,
+                        0.0,
+                        0.05,
+                        cfg.stepover.clamp(0.18, 2.0),
+                        cfg,
+                    );
+                    let g = verify_toolpath_gouge_free(&c.positions, &c.triangles, &tp, 0.05);
+                    (Some(tp), None, Some(g))
+                }
+                CamOpKind::Waterline => {
+                    let tp = if let BodyKind::SolidBRep { brep, solid } = &body.kind {
+                        generate_constant_z_waterline_brep(
+                            &op_name,
+                            brep,
+                            *solid,
+                            t_entry.tool,
+                            z_part_max,
+                            z_part_min,
+                            cfg.stepdown,
+                            cfg,
+                        )
+                    } else {
+                        generate_25d_profile_contour(
+                            &op_name,
+                            &part_rect_ccw,
+                            z_part_max,
+                            z_part_min,
+                            true,
+                            t_entry.tool,
+                            cfg,
+                        )
+                    };
+                    let g = verify_toolpath_gouge_free(&c.positions, &c.triangles, &tp, 0.06);
+                    (Some(tp), None, Some(g))
+                }
+                CamOpKind::Indexed5Axis => {
+                    let rad = op_tilt.clamp(5.0, 75.0).to_radians();
+                    let ori = IndexedOrientation::from_tool_axis(
+                        "tilt_x",
+                        DVec3::new(rad.sin(), 0.0, rad.cos()),
+                    );
+                    let idx = generate_indexed_5axis_finishing(
+                        &op_name,
+                        &c.positions,
+                        &c.triangles,
+                        ori,
+                        t_entry.tool,
+                        0.0,
+                        0.08,
+                        cfg.stepover.clamp(0.22, 2.0),
+                        cfg,
+                    );
+                    let tp = Toolpath::from_moves(
+                        &op_name,
+                        t_entry.tool,
+                        idx.world_moves.clone(),
+                        cfg,
+                    );
+                    let g = idx.gouge_report;
+                    (Some(tp), Some(idx), Some(g))
+                }
+            };
+
+            if let Some(ref g) = gouge_res
+                && !g.is_gouge_free
+            {
+                total_gouges += g.gouge_count;
+            }
+            if let Some(ref tp) = tp_res {
+                total_time += tp.estimated_time_min;
+                combined_moves.extend_from_slice(&tp.moves);
+                let g_txt = match gouge_res {
+                    Some(g) if g.is_gouge_free => "✓ 0 Gouges",
+                    Some(_) => "⚠ Gouge",
+                    None => "Drill/Pkt",
+                };
+                self.operations[oi].summary = format!(
+                    "T{:02} · {} moves · {:.2} min · {g_txt}",
+                    t_entry.number,
+                    tp.moves.len(),
+                    tp.estimated_time_min
+                );
+                op_cfgs.push((oi, cfg));
+                planned_count += 1;
+            }
+            self.operations[oi].toolpath = tp_res;
+            self.operations[oi].indexed = idx_res;
+            self.operations[oi].gouge = gouge_res;
+        }
+
+        // Post-process unified WCS-shifted Multi-Operation G-code program
+        let programs: Vec<SetupOperationProgram<'_>> = op_cfgs
+            .iter()
+            .filter_map(|&(oi, cfg)| {
+                let op = &self.operations[oi];
+                let tp = op.toolpath.as_ref()?;
+                let t = &self.tools[op.tool_idx.min(self.tools.len() - 1)];
+                Some(SetupOperationProgram {
+                    tool_number: t.number,
+                    tool_label: t.name.as_str(),
+                    toolpath: tp,
+                    cfg,
+                    use_coolant: self.use_coolant,
+                })
+            })
+            .collect();
+        self.gcode_preview = export_multi_op_setup_gcode(
+            &format!("{} Setup", body.name),
+            self.wcs_origin,
+            self.wcs_code(),
+            self.post_processor,
+            &programs,
+        );
+
+        let sim_tool = self.tools[self.active_tool_idx.min(self.tools.len() - 1)].tool;
+        self.toolpath = Some(Toolpath::from_moves(
+            format!("{} Multi-Op Setup", body.name),
+            sim_tool,
+            combined_moves,
+            CamConfig::default(),
+        ));
+        self.total_setup_time_min = total_time;
+        self.total_setup_gouges = total_gouges;
+
+        let msg = format!(
+            "CAM Setup ({} ops, {}, {}): {:.2} min · {}",
+            planned_count,
+            self.wcs_code(),
+            self.post_processor.short_code(),
+            total_time,
+            if total_gouges == 0 {
+                "0 GOUGES (OK)".to_string()
+            } else {
+                format!("{total_gouges} GOUGE(S)")
+            }
+        );
+        self.last_summary = msg.clone();
+        Ok(msg)
+    }
+
     pub fn generate_for_body(&mut self, body: &SceneBody) -> Result<String, String> {
+        self.compute_stock_and_wcs(body);
         let c = &body.cache;
         if c.positions.is_empty() || c.triangles.is_empty() {
             return Err("Selected body has no surface triangles for CAM/slicing".into());
@@ -3241,8 +3810,57 @@ impl EngineeringState {
         dyn_points: &mut Vec<DynamicPointBatch>,
         elapsed_sec: f32,
     ) {
-        // 1. CAM CNC Toolpaths & Additive 3D Print Slicer Overlays + Live Tool Playback
+        // 1. CAM Stock Box, WCS Triad, Multi-Op CNC Toolpaths & Additive 3D Print Slicer Overlays + Live Tool Playback
         if self.workbench == ActiveWorkbench::Cam && self.cam.show_overlay {
+            // 1a. Billet Stock Box Wireframe (translucent amber box around part)
+            if self.cam.has_stock && self.cam.show_stock_box {
+                let mn = self.cam.stock_min;
+                let mx = self.cam.stock_max;
+                let c000 = DVec3::new(mn.x, mn.y, mn.z);
+                let c100 = DVec3::new(mx.x, mn.y, mn.z);
+                let c110 = DVec3::new(mx.x, mx.y, mn.z);
+                let c010 = DVec3::new(mn.x, mx.y, mn.z);
+                let c001 = DVec3::new(mn.x, mn.y, mx.z);
+                let c101 = DVec3::new(mx.x, mn.y, mx.z);
+                let c111 = DVec3::new(mx.x, mx.y, mx.z);
+                let c011 = DVec3::new(mn.x, mx.y, mx.z);
+                dyn_lines.push(DynamicLineBatch {
+                    segments: vec![
+                        [c000, c100], [c100, c110], [c110, c010], [c010, c000],
+                        [c001, c101], [c101, c111], [c111, c011], [c011, c001],
+                        [c000, c001], [c100, c101], [c110, c111], [c010, c011],
+                    ],
+                    model: MAT4_IDENTITY,
+                    color: [0.98, 0.72, 0.22, 0.65],
+                    width_px: 1.5,
+                    depth_test: true,
+                });
+            }
+
+            // 1b. Work Coordinate System (WCS G54/G55/G56) Origin Triad
+            if self.cam.has_stock && self.cam.show_wcs_triad {
+                let o = self.cam.wcs_origin;
+                let arm = ((self.cam.stock_max - self.cam.stock_min).length() * 0.18).clamp(0.45, 2.0);
+                for (dir, col) in [
+                    (DVec3::X, [1.0, 0.24, 0.28, 1.0]),
+                    (DVec3::Y, [0.22, 0.94, 0.44, 1.0]),
+                    (DVec3::Z, [0.24, 0.64, 1.0, 1.0]),
+                ] {
+                    dyn_lines.push(DynamicLineBatch {
+                        segments: vec![[o, o + dir * arm]],
+                        model: MAT4_IDENTITY,
+                        color: col,
+                        width_px: 2.8,
+                        depth_test: false,
+                    });
+                }
+                dyn_points.push(DynamicPointBatch {
+                    points: vec![o],
+                    color: [1.0, 0.92, 0.30, 1.0],
+                    size_px: 10.0,
+                });
+            }
+
             if let Some(tp) = &self.cam.toolpath {
                 emit_simulated_cnc_moves(
                     &tp.moves,

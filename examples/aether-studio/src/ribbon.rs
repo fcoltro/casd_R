@@ -1241,15 +1241,18 @@ impl StudioApp {
                                             }
                                             RibbonTab::Cam => {
                                                 ribbon_group(ui, &theme, None, "CNC Milling & 3D Printing", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamMill, Some(IconAccent::Orange), "2.5D Pocket", self.eng.cam.mode == CamSubMode::Pocket25D, "Generate 2.5D Pocket Clearing Toolpath").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamMill, Some(IconAccent::Orange), "Multi-Op Setup", self.eng.cam.setup_view_open && self.eng.cam.mode != CamSubMode::Additive3DPrint, "Generate Full Multi-Op CNC Setup (Stock + WCS + Gouge Check + Post G-Code)").clicked() {
+                                                        self.eng.cam.setup_view_open = true;
+                                                        self.eng.cam.mode = CamSubMode::Surface3Axis;
+                                                        pending_wb_op = Some("cam_setup");
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamMill, Some(IconAccent::Orange), "2.5D Pocket", !self.eng.cam.setup_view_open && self.eng.cam.mode == CamSubMode::Pocket25D, "Generate 2.5D Pocket Clearing Toolpath").clicked() {
+                                                        self.eng.cam.setup_view_open = false;
                                                         self.eng.cam.mode = CamSubMode::Pocket25D;
                                                         pending_wb_op = Some("cam_gen");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamMill, Some(IconAccent::Orange), "3-Axis Mill", self.eng.cam.mode == CamSubMode::Surface3Axis, "Generate Gouge-Checked 3-Axis Finishing").clicked() {
-                                                        self.eng.cam.mode = CamSubMode::Surface3Axis;
-                                                        pending_wb_op = Some("cam_gen");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamMill, Some(IconAccent::Gold), "3+2 5-Axis", self.eng.cam.mode == CamSubMode::Indexed5Axis, "Generate Indexed 3+2 5-Axis Toolpath").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamMill, Some(IconAccent::Gold), "3+2 5-Axis", !self.eng.cam.setup_view_open && self.eng.cam.mode == CamSubMode::Indexed5Axis, "Generate Indexed 3+2 5-Axis Toolpath").clicked() {
+                                                        self.eng.cam.setup_view_open = false;
                                                         self.eng.cam.mode = CamSubMode::Indexed5Axis;
                                                         pending_wb_op = Some("cam_gen");
                                                     }
@@ -1257,7 +1260,7 @@ impl StudioApp {
                                                         self.eng.cam.mode = CamSubMode::Additive3DPrint;
                                                         pending_wb_op = Some("cam_gen");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatSave, Some(IconAccent::Blue), "G-Code", false, "Export ISO G-Code (.nc / .gcode)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatSave, Some(IconAccent::Blue), "Post G-Code", false, "Export Post-Processed Multi-Op ISO G-Code (.nc / .gcode)").clicked() {
                                                         pending_wb_op = Some("cam_gcode");
                                                     }
                                                 });
@@ -1668,6 +1671,16 @@ impl StudioApp {
             }
             "draw_svg" => self.export_hlr_dialog(false),
             "draw_dxf" => self.export_hlr_dialog(true),
+            "cam_setup" => {
+                if let Some(body) = target {
+                    match self.eng.cam.generate_setup_for_body(&body) {
+                        Ok(msg) => self.set_toast(msg, false),
+                        Err(e) => self.set_toast(e, true),
+                    }
+                } else {
+                    self.set_toast("Create or select a 3D body first", true);
+                }
+            }
             "cam_gen" => {
                 if let Some(body) = target {
                     match self.eng.cam.generate_for_body(&body) {

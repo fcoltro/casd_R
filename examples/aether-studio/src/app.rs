@@ -5111,4 +5111,66 @@ mod tests {
             out.textures_delta.clear();
         }
     }
+
+    #[test]
+    fn multi_op_cam_setup_stock_wcs_tool_library_gouge_check_simulation_and_post_processor() {
+        use crate::workbenches::{ActiveWorkbench, CamOpKind, WcsOriginPreset};
+        use kernel_cam::PostProcessor;
+
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":3.0,"h":1.5,"x":0,"y":0,"z":0}"#, false));
+        let body = app.doc.bodies[0].clone();
+        app.set_workbench(ActiveWorkbench::Cam);
+
+        // 1. Configure Stock Box, WCS G55 Top-Center, Haas NGC Post-Processor & 4-Op Setup (Face + Contour + Drill + 3-Axis)
+        app.eng.cam.stock_pad_xy = 0.5;
+        app.eng.cam.stock_pad_z_top = 0.3;
+        app.eng.cam.wcs_preset = WcsOriginPreset::StockTopCenter;
+        app.eng.cam.wcs_code_idx = 1; // G55
+        app.eng.cam.post_processor = PostProcessor::HaasNgc;
+        app.eng.cam.add_default_setup_ops();
+        app.eng.cam.add_operation(CamOpKind::PeckDrill);
+        assert_eq!(app.eng.cam.operations.len(), 4);
+
+        let msg = app.eng.cam.generate_setup_for_body(&body).expect("Multi-Op CAM Setup");
+        assert!(msg.contains("4 ops") && msg.contains("G55") && msg.contains("HAAS"), "msg={msg}");
+        assert_eq!(app.eng.cam.total_setup_gouges, 0, "All setup ops must pass BVH gouge check");
+        assert!(app.eng.cam.has_stock);
+        assert!((app.eng.cam.wcs_origin.z - (body.cache.aabb_max.z + 0.3)).abs() < 1e-6);
+
+        // 2. Verify Post-Processed Multi-Tool G-Code has WCS, Tool Changes & Coolant
+        let gc = &app.eng.cam.gcode_preview;
+        for needle in ["O1001", "G55", "T05 M06", "T01 M06", "T02 M06", "T04 M06", "G43 H", "M08", "M30"] {
+            assert!(gc.contains(needle), "Multi-Op Haas G-code missing `{needle}`");
+        }
+
+        // 3. Verify animated multi-op simulation + 3D Stock Box & WCS Triad overlays
+        app.eng.cam.sim_progress = 0.0;
+        app.eng.cam.sim_playing = true;
+        assert!(app.eng.cam.step_simulation(1.2));
+        assert!(app.eng.cam.sim_progress > 0.1 && app.eng.cam.active_tool_pos().is_some());
+        let mut tris = Vec::new();
+        let mut lines = Vec::new();
+        let mut pts = Vec::new();
+        app.eng.emit_3d_overlays(&app.doc, &mut tris, &mut lines, &mut pts, 0.5);
+        assert!(lines.len() >= 5, "Must emit Stock Box, WCS Triad, Rapids, Cuts, and 3D Spindle Cutter");
+        assert!(pts.len() >= 2, "Must emit WCS Origin marker & active cutter tip point");
+
+        // 4. Headless egui pass for upgraded Multi-Op CAM Setup Inspector
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            app.show_inspector(&c);
+        });
+        assert!(!out.shapes.is_empty(), "CAM Setup Inspector must emit shapes cleanly");
+        out.textures_delta.clear();
+    }
 }

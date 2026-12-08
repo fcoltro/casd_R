@@ -16,8 +16,9 @@ use crate::theme::{
     card_header_band, hairline, prop_row, section_header, soft_button, toggle_button, unit_drag,
 };
 use crate::workbenches::{
-    ActiveWorkbench, BOM_MATERIALS, CamSubMode, Canvas2DView, FeaBcPickMode, FeaContourField,
-    FeaState, FeaSubMode, FormulaRow, SceneMateKind, safety_factor_rgba, thermal_rgba, turbo_rgba,
+    ActiveWorkbench, BOM_MATERIALS, CamOpKind, CamSubMode, Canvas2DView, FeaBcPickMode,
+    FeaContourField, FeaState, FeaSubMode, FormulaRow, SceneMateKind, WcsOriginPreset,
+    safety_factor_rgba, thermal_rgba, turbo_rgba,
 };
 
 impl StudioApp {
@@ -713,33 +714,31 @@ impl StudioApp {
     // ===================== CNC CAM & 3D Printing Slicer Workbench =====================
 
     fn show_cam_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
-        card_header_band(ui, theme, "CAM & 3D Printing", Some(("RS-274", ORANGE)));
+        let post_badge = self.eng.cam.post_processor.short_code();
+        card_header_band(ui, theme, "CAM & 3D Printing", Some((post_badge, ORANGE)));
 
-        section_header(ui, "Manufacturing Strategy", None);
+        let is_additive = self.eng.cam.mode == CamSubMode::Additive3DPrint;
         ui.columns(3, |c| {
-            for (i, (m, lbl)) in [
-                (CamSubMode::Pocket25D, "2.5D Pkt"),
-                (CamSubMode::Surface3Axis, "3-Axis"),
-                (CamSubMode::Waterline, "Waterline"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if toggle_button(&mut c[i], theme, lbl, self.eng.cam.mode == m, ORANGE).clicked() {
-                    self.eng.cam.mode = m;
+            if toggle_button(&mut c[0], theme, "Multi-Op Setup", self.eng.cam.setup_view_open && !is_additive, ORANGE).clicked() {
+                self.eng.cam.setup_view_open = true;
+                if is_additive {
+                    self.eng.cam.mode = CamSubMode::Surface3Axis;
                 }
             }
-        });
-        ui.columns(2, |c| {
-            if toggle_button(&mut c[0], theme, "3+2 5-Axis", self.eng.cam.mode == CamSubMode::Indexed5Axis, ORANGE).clicked() {
-                self.eng.cam.mode = CamSubMode::Indexed5Axis;
+            if toggle_button(&mut c[1], theme, "Quick Op", !self.eng.cam.setup_view_open && !is_additive, ACCENT).clicked() {
+                self.eng.cam.setup_view_open = false;
+                if is_additive {
+                    self.eng.cam.mode = CamSubMode::Surface3Axis;
+                }
             }
-            if toggle_button(&mut c[1], theme, "3D Print Slicer", self.eng.cam.mode == CamSubMode::Additive3DPrint, TEAL).clicked() {
+            if toggle_button(&mut c[2], theme, "3D Print", is_additive, TEAL).clicked() {
                 self.eng.cam.mode = CamSubMode::Additive3DPrint;
             }
         });
 
         hairline(ui, theme);
+        let target_id = self.active_target_body_id();
+
         if self.eng.cam.mode == CamSubMode::Additive3DPrint {
             section_header(ui, "FDM Additive Slicer Settings", None);
             ui.columns(2, |c| {
@@ -754,7 +753,198 @@ impl StudioApp {
                     self.eng.cam.infill_gyroid = false;
                 }
             });
+            ui.checkbox(&mut self.eng.cam.show_overlay, "Render 3D Layers in Viewport");
+            ui.columns(2, |c| {
+                if accent_button(&mut c[0], "Slice Solid", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
+                    if let Some(id) = target_id
+                        && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+                    {
+                        match self.eng.cam.generate_for_body(&body) {
+                            Ok(msg) => self.set_toast(msg, false),
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    } else {
+                        self.set_toast("Select a B-Rep solid first", true);
+                    }
+                }
+                if c[1].button("Export G-Code").clicked() {
+                    self.export_gcode_dialog();
+                }
+            });
+        } else if self.eng.cam.setup_view_open {
+            // 1. Billet Stock Box & Work Coordinate System (WCS G54..G56)
+            section_header(ui, "Stock Billet & WCS Origin", Some((self.eng.cam.wcs_code(), GOLD)));
+            ui.columns(3, |c| {
+                c[0].add(egui::DragValue::new(&mut self.eng.cam.stock_pad_xy).range(0.0..=5.0).speed(0.05).prefix("XY+: "));
+                c[1].add(egui::DragValue::new(&mut self.eng.cam.stock_pad_z_top).range(0.0..=3.0).speed(0.05).prefix("Top+: "));
+                c[2].add(egui::DragValue::new(&mut self.eng.cam.stock_pad_z_bot).range(0.0..=3.0).speed(0.05).prefix("Bot+: "));
+            });
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("cam_wcs_preset")
+                    .width(160.0)
+                    .selected_text(self.eng.cam.wcs_preset.label())
+                    .show_ui(ui, |ui| {
+                        for p in [
+                            WcsOriginPreset::StockTopCenter,
+                            WcsOriginPreset::StockTopMinXy,
+                            WcsOriginPreset::PartOrigin,
+                        ] {
+                            ui.selectable_value(&mut self.eng.cam.wcs_preset, p, p.label());
+                        }
+                    });
+                for (wi, lbl) in ["G54", "G55", "G56"].iter().enumerate() {
+                    if ui.selectable_label(self.eng.cam.wcs_code_idx == wi, *lbl).clicked() {
+                        self.eng.cam.wcs_code_idx = wi;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.eng.cam.show_stock_box, "Stock Box");
+                ui.checkbox(&mut self.eng.cam.show_wcs_triad, "WCS Triad");
+                ui.checkbox(&mut self.eng.cam.show_overlay, "Toolpaths");
+            });
+
+            hairline(ui, theme);
+
+            // 2. Tool Library Selector
+            section_header(ui, "Tool Library", Some((&format!("{} Tools", self.eng.cam.tools.len()), TEAL)));
+            let cur_tool_idx = self.eng.cam.active_tool_idx.min(self.eng.cam.tools.len().saturating_sub(1));
+            let cur_tool_lbl = self.eng.cam.tools[cur_tool_idx].name.clone();
+            egui::ComboBox::from_id_salt("cam_tool_lib")
+                .width(268.0)
+                .selected_text(cur_tool_lbl)
+                .show_ui(ui, |ui| {
+                    for (ti, t) in self.eng.cam.tools.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut self.eng.cam.active_tool_idx,
+                            ti,
+                            format!("{} · {} RPM", t.name, t.spindle_rpm),
+                        );
+                    }
+                });
+
+            hairline(ui, theme);
+
+            // 3. Multi-Operation CAM Setup Tree
+            section_header(
+                ui,
+                "CAM Operations Tree",
+                Some((&format!("{} ops", self.eng.cam.operations.len()), ORANGE)),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for (kind, lbl) in [
+                    (CamOpKind::FaceMill, "+Face"),
+                    (CamOpKind::Pocket25D, "+Pocket"),
+                    (CamOpKind::Contour25D, "+Contour"),
+                    (CamOpKind::PeckDrill, "+Drill"),
+                    (CamOpKind::Surface3Axis, "+3-Ax"),
+                    (CamOpKind::Waterline, "+Waterline"),
+                    (CamOpKind::Indexed5Axis, "+5-Ax"),
+                ] {
+                    if ui.small_button(lbl).clicked() {
+                        self.eng.cam.add_operation(kind);
+                    }
+                }
+                if ui.small_button("⚡ 3-Op Auto").on_hover_text("Reset to Face + Contour + 3-Axis Finish").clicked() {
+                    self.eng.cam.add_default_setup_ops();
+                }
+            });
+
+            let mut swap_up: Option<usize> = None;
+            let mut del_op: Option<usize> = None;
+            let n_tools = self.eng.cam.tools.len();
+            theme.metric_frame().show(ui, |ui| {
+                for (oi, op) in self.eng.cam.operations.iter_mut().enumerate() {
+                    ui.push_id(op.id, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut op.enabled, "");
+                            let lbl_col = if op.enabled { theme.text } else { theme.muted };
+                            ui.label(RichText::new(&op.name).size(9.8).strong().color(lbl_col));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").clicked() {
+                                    del_op = Some(oi);
+                                }
+                                if oi > 0 && ui.small_button("↑").clicked() {
+                                    swap_up = Some(oi);
+                                }
+                                let t_num = op.tool_idx + 1;
+                                if ui.small_button(format!("T{t_num:02}")).on_hover_text("Cycle Tool Library T01..T05").clicked() && n_tools > 0 {
+                                    op.tool_idx = (op.tool_idx + 1) % n_tools;
+                                }
+                            });
+                        });
+                        if op.summary != "Pending" {
+                            let scol = if op.summary.contains("Gouge") && !op.summary.contains("0 Gouges") {
+                                RED
+                            } else {
+                                TEAL
+                            };
+                            ui.label(RichText::new(format!("   {}", op.summary)).monospace().size(8.8).color(scol));
+                        }
+                    });
+                }
+            });
+            if let Some(i) = swap_up {
+                self.eng.cam.operations.swap(i - 1, i);
+            }
+            if let Some(i) = del_op {
+                self.eng.cam.operations.remove(i);
+            }
+
+            // 4. Post-Processor & Generate / Post G-Code
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("cam_post_combo")
+                    .width(178.0)
+                    .selected_text(self.eng.cam.post_processor.label())
+                    .show_ui(ui, |ui| {
+                        for p in kernel_cam::PostProcessor::ALL {
+                            ui.selectable_value(&mut self.eng.cam.post_processor, p, p.label());
+                        }
+                    });
+                ui.checkbox(&mut self.eng.cam.use_coolant, "M08");
+            });
+
+            ui.columns(2, |c| {
+                if accent_button(&mut c[0], "Generate Setup", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
+                    if let Some(id) = target_id
+                        && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+                    {
+                        match self.eng.cam.generate_setup_for_body(&body) {
+                            Ok(msg) => self.set_toast(msg, false),
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    } else {
+                        self.set_toast("Select a solid body first", true);
+                    }
+                }
+                if soft_button(&mut c[1], "Post G-Code", GOLD).clicked() {
+                    self.export_gcode_dialog();
+                }
+            });
         } else {
+            // Single Quick Op mode (preserves all classic single-operation controls)
+            section_header(ui, "Quick Single-Op Strategy", None);
+            ui.columns(2, |c| {
+                for (i, (m, lbl)) in [
+                    (CamSubMode::Pocket25D, "2.5D Pocket"),
+                    (CamSubMode::Surface3Axis, "3-Axis Finish"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if toggle_button(&mut c[i], theme, lbl, self.eng.cam.mode == m, ORANGE).clicked() {
+                        self.eng.cam.mode = m;
+                    }
+                }
+            });
+            ui.columns(2, |c| {
+                if toggle_button(&mut c[0], theme, "Waterline Z", self.eng.cam.mode == CamSubMode::Waterline, ORANGE).clicked() {
+                    self.eng.cam.mode = CamSubMode::Waterline;
+                }
+                if toggle_button(&mut c[1], theme, "3+2 5-Axis", self.eng.cam.mode == CamSubMode::Indexed5Axis, GOLD).clicked() {
+                    self.eng.cam.mode = CamSubMode::Indexed5Axis;
+                }
+            });
             section_header(ui, "Cutting Tool & Step Parameters", None);
             ui.columns(2, |c| {
                 c[0].add(egui::DragValue::new(&mut self.eng.cam.tool_radius).range(0.05..=2.5).speed(0.02).prefix("Tool R: "));
@@ -768,33 +958,25 @@ impl StudioApp {
                     c[1].add(egui::DragValue::new(&mut self.eng.cam.safe_z).range(1.0..=20.0).speed(0.2).prefix("Safe Z: "));
                 }
             });
-        }
-
-        ui.checkbox(&mut self.eng.cam.show_overlay, "Render 3D Toolpath / Layers in Viewport");
-
-        let target_id = self.active_target_body_id();
-        ui.columns(2, |c| {
-            let btn_lbl = if self.eng.cam.mode == CamSubMode::Additive3DPrint {
-                "Slice Solid"
-            } else {
-                "Generate Path"
-            };
-            if accent_button(&mut c[0], btn_lbl, ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
-                if let Some(id) = target_id
-                    && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
-                {
-                    match self.eng.cam.generate_for_body(&body) {
-                        Ok(msg) => self.set_toast(msg, false),
-                        Err(e) => self.set_toast(e, true),
+            ui.checkbox(&mut self.eng.cam.show_overlay, "Render 3D Toolpath in Viewport");
+            ui.columns(2, |c| {
+                if accent_button(&mut c[0], "Generate Path", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
+                    if let Some(id) = target_id
+                        && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+                    {
+                        match self.eng.cam.generate_for_body(&body) {
+                            Ok(msg) => self.set_toast(msg, false),
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    } else {
+                        self.set_toast("Select a solid body first", true);
                     }
-                } else {
-                    self.set_toast("Select a solid body first", true);
                 }
-            }
-            if c[1].button("Export G-Code").clicked() {
-                self.export_gcode_dialog();
-            }
-        });
+                if c[1].button("Export G-Code").clicked() {
+                    self.export_gcode_dialog();
+                }
+            });
+        }
 
         // Interactive CNC Toolpath / 3D-Print Extruder Simulation Playback Controls
         if self.eng.cam.toolpath.is_some()
