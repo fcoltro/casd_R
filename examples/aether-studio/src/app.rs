@@ -3362,6 +3362,14 @@ impl eframe::App for StudioApp {
         self.last_frame_time = now;
         let cam_animating = self.cam.step_animation();
         let cam_sim_active = self.eng.cam.step_simulation(dt_sec);
+        let asm_anim_active = if self.eng.assembly.anim_playing {
+            if let Some(msg) = self.eng.assembly.step_kinematic_animation(&self.doc, dt_sec) {
+                self.set_toast(msg, self.eng.assembly.collision_stopped);
+            }
+            self.eng.assembly.anim_playing
+        } else {
+            false
+        };
         if self.sketch.open {
             if self.sketch.request_look_at {
                 let dist = if self.sketch.target_face.is_some() {
@@ -3468,6 +3476,7 @@ impl eframe::App for StudioApp {
         if cam_animating
             || self.cam.is_animating()
             || cam_sim_active
+            || asm_anim_active
             || fea_animating
             || zebra_animating
             || self.fail_flash.is_some()
@@ -5723,6 +5732,189 @@ mod tests {
             app.show_inspector(&c);
         });
         assert!(!out.shapes.is_empty(), "Inspect cockpit with Class-A diagnostics must emit shapes cleanly");
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn parametric_assemblies_gear_rack_pinion_limits_collision_stop_sub_assemblies_and_step_ap242() {
+        use crate::project_io::encode_project_v4_bytes;
+        use crate::workbenches::{ActiveWorkbench, SceneMateKind};
+        use kernel_assembly::import_assembly_step;
+
+        // 1. Gear-Ratio Coupled Real-Scene Assembly + Joint Limits + Inline Suppression
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":1.0,"d":1.0,"h":0.5,"x":0,"y":0,"z":0}"#, false));
+        let shaft_a = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":1.0,"d":1.0,"h":0.5,"x":4.0,"y":0,"z":0}"#, false));
+        let shaft_b = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":1.6,"d":1.6,"h":0.6,"x":0,"y":0,"z":1.5}"#, false));
+        let gear_a = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":1.6,"d":1.6,"h":0.6,"x":4.0,"y":0,"z":1.5}"#, false));
+        let gear_b = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":2.0,"d":0.6,"h":0.6,"x":0.0,"y":3.5,"z":0.5}"#, false));
+        let rack = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":0.5,"d":0.5,"h":0.5,"x":0.0,"y":3.5,"z":1.4}"#, false));
+        let indicator = app.doc.bodies.last().unwrap().id;
+
+        // Assign distinct custom colors & put Rack + Indicator into a rigid Sub-Assembly group!
+        assert!(app.exec_cmd(&format!(r#"{{"op":"set_color","id":{rack},"r":0.92,"g":0.42,"b":0.16}}"#), false));
+        app.doc.bodies.iter_mut().find(|b| b.id == rack).unwrap().group = Some("Rack_SubAsm".into());
+        app.doc.bodies.iter_mut().find(|b| b.id == indicator).unwrap().group = Some("Rack_SubAsm".into());
+
+        app.set_workbench(ActiveWorkbench::Assembly);
+        app.eng.assembly.toggle_ground(shaft_a);
+        app.eng.assembly.toggle_ground(shaft_b);
+        app.eng.assembly.rigid_sub_assemblies = true;
+
+        // Seat & drive Gear A around Shaft A with ±60° joint limit
+        app.eng.assembly.draft_mate_kind = SceneMateKind::Coincident;
+        app.eng.assembly.draft_mate_axis = 2;
+        app.eng.assembly.add_scene_mate(shaft_a, gear_a).unwrap();
+        app.eng.assembly.draft_mate_kind = SceneMateKind::Concentric;
+        app.eng.assembly.draft_mate_driven = true;
+        app.eng.assembly.draft_mate_limit_enabled = true;
+        app.eng.assembly.draft_mate_limit_min = -60.0;
+        app.eng.assembly.draft_mate_limit_max = 60.0;
+        app.eng.assembly.add_scene_mate(shaft_a, gear_a).unwrap();
+
+        // Seat Gear B on Shaft B & couple to Gear A with exact Gear Ratio -2.0
+        app.eng.assembly.draft_mate_driven = false;
+        app.eng.assembly.draft_mate_limit_enabled = false;
+        app.eng.assembly.draft_mate_kind = SceneMateKind::Coincident;
+        app.eng.assembly.add_scene_mate(shaft_b, gear_b).unwrap();
+        app.eng.assembly.draft_mate_kind = SceneMateKind::Concentric;
+        app.eng.assembly.add_scene_mate(shaft_b, gear_b).unwrap();
+        app.eng.assembly.draft_mate_kind = SceneMateKind::Gear;
+        app.eng.assembly.draft_mate_ratio = -2.0;
+        let gear_mate_id = app.eng.assembly.add_scene_mate(gear_a, gear_b).unwrap();
+
+        // Couple Rack to Gear A via Rack-and-Pinion (pitch radius R = 1.0)
+        app.eng.assembly.draft_mate_kind = SceneMateKind::RackPinion;
+        app.eng.assembly.draft_mate_ratio = 1.0;
+        app.eng.assembly.add_scene_mate(gear_a, rack).unwrap();
+
+        // Drive Gear A to 30° -> Gear B must counter-rotate to -60°, Rack & rigid Indicator must shift +π/6!
+        app.eng.assembly.drive_angle_deg = 30.0;
+        let msg = app.eng.assembly.solve_scene_assembly(&app.doc);
+        assert!(msg.contains("converged"), "Multi-coupling assembly must converge: {msg}");
+        let ga_tf = app.eng.assembly.scene_poses[&gear_a];
+        let gb_tf = app.eng.assembly.scene_poses[&gear_b];
+        let rk_tf = app.eng.assembly.scene_poses[&rack];
+        let ind_tf = app.eng.assembly.scene_poses[&indicator];
+
+        let ang_of = |tf: kernel_assembly::RigidTransform| -> f64 {
+            let rx = tf.transform_dir(DVec3::X);
+            rx.y.atan2(rx.x).to_degrees()
+        };
+        assert!((ang_of(ga_tf) - 30.0).abs() < 1e-2, "Gear A must be at +30°, got {}", ang_of(ga_tf));
+        assert!((ang_of(gb_tf) - (-60.0)).abs() < 1e-2, "Gear B must be at -60° (ratio -2), got {}", ang_of(gb_tf));
+        let expected_dx = 1.0 * 30.0_f64.to_radians();
+        assert!((rk_tf.translation.x - expected_dx).abs() < 1e-3, "Rack Δx={:.4} != {expected_dx:.4}", rk_tf.translation.x);
+        assert!(
+            (ind_tf.translation.x - rk_tf.translation.x).abs() < 1e-3,
+            "Rigid Sub-Assembly follower Indicator must translate identically with Rack"
+        );
+
+        // Verify ±60° Revolute Joint Limit clamps drive_angle_deg = 95° strictly to 60°!
+        app.eng.assembly.drive_angle_deg = 95.0;
+        let _ = app.eng.assembly.solve_scene_assembly(&app.doc);
+        assert!((ang_of(app.eng.assembly.scene_poses[&gear_a]) - 60.0).abs() < 1e-2, "Driven joint must clamp at +60° limit");
+
+        // Verify Suppressing the Gear mate leaves it disabled in state
+        assert_eq!(app.eng.assembly.toggle_mate_enabled(gear_mate_id), Some(false));
+        let _ = app.eng.assembly.solve_scene_assembly(&app.doc);
+        assert_eq!(app.eng.assembly.toggle_mate_enabled(gear_mate_id), Some(true));
+
+        // 2. STEP AP242 Nested Sub-Assembly Hierarchy + RGB Color Roundtrip & BOM Sub-Assembly CSV
+        let (_, step_txt) = app.eng.assembly.export_step().expect("STEP AP242 export");
+        assert!(step_txt.contains("COLOUR_RGB") && step_txt.contains("Rack_SubAsm"));
+        let imp = import_assembly_step(&step_txt).expect("STEP AP242 import");
+        assert!(
+            imp.occurrences.iter().any(|o| o.sub_assembly.as_deref() == Some("Rack_SubAsm")),
+            "Imported STEP AP242 must preserve Rack_SubAsm nested hierarchy"
+        );
+        let bom_csv = app.eng.assembly.export_bom_csv();
+        assert!(bom_csv.contains("Sub-Assembly") && bom_csv.contains("Rack_SubAsm"));
+
+        // 3. Live Kinematic Playback with BVH Collision-Stop Protection!
+        let mut stop_app = StudioApp::new_headless();
+        assert!(stop_app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        assert!(stop_app.exec_cmd(r#"{"op":"create_box","w":0.8,"d":0.8,"h":0.5,"x":0,"y":0,"z":0}"#, false));
+        let pivot = stop_app.doc.bodies.last().unwrap().id;
+        // Swing arm centered at (0,0) with long span along X (length 4.0) rotating around Z
+        assert!(stop_app.exec_cmd(r#"{"op":"create_box","w":4.4,"d":0.5,"h":0.5,"x":0,"y":0,"z":0.5}"#, false));
+        let arm = stop_app.doc.bodies.last().unwrap().id;
+        // Stationary obstacle post positioned in the sweep path at (+1.5, +1.5, 0.5) (clear at θ=0°, hit near θ=45°!)
+        assert!(stop_app.exec_cmd(r#"{"op":"create_box","w":0.7,"d":0.7,"h":1.2,"x":1.5,"y":1.5,"z":0.2}"#, false));
+        let post = stop_app.doc.bodies.last().unwrap().id;
+
+        stop_app.eng.assembly.toggle_ground(pivot);
+        stop_app.eng.assembly.toggle_ground(post);
+        stop_app.eng.assembly.draft_mate_kind = SceneMateKind::Coincident;
+        stop_app.eng.assembly.draft_mate_axis = 2;
+        stop_app.eng.assembly.add_scene_mate(pivot, arm).unwrap();
+        stop_app.eng.assembly.draft_mate_kind = SceneMateKind::Concentric;
+        stop_app.eng.assembly.draft_mate_driven = true;
+        stop_app.eng.assembly.add_scene_mate(pivot, arm).unwrap();
+
+        stop_app.eng.assembly.drive_angle_deg = 0.0;
+        let _ = stop_app.eng.assembly.solve_scene_assembly(&stop_app.doc);
+        assert!(!stop_app.eng.assembly.is_body_colliding(arm), "Arm must start collision-free at θ=0°");
+
+        stop_app.eng.assembly.anim_playing = true;
+        stop_app.eng.assembly.stop_on_collision = true;
+        stop_app.eng.assembly.anim_speed_deg_s = 100.0;
+        stop_app.eng.assembly.anim_min_deg = 0.0;
+        stop_app.eng.assembly.anim_max_deg = 90.0;
+        let mut stop_msg = None;
+        for _ in 0..30 {
+            if let Some(m) = stop_app.eng.assembly.step_kinematic_animation(&stop_app.doc, 0.05) {
+                stop_msg = Some(m);
+                break;
+            }
+        }
+        assert!(
+            stop_app.eng.assembly.collision_stopped && !stop_app.eng.assembly.anim_playing,
+            "BVH Collision-Stop must halt kinematic playback before penetrating obstacle; msg={stop_msg:?}"
+        );
+        assert!(stop_app.eng.assembly.drive_angle_deg > 10.0 && stop_app.eng.assembly.drive_angle_deg < 60.0);
+
+        // 4. .aetherproj v4 Roundtrip Preserves Gear/RackPinion/Limits/Suppression & Kinematic Config
+        let _ = app.eng.assembly.toggle_mate_enabled(gear_mate_id); // save suppressed state too
+        let bytes = encode_project_v4_bytes(
+            &app.doc,
+            &app.cam,
+            &app.named_views,
+            &app.eng.formulas.rows,
+            Some(&app.eng),
+        )
+        .expect("encode v4 assembly");
+        let mut reloaded = StudioApp::new_headless();
+        reloaded.load_project_bytes("AsmV4", &bytes).expect("reload v4 assembly");
+        assert!(reloaded.eng.assembly.rigid_sub_assemblies);
+        assert!(reloaded.eng.assembly.scene_mates.iter().any(|m| m.kind == SceneMateKind::Gear && !m.enabled && (m.ratio - (-2.0)).abs() < 1e-6));
+        assert!(reloaded.eng.assembly.scene_mates.iter().any(|m| m.kind == SceneMateKind::RackPinion && (m.ratio - 1.0).abs() < 1e-6));
+        assert!(reloaded.eng.assembly.scene_mates.iter().any(|m| m.limit_enabled && (m.limit_max - 60.0).abs() < 1e-6));
+
+        // 5. Headless egui pass across Assembly Ribbon, Inline Mate Editor & BOM Table with Sub-Asm column
+        app.eng.assembly.editing_mate_id = Some(gear_mate_id);
+        app.eng.assembly.bom_open = true;
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            app.show_solidcraft_ribbon(&c);
+            app.show_inspector(&c);
+            app.show_engineering_windows(&c);
+        });
+        assert!(!out.shapes.is_empty(), "Upgraded Assembly Inspector, Ribbon & BOM must emit shapes cleanly");
         out.textures_delta.clear();
     }
 }

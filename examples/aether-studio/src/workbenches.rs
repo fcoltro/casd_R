@@ -1066,6 +1066,8 @@ pub enum SceneMateKind {
     Concentric,
     Offset,
     RigidLock,
+    Gear,
+    RackPinion,
 }
 
 impl SceneMateKind {
@@ -1075,11 +1077,13 @@ impl SceneMateKind {
             Self::Concentric => "Concentric",
             Self::Offset => "Offset",
             Self::RigidLock => "Lock",
+            Self::Gear => "Gear",
+            Self::RackPinion => "Rack/Pin",
         }
     }
 }
 
-/// Real scene assembly constraint linking two `StudioDoc` body IDs.
+/// Real scene assembly constraint linking two `StudioDoc` body IDs with full parametric controls.
 #[derive(Debug, Clone)]
 pub struct SceneMate {
     pub id: u64,
@@ -1088,10 +1092,22 @@ pub struct SceneMate {
     pub body_b: u64,
     /// Primary alignment axis (`0 = X`, `1 = Y`, `2 = Z`).
     pub axis: usize,
-    /// Axial separation offset (in kernel units).
+    /// Axial separation offset (kernel units) or Gear phase offset (degrees).
     pub offset: f64,
     /// When true on `Concentric`, drives `body_b`'s rotation angle from `drive_angle_deg`.
     pub driven: bool,
+    /// Suppress/unsuppress mate without deleting it.
+    pub enabled: bool,
+    /// Mechanical coupling ratio (`θ_b = ratio * θ_a` for Gear, or pitch radius `R` for RackPinion).
+    pub ratio: f64,
+    /// Enables inequality stroke limits (`[limit_min, limit_max]`).
+    pub limit_enabled: bool,
+    /// Lower joint stroke limit (degrees for Concentric, kernel length for Offset / RackPinion).
+    pub limit_min: f64,
+    /// Upper joint stroke limit (degrees for Concentric, kernel length for Offset / RackPinion).
+    pub limit_max: f64,
+    /// Flips planar mate normal orientation or mechanical coupling direction.
+    pub flip_align: bool,
 }
 
 /// Pairwise BVH interference & exact minimum clearance result for two real `StudioDoc` bodies.
@@ -1122,6 +1138,7 @@ pub struct BomRow {
     pub size: DVec3,
     pub grounded: bool,
     pub colliding: bool,
+    pub sub_assembly: Option<String>,
 }
 
 /// Engineering material presets `(name, density_g_per_cm3)` for BOM mass calculations.
@@ -1144,6 +1161,30 @@ pub struct AssemblyState {
     pub draft_mate_axis: usize,
     pub draft_mate_offset: f64,
     pub draft_mate_driven: bool,
+    pub draft_mate_ratio: f64,
+    pub draft_mate_limit_enabled: bool,
+    pub draft_mate_limit_min: f64,
+    pub draft_mate_limit_max: f64,
+    pub draft_mate_flip_align: bool,
+    /// Currently expanded inline-edited mate ID in the Assembly Inspector.
+    pub editing_mate_id: Option<u64>,
+    /// Lock bodies sharing the same Outliner `group` together as rigid sub-assemblies during SE(3) solve.
+    pub rigid_sub_assemblies: bool,
+    /// Live 60 FPS kinematic motion playback state.
+    pub anim_playing: bool,
+    pub anim_speed_deg_s: f64,
+    pub anim_ping_pong: bool,
+    pub anim_dir: f64,
+    pub anim_min_deg: f64,
+    pub anim_max_deg: f64,
+    /// Automatically halt kinematic playback and revert to last clear angle upon BVH contact.
+    pub stop_on_collision: bool,
+    pub collision_stopped: bool,
+    /// Last SE(3) solve diagnostics (free DOFs, constraint eqs, max residual, convergence).
+    pub last_free_dofs: usize,
+    pub last_constraint_eqs: usize,
+    pub last_max_residual: f64,
+    pub last_converged: bool,
     /// Non-destructive solved `SE(3)` transforms applied live on the GPU per scene body ID.
     pub scene_poses: HashMap<u64, RigidTransform>,
     pub scene_collisions: Vec<SceneInterferencePair>,
@@ -1191,6 +1232,25 @@ impl Default for AssemblyState {
             draft_mate_axis: 2,
             draft_mate_offset: 0.0,
             draft_mate_driven: false,
+            draft_mate_ratio: -2.0,
+            draft_mate_limit_enabled: false,
+            draft_mate_limit_min: -90.0,
+            draft_mate_limit_max: 90.0,
+            draft_mate_flip_align: false,
+            editing_mate_id: None,
+            rigid_sub_assemblies: true,
+            anim_playing: false,
+            anim_speed_deg_s: 45.0,
+            anim_ping_pong: true,
+            anim_dir: 1.0,
+            anim_min_deg: -90.0,
+            anim_max_deg: 90.0,
+            stop_on_collision: true,
+            collision_stopped: false,
+            last_free_dofs: 0,
+            last_constraint_eqs: 0,
+            last_max_residual: 0.0,
+            last_converged: true,
             scene_poses: HashMap::new(),
             scene_collisions: Vec::new(),
             explode_factor: 0.0,
@@ -1253,6 +1313,16 @@ impl AssemblyState {
         }
         let id = self.next_mate_id;
         self.next_mate_id += 1;
+        let ratio = match self.draft_mate_kind {
+            SceneMateKind::RackPinion => {
+                if self.draft_mate_ratio.abs() < 0.05 {
+                    1.0
+                } else {
+                    self.draft_mate_ratio.abs()
+                }
+            }
+            _ => self.draft_mate_ratio,
+        };
         self.scene_mates.push(SceneMate {
             id,
             kind: self.draft_mate_kind,
@@ -1261,18 +1331,118 @@ impl AssemblyState {
             axis: self.draft_mate_axis.min(2),
             offset: self.draft_mate_offset,
             driven: self.draft_mate_kind == SceneMateKind::Concentric && self.draft_mate_driven,
+            enabled: true,
+            ratio,
+            limit_enabled: self.draft_mate_limit_enabled,
+            limit_min: self.draft_mate_limit_min.min(self.draft_mate_limit_max),
+            limit_max: self.draft_mate_limit_min.max(self.draft_mate_limit_max),
+            flip_align: self.draft_mate_flip_align,
         });
         Ok(id)
     }
 
     pub fn remove_scene_mate(&mut self, mate_id: u64) {
         self.scene_mates.retain(|m| m.id != mate_id);
+        if self.editing_mate_id == Some(mate_id) {
+            self.editing_mate_id = None;
+        }
+    }
+
+    pub fn toggle_mate_enabled(&mut self, mate_id: u64) -> Option<bool> {
+        let m = self.scene_mates.iter_mut().find(|m| m.id == mate_id)?;
+        m.enabled = !m.enabled;
+        Some(m.enabled)
+    }
+
+    /// Computes effective `[min_deg, max_deg]` bounds for kinematic drive playback, respecting any
+    /// enabled driven `Concentric` joint limits!
+    pub fn effective_drive_bounds(&self) -> (f64, f64) {
+        let mut lo = self.anim_min_deg.min(self.anim_max_deg);
+        let mut hi = self.anim_min_deg.max(self.anim_max_deg);
+        for m in &self.scene_mates {
+            if m.enabled && m.kind == SceneMateKind::Concentric && m.driven && m.limit_enabled {
+                let mlo = m.limit_min.min(m.limit_max);
+                let mhi = m.limit_min.max(m.limit_max);
+                lo = lo.max(mlo);
+                hi = hi.min(mhi);
+            }
+        }
+        if lo >= hi { (lo, lo + 1.0) } else { (lo, hi) }
+    }
+
+    /// Advances live kinematic playback by `dt_sec` seconds, enforcing joint limits and optional
+    /// BVH collision-stop protection (reverting to the last collision-free angle on contact!).
+    pub fn step_kinematic_animation(&mut self, doc: &StudioDoc, dt_sec: f64) -> Option<String> {
+        if !self.anim_playing {
+            return None;
+        }
+        let dt = dt_sec.clamp(0.001, 0.1);
+        let (lo, hi) = self.effective_drive_bounds();
+        let prev_angle = self.drive_angle_deg;
+        let prev_poses = self.scene_poses.clone();
+        let prev_collisions = self.scene_collisions.clone();
+        let prev_hits = prev_collisions.iter().filter(|p| p.interfering).count();
+
+        let mut next_angle = prev_angle + self.anim_dir * self.anim_speed_deg_s * dt;
+        if self.anim_ping_pong {
+            if next_angle >= hi {
+                next_angle = hi;
+                self.anim_dir = -1.0;
+            } else if next_angle <= lo {
+                next_angle = lo;
+                self.anim_dir = 1.0;
+            }
+        } else if next_angle > hi {
+            next_angle = lo + (next_angle - hi);
+        } else if next_angle < lo {
+            next_angle = hi - (lo - next_angle);
+        }
+
+        self.drive_angle_deg = next_angle;
+        self.collision_stopped = false;
+
+        let has_driven_scene = self
+            .scene_mates
+            .iter()
+            .any(|m| m.enabled && m.kind == SceneMateKind::Concentric && m.driven);
+        if has_driven_scene {
+            let _ = self.solve_scene_assembly(doc);
+            if self.stop_on_collision {
+                let new_hits = self.scene_collisions.iter().filter(|p| p.interfering).count();
+                if new_hits > prev_hits {
+                    let hit_names = self
+                        .scene_collisions
+                        .iter()
+                        .find(|p| p.interfering)
+                        .map(|p| format!("{} ↔ {}", p.name_a, p.name_b))
+                        .unwrap_or_else(|| "parts".into());
+                    self.drive_angle_deg = prev_angle;
+                    self.scene_poses = prev_poses;
+                    self.scene_collisions = prev_collisions;
+                    self.anim_playing = false;
+                    self.collision_stopped = true;
+                    let msg = format!(
+                        "⚠ Stopped on BVH contact ({hit_names}) at θ = {next_angle:.1}° (held at {prev_angle:.1}°)"
+                    );
+                    self.last_summary = msg.clone();
+                    return Some(msg);
+                }
+            }
+        } else if self.demo_overlay_active {
+            let _ = self.solve_gearbox();
+        } else {
+            self.anim_playing = false;
+            return Some("Add a Driven Concentric mate (or enable Demo Gearbox) to animate motion".into());
+        }
+        None
     }
 
     pub fn reset_scene_poses(&mut self) {
         self.scene_poses.clear();
         self.explode_factor = 0.0;
         self.demo_overlay_active = false;
+        self.anim_playing = false;
+        self.collision_stopped = false;
         self.last_summary = "Reset scene assembly poses & collapsed Exploded View".into();
     }
 
@@ -1325,7 +1495,14 @@ impl AssemblyState {
                 .get(&b.id)
                 .copied()
                 .unwrap_or(RigidTransform::IDENTITY);
-            let inst_id = asm.add_instance(&b.name, part_id, init_tf, grounded);
+            let inst_id = asm.add_instance_styled(
+                &b.name,
+                part_id,
+                init_tf,
+                grounded,
+                b.color,
+                b.group.clone(),
+            );
             id_to_inst.insert(b.id, inst_id);
             id_to_body.insert(b.id, *b);
         }
@@ -1345,7 +1522,36 @@ impl AssemblyState {
             }
         };
 
+        // Rigid Sub-Assemblies: lock all visible bodies sharing a non-empty `group` rigidly to their group leader
+        if self.rigid_sub_assemblies {
+            let mut group_leader: HashMap<&str, u64> = HashMap::new();
+            for b in &visible {
+                if let Some(g) = b.group.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if let Some(&leader_id) = group_leader.get(g) {
+                        if let (Some(&ia), Some(&ib)) = (id_to_inst.get(&leader_id), id_to_inst.get(&b.id)) {
+                            let cb = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
+                            // Exact 3-point orthogonal triad enforces T_leader == T_member across all 6 SE(3) DOFs!
+                            for pt in [cb, cb + DVec3::X, cb + DVec3::Y] {
+                                asm.add_mate(Mate3D::CoincidentPoints {
+                                    inst_a: ia,
+                                    pt_a: pt,
+                                    inst_b: ib,
+                                    pt_b: pt,
+                                });
+                            }
+                        }
+                    } else {
+                        group_leader.insert(g, b.id);
+                    }
+                }
+            }
+        }
+
+        let active_mate_count = self.scene_mates.iter().filter(|m| m.enabled).count();
         for mate in &self.scene_mates {
+            if !mate.enabled {
+                continue;
+            }
             let (Some(&ia), Some(&ib)) = (id_to_inst.get(&mate.body_a), id_to_inst.get(&mate.body_b))
             else {
                 continue;
@@ -1369,16 +1575,32 @@ impl AssemblyState {
 
             match mate.kind {
                 SceneMateKind::Coincident | SceneMateKind::Offset => {
+                    let eff_off = if mate.limit_enabled {
+                        mate.offset.clamp(mate.limit_min.min(mate.limit_max), mate.limit_min.max(mate.limit_max))
+                    } else {
+                        mate.offset
+                    };
                     asm.add_mate(Mate3D::CoincidentPlanes {
                         inst_a: ia,
                         origin_a: top_a,
                         normal_a: ax_vec,
                         inst_b: ib,
                         origin_b: bot_b,
-                        normal_b: -ax_vec,
-                        anti_aligned: true,
-                        offset: mate.offset,
+                        normal_b: if mate.flip_align { ax_vec } else { -ax_vec },
+                        anti_aligned: !mate.flip_align,
+                        offset: eff_off,
                     });
+                    if mate.limit_enabled {
+                        asm.add_mate(Mate3D::SliderLimit {
+                            inst_a: ia,
+                            origin_a: top_a,
+                            axis_a: ax_vec,
+                            inst_b: ib,
+                            origin_b: bot_b,
+                            min_offset: mate.limit_min,
+                            max_offset: mate.limit_max,
+                        });
+                    }
                 }
                 SceneMateKind::Concentric => {
                     asm.add_mate(Mate3D::ConcentricAxes {
@@ -1388,53 +1610,122 @@ impl AssemblyState {
                         inst_b: ib,
                         origin_b: cb,
                         axis_b: ax_vec,
-                        aligned: true,
+                        aligned: !mate.flip_align,
                     });
+                    let r = ref_perp(mate.axis);
                     if mate.driven {
-                        let r = ref_perp(mate.axis);
+                        let drv_deg = if mate.limit_enabled {
+                            self.drive_angle_deg
+                                .clamp(mate.limit_min.min(mate.limit_max), mate.limit_min.max(mate.limit_max))
+                        } else {
+                            self.drive_angle_deg
+                        };
                         asm.add_mate(Mate3D::DriveAngle {
                             inst: ib,
                             local_ref_dir: r,
                             world_axis: ax_vec,
                             world_ref_dir: r,
-                            angle_rad: self.drive_angle_deg.to_radians(),
+                            angle_rad: drv_deg.to_radians(),
+                        });
+                    } else if mate.limit_enabled {
+                        asm.add_mate(Mate3D::RevoluteLimit {
+                            inst: ib,
+                            local_ref_dir: r,
+                            world_axis: ax_vec,
+                            world_ref_dir: r,
+                            min_rad: mate.limit_min.to_radians(),
+                            max_rad: mate.limit_max.to_radians(),
                         });
                     }
                 }
                 SceneMateKind::RigidLock => {
-                    let sep = (cb - ca).dot(ax_vec);
-                    asm.add_mate(Mate3D::CoincidentPlanes {
+                    for pt in [cb, cb + DVec3::X, cb + DVec3::Y] {
+                        asm.add_mate(Mate3D::CoincidentPoints {
+                            inst_a: ia,
+                            pt_a: pt,
+                            inst_b: ib,
+                            pt_b: pt,
+                        });
+                    }
+                }
+                SceneMateKind::Gear => {
+                    let r = ref_perp(mate.axis);
+                    let eff_ratio = if mate.flip_align { -mate.ratio } else { mate.ratio };
+                    asm.add_mate(Mate3D::GearRatio {
                         inst_a: ia,
-                        origin_a: ca,
-                        normal_a: ax_vec,
+                        local_ref_a: r,
+                        world_axis_a: ax_vec,
+                        world_ref_a: r,
                         inst_b: ib,
-                        origin_b: cb,
-                        normal_b: -ax_vec,
-                        anti_aligned: true,
-                        offset: sep,
+                        local_ref_b: r,
+                        world_axis_b: ax_vec,
+                        world_ref_b: r,
+                        ratio: eff_ratio,
+                        phase_offset: mate.offset.to_radians(),
                     });
+                }
+                SceneMateKind::RackPinion => {
+                    let r = ref_perp(mate.axis);
+                    let slide_ax = r;
+                    let pitch_r = mate.ratio.abs().max(0.05) * if mate.flip_align { -1.0 } else { 1.0 };
+                    let nom_sep = (cb - ca).dot(slide_ax);
+                    // Anchor the rack's linear guide rail to the assembly's grounded datum frame
+                    // (NOT the spinning pinion `ia`) so the rack translates purely linearly along `slide_ax`!
+                    let rail_inst = asm
+                        .instances
+                        .iter()
+                        .enumerate()
+                        .find(|(_, ins)| ins.grounded)
+                        .map(|(k, _)| kernel_assembly::InstanceId(k))
+                        .unwrap_or(ia);
                     asm.add_mate(Mate3D::ConcentricAxes {
-                        inst_a: ia,
-                        origin_a: ca,
-                        axis_a: ax_vec,
+                        inst_a: rail_inst,
+                        origin_a: cb,
+                        axis_a: slide_ax,
                         inst_b: ib,
                         origin_b: cb,
-                        axis_b: ax_vec,
+                        axis_b: slide_ax,
                         aligned: true,
                     });
-                    let r = ref_perp(mate.axis);
                     asm.add_mate(Mate3D::AngleAxes {
-                        inst_a: ia,
-                        axis_a: r,
+                        inst_a: rail_inst,
+                        axis_a: ax_vec,
                         inst_b: ib,
-                        axis_b: r,
+                        axis_b: ax_vec,
                         radians: 0.0,
                     });
+                    asm.add_mate(Mate3D::RackAndPinion {
+                        inst_a: ia,
+                        local_ref_a: r,
+                        world_axis_a: ax_vec,
+                        world_ref_a: r,
+                        origin_a: ca,
+                        inst_b: ib,
+                        origin_b: cb,
+                        slide_axis_b: slide_ax,
+                        pitch_radius: pitch_r,
+                        linear_offset: nom_sep + mate.offset,
+                    });
+                    if mate.limit_enabled {
+                        asm.add_mate(Mate3D::SliderLimit {
+                            inst_a: rail_inst,
+                            origin_a: ca,
+                            axis_a: slide_ax,
+                            inst_b: ib,
+                            origin_b: cb,
+                            min_offset: nom_sep + mate.limit_min,
+                            max_offset: nom_sep + mate.limit_max,
+                        });
+                    }
                 }
             }
         }
 
         let rep = asm.solve(80, 1e-10);
+        self.last_free_dofs = rep.free_dofs;
+        self.last_constraint_eqs = rep.constraint_equations;
+        self.last_max_residual = rep.max_residual;
+        self.last_converged = rep.converged;
         self.scene_poses.clear();
         for b in &visible {
             if let Some(&iid) = id_to_inst.get(&b.id)
@@ -1448,7 +1739,7 @@ impl AssemblyState {
 
         let bvh_msg = self.check_scene_interference(doc);
         let msg = format!(
-            "Scene SE(3) {} ({} mates, {} iters, res {:.1e}) · {bvh_msg}",
+            "Scene SE(3) {} ({active_mate_count}/{} mates, {} iters, res {:.1e}) · {bvh_msg}",
             if rep.converged { "converged" } else { "partial" },
             self.scene_mates.len(),
             rep.iterations,
@@ -1654,6 +1945,7 @@ impl AssemblyState {
                 size,
                 grounded: self.grounded_ids.contains(&b.id),
                 colliding: self.is_body_colliding(b.id),
+                sub_assembly: b.group.clone(),
             });
         }
         let n = rows.len();
@@ -1661,15 +1953,16 @@ impl AssemblyState {
         format!("BOM: {n} part(s) · Total Vol {total_vol:.2} · Total Mass {total_mass:.1} g ({mat_name})")
     }
 
-    /// Exports the current Bill of Materials (BOM) as RFC-4180 CSV text.
+    /// Exports the current Bill of Materials (BOM) as RFC-4180 CSV text (including Sub-Assembly column).
     pub fn export_bom_csv(&self) -> String {
         let mut out = String::from(
-            "Item,Part Name,Representation,Material,Volume,Surface Area,Mass (g),W,D,H,Grounded,Interference\n",
+            "Item,Part Name,Representation,Material,Volume,Surface Area,Mass (g),W,D,H,Grounded,Interference,Sub-Assembly\n",
         );
         for r in &self.bom_rows {
             let safe_name = r.name.replace('"', "\"\"");
+            let safe_sub = r.sub_assembly.as_deref().unwrap_or("").replace('"', "\"\"");
             out.push_str(&format!(
-                "{},\"{}\",\"{}\",\"{}\",{:.4},{:.4},{:.2},{:.3},{:.3},{:.3},{},{}\n",
+                "{},\"{}\",\"{}\",\"{}\",{:.4},{:.4},{:.2},{:.3},{:.3},{:.3},{},{},\"{}\"\n",
                 r.item_no,
                 safe_name,
                 r.rep_pill,
@@ -1682,6 +1975,7 @@ impl AssemblyState {
                 r.size.z,
                 if r.grounded { "Yes" } else { "No" },
                 if r.colliding { "COLLISION" } else { "Clear" },
+                safe_sub,
             ));
         }
         out
@@ -5448,9 +5742,7 @@ impl EngineeringState {
                 });
             }
 
-            // 3b. Active Scene Mate Connectors (violet/teal link between mated body centroids)
-            let mut mate_segs = Vec::new();
-            let mut mate_pts = Vec::new();
+            // 3b. Active Scene Mate Connectors (color-coded by mate type: Gear=Gold, Rack=Orange, Concentric=Violet, Planar=Teal, Lock=Green)
             for mate in &self.assembly.scene_mates {
                 let (Some(ba), Some(bb)) = (
                     doc.bodies.iter().find(|x| x.id == mate.body_a && x.visible),
@@ -5464,22 +5756,55 @@ impl EngineeringState {
                     + self.assembly.explode_offset_for(doc, ba.id);
                 let cb = tfb.transform_point((bb.cache.aabb_min + bb.cache.aabb_max) * 0.5)
                     + self.assembly.explode_offset_for(doc, bb.id);
-                mate_segs.push([ca, cb]);
-                mate_pts.push(ca);
-                mate_pts.push(cb);
-            }
-            if !mate_segs.is_empty() {
+                let col = if !mate.enabled {
+                    [0.52, 0.55, 0.62, 0.42]
+                } else {
+                    match mate.kind {
+                        SceneMateKind::Coincident | SceneMateKind::Offset => [0.18, 0.88, 0.82, 0.94],
+                        SceneMateKind::Concentric => [0.68, 0.48, 1.0, 0.96],
+                        SceneMateKind::RigidLock => [0.22, 0.88, 0.46, 0.94],
+                        SceneMateKind::Gear => [0.98, 0.80, 0.16, 0.98],
+                        SceneMateKind::RackPinion => [0.98, 0.54, 0.18, 0.98],
+                    }
+                };
+                let mut segs = vec![[ca, cb]];
+                if mate.enabled && mate.kind == SceneMateKind::Gear {
+                    // Emit pitch-circle indicators around Gear A and Gear B perpendicular to mate axis
+                    let ax = match mate.axis {
+                        0 => DVec3::X,
+                        1 => DVec3::Y,
+                        _ => DVec3::Z,
+                    };
+                    let u = match mate.axis {
+                        0 => DVec3::Y,
+                        1 => DVec3::Z,
+                        _ => DVec3::X,
+                    };
+                    let v = ax.cross(u);
+                    let ra = ((ba.cache.aabb_max - ba.cache.aabb_min).length() * 0.28).max(0.35);
+                    let rb = ((bb.cache.aabb_max - bb.cache.aabb_min).length() * 0.28).max(0.35);
+                    for (cen, rad) in [(ca, ra), (cb, rb)] {
+                        let n = 16usize;
+                        for k in 0..n {
+                            let a0 = (k as f64 / n as f64) * std::f64::consts::TAU;
+                            let a1 = ((k + 1) as f64 / n as f64) * std::f64::consts::TAU;
+                            let p0 = cen + (u * a0.cos() + v * a0.sin()) * rad;
+                            let p1 = cen + (u * a1.cos() + v * a1.sin()) * rad;
+                            segs.push([p0, p1]);
+                        }
+                    }
+                }
                 dyn_lines.push(DynamicLineBatch {
-                    segments: mate_segs,
+                    segments: segs,
                     model: MAT4_IDENTITY,
-                    color: [0.68, 0.48, 1.0, 0.92],
-                    width_px: 2.2,
+                    color: col,
+                    width_px: if mate.enabled { 2.3 } else { 1.3 },
                     depth_test: false,
                 });
                 dyn_points.push(DynamicPointBatch {
-                    points: mate_pts,
-                    color: [0.68, 0.48, 1.0, 1.0],
-                    size_px: 8.0,
+                    points: vec![ca, cb],
+                    color: col,
+                    size_px: if mate.enabled { 8.0 } else { 5.5 },
                 });
             }
 

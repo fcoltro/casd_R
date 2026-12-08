@@ -19,13 +19,16 @@ pub struct PartDefinition {
     pub solid: SolidId,
 }
 
-/// Placed instance of a `PartDefinition` carrying its live `SE(3)` world transform.
+/// Placed instance of a `PartDefinition` carrying its live `SE(3)` world transform,
+/// optional display RGB color, and optional sub-assembly group name (STEP AP242 hierarchy).
 #[derive(Debug, Clone)]
 pub struct PartInstance {
     pub name: String,
     pub part: PartId,
     pub transform: RigidTransform,
     pub grounded: bool,
+    pub color: [f32; 3],
+    pub sub_assembly: Option<String>,
 }
 
 /// Industrial 3D mechanical assembly & kinematic mate constraints solved over `SE(3)`.
@@ -98,6 +101,41 @@ pub enum Mate3D {
         ratio: f64,
         phase_offset: f64,
     },
+    /// Kinematic rack-and-pinion coupling linear travel of `inst_b` along `slide_axis_b`
+    /// to rotation angle `θ_a` of pinion `inst_a`: `Δs == pitch_radius * θ_a + linear_offset`.
+    RackAndPinion {
+        inst_a: InstanceId,
+        local_ref_a: DVec3,
+        world_axis_a: DVec3,
+        world_ref_a: DVec3,
+        origin_a: DVec3,
+        inst_b: InstanceId,
+        origin_b: DVec3,
+        slide_axis_b: DVec3,
+        pitch_radius: f64,
+        linear_offset: f64,
+    },
+    /// Inequality linear stroke limit keeping signed projection `(T_b(origin_b) - T_a(origin_a))·axis`
+    /// strictly inside `[min_offset, max_offset]`.
+    SliderLimit {
+        inst_a: InstanceId,
+        origin_a: DVec3,
+        axis_a: DVec3,
+        inst_b: InstanceId,
+        origin_b: DVec3,
+        min_offset: f64,
+        max_offset: f64,
+    },
+    /// Inequality angular stroke limit keeping `inst`'s signed angle around `world_axis`
+    /// strictly inside `[min_rad, max_rad]`.
+    RevoluteLimit {
+        inst: InstanceId,
+        local_ref_dir: DVec3,
+        world_axis: DVec3,
+        world_ref_dir: DVec3,
+        min_rad: f64,
+        max_rad: f64,
+    },
 }
 
 /// Convergence & DOF report returned by `Assembly::solve`.
@@ -167,14 +205,39 @@ impl Assembly {
         transform: RigidTransform,
         grounded: bool,
     ) -> InstanceId {
+        self.add_instance_styled(name, part, transform, grounded, [0.58, 0.64, 0.72], None)
+    }
+
+    pub fn add_instance_styled(
+        &mut self,
+        name: impl Into<String>,
+        part: PartId,
+        transform: RigidTransform,
+        grounded: bool,
+        color: [f32; 3],
+        sub_assembly: Option<String>,
+    ) -> InstanceId {
         let id = InstanceId(self.instances.len());
         self.instances.push(PartInstance {
             name: name.into(),
             part,
             transform,
             grounded,
+            color,
+            sub_assembly,
         });
         id
+    }
+
+    /// Returns `(total_free_dofs, constraint_equations, estimated_remaining_dofs)`.
+    pub fn active_dof_summary(&self) -> (usize, usize, usize) {
+        let free = self.instances.iter().filter(|i| !i.grounded).count() * 6;
+        let transforms: Vec<RigidTransform> =
+            self.instances.iter().map(|inst| inst.transform).collect();
+        let mut r = Vec::new();
+        self.eval_residuals(&transforms, &mut r);
+        let eqs = r.len();
+        (free, eqs, free.saturating_sub(eqs))
     }
 
     pub fn add_mate(&mut self, mate: Mate3D) -> usize {
@@ -297,6 +360,70 @@ impl Assembly {
                     let ta = signed_axis_angle(wa, world_axis_a, world_ref_a);
                     let tb = signed_axis_angle(wb, world_axis_b, world_ref_b);
                     out.push(wrap_angle_pi(tb - (ratio * ta + phase_offset)));
+                }
+                Mate3D::RackAndPinion {
+                    inst_a,
+                    local_ref_a,
+                    world_axis_a,
+                    world_ref_a,
+                    origin_a,
+                    inst_b,
+                    origin_b,
+                    slide_axis_b,
+                    pitch_radius,
+                    linear_offset,
+                } => {
+                    let wa = transforms[inst_a.0].transform_dir(local_ref_a);
+                    let ta = signed_axis_angle(wa, world_axis_a, world_ref_a);
+                    let pa = transforms[inst_a.0].transform_point(origin_a);
+                    let pb = transforms[inst_b.0].transform_point(origin_b);
+                    let s_ax = transforms[inst_b.0].transform_dir(slide_axis_b).normalize();
+                    let cur_s = (pb - pa).dot(s_ax);
+                    let target_s = pitch_radius * ta + linear_offset;
+                    out.push(cur_s - target_s);
+                }
+                Mate3D::SliderLimit {
+                    inst_a,
+                    origin_a,
+                    axis_a,
+                    inst_b,
+                    origin_b,
+                    min_offset,
+                    max_offset,
+                } => {
+                    let pa = transforms[inst_a.0].transform_point(origin_a);
+                    let ax = transforms[inst_a.0].transform_dir(axis_a).normalize();
+                    let pb = transforms[inst_b.0].transform_point(origin_b);
+                    let s = (pb - pa).dot(ax);
+                    let lo = min_offset.min(max_offset);
+                    let hi = min_offset.max(max_offset);
+                    if s < lo {
+                        out.push(s - lo);
+                    } else if s > hi {
+                        out.push(s - hi);
+                    } else {
+                        out.push(0.0);
+                    }
+                }
+                Mate3D::RevoluteLimit {
+                    inst,
+                    local_ref_dir,
+                    world_axis,
+                    world_ref_dir,
+                    min_rad,
+                    max_rad,
+                } => {
+                    let wd = transforms[inst.0].transform_dir(local_ref_dir);
+                    let theta = signed_axis_angle(wd, world_axis, world_ref_dir);
+                    let lo = min_rad.min(max_rad);
+                    let hi = min_rad.max(max_rad);
+                    if theta < lo {
+                        out.push(theta - lo);
+                    } else if theta > hi {
+                        out.push(theta - hi);
+                    } else {
+                        out.push(0.0);
+                    }
                 }
             }
         }

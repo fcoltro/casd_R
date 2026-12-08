@@ -943,6 +943,64 @@ pub fn encode_assembly_binary(asm: &Assembly) -> Result<Vec<u8>, BinaryIoError> 
                 buf.extend_from_slice(&ratio.to_le_bytes());
                 buf.extend_from_slice(&phase_offset.to_le_bytes());
             }
+            Mate3D::RackAndPinion {
+                inst_a,
+                local_ref_a,
+                world_axis_a,
+                world_ref_a,
+                origin_a,
+                inst_b,
+                origin_b,
+                slide_axis_b,
+                pitch_radius,
+                linear_offset,
+            } => {
+                buf.push(7);
+                buf.extend_from_slice(&(inst_a.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, local_ref_a);
+                write_vec3(&mut buf, world_axis_a);
+                write_vec3(&mut buf, world_ref_a);
+                write_vec3(&mut buf, origin_a);
+                buf.extend_from_slice(&(inst_b.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, origin_b);
+                write_vec3(&mut buf, slide_axis_b);
+                buf.extend_from_slice(&pitch_radius.to_le_bytes());
+                buf.extend_from_slice(&linear_offset.to_le_bytes());
+            }
+            Mate3D::SliderLimit {
+                inst_a,
+                origin_a,
+                axis_a,
+                inst_b,
+                origin_b,
+                min_offset,
+                max_offset,
+            } => {
+                buf.push(8);
+                buf.extend_from_slice(&(inst_a.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, origin_a);
+                write_vec3(&mut buf, axis_a);
+                buf.extend_from_slice(&(inst_b.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, origin_b);
+                buf.extend_from_slice(&min_offset.to_le_bytes());
+                buf.extend_from_slice(&max_offset.to_le_bytes());
+            }
+            Mate3D::RevoluteLimit {
+                inst,
+                local_ref_dir,
+                world_axis,
+                world_ref_dir,
+                min_rad,
+                max_rad,
+            } => {
+                buf.push(9);
+                buf.extend_from_slice(&(inst.0 as u32).to_le_bytes());
+                write_vec3(&mut buf, local_ref_dir);
+                write_vec3(&mut buf, world_axis);
+                write_vec3(&mut buf, world_ref_dir);
+                buf.extend_from_slice(&min_rad.to_le_bytes());
+                buf.extend_from_slice(&max_rad.to_le_bytes());
+            }
         }
     }
 
@@ -1046,6 +1104,35 @@ pub fn decode_assembly_binary(bytes: &[u8]) -> Result<Assembly, BinaryIoError> {
                 world_ref_b: read_vec3(payload, &mut cursor)?,
                 ratio: read_f64(payload, &mut cursor)?,
                 phase_offset: read_f64(payload, &mut cursor)?,
+            },
+            7 => Mate3D::RackAndPinion {
+                inst_a: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                local_ref_a: read_vec3(payload, &mut cursor)?,
+                world_axis_a: read_vec3(payload, &mut cursor)?,
+                world_ref_a: read_vec3(payload, &mut cursor)?,
+                origin_a: read_vec3(payload, &mut cursor)?,
+                inst_b: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                origin_b: read_vec3(payload, &mut cursor)?,
+                slide_axis_b: read_vec3(payload, &mut cursor)?,
+                pitch_radius: read_f64(payload, &mut cursor)?,
+                linear_offset: read_f64(payload, &mut cursor)?,
+            },
+            8 => Mate3D::SliderLimit {
+                inst_a: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                origin_a: read_vec3(payload, &mut cursor)?,
+                axis_a: read_vec3(payload, &mut cursor)?,
+                inst_b: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                origin_b: read_vec3(payload, &mut cursor)?,
+                min_offset: read_f64(payload, &mut cursor)?,
+                max_offset: read_f64(payload, &mut cursor)?,
+            },
+            9 => Mate3D::RevoluteLimit {
+                inst: InstanceId(read_u32(payload, &mut cursor)? as usize),
+                local_ref_dir: read_vec3(payload, &mut cursor)?,
+                world_axis: read_vec3(payload, &mut cursor)?,
+                world_ref_dir: read_vec3(payload, &mut cursor)?,
+                min_rad: read_f64(payload, &mut cursor)?,
+                max_rad: read_f64(payload, &mut cursor)?,
             },
             _ => return Err(BinaryIoError::InvalidMagic),
         };

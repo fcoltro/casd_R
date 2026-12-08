@@ -1215,6 +1215,9 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Assembly, Some(IconAccent::Gold), "Solve Mates", false, "Solve Real Scene SE(3) Multi-Body Mates").clicked() {
                                                         pending_wb_op = Some("asm_solve");
                                                     }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Rotate, Some(IconAccent::Green), if self.eng.assembly.anim_playing { "Pause" } else { "Play Motion" }, self.eng.assembly.anim_playing, "Toggle Live 60 FPS Kinematic Motion Playback (with Joint Limits & BVH Collision-Stop)").clicked() {
+                                                        pending_wb_op = Some("asm_play");
+                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::BooleanCut, Some(IconAccent::Red), "BVH Check", false, "Run All-Pairs BVH Interference & Minimum Clearance Check").clicked() {
                                                         pending_wb_op = Some("asm_bvh");
                                                     }
@@ -1649,6 +1652,18 @@ impl StudioApp {
             "asm_solve" => {
                 let msg = self.eng.assembly.solve_scene_assembly(&self.doc);
                 self.set_toast(msg, false);
+            }
+            "asm_play" => {
+                self.eng.assembly.anim_playing = !self.eng.assembly.anim_playing;
+                self.eng.assembly.collision_stopped = false;
+                self.set_toast(
+                    if self.eng.assembly.anim_playing {
+                        "Assembly Kinematic Motion Playing (BVH Collision-Stop armed)"
+                    } else {
+                        "Assembly Kinematic Motion Paused"
+                    },
+                    false,
+                );
             }
             "asm_bvh" => {
                 let msg = self.eng.assembly.check_scene_interference(&self.doc);

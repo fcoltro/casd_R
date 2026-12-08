@@ -361,12 +361,11 @@ impl StudioApp {
             });
         });
 
-        ui.columns(4, |c| {
+        ui.columns(3, |c| {
             for (i, k) in [
                 SceneMateKind::Coincident,
                 SceneMateKind::Concentric,
                 SceneMateKind::Offset,
-                SceneMateKind::RigidLock,
             ]
             .into_iter()
             .enumerate()
@@ -381,6 +380,36 @@ impl StudioApp {
                 .clicked()
                 {
                     self.eng.assembly.draft_mate_kind = k;
+                }
+            }
+        });
+        ui.columns(3, |c| {
+            for (i, k) in [
+                SceneMateKind::RigidLock,
+                SceneMateKind::Gear,
+                SceneMateKind::RackPinion,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let col = match k {
+                    SceneMateKind::Gear => GOLD,
+                    SceneMateKind::RackPinion => ORANGE,
+                    _ => GREEN,
+                };
+                if toggle_button(
+                    &mut c[i],
+                    theme,
+                    k.label(),
+                    self.eng.assembly.draft_mate_kind == k,
+                    col,
+                )
+                .clicked()
+                {
+                    self.eng.assembly.draft_mate_kind = k;
+                    if k == SceneMateKind::RackPinion && self.eng.assembly.draft_mate_ratio < 0.05 {
+                        self.eng.assembly.draft_mate_ratio = 1.0;
+                    }
                 }
             }
         });
@@ -405,7 +434,7 @@ impl StudioApp {
 
         if matches!(
             self.eng.assembly.draft_mate_kind,
-            SceneMateKind::Coincident | SceneMateKind::Offset
+            SceneMateKind::Coincident | SceneMateKind::Offset | SceneMateKind::RackPinion
         ) {
             prop_row(ui, theme, "Offset", |ui| {
                 unit_drag(
@@ -419,11 +448,60 @@ impl StudioApp {
                 );
             });
         }
-        if self.eng.assembly.draft_mate_kind == SceneMateKind::Concentric {
-            ui.checkbox(
-                &mut self.eng.assembly.draft_mate_driven,
-                "Revolute Driven by Drive θ Slider",
-            );
+        if matches!(
+            self.eng.assembly.draft_mate_kind,
+            SceneMateKind::Gear | SceneMateKind::RackPinion
+        ) {
+            let (lbl, rng) = if self.eng.assembly.draft_mate_kind == SceneMateKind::Gear {
+                ("Gear Ratio", -10.0..=10.0)
+            } else {
+                ("Pitch R", 0.1..=10.0)
+            };
+            prop_row(ui, theme, lbl, |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.eng.assembly.draft_mate_ratio)
+                        .range(rng)
+                        .speed(0.05),
+                );
+            });
+        }
+        ui.horizontal(|ui| {
+            if self.eng.assembly.draft_mate_kind == SceneMateKind::Concentric {
+                ui.checkbox(&mut self.eng.assembly.draft_mate_driven, "Driven θ");
+            }
+            if matches!(
+                self.eng.assembly.draft_mate_kind,
+                SceneMateKind::Concentric | SceneMateKind::Offset | SceneMateKind::RackPinion
+            ) {
+                ui.checkbox(&mut self.eng.assembly.draft_mate_limit_enabled, "Limits");
+            }
+            ui.checkbox(&mut self.eng.assembly.draft_mate_flip_align, "Flip");
+        });
+        if self.eng.assembly.draft_mate_limit_enabled
+            && matches!(
+                self.eng.assembly.draft_mate_kind,
+                SceneMateKind::Concentric | SceneMateKind::Offset | SceneMateKind::RackPinion
+            )
+        {
+            let suf = if self.eng.assembly.draft_mate_kind == SceneMateKind::Concentric {
+                "°"
+            } else {
+                u_lbl
+            };
+            ui.columns(2, |c| {
+                c[0].add(
+                    egui::DragValue::new(&mut self.eng.assembly.draft_mate_limit_min)
+                        .speed(1.0)
+                        .prefix("Min: ")
+                        .suffix(suf),
+                );
+                c[1].add(
+                    egui::DragValue::new(&mut self.eng.assembly.draft_mate_limit_max)
+                        .speed(1.0)
+                        .prefix("Max: ")
+                        .suffix(suf),
+                );
+            });
         }
 
         ui.add_enabled_ui(sel_a.is_some() && sel_b.is_some(), |ui| {
@@ -440,32 +518,57 @@ impl StudioApp {
             }
         });
 
-        // List active scene mates with inline delete
+        // List active scene mates with inline Suppress toggle, Edit-in-Place & Delete
         let mut del_mate: Option<u64> = None;
+        let mut toggle_mate: Option<u64> = None;
+        let mut edit_toggle: Option<u64> = None;
+        let mut mate_edited = false;
         if !self.eng.assembly.scene_mates.is_empty() {
+            let cur_edit = self.eng.assembly.editing_mate_id;
             egui::ScrollArea::vertical()
                 .id_salt("aether_asm_mates_list")
-                .max_height(88.0)
+                .max_height(112.0)
                 .show(ui, |ui| {
                     for m in &self.eng.assembly.scene_mates {
                         let ax_s = ["X", "Y", "Z"][m.axis.min(2)];
                         let drv = if m.driven { " [θ]" } else { "" };
-                        let off_s = if m.offset.abs() > 1e-4 {
-                            format!(" {:+.2}{u_lbl}", m.offset * u_scale)
-                        } else {
-                            String::new()
+                        let lim = if m.limit_enabled { " [LIM]" } else { "" };
+                        let extra = match m.kind {
+                            SceneMateKind::Gear => format!(" ×{:.2}", m.ratio),
+                            SceneMateKind::RackPinion => format!(" R={:.2}", m.ratio),
+                            _ if m.offset.abs() > 1e-4 => format!(" {:+.2}{u_lbl}", m.offset * u_scale),
+                            _ => String::new(),
                         };
+                        let is_ed = cur_edit == Some(m.id);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {} ↔ {} ({ax_s}{off_s}{drv})",
-                                    m.kind.label(),
-                                    name_of(m.body_a),
-                                    name_of(m.body_b)
-                                ))
-                                .size(9.4)
-                                .color(theme.text),
+                            let mut en = m.enabled;
+                            if ui.checkbox(&mut en, "").on_hover_text("Enable / Suppress Mate").changed() {
+                                toggle_mate = Some(m.id);
+                            }
+                            let txt_col = if !m.enabled {
+                                theme.muted
+                            } else if is_ed {
+                                GOLD
+                            } else {
+                                theme.text
+                            };
+                            let lbl_txt = format!(
+                                "{} · {} ↔ {} ({ax_s}{extra}{drv}{lim})",
+                                m.kind.label(),
+                                name_of(m.body_a),
+                                name_of(m.body_b)
                             );
+                            if ui
+                                .add(
+                                    egui::Label::new(RichText::new(lbl_txt).size(9.2).color(txt_col))
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                )
+                                .on_hover_text("Click to edit mate parameters inline")
+                                .clicked()
+                            {
+                                edit_toggle = Some(m.id);
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button(RichText::new("×").color(RED)).clicked() {
                                     del_mate = Some(m.id);
@@ -475,30 +578,162 @@ impl StudioApp {
                     }
                 });
         }
+        if let Some(mid) = edit_toggle {
+            self.eng.assembly.editing_mate_id = if self.eng.assembly.editing_mate_id == Some(mid) {
+                None
+            } else {
+                Some(mid)
+            };
+        }
+        if let Some(mid) = toggle_mate {
+            let _ = self.eng.assembly.toggle_mate_enabled(mid);
+            mate_edited = true;
+        }
         if let Some(mid) = del_mate {
             self.eng.assembly.remove_scene_mate(mid);
             if self.eng.assembly.scene_mates.is_empty() {
                 self.eng.assembly.reset_scene_poses();
             } else {
-                let msg = self.eng.assembly.solve_scene_assembly(&self.doc);
-                self.set_toast(msg, false);
+                mate_edited = true;
             }
         }
 
-        // Live Drive Angle slider (smoothly re-solves driven scene mates or demo gearbox!)
+        // Inline Parametric Mate Editor for selected mate row
+        if let Some(eid) = self.eng.assembly.editing_mate_id
+            && let Some(m) = self.eng.assembly.scene_mates.iter_mut().find(|x| x.id == eid)
+        {
+            theme.metric_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("Edit Mate #{eid} ({})", m.kind.label()))
+                        .strong()
+                        .size(9.6)
+                        .color(GOLD),
+                );
+                ui.columns(3, |c| {
+                    for (i, lbl) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        if toggle_button(&mut c[i], theme, lbl, m.axis == i, theme.accent).clicked() {
+                            m.axis = i;
+                            mate_edited = true;
+                        }
+                    }
+                });
+                if matches!(m.kind, SceneMateKind::Coincident | SceneMateKind::Offset | SceneMateKind::RackPinion)
+                    && ui.add(egui::DragValue::new(&mut m.offset).speed(0.05).prefix("Offset: ")).changed()
+                {
+                    mate_edited = true;
+                }
+                if matches!(m.kind, SceneMateKind::Gear | SceneMateKind::RackPinion) {
+                    let pfx = if m.kind == SceneMateKind::Gear { "Ratio: " } else { "Pitch R: " };
+                    if ui.add(egui::DragValue::new(&mut m.ratio).range(-10.0..=10.0).speed(0.05).prefix(pfx)).changed() {
+                        mate_edited = true;
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if m.kind == SceneMateKind::Concentric
+                        && ui.checkbox(&mut m.driven, "Driven θ").changed()
+                    {
+                        mate_edited = true;
+                    }
+                    if ui.checkbox(&mut m.flip_align, "Flip").changed() {
+                        mate_edited = true;
+                    }
+                    if matches!(m.kind, SceneMateKind::Concentric | SceneMateKind::Offset | SceneMateKind::RackPinion)
+                        && ui.checkbox(&mut m.limit_enabled, "Limits").changed()
+                    {
+                        mate_edited = true;
+                    }
+                });
+                if m.limit_enabled {
+                    ui.columns(2, |c| {
+                        if c[0].add(egui::DragValue::new(&mut m.limit_min).speed(1.0).prefix("Min: ")).changed() {
+                            mate_edited = true;
+                        }
+                        if c[1].add(egui::DragValue::new(&mut m.limit_max).speed(1.0).prefix("Max: ")).changed() {
+                            mate_edited = true;
+                        }
+                    });
+                }
+            });
+        }
+        if mate_edited {
+            let msg = self.eng.assembly.solve_scene_assembly(&self.doc);
+            self.set_toast(msg, false);
+        }
+
+        // Sub-Assembly Rigid Groups & Live SE(3) DOF Diagnostics
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut self.eng.assembly.rigid_sub_assemblies, "Rigid Sub-Assembly Groups")
+                .on_hover_text("Bodies sharing an Outliner Group move rigidly together during SE(3) solve")
+                .changed()
+            {
+                let msg = self.eng.assembly.solve_scene_assembly(&self.doc);
+                self.set_toast(msg, false);
+            }
+        });
+        if self.eng.assembly.last_free_dofs > 0 || self.eng.assembly.last_constraint_eqs > 0 {
+            let rem = self
+                .eng
+                .assembly
+                .last_free_dofs
+                .saturating_sub(self.eng.assembly.last_constraint_eqs);
+            ui.label(
+                RichText::new(format!(
+                    "SE(3): {} DOF · {} eqs · ~{rem} free · res {:.1e}",
+                    self.eng.assembly.last_free_dofs,
+                    self.eng.assembly.last_constraint_eqs,
+                    self.eng.assembly.last_max_residual
+                ))
+                .monospace()
+                .size(9.2)
+                .color(if self.eng.assembly.last_converged { GREEN } else { GOLD }),
+            );
+        }
+
+        // Live Kinematic Motion Player (Drive θ + Joint Limits + BVH Collision-Stop)
+        let (lo_deg, hi_deg) = self.eng.assembly.effective_drive_bounds();
         let prev_ang = self.eng.assembly.drive_angle_deg;
         prop_row(ui, theme, "Drive θ", |ui| {
             ui.add(
-                egui::Slider::new(&mut self.eng.assembly.drive_angle_deg, -180.0..=180.0)
+                egui::Slider::new(&mut self.eng.assembly.drive_angle_deg, lo_deg..=hi_deg)
                     .suffix("°"),
             )
         });
         if (self.eng.assembly.drive_angle_deg - prev_ang).abs() > 1e-4 {
-            if self.eng.assembly.scene_mates.iter().any(|m| m.driven) {
+            self.eng.assembly.collision_stopped = false;
+            if self.eng.assembly.scene_mates.iter().any(|m| m.enabled && m.driven) {
                 let _ = self.eng.assembly.solve_scene_assembly(&self.doc);
             } else if self.eng.assembly.demo_overlay_active {
                 let _ = self.eng.assembly.solve_gearbox();
             }
+        }
+        ui.horizontal(|ui| {
+            let play_lbl = if self.eng.assembly.anim_playing { "⏸ Pause" } else { "▶ Play" };
+            let play_col = if self.eng.assembly.anim_playing { ORANGE } else { GREEN };
+            if accent_button(ui, play_lbl, play_col, StudioTheme::contrast_ink(play_col)).clicked() {
+                self.eng.assembly.anim_playing = !self.eng.assembly.anim_playing;
+                self.eng.assembly.collision_stopped = false;
+            }
+            ui.add(
+                egui::DragValue::new(&mut self.eng.assembly.anim_speed_deg_s)
+                    .range(5.0..=360.0)
+                    .speed(2.0)
+                    .suffix("°/s"),
+            );
+            ui.checkbox(&mut self.eng.assembly.anim_ping_pong, "Osc");
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.eng.assembly.stop_on_collision, "Stop on BVH Contact");
+            ui.add(egui::DragValue::new(&mut self.eng.assembly.anim_min_deg).range(-360.0..=360.0).speed(2.0).suffix("°"));
+            ui.add(egui::DragValue::new(&mut self.eng.assembly.anim_max_deg).range(-360.0..=360.0).speed(2.0).suffix("°"));
+        });
+        if self.eng.assembly.collision_stopped {
+            ui.label(
+                RichText::new("⚠ Motion halted on BVH solid contact")
+                    .strong()
+                    .size(9.5)
+                    .color(RED),
+            );
         }
 
         ui.columns(3, |c| {
@@ -2003,7 +2238,7 @@ impl StudioApp {
                         .striped(true)
                         .spacing([10.0, 4.0])
                         .show(ui, |ui| {
-                            for hdr in ["#", "Part Name", "Type", "Volume", "Mass (g)", &format!("Size ({u_lbl})"), "Status"] {
+                            for hdr in ["#", "Part Name", "Sub-Asm", "Type", "Volume", "Mass (g)", &format!("Size ({u_lbl})"), "Status"] {
                                 ui.label(RichText::new(hdr).strong().size(10.0).color(theme.muted));
                             }
                             ui.end_row();
@@ -2022,6 +2257,11 @@ impl StudioApp {
                                 {
                                     pick_body = Some(r.body_id);
                                 }
+                                ui.label(
+                                    RichText::new(r.sub_assembly.as_deref().unwrap_or("—"))
+                                        .size(9.4)
+                                        .color(if r.sub_assembly.is_some() { VIOLET } else { theme.muted }),
+                                );
                                 ui.label(RichText::new(r.rep_pill).monospace().size(9.2).color(theme.accent));
                                 ui.label(RichText::new(format!("{:.2}", r.volume)).monospace().size(10.0));
                                 ui.label(RichText::new(format!("{:.1} g", r.mass_g)).monospace().size(10.0).color(TEAL));

@@ -7,12 +7,15 @@ use kernel_math::DVec3;
 use crate::solver::Assembly;
 use crate::transform::RigidTransform;
 
-/// Imported assembly occurrence parsed from ISO 10303-21 `NEXT_ASSEMBLY_USAGE_OCCURRENCE`.
+/// Imported assembly occurrence parsed from ISO 10303-21 `NEXT_ASSEMBLY_USAGE_OCCURRENCE`,
+/// including optional STEP AP242 RGB presentation color and parent sub-assembly name.
 #[derive(Debug, Clone)]
 pub struct ImportedOccurrence {
     pub instance_name: String,
     pub part_name: String,
     pub transform: RigidTransform,
+    pub color: Option<[f32; 3]>,
+    pub sub_assembly: Option<String>,
 }
 
 /// Parsed STEP AP242 multi-part assembly structure.
@@ -145,6 +148,18 @@ pub fn export_assembly_step(asm: &Assembly) -> String {
         let af_refs: Vec<String> = af_ids.iter().map(|id| format!("#{id}")).collect();
         let shell = w.emit(&format!("CLOSED_SHELL('', ({}))", af_refs.join(", ")));
         let msb = w.emit(&format!("MANIFOLD_SOLID_BREP('{}', #{shell})", part.name));
+        // Emit ISO 10303-21 STEP AP242 RGB presentation color for this part (from first referencing instance)
+        if let Some(inst_c) = asm.instances.iter().find(|ins| ins.part.0 == pi) {
+            let [r, g, b] = inst_c.color;
+            let col = w.emit(&format!("COLOUR_RGB('', {:.5}, {:.5}, {:.5})", r, g, b));
+            let fasc = w.emit(&format!("FILL_AREA_STYLE_COLOUR('', #{col})"));
+            let fas = w.emit(&format!("FILL_AREA_STYLE('', (#{fasc}))"));
+            let ssfa = w.emit(&format!("SURFACE_STYLE_FILL_AREA(#{fas})"));
+            let sss = w.emit(&format!("SURFACE_SIDE_STYLE('', (#{ssfa}))"));
+            let ssu = w.emit(&format!("SURFACE_STYLE_USAGE(.BOTH., #{sss})"));
+            let psa = w.emit(&format!("PRESENTATION_STYLE_ASSIGNMENT((#{ssu}))"));
+            w.emit(&format!("STYLED_ITEM('', (#{psa}), #{msb})"));
+        }
         let sr = w.emit(&format!(
             "ADVANCED_BREP_SHAPE_REPRESENTATION('{}', (#{msb}, #{p_ax}), #{geom_ctx})",
             part.name
@@ -156,9 +171,59 @@ pub fn export_assembly_step(asm: &Assembly) -> String {
         part_local_axes.push(p_ax);
     }
 
+    // Emit nested Sub-Assembly PRODUCT nodes for any distinct non-empty `inst.sub_assembly`
+    let mut sub_names: Vec<String> = Vec::new();
+    for inst in &asm.instances {
+        if let Some(sub) = &inst.sub_assembly
+            && !sub.trim().is_empty()
+            && !sub_names.contains(sub)
+        {
+            sub_names.push(sub.clone());
+        }
+    }
+    let mut sub_map: HashMap<String, (usize, usize)> = HashMap::new(); // sub_name -> (sub_pd, sub_sr)
+    for (si, sub_name) in sub_names.iter().enumerate() {
+        let s_prod = w.emit(&format!(
+            "PRODUCT('{sub_name}', '{sub_name}', 'Sub-Assembly {si}', (#{prod_ctx}))"
+        ));
+        let s_pdf = w.emit(&format!("PRODUCT_DEFINITION_FORMATION('', '', #{s_prod})"));
+        let s_pd = w.emit(&format!(
+            "PRODUCT_DEFINITION('design', '', #{s_pdf}, #{pdef_ctx})"
+        ));
+        let s_pds = w.emit(&format!("PRODUCT_DEFINITION_SHAPE('', '', #{s_pd})"));
+        let s_ax = w.emit(&format!(
+            "AXIS2_PLACEMENT_3D('sub_frame_{si}', #{orig_zero}, #{dir_z}, #{dir_x})"
+        ));
+        let s_sr = w.emit(&format!(
+            "SHAPE_REPRESENTATION('{sub_name}', (#{s_ax}), #{geom_ctx})"
+        ));
+        w.emit(&format!("SHAPE_DEFINITION_REPRESENTATION(#{s_pds}, #{s_sr})"));
+
+        // Link Sub-Assembly under root Assembly via NAUO + identity transformation
+        let s_nauo = w.emit(&format!(
+            "NEXT_ASSEMBLY_USAGE_OCCURRENCE('sub_occ_{si}', '{sub_name}', '', #{asm_pd}, #{s_pd}, $)"
+        ));
+        let s_nauo_pds = w.emit(&format!("PRODUCT_DEFINITION_SHAPE('', '', #{s_nauo})"));
+        let s_xform = w.emit(&format!(
+            "ITEM_DEFINED_TRANSFORMATION('{sub_name}', '', #{s_ax}, #{root_axis})"
+        ));
+        let s_rr = w.emit(&format!(
+            "( REPRESENTATION_RELATIONSHIP('', '', #{s_sr}, #{asm_sr}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{s_xform}) SHAPE_REPRESENTATION_RELATIONSHIP() )"
+        ));
+        w.emit(&format!(
+            "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{s_rr}, #{s_nauo_pds})"
+        ));
+        sub_map.insert(sub_name.clone(), (s_pd, s_sr));
+    }
+
     // Emit NEXT_ASSEMBLY_USAGE_OCCURRENCE + ITEM_DEFINED_TRANSFORMATION for every instance!
     for (ii, inst) in asm.instances.iter().enumerate() {
         let pi = inst.part.0;
+        let (parent_pd, parent_sr) = inst
+            .sub_assembly
+            .as_ref()
+            .and_then(|s| sub_map.get(s).copied())
+            .unwrap_or((asm_pd, asm_sr));
         let ax = inst.transform.to_axis3();
         let pt_id = w.emit_cartesian_point(&inst.name, ax.origin);
         let z_id = w.emit_direction("", ax.z_axis);
@@ -168,7 +233,7 @@ pub fn export_assembly_step(asm: &Assembly) -> String {
             inst.name
         ));
         let nauo = w.emit(&format!(
-            "NEXT_ASSEMBLY_USAGE_OCCURRENCE('occ_{ii}', '{}', '', #{asm_pd}, #{}, $)",
+            "NEXT_ASSEMBLY_USAGE_OCCURRENCE('occ_{ii}', '{}', '', #{parent_pd}, #{}, $)",
             inst.name, part_pds[pi]
         ));
         let nauo_pds = w.emit(&format!("PRODUCT_DEFINITION_SHAPE('', '', #{nauo})"));
@@ -177,7 +242,7 @@ pub fn export_assembly_step(asm: &Assembly) -> String {
             inst.name, part_local_axes[pi]
         ));
         let rr = w.emit(&format!(
-            "( REPRESENTATION_RELATIONSHIP('', '', #{}, #{asm_sr}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{xform}) SHAPE_REPRESENTATION_RELATIONSHIP() )",
+            "( REPRESENTATION_RELATIONSHIP('', '', #{}, #{parent_sr}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{xform}) SHAPE_REPRESENTATION_RELATIONSHIP() )",
             part_srs[pi]
         ));
         w.emit(&format!(
@@ -236,8 +301,12 @@ pub fn import_assembly_step(step_text: &str) -> Result<ImportedStepAssembly, Ste
         let mut refs = Vec::new();
         let bytes = s.as_bytes();
         let mut i = 0;
+        let mut in_str = false;
         while i < bytes.len() {
-            if bytes[i] == b'#' {
+            if bytes[i] == b'\'' {
+                in_str = !in_str;
+                i += 1;
+            } else if !in_str && bytes[i] == b'#' {
                 i += 1;
                 let start = i;
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -337,10 +406,78 @@ pub fn import_assembly_step(step_text: &str) -> Result<ImportedStepAssembly, Ste
         }
     }
 
-    let mut assembly_name = String::new();
-    let mut occurrences = Vec::new();
+    // Parse STEP AP242 COLOUR_RGB -> STYLED_ITEM -> MANIFOLD_SOLID_BREP -> PRODUCT_DEFINITION colors
+    let mut colour_rgb: HashMap<usize, [f32; 3]> = HashMap::new();
+    for (&id, body) in &raw {
+        if body.starts_with("COLOUR_RGB(")
+            && let Some(open) = body.find('(')
+            && let Some(close) = body.rfind(')')
+        {
+            let nums: Vec<f32> = body[(open + 1)..close]
+                .split(',')
+                .filter_map(|t| t.trim().parse::<f32>().ok())
+                .collect();
+            if nums.len() >= 3 {
+                colour_rgb.insert(id, [nums[0].clamp(0.0, 1.0), nums[1].clamp(0.0, 1.0), nums[2].clamp(0.0, 1.0)]);
+            }
+        }
+    }
+    let resolve_style_rgb = |start_id: usize| -> Option<[f32; 3]> {
+        let mut stack = vec![start_id];
+        let mut hops = 0usize;
+        while let Some(cur) = stack.pop() {
+            if let Some(&rgb) = colour_rgb.get(&cur) {
+                return Some(rgb);
+            }
+            if hops > 32 {
+                break;
+            }
+            hops += 1;
+            if let Some(b) = raw.get(&cur) {
+                for r in extract_refs(b) {
+                    stack.push(r);
+                }
+            }
+        }
+        None
+    };
+    let mut item_rgb: HashMap<usize, [f32; 3]> = HashMap::new();
+    for body in raw.values() {
+        if body.starts_with("STYLED_ITEM(") {
+            let refs = extract_refs(body);
+            if refs.len() >= 2
+                && let Some(&target_item) = refs.last()
+                && let Some(rgb) = resolve_style_rgb(refs[0])
+            {
+                item_rgb.insert(target_item, rgb);
+            }
+        }
+    }
+    let mut pd_to_rgb: HashMap<usize, [f32; 3]> = HashMap::new();
+    for body in raw.values() {
+        if body.starts_with("SHAPE_DEFINITION_REPRESENTATION(") {
+            let refs = extract_refs(body);
+            if refs.len() >= 2
+                && let Some(pds_body) = raw.get(&refs[0])
+                && let Some(&pd_id) = extract_refs(pds_body).first()
+                && let Some(sr_body) = raw.get(&refs[1])
+            {
+                for item_id in extract_refs(sr_body) {
+                    if let Some(&rgb) = item_rgb.get(&item_id) {
+                        pd_to_rgb.insert(pd_id, rgb);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect all NAUO edges (parent_pd, child_pd, inst_name, local_transform) to resolve hierarchy
     let mut sorted_ids: Vec<usize> = raw.keys().copied().collect();
     sorted_ids.sort_unstable();
+    let mut nauo_edges: Vec<(usize, usize, String, RigidTransform)> = Vec::new();
+    let mut parent_pds: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut child_pds: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     for id in sorted_ids {
         let body = &raw[&id];
@@ -350,26 +487,60 @@ pub fn import_assembly_step(step_text: &str) -> Result<ImportedStepAssembly, Ste
                 .unwrap_or_else(|| format!("occ_{id}"));
             let refs = extract_refs(body);
             if refs.len() >= 2 {
-                if assembly_name.is_empty()
-                    && let Some(aname) = pd_to_name.get(&refs[0])
-                {
-                    assembly_name = aname.clone();
-                }
-                let part_name = pd_to_name
-                    .get(&refs[1])
-                    .cloned()
-                    .unwrap_or_else(|| "unknown_part".into());
+                let p_pd = refs[0];
+                let c_pd = refs[1];
+                parent_pds.insert(p_pd);
+                child_pds.insert(c_pd);
                 let transform = nauo_to_transform
                     .get(&id)
                     .copied()
                     .unwrap_or(RigidTransform::IDENTITY);
-                occurrences.push(ImportedOccurrence {
-                    instance_name: inst_name,
-                    part_name,
-                    transform,
-                });
+                nauo_edges.push((p_pd, c_pd, inst_name, transform));
             }
         }
+    }
+
+    // Root assembly PDs are parents that are never children; sub-assembly PDs are both children and parents
+    let root_pd = nauo_edges
+        .iter()
+        .find(|(p, _, _, _)| !child_pds.contains(p))
+        .map(|(p, _, _, _)| *p)
+        .or_else(|| nauo_edges.first().map(|(p, _, _, _)| *p));
+    let assembly_name = root_pd
+        .and_then(|r| pd_to_name.get(&r).cloned())
+        .unwrap_or_default();
+
+    let mut sub_asm_xform: HashMap<usize, (String, RigidTransform)> = HashMap::new();
+    for (p_pd, c_pd, name, tf) in &nauo_edges {
+        if parent_pds.contains(c_pd) && Some(*p_pd) == root_pd {
+            let sub_name = pd_to_name.get(c_pd).cloned().unwrap_or_else(|| name.clone());
+            sub_asm_xform.insert(*c_pd, (sub_name, *tf));
+        }
+    }
+
+    let mut occurrences = Vec::new();
+    for (p_pd, c_pd, inst_name, tf) in nauo_edges {
+        if parent_pds.contains(&c_pd) {
+            // Intermediate sub-assembly container node (leaf parts emitted below with composed world transform)
+            continue;
+        }
+        let part_name = pd_to_name
+            .get(&c_pd)
+            .cloned()
+            .unwrap_or_else(|| "unknown_part".into());
+        let color = pd_to_rgb.get(&c_pd).copied();
+        let (sub_assembly, world_tf) = if let Some((sub_name, sub_tf)) = sub_asm_xform.get(&p_pd) {
+            (Some(sub_name.clone()), sub_tf.compose(&tf))
+        } else {
+            (None, tf)
+        };
+        occurrences.push(ImportedOccurrence {
+            instance_name: inst_name,
+            part_name,
+            transform: world_tf,
+            color,
+            sub_assembly,
+        });
     }
 
     Ok(ImportedStepAssembly {

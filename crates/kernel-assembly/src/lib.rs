@@ -289,4 +289,176 @@ mod tests {
         assert!(mc3d.mean.abs() < 0.03);
         assert!(mc3d.std_dev > 0.02 && mc3d.std_dev < 0.09);
     }
+
+    #[test]
+    fn rack_and_pinion_and_joint_limits_solve_accurately() {
+        let mut b_base = BRep::new();
+        let s_base = b_base.create_box(DVec3::ZERO, DVec3::new(6.0, 2.0, 1.0), FeatureId(1));
+        let mut b_pin = BRep::new();
+        let s_pin = b_pin
+            .create_cylinder(DVec3::ZERO, DVec3::Z, 0.8, 1.0, 16, FeatureId(2))
+            .unwrap();
+        let mut b_rack = BRep::new();
+        let s_rack = b_rack.create_box(DVec3::ZERO, DVec3::new(4.0, 0.8, 0.8), FeatureId(3));
+
+        let mut asm = Assembly::new("rack_pinion_mechanism");
+        let p_base = asm.add_part("base", b_base, s_base);
+        let p_pin = asm.add_part("pinion", b_pin, s_pin);
+        let p_rack = asm.add_part("rack", b_rack, s_rack);
+
+        let i_base = asm.add_instance("base_1", p_base, RigidTransform::IDENTITY, true);
+        let i_pin = asm.add_instance("pinion_1", p_pin, RigidTransform::from_translation(DVec3::new(0.0, 0.0, 1.0)), false);
+        let i_rack = asm.add_instance("rack_1", p_rack, RigidTransform::from_translation(DVec3::new(0.5, 1.5, 1.0)), false);
+
+        // Pinion rotates around Z at origin, driven to θ = 60° (π/3)
+        asm.add_mate(Mate3D::CoincidentPoints {
+            inst_a: i_base,
+            pt_a: DVec3::new(0.0, 0.0, 1.0),
+            inst_b: i_pin,
+            pt_b: DVec3::ZERO,
+        });
+        asm.add_mate(Mate3D::ConcentricAxes {
+            inst_a: i_base,
+            origin_a: DVec3::new(0.0, 0.0, 1.0),
+            axis_a: DVec3::Z,
+            inst_b: i_pin,
+            origin_b: DVec3::ZERO,
+            axis_b: DVec3::Z,
+            aligned: true,
+        });
+        asm.add_mate(Mate3D::DriveAngle {
+            inst: i_pin,
+            local_ref_dir: DVec3::X,
+            world_axis: DVec3::Z,
+            world_ref_dir: DVec3::X,
+            angle_rad: FRAC_PI_3,
+        });
+
+        // Rack slides strictly along +X at y=1.5, z=1.0 coupled by RackAndPinion with pitch_radius = 1.2
+        asm.add_mate(Mate3D::ConcentricAxes {
+            inst_a: i_base,
+            origin_a: DVec3::new(0.0, 1.5, 1.0),
+            axis_a: DVec3::X,
+            inst_b: i_rack,
+            origin_b: DVec3::ZERO,
+            axis_b: DVec3::X,
+            aligned: true,
+        });
+        asm.add_mate(Mate3D::AngleAxes {
+            inst_a: i_base,
+            axis_a: DVec3::Z,
+            inst_b: i_rack,
+            axis_b: DVec3::Z,
+            radians: 0.0,
+        });
+        asm.add_mate(Mate3D::RackAndPinion {
+            inst_a: i_pin,
+            local_ref_a: DVec3::X,
+            world_axis_a: DVec3::Z,
+            world_ref_a: DVec3::X,
+            origin_a: DVec3::ZERO,
+            inst_b: i_rack,
+            origin_b: DVec3::ZERO,
+            slide_axis_b: DVec3::X,
+            pitch_radius: 1.2,
+            linear_offset: 0.0,
+        });
+
+        let rep = asm.solve(80, 1e-10);
+        assert!(rep.converged, "Rack & Pinion SE(3) must converge: {rep:?}");
+        let expected_x = 1.2 * FRAC_PI_3;
+        let actual_x = asm.instances[i_rack.0].transform.translation.x;
+        assert!(
+            (actual_x - expected_x).abs() < 1e-6,
+            "Rack X travel must equal R*θ={expected_x:.6}, got {actual_x:.6}"
+        );
+
+        // Now verify SliderLimit clamps a free slider pushed outside [0.0, 2.0] back to <= 2.0
+        let mut lim_asm = Assembly::new("slider_limit");
+        let lp0 = lim_asm.add_part("rail", asm.parts[0].brep.clone(), asm.parts[0].solid);
+        let lp1 = lim_asm.add_part("carriage", asm.parts[2].brep.clone(), asm.parts[2].solid);
+        let r0 = lim_asm.add_instance("rail_1", lp0, RigidTransform::IDENTITY, true);
+        let c0 = lim_asm.add_instance("carriage_1", lp1, RigidTransform::from_translation(DVec3::new(5.0, 0.0, 0.0)), false);
+        lim_asm.add_mate(Mate3D::ConcentricAxes {
+            inst_a: r0,
+            origin_a: DVec3::ZERO,
+            axis_a: DVec3::X,
+            inst_b: c0,
+            origin_b: DVec3::ZERO,
+            axis_b: DVec3::X,
+            aligned: true,
+        });
+        lim_asm.add_mate(Mate3D::SliderLimit {
+            inst_a: r0,
+            origin_a: DVec3::ZERO,
+            axis_a: DVec3::X,
+            inst_b: c0,
+            origin_b: DVec3::ZERO,
+            min_offset: 0.0,
+            max_offset: 2.0,
+        });
+        lim_asm.add_mate(Mate3D::RevoluteLimit {
+            inst: c0,
+            local_ref_dir: DVec3::Y,
+            world_axis: DVec3::X,
+            world_ref_dir: DVec3::Y,
+            min_rad: -0.2,
+            max_rad: 0.2,
+        });
+        let lrep = lim_asm.solve(60, 1e-8);
+        assert!(lrep.converged, "Slider/Revolute limits must converge: {lrep:?}");
+        assert!(
+            lim_asm.instances[c0.0].transform.translation.x <= 2.0 + 1e-5,
+            "SliderLimit must clamp X <= 2.0, got {}",
+            lim_asm.instances[c0.0].transform.translation.x
+        );
+    }
+
+    #[test]
+    fn step_ap242_sub_assembly_hierarchy_and_rgb_color_roundtrip() {
+        let mut b_a = BRep::new();
+        let s_a = b_a.create_box(DVec3::ZERO, DVec3::new(2.0, 2.0, 1.0), FeatureId(1));
+        let mut b_b = BRep::new();
+        let s_b = b_b.create_box(DVec3::ZERO, DVec3::new(1.0, 1.0, 1.0), FeatureId(2));
+
+        let mut asm = Assembly::new("robot_arm_top");
+        let pa = asm.add_part("base_plate", b_a, s_a);
+        let pb = asm.add_part("wrist_housing", b_b, s_b);
+        asm.add_instance_styled(
+            "base_occ",
+            pa,
+            RigidTransform::IDENTITY,
+            true,
+            [0.25, 0.55, 0.85],
+            None,
+        );
+        asm.add_instance_styled(
+            "wrist_occ",
+            pb,
+            RigidTransform::from_translation(DVec3::new(3.0, 1.0, 2.0)),
+            false,
+            [0.92, 0.42, 0.18],
+            Some("Wrist_SubAsm".into()),
+        );
+
+        let step = export_assembly_step(&asm);
+        assert!(step.contains("COLOUR_RGB"));
+        assert!(step.contains("STYLED_ITEM"));
+        assert!(step.contains("Wrist_SubAsm"));
+
+        let imported = import_assembly_step(&step).expect("import AP242 hierarchy & colors");
+        assert_eq!(imported.assembly_name, "robot_arm_top");
+        assert_eq!(imported.occurrences.len(), 2);
+
+        let base = imported.occurrences.iter().find(|o| o.instance_name == "base_occ").unwrap();
+        assert!(base.sub_assembly.is_none());
+        let bc = base.color.expect("base color");
+        assert!((bc[0] - 0.25).abs() < 1e-3 && (bc[2] - 0.85).abs() < 1e-3);
+
+        let wrist = imported.occurrences.iter().find(|o| o.instance_name == "wrist_occ").unwrap();
+        assert_eq!(wrist.sub_assembly.as_deref(), Some("Wrist_SubAsm"));
+        let wc = wrist.color.expect("wrist color");
+        assert!((wc[0] - 0.92).abs() < 1e-3 && (wc[1] - 0.42).abs() < 1e-3);
+        assert!((wrist.transform.translation - DVec3::new(3.0, 1.0, 2.0)).length() < 1e-5);
+    }
 }

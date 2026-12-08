@@ -127,6 +127,12 @@ pub struct SavedWorkbenches {
     pub asm_show_explode_trails: bool,
     pub asm_drive_angle_deg: f64,
     pub asm_bom_material_idx: usize,
+    pub asm_rigid_sub_assemblies: bool,
+    pub asm_stop_on_collision: bool,
+    pub asm_anim_speed_deg_s: f64,
+    pub asm_anim_ping_pong: bool,
+    pub asm_anim_min_deg: f64,
+    pub asm_anim_max_deg: f64,
     // Drawing
     pub draw_part_title: String,
     pub draw_show_hidden: bool,
@@ -243,6 +249,12 @@ impl SavedWorkbenches {
             asm_show_explode_trails: eng.assembly.show_explode_trails,
             asm_drive_angle_deg: eng.assembly.drive_angle_deg,
             asm_bom_material_idx: eng.assembly.bom_material_idx,
+            asm_rigid_sub_assemblies: eng.assembly.rigid_sub_assemblies,
+            asm_stop_on_collision: eng.assembly.stop_on_collision,
+            asm_anim_speed_deg_s: eng.assembly.anim_speed_deg_s,
+            asm_anim_ping_pong: eng.assembly.anim_ping_pong,
+            asm_anim_min_deg: eng.assembly.anim_min_deg,
+            asm_anim_max_deg: eng.assembly.anim_max_deg,
             draw_part_title: eng.drawing.part_title.clone(),
             draw_show_hidden: eng.drawing.show_hidden,
             draw_title_block: eng.drawing.annotations.title_block.clone(),
@@ -354,6 +366,15 @@ impl SavedWorkbenches {
         eng.assembly.show_explode_trails = self.asm_show_explode_trails;
         eng.assembly.drive_angle_deg = self.asm_drive_angle_deg;
         eng.assembly.bom_material_idx = self.asm_bom_material_idx;
+        eng.assembly.rigid_sub_assemblies = self.asm_rigid_sub_assemblies;
+        eng.assembly.stop_on_collision = self.asm_stop_on_collision;
+        eng.assembly.anim_speed_deg_s = self.asm_anim_speed_deg_s;
+        eng.assembly.anim_ping_pong = self.asm_anim_ping_pong;
+        eng.assembly.anim_min_deg = self.asm_anim_min_deg;
+        eng.assembly.anim_max_deg = self.asm_anim_max_deg;
+        eng.assembly.anim_playing = false;
+        eng.assembly.collision_stopped = false;
+        eng.assembly.editing_mate_id = None;
         eng.assembly.scene_poses.clear();
         eng.assembly.scene_collisions.clear();
         if !eng.assembly.scene_mates.is_empty() {
@@ -748,6 +769,8 @@ fn write_saved_workbenches(w: &mut BinWriter, s: &SavedWorkbenches) {
             SceneMateKind::Concentric => 1,
             SceneMateKind::Offset => 2,
             SceneMateKind::RigidLock => 3,
+            SceneMateKind::Gear => 4,
+            SceneMateKind::RackPinion => 5,
         });
         w.u64(m.body_a);
         w.u64(m.body_b);
@@ -1036,6 +1059,23 @@ fn write_saved_workbenches(w: &mut BinWriter, s: &SavedWorkbenches) {
     w.bool(s.ca_match_fair_interior);
     w.bool(s.ca_match_lock_opposite);
     w.u32(s.ca_fair_lock_rows as u32);
+
+    // 7. Parametric Assembly Kinematics, Sub-Assemblies & Extended Mate Controls (Milestone 11)
+    w.bool(s.asm_rigid_sub_assemblies);
+    w.bool(s.asm_stop_on_collision);
+    w.f64(s.asm_anim_speed_deg_s);
+    w.bool(s.asm_anim_ping_pong);
+    w.f64(s.asm_anim_min_deg);
+    w.f64(s.asm_anim_max_deg);
+    w.u32(s.asm_scene_mates.len() as u32);
+    for m in &s.asm_scene_mates {
+        w.bool(m.enabled);
+        w.f64(m.ratio);
+        w.bool(m.limit_enabled);
+        w.f64(m.limit_min);
+        w.f64(m.limit_max);
+        w.bool(m.flip_align);
+    }
 }
 
 fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, String> {
@@ -1065,6 +1105,8 @@ fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, Str
             1 => SceneMateKind::Concentric,
             2 => SceneMateKind::Offset,
             3 => SceneMateKind::RigidLock,
+            4 => SceneMateKind::Gear,
+            5 => SceneMateKind::RackPinion,
             _ => SceneMateKind::Coincident,
         };
         let body_a = r.u64()?;
@@ -1072,7 +1114,21 @@ fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, Str
         let axis = r.u8()? as usize;
         let offset = r.f64()?;
         let driven = r.bool()?;
-        asm_scene_mates.push(SceneMate { id, kind, body_a, body_b, axis, offset, driven });
+        asm_scene_mates.push(SceneMate {
+            id,
+            kind,
+            body_a,
+            body_b,
+            axis,
+            offset,
+            driven,
+            enabled: true,
+            ratio: if kind == SceneMateKind::RackPinion { 1.0 } else { -2.0 },
+            limit_enabled: false,
+            limit_min: -90.0,
+            limit_max: 90.0,
+            flip_align: false,
+        });
     }
     let asm_explode_factor = r.f64()?;
     let asm_explode_scale = r.f64()?;
@@ -1458,6 +1514,43 @@ fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, Str
         )
     };
 
+    // 7. Optional trailing Assembly Kinematics, Sub-Assemblies & Extended Mate Controls (Milestone 11)
+    let (
+        asm_rigid_sub_assemblies,
+        asm_stop_on_collision,
+        asm_anim_speed_deg_s,
+        asm_anim_ping_pong,
+        asm_anim_min_deg,
+        asm_anim_max_deg,
+    ) = if r.pos < r.buf.len() {
+        let rsa = r.bool()?;
+        let soc = r.bool()?;
+        let spd = r.f64()?;
+        let pp = r.bool()?;
+        let mn = r.f64()?;
+        let mx = r.f64()?;
+        let n_ext = r.u32()? as usize;
+        for idx in 0..n_ext {
+            let enabled = r.bool()?;
+            let ratio = r.f64()?;
+            let limit_enabled = r.bool()?;
+            let limit_min = r.f64()?;
+            let limit_max = r.f64()?;
+            let flip_align = r.bool()?;
+            if let Some(m) = asm_scene_mates.get_mut(idx) {
+                m.enabled = enabled;
+                m.ratio = ratio;
+                m.limit_enabled = limit_enabled;
+                m.limit_min = limit_min;
+                m.limit_max = limit_max;
+                m.flip_align = flip_align;
+            }
+        }
+        (rsa, soc, spd, pp, mn, mx)
+    } else {
+        (true, true, 45.0, true, -90.0, 90.0)
+    };
+
     Ok(SavedWorkbenches {
         workbench,
         unit,
@@ -1468,6 +1561,12 @@ fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, Str
         asm_show_explode_trails,
         asm_drive_angle_deg,
         asm_bom_material_idx,
+        asm_rigid_sub_assemblies,
+        asm_stop_on_collision,
+        asm_anim_speed_deg_s,
+        asm_anim_ping_pong,
+        asm_anim_min_deg,
+        asm_anim_max_deg,
         draw_part_title,
         draw_show_hidden,
         draw_title_block,
