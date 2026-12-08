@@ -11,10 +11,14 @@ pub mod fairing;
 pub use align_curve::{CurveAlignOptions, align_bezier_curve};
 pub use align_surface::{SurfaceAlignOptions, align_bezier_surface};
 pub use continuity::{
-    Continuity, CurveContinuityReport, SurfaceSeamReport, measure_curve_continuity,
+    Continuity, CurveContinuityReport, DetailedSeamReport, SeamStationSample, SurfaceSeamReport,
+    detect_closest_surface_seam, measure_curve_continuity, measure_parametric_seam,
     measure_surface_seam,
 };
-pub use fairing::{FairingLockMask, FairingResult, fair_bezier_surface, thin_plate_energy};
+pub use fairing::{
+    FairingLockMask, FairingResult, fair_bezier_surface, nurbs_to_single_span_bezier,
+    thin_plate_energy,
+};
 
 use std::fmt;
 

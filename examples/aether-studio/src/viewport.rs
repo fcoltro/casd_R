@@ -155,6 +155,10 @@ pub struct ViewportFrame {
     pub clip_pos: f32,
     pub clip_sign: f32,
     pub draft_min_deg: f32,
+    pub zebra_freq: f32,
+    pub zebra_angle_deg: f32,
+    pub curv_gain: f32,
+    pub isophote_freq: f32,
     pub backdrop_center: [f32; 3],
     pub backdrop_edge: [f32; 3],
     pub grid_color: [f32; 4],
@@ -354,7 +358,7 @@ impl CadGpuRenderer {
             })
         };
 
-        let surf_bgl = make_dyn_ub_bgl("surf_bgl", 192);
+        let surf_bgl = make_dyn_ub_bgl("surf_bgl", 208);
         let line_bgl = make_dyn_ub_bgl("line_bgl", 160);
         let point_bgl = make_dyn_ub_bgl("point_bgl", 160);
 
@@ -851,7 +855,7 @@ impl CadGpuRenderer {
             cache: None,
         });
 
-        let (surf_ub, surf_bg) = make_dyn_ub(device, &surf_bgl, "surf_ub", 64, 192);
+        let (surf_ub, surf_bg) = make_dyn_ub(device, &surf_bgl, "surf_ub", 64, 208);
         let (line_ub, line_bg) = make_dyn_ub(device, &line_bgl, "line_ub", 128, 160);
         let (point_ub, point_bg) = make_dyn_ub(device, &point_bgl, "point_ub", 64, 160);
 
@@ -1088,6 +1092,12 @@ impl CadGpuRenderer {
                 frame.clip_pos,
                 frame.clip_sign,
                 (frame.draft_min_deg * 10.0).round() as i32,
+                [
+                    frame.zebra_freq.clamp(2.0, 64.0),
+                    frame.zebra_angle_deg.to_radians(),
+                    frame.curv_gain.clamp(0.1, 10.0),
+                    frame.isophote_freq.clamp(2.0, 48.0),
+                ],
             );
             surf_draws.push((b.id, slot, is_blend));
         }
@@ -1253,7 +1263,7 @@ impl CadGpuRenderer {
         let surf_slots = (surf_u_bytes.len() / UNIFORM_STRIDE).max(1);
         if surf_slots > self.surf_cap_slots {
             self.surf_cap_slots = surf_slots.next_power_of_two();
-            let (b, bg) = make_dyn_ub(device, &self.surf_bgl, "surf_ub", self.surf_cap_slots, 192);
+            let (b, bg) = make_dyn_ub(device, &self.surf_bgl, "surf_ub", self.surf_cap_slots, 208);
             self.surf_ub = b;
             self.surf_bg = bg;
         }
@@ -1643,6 +1653,7 @@ fn pack_surface_uniform(
     clip_pos: f32,
     clip_sign: f32,
     draft_min_tenths_deg: i32,
+    diag_params: [f32; 4],
 ) {
     let start = out.len();
     push_mat4(out, vp); // 0..64
@@ -1663,6 +1674,10 @@ fn pack_surface_uniform(
     push_i32(out, sel_state);
     push_i32(out, clip_axis);
     push_i32(out, draft_min_tenths_deg); // 176..192
+    push_f32(out, diag_params[0]);
+    push_f32(out, diag_params[1]);
+    push_f32(out, diag_params[2]);
+    push_f32(out, diag_params[3]); // 192..208
     out.resize(start + UNIFORM_STRIDE, 0);
 }
 
@@ -1821,7 +1836,8 @@ struct SurfUniform {
     cam_alpha: vec4<f32>,
     color_clip_pos: vec4<f32>,
     tint_clip_sign: vec4<f32>,
-    flags: vec4<i32>, // x=mode, y=sel_state, z=clip_axis
+    flags: vec4<i32>, // x=mode, y=sel_state, z=clip_axis, w=draft_min_tenths
+    diag_params: vec4<f32>, // x=zebra_freq, y=zebra_angle_rad, z=curv_gain, w=isophote_freq
 };
 
 @group(0) @binding(0) var<uniform> u: SurfUniform;
@@ -1869,8 +1885,20 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     let n = normalize(select(-in.w_nrm, in.w_nrm, is_front));
     let v = normalize(u.cam_alpha.xyz - in.w_pos);
     let r = reflect(-v, n);
-    let zebra_s = sin(acos(clamp(r.z, -1.0, 1.0)) * 16.0);
+    let z_freq = max(u.diag_params.x, 2.0);
+    let z_ang = u.diag_params.y;
+    let c_gain = max(u.diag_params.z, 0.1);
+    let iso_freq = max(u.diag_params.w, 2.0);
+    let z_axis = normalize(vec3<f32>(sin(z_ang), 0.0, cos(z_ang)));
+    let zebra_s = sin(acos(clamp(dot(r, z_axis), -1.0, 1.0)) * z_freq);
     let zebra_aa = max(fwidth(zebra_s), 0.02);
+    let l_iso = normalize(vec3<f32>(
+        0.55 * cos(z_ang) + 0.45 * sin(z_ang),
+        0.52 * sin(z_ang) + 0.30,
+        0.78 * cos(z_ang) + 0.22,
+    ));
+    let iso_s = sin(acos(clamp(dot(n, l_iso), -1.0, 1.0)) * iso_freq);
+    let iso_aa = max(fwidth(iso_s), 0.02);
 
     let clip_axis = u.flags.z;
     if (clip_axis > 0) {
@@ -1928,12 +1956,12 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
         let env = mix(ground, sky, h) + vec3<f32>(0.9) * strip;
         return vec4<f32>(env * mix(u.tint_clip_sign.xyz, base + vec3<f32>(0.32), 0.24), alpha);
     } else if (mode == 3) {
-        return vec4<f32>(turbo(in.kh.x * 8.0) * (0.68 + 0.32 * ndl1), alpha);
+        return vec4<f32>(turbo(in.kh.x * 8.0 * c_gain) * (0.68 + 0.32 * ndl1), alpha);
     } else if (mode == 9) {
-        return vec4<f32>(turbo(in.kh.y * 3.5) * (0.68 + 0.32 * ndl1), alpha);
+        return vec4<f32>(turbo(in.kh.y * 3.5 * c_gain) * (0.68 + 0.32 * ndl1), alpha);
     } else if (mode == 10) {
         let max_k = abs(in.kh.y) + sqrt(max(0.0, in.kh.y * in.kh.y - in.kh.x));
-        return vec4<f32>(turbo(max_k * 2.2 - 1.0) * (0.68 + 0.32 * ndl1), alpha);
+        return vec4<f32>(turbo(max_k * 2.2 * c_gain - 1.0) * (0.68 + 0.32 * ndl1), alpha);
     } else if (mode == 4) {
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), alpha);
     } else if (mode == 11) {
@@ -1947,6 +1975,12 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
             dcol = vec3<f32>(0.92, 0.24, 0.26);
         }
         return vec4<f32>(dcol * (0.54 + 0.16 * hemi + 0.34 * ndl1), alpha);
+    } else if (mode == 12) {
+        // Real-time GPU Class-A Isophote Contour Lines (constant N·L angle bands)
+        let line_band = 1.0 - smoothstep(0.0, iso_aa * 2.2, abs(iso_s));
+        let neutral = vec3<f32>(0.84, 0.87, 0.91) * (0.42 + 0.18 * hemi + 0.42 * ndl1) + vec3<f32>(0.16) * spec;
+        let icol = mix(neutral, vec3<f32>(0.06, 0.12, 0.24), line_band * 0.88);
+        return vec4<f32>(icol, alpha);
     } else {
         let col = base * (0.35 + 0.55 * ndl1) + vec3<f32>(0.20, 0.50, 0.80) * fres;
         return vec4<f32>(col, 0.40);
@@ -2188,7 +2222,7 @@ mod tests {
         let surf_uploads = build_doc_uploads(&doc);
         assert!(surf_uploads.iter().any(|u| u.cage_count > 0 && u.cv_count > 0));
 
-        // Exact WGSL uniform stride verification (SurfUniform 192B -> 256B, LineUniform 160B -> 256B)
+        // Exact WGSL uniform stride verification (SurfUniform 208B -> 256B, LineUniform 160B -> 256B)
         let mut su = Vec::new();
         pack_surface_uniform(
             &mut su,
@@ -2204,6 +2238,7 @@ mod tests {
             0.0,
             1.0,
             20,
+            [16.0, 0.0, 1.0, 14.0],
         );
         assert_eq!(su.len(), UNIFORM_STRIDE);
 
@@ -2301,6 +2336,10 @@ mod tests {
             clip_pos: 1.5,
             clip_sign: 1.0,
             draft_min_deg: 2.0,
+            zebra_freq: 16.0,
+            zebra_angle_deg: 22.5,
+            curv_gain: 1.0,
+            isophote_freq: 14.0,
             backdrop_center: [0.195, 0.222, 0.272],
             backdrop_edge: [0.122, 0.140, 0.178],
             grid_color: [0.30, 0.35, 0.44, 0.34],
@@ -2344,6 +2383,10 @@ mod tests {
         light_frame.backdrop_edge = [0.835, 0.862, 0.902];
         light_frame.grid_color = [0.56, 0.62, 0.70, 0.36];
         renderer.render_offscreen(&device, &queue, &mut enc, 320, 240, &light_frame);
+        // Also verify GPU Class-A Isophote Contour Analysis (mode 12)
+        let mut iso_frame = frame.clone();
+        iso_frame.shader_mode = 12;
+        renderer.render_offscreen(&device, &queue, &mut enc, 320, 240, &iso_frame);
         queue.submit(Some(enc.finish()));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 

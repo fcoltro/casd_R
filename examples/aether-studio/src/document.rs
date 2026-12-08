@@ -15,7 +15,9 @@ use kernel_brep::{
     create_trimmed_sphere, curved_boolean_op, mesh_signed_volume, tessellate_trimmed_solid,
 };
 use kernel_class_a::{
-    Continuity, SurfaceAlignOptions, align_bezier_surface, measure_surface_seam,
+    Continuity, FairingLockMask, SurfaceAlignOptions, align_bezier_surface,
+    detect_closest_surface_seam, fair_bezier_surface, measure_parametric_seam,
+    measure_surface_seam, nurbs_to_single_span_bezier,
 };
 use kernel_diag::{ZebraConfig, tessellate_surface};
 use kernel_fillet::{
@@ -1546,6 +1548,234 @@ impl StudioDoc {
                 } else {
                     return Err("Selected body is not a Class-A patch pair".into());
                 }
+            }
+            "fair_class_a" => {
+                let id = json_u64(json, "id", 0);
+                let lock_rows = json_usize(json, "lock_rows", 3).min(4);
+                let reg = json_f64(json, "reg", 1e-10).clamp(1e-12, 1.0);
+                let idx = self.find_idx(id)?;
+                self.push_undo();
+                if let BodyKind::BezierGroup { patches, .. } = &mut self.bodies[idx].kind {
+                    let mask = FairingLockMask::all_boundaries(lock_rows);
+                    let mut e_before = 0.0_f64;
+                    let mut e_after = 0.0_f64;
+                    let mut total_free = 0usize;
+                    let mut new_patches = Vec::with_capacity(patches.len());
+                    for p in patches.iter() {
+                        match fair_bezier_surface(p, mask, reg) {
+                            Ok(res) => {
+                                e_before += res.energy_before;
+                                e_after += res.energy_after;
+                                total_free += res.free_cv_count;
+                                new_patches.push(res.surface);
+                            }
+                            Err(e) => {
+                                self.undo_stack.pop();
+                                self.undo_ops.pop();
+                                return Err(format!("Thin-plate fairing failed: {e}"));
+                            }
+                        }
+                    }
+                    *patches = new_patches;
+                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                    let drop_pct = if e_before > 1e-12 {
+                        ((e_before - e_after) / e_before) * 100.0
+                    } else {
+                        0.0
+                    };
+                    format!(
+                        "Faired Class-A #{id} (lock={lock_rows} rows, {total_free} free CVs · E: {e_before:.3} -> {e_after:.3}, -{drop_pct:.1}%)"
+                    )
+                } else {
+                    self.undo_stack.pop();
+                    self.undo_ops.pop();
+                    return Err("Select a Class-A Bézier surface (or Promote NURBS -> Class-A first)".into());
+                }
+            }
+            "elevate_class_a" => {
+                let id = json_u64(json, "id", 0);
+                let target_u = json_usize(json, "deg_u", 0);
+                let target_v = json_usize(json, "deg_v", 0);
+                let add_u = json_usize(json, "add_u", 0);
+                let add_v = json_usize(json, "add_v", 0);
+                let idx = self.find_idx(id)?;
+                self.push_undo();
+                if let BodyKind::BezierGroup { patches, .. } = &mut self.bodies[idx].kind {
+                    let mut out = Vec::with_capacity(patches.len());
+                    let mut final_du = 0usize;
+                    let mut final_dv = 0usize;
+                    for p in patches.iter() {
+                        let du = if target_u > 0 {
+                            target_u.max(p.deg_u()).min(9)
+                        } else {
+                            (p.deg_u() + add_u).min(9)
+                        };
+                        let dv = if target_v > 0 {
+                            target_v.max(p.deg_v()).min(9)
+                        } else {
+                            (p.deg_v() + add_v).min(9)
+                        };
+                        match p.elevate_to(du, dv) {
+                            Ok(ep) => {
+                                final_du = ep.deg_u();
+                                final_dv = ep.deg_v();
+                                out.push(ep);
+                            }
+                            Err(e) => {
+                                self.undo_stack.pop();
+                                self.undo_ops.pop();
+                                return Err(format!("Degree elevation failed: {e}"));
+                            }
+                        }
+                    }
+                    *patches = out;
+                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                    format!("Elevated Class-A #{id} -> single-span Deg {final_du}×{final_dv}")
+                } else {
+                    self.undo_stack.pop();
+                    self.undo_ops.pop();
+                    return Err("Select a Class-A Bézier surface to elevate degree".into());
+                }
+            }
+            "promote_to_class_a" => {
+                let id = json_u64(json, "id", 0);
+                let deg_u = json_usize(json, "deg_u", 5).clamp(2, 9);
+                let deg_v = json_usize(json, "deg_v", 5).clamp(2, 9);
+                let idx = self.find_idx(id)?;
+                self.push_undo();
+                let promoted: Result<Vec<BezierSurface>, String> = match &self.bodies[idx].kind {
+                    BodyKind::NurbsGroup { surfaces, .. } => {
+                        if surfaces.is_empty() {
+                            Err("NURBS surface body is empty".into())
+                        } else {
+                            surfaces
+                                .iter()
+                                .map(|s| {
+                                    nurbs_to_single_span_bezier(s, deg_u, deg_v)
+                                        .map_err(|e| format!("Promotion failed: {e}"))
+                                })
+                                .collect()
+                        }
+                    }
+                    BodyKind::BezierGroup { patches, .. } => patches
+                        .iter()
+                        .map(|p| {
+                            p.elevate_to(deg_u.max(p.deg_u()), deg_v.max(p.deg_v()))
+                                .map_err(|e| format!("Elevation failed: {e}"))
+                        })
+                        .collect(),
+                    _ => Err("Select a NURBS or Class-A surface sheet to promote".into()),
+                };
+                match promoted {
+                    Ok(patches) => {
+                        let np = patches.len();
+                        let du = patches[0].deg_u();
+                        let dv = patches[0].deg_v();
+                        self.bodies[idx].kind = BodyKind::BezierGroup {
+                            patches,
+                            continuity: "G2".into(),
+                        };
+                        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                        format!("Promoted #{id} -> Class-A Single-Span Bézier ({np} patch(es), Deg {du}×{dv})")
+                    }
+                    Err(e) => {
+                        self.undo_stack.pop();
+                        self.undo_ops.pop();
+                        return Err(e);
+                    }
+                }
+            }
+            "match_class_a_pair" => {
+                let target_id = json_u64(json, "target_id", 0);
+                let slave_id = json_u64(json, "slave_id", 0);
+                let cont_str = json_str(json, "continuity", "G2");
+                let level = match cont_str.as_str() {
+                    "G0" => Continuity::G0,
+                    "G1" => Continuity::G1,
+                    "G3" => Continuity::G3,
+                    _ => Continuity::G2,
+                };
+                let beta1_raw = json_f64(json, "beta1", 0.0);
+                let beta2 = json_f64(json, "beta2", 0.0).clamp(-2.0, 2.0);
+                let beta3 = json_f64(json, "beta3", 0.0).clamp(-2.0, 2.0);
+                let fair_interior = json_bool(json, "fair", true);
+                let lock_opposite_edge = json_bool(json, "lock_opposite", true);
+
+                let ti = self.find_idx(target_id)?;
+                let si = self.find_idx(slave_id)?;
+                if ti == si {
+                    return Err("Select two distinct surface bodies to match across bodies".into());
+                }
+
+                // Extract target & slave Class-A Bezier patches (auto-promoting NURBS sheets cleanly)
+                let target_patches: Vec<BezierSurface> = match &self.bodies[ti].kind {
+                    BodyKind::BezierGroup { patches, .. } if !patches.is_empty() => patches.clone(),
+                    BodyKind::NurbsGroup { surfaces, .. } if !surfaces.is_empty() => surfaces
+                        .iter()
+                        .map(|s| nurbs_to_single_span_bezier(s, 5, 5).map_err(|e| format!("{e}")))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    _ => return Err("Target body must be a Class-A Bézier or NURBS surface".into()),
+                };
+                let mut slave_patches: Vec<BezierSurface> = match &self.bodies[si].kind {
+                    BodyKind::BezierGroup { patches, .. } if !patches.is_empty() => patches.clone(),
+                    BodyKind::NurbsGroup { surfaces, .. } if !surfaces.is_empty() => surfaces
+                        .iter()
+                        .map(|s| {
+                            nurbs_to_single_span_bezier(
+                                s,
+                                level.recommended_class_a_degree().max(5),
+                                5,
+                            )
+                            .map_err(|e| format!("{e}"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    _ => return Err("Slave body must be a Class-A Bézier or NURBS surface".into()),
+                };
+
+                // Auto-detect closest patch pair & boundary edges across Target <-> Slave
+                let mut best = (0usize, 0usize, EdgeSide::U1, EdgeSide::U0, false, f64::INFINITY);
+                for (pi, tp) in target_patches.iter().enumerate() {
+                    for (pj, sp) in slave_patches.iter().enumerate() {
+                        let (ea, eb, flip, gap) = detect_closest_surface_seam(tp, sp);
+                        if gap < best.5 {
+                            best = (pi, pj, ea, eb, flip, gap);
+                        }
+                    }
+                }
+                let (pi, pj, ea, eb, flip, _) = best;
+                let opts = SurfaceAlignOptions {
+                    auto_elevate: true,
+                    flip_seam_dir: flip,
+                    beta1: if beta1_raw > 0.05 { Some(beta1_raw.clamp(0.25, 2.5)) } else { None },
+                    beta2,
+                    beta3,
+                    fair_interior,
+                    lock_opposite_edge,
+                };
+                let aligned = align_bezier_surface(
+                    &target_patches[pi],
+                    ea,
+                    &slave_patches[pj],
+                    eb,
+                    level,
+                    opts,
+                )
+                .map_err(|e| format!("Surface match failed: {e}"))?;
+                let rep = measure_parametric_seam(&target_patches[pi], ea, &aligned, eb, flip, 36);
+
+                self.push_undo();
+                slave_patches[pj] = aligned;
+                self.bodies[si].kind = BodyKind::BezierGroup {
+                    patches: slave_patches,
+                    continuity: cont_str.clone(),
+                };
+                self.bodies[si].cache = build_display_cache(&self.bodies[si].kind);
+                format!(
+                    "Matched #{slave_id} ({eb:?}) -> #{target_id} ({ea:?}) at {cont_str}: gap={:.2e}, G1={:.2e}°, G2={:.2e}",
+                    rep.summary.max_position_gap,
+                    rep.summary.max_normal_angle_deg,
+                    rep.summary.max_normal_curvature_diff
+                )
             }
             "create_subd" => {
                 let topo = json_str(json, "topo", "cube");
@@ -3329,18 +3559,45 @@ impl StudioDoc {
                 let id = json_u64(json, "id", 0);
                 let bubble = json_f64(json, "bubble", 0.0).clamp(-2.5, 2.5);
                 let fullness = json_f64(json, "fullness", 0.45).clamp(0.1, 1.4);
+                let cont_opt = json_str(json, "continuity", "");
+                let tan_scale = json_f64(json, "tangent_scale", 1.0);
+                let opt_interior = json_bool(json, "optimize", false);
                 let idx = self.find_idx(id)?;
                 self.push_undo();
-                if let BodyKind::MultiSided { patch, .. } = &mut self.bodies[idx].kind {
-                    let mut boundary_center = DVec3::ZERO;
-                    for r in patch.ribbons() {
-                        boundary_center += r.position.evaluate(0.5).point;
+                if let BodyKind::MultiSided { patch, continuity, .. } = &mut self.bodies[idx].kind {
+                    if !cont_opt.is_empty() {
+                        let lvl = match cont_opt.as_str() {
+                            "G0" => Continuity::G0,
+                            "G1" => Continuity::G1,
+                            _ => Continuity::G2,
+                        };
+                        patch.set_continuity_order(lvl);
+                        *continuity = match lvl {
+                            Continuity::G0 => "G0".into(),
+                            Continuity::G1 => "G1".into(),
+                            _ => "G2".into(),
+                        };
                     }
-                    boundary_center = boundary_center / (patch.sides() as f64);
-                    patch.center_point = boundary_center + DVec3::new(0.0, 0.0, bubble);
+                    if (tan_scale - 1.0).abs() > 1e-4 {
+                        patch.scale_ribbon_tangents(None, tan_scale);
+                    }
+                    if opt_interior {
+                        patch.optimize_interior();
+                    } else {
+                        let mut boundary_center = DVec3::ZERO;
+                        for r in patch.ribbons() {
+                            boundary_center += r.position.evaluate(0.5).point;
+                        }
+                        boundary_center = boundary_center / (patch.sides() as f64);
+                        patch.center_point = boundary_center + DVec3::new(0.0, 0.0, bubble);
+                    }
                     patch.fullness = fullness;
+                    let (n_s, gap, _, g2_c) = patch.boundary_loop_report();
+                    let cont_lbl = continuity.clone();
                     self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                    format!("Updated N-Sided xNURBS #{id} (bubble={bubble:+.2}, fullness={fullness:.2})")
+                    format!(
+                        "Updated {n_s}-Sided xNURBS #{id} ({cont_lbl}, G2={g2_c}/{n_s}, gap={gap:.1e}, bubble={bubble:+.2}, fullness={fullness:.2})"
+                    )
                 } else {
                     self.undo_stack.pop();
                     self.undo_ops.pop();

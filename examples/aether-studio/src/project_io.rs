@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 
 use kernel_cam::PostProcessor;
+use kernel_class_a::Continuity;
 use kernel_geom::{Axis3, BezierSurface, NurbsCurve, NurbsSurface};
 use kernel_hlr::{GdtCallout2D, GdtSymbol, LinearDim2D, SheetStandard, TitleBlock};
 use kernel_math::{DVec2, DVec3};
@@ -36,10 +37,10 @@ use crate::document::{
 use crate::features::{FeatureRecipe, FeatureStatus, ParametricFeature};
 use crate::sketch_ui::{SketchProfile, SketchSnapshot};
 use crate::workbenches::{
-    ActiveWorkbench, CamOpKind, CamOperation, CamSubMode, EngineeringState, FeaContourField,
-    FeaFixedFaceBc, FeaLoadFaceBc, FeaLoadKind, FeaSubMode, FeaThermalFaceBc, FormulaRow,
-    LengthUnit, SceneMate, SceneMateKind, SheetCutoutKind, SheetCutoutNode, SheetFlangeNode,
-    SheetOpKind, WcsOriginPreset,
+    ActiveWorkbench, CamOpKind, CamOperation, CamSubMode, ClassADiagState, EngineeringState,
+    FeaContourField, FeaFixedFaceBc, FeaLoadFaceBc, FeaLoadKind, FeaSubMode, FeaThermalFaceBc,
+    FormulaRow, LengthUnit, SceneMate, SceneMateKind, SeamCombMetric, SheetCutoutKind,
+    SheetCutoutNode, SheetFlangeNode, SheetOpKind, WcsOriginPreset,
 };
 
 const MAGIC: &[u8; 8] = b"AETHPROJ";
@@ -208,6 +209,24 @@ pub struct SavedWorkbenches {
     pub sm_kerf_mm: f64,
     pub sm_nest_qty: usize,
     pub sm_nest_use_current_part: bool,
+    // Class-A Diagnostics (Milestone 10)
+    pub ca_zebra_freq: f32,
+    pub ca_zebra_angle_deg: f32,
+    pub ca_isophote_freq: f32,
+    pub ca_curv_gain: f32,
+    pub ca_target_level: Continuity,
+    pub ca_show_seam_overlay: bool,
+    pub ca_show_iso_grid: bool,
+    pub ca_iso_divisions: usize,
+    pub ca_comb_scale: f32,
+    pub ca_comb_metric: SeamCombMetric,
+    pub ca_match_continuity: Continuity,
+    pub ca_match_beta1: f64,
+    pub ca_match_beta2: f64,
+    pub ca_match_beta3: f64,
+    pub ca_match_fair_interior: bool,
+    pub ca_match_lock_opposite: bool,
+    pub ca_fair_lock_rows: usize,
 }
 
 impl SavedWorkbenches {
@@ -302,6 +321,23 @@ impl SavedWorkbenches {
             sm_kerf_mm: eng.sheet_metal.kerf_mm,
             sm_nest_qty: eng.sheet_metal.nest_qty,
             sm_nest_use_current_part: eng.sheet_metal.nest_use_current_part,
+            ca_zebra_freq: eng.class_a.zebra_freq,
+            ca_zebra_angle_deg: eng.class_a.zebra_angle_deg,
+            ca_isophote_freq: eng.class_a.isophote_freq,
+            ca_curv_gain: eng.class_a.curv_gain,
+            ca_target_level: eng.class_a.target_level,
+            ca_show_seam_overlay: eng.class_a.show_seam_overlay,
+            ca_show_iso_grid: eng.class_a.show_iso_grid,
+            ca_iso_divisions: eng.class_a.iso_divisions,
+            ca_comb_scale: eng.class_a.comb_scale,
+            ca_comb_metric: eng.class_a.comb_metric,
+            ca_match_continuity: eng.class_a.match_continuity,
+            ca_match_beta1: eng.class_a.match_beta1,
+            ca_match_beta2: eng.class_a.match_beta2,
+            ca_match_beta3: eng.class_a.match_beta3,
+            ca_match_fair_interior: eng.class_a.match_fair_interior,
+            ca_match_lock_opposite: eng.class_a.match_lock_opposite,
+            ca_fair_lock_rows: eng.class_a.fair_lock_rows,
         }
     }
 
@@ -423,6 +459,26 @@ impl SavedWorkbenches {
         eng.sheet_metal.kerf_mm = self.sm_kerf_mm;
         eng.sheet_metal.nest_qty = self.sm_nest_qty;
         eng.sheet_metal.nest_use_current_part = self.sm_nest_use_current_part;
+
+        // Class-A Diagnostics
+        eng.class_a.zebra_freq = self.ca_zebra_freq;
+        eng.class_a.zebra_angle_deg = self.ca_zebra_angle_deg;
+        eng.class_a.isophote_freq = self.ca_isophote_freq;
+        eng.class_a.curv_gain = self.ca_curv_gain;
+        eng.class_a.target_level = self.ca_target_level;
+        eng.class_a.show_seam_overlay = self.ca_show_seam_overlay;
+        eng.class_a.show_iso_grid = self.ca_show_iso_grid;
+        eng.class_a.iso_divisions = self.ca_iso_divisions;
+        eng.class_a.comb_scale = self.ca_comb_scale;
+        eng.class_a.comb_metric = self.ca_comb_metric;
+        eng.class_a.match_continuity = self.ca_match_continuity;
+        eng.class_a.match_beta1 = self.ca_match_beta1;
+        eng.class_a.match_beta2 = self.ca_match_beta2;
+        eng.class_a.match_beta3 = self.ca_match_beta3;
+        eng.class_a.match_fair_interior = self.ca_match_fair_interior;
+        eng.class_a.match_lock_opposite = self.ca_match_lock_opposite;
+        eng.class_a.fair_lock_rows = self.ca_fair_lock_rows;
+        eng.class_a.seam_reports.clear();
     }
 }
 
@@ -946,6 +1002,40 @@ fn write_saved_workbenches(w: &mut BinWriter, s: &SavedWorkbenches) {
     w.f64(s.sm_kerf_mm);
     w.u32(s.sm_nest_qty as u32);
     w.bool(s.sm_nest_use_current_part);
+
+    // 6. Class-A Surfacing & Continuity Diagnostics
+    w.f32(s.ca_zebra_freq);
+    w.f32(s.ca_zebra_angle_deg);
+    w.f32(s.ca_isophote_freq);
+    w.f32(s.ca_curv_gain);
+    w.u8(match s.ca_target_level {
+        Continuity::G0 => 0,
+        Continuity::G1 => 1,
+        Continuity::G2 => 2,
+        Continuity::G3 => 3,
+    });
+    w.bool(s.ca_show_seam_overlay);
+    w.bool(s.ca_show_iso_grid);
+    w.u32(s.ca_iso_divisions as u32);
+    w.f32(s.ca_comb_scale);
+    w.u8(match s.ca_comb_metric {
+        SeamCombMetric::PositionGap => 0,
+        SeamCombMetric::TangentAngle => 1,
+        SeamCombMetric::CurvatureJump => 2,
+        SeamCombMetric::G3Rate => 3,
+    });
+    w.u8(match s.ca_match_continuity {
+        Continuity::G0 => 0,
+        Continuity::G1 => 1,
+        Continuity::G2 => 2,
+        Continuity::G3 => 3,
+    });
+    w.f64(s.ca_match_beta1);
+    w.f64(s.ca_match_beta2);
+    w.f64(s.ca_match_beta3);
+    w.bool(s.ca_match_fair_interior);
+    w.bool(s.ca_match_lock_opposite);
+    w.u32(s.ca_fair_lock_rows as u32);
 }
 
 fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, String> {
@@ -1292,6 +1382,82 @@ fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, Str
     let sm_nest_qty = r.u32()? as usize;
     let sm_nest_use_current_part = r.bool()?;
 
+    // 6. Optional trailing Class-A Surfacing & Continuity Diagnostics (backward-compatible with early v4)
+    let def_ca = ClassADiagState::default();
+    let (
+        ca_zebra_freq,
+        ca_zebra_angle_deg,
+        ca_isophote_freq,
+        ca_curv_gain,
+        ca_target_level,
+        ca_show_seam_overlay,
+        ca_show_iso_grid,
+        ca_iso_divisions,
+        ca_comb_scale,
+        ca_comb_metric,
+        ca_match_continuity,
+        ca_match_beta1,
+        ca_match_beta2,
+        ca_match_beta3,
+        ca_match_fair_interior,
+        ca_match_lock_opposite,
+        ca_fair_lock_rows,
+    ) = if r.pos < r.buf.len() {
+        let zf = r.f32()?;
+        let za = r.f32()?;
+        let isof = r.f32()?;
+        let cg = r.f32()?;
+        let tl = match r.u8()? {
+            0 => Continuity::G0,
+            1 => Continuity::G1,
+            3 => Continuity::G3,
+            _ => Continuity::G2,
+        };
+        let sso = r.bool()?;
+        let sig = r.bool()?;
+        let idiv = (r.u32()? as usize).clamp(2, 16);
+        let csc = r.f32()?;
+        let cmet = match r.u8()? {
+            0 => SeamCombMetric::PositionGap,
+            1 => SeamCombMetric::TangentAngle,
+            3 => SeamCombMetric::G3Rate,
+            _ => SeamCombMetric::CurvatureJump,
+        };
+        let mc = match r.u8()? {
+            0 => Continuity::G0,
+            1 => Continuity::G1,
+            3 => Continuity::G3,
+            _ => Continuity::G2,
+        };
+        let b1 = r.f64()?;
+        let b2 = r.f64()?;
+        let b3 = r.f64()?;
+        let mfi = r.bool()?;
+        let mlo = r.bool()?;
+        let flr = (r.u32()? as usize).min(4);
+        (zf, za, isof, cg, tl, sso, sig, idiv, csc, cmet, mc, b1, b2, b3, mfi, mlo, flr)
+    } else {
+        (
+            def_ca.zebra_freq,
+            def_ca.zebra_angle_deg,
+            def_ca.isophote_freq,
+            def_ca.curv_gain,
+            def_ca.target_level,
+            def_ca.show_seam_overlay,
+            def_ca.show_iso_grid,
+            def_ca.iso_divisions,
+            def_ca.comb_scale,
+            def_ca.comb_metric,
+            def_ca.match_continuity,
+            def_ca.match_beta1,
+            def_ca.match_beta2,
+            def_ca.match_beta3,
+            def_ca.match_fair_interior,
+            def_ca.match_lock_opposite,
+            def_ca.fair_lock_rows,
+        )
+    };
+
     Ok(SavedWorkbenches {
         workbench,
         unit,
@@ -1380,6 +1546,23 @@ fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, Str
         sm_kerf_mm,
         sm_nest_qty,
         sm_nest_use_current_part,
+        ca_zebra_freq,
+        ca_zebra_angle_deg,
+        ca_isophote_freq,
+        ca_curv_gain,
+        ca_target_level,
+        ca_show_seam_overlay,
+        ca_show_iso_grid,
+        ca_iso_divisions,
+        ca_comb_scale,
+        ca_comb_metric,
+        ca_match_continuity,
+        ca_match_beta1,
+        ca_match_beta2,
+        ca_match_beta3,
+        ca_match_fair_interior,
+        ca_match_lock_opposite,
+        ca_fair_lock_rows,
     })
 }
 

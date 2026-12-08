@@ -1911,6 +1911,9 @@ impl StudioApp {
             }
         }
 
+        hairline(ui, theme);
+        self.show_class_a_seam_diagnostics_card(ui, theme);
+
         theme.metric_frame().show(ui, |ui| {
             ui.label(RichText::new(&self.eng.inspect.last_summary).size(10.0).color(theme.muted));
         });

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use kernel_class_a::Continuity;
 use kernel_math::DVec3;
 
 use crate::app::{
@@ -21,7 +22,7 @@ use crate::widgets::{
     NavAction, PieItem, ViewportPill, show_radial_pie_menu, show_view_navigator,
     show_viewport_status_pills,
 };
-use crate::workbenches::{ActiveWorkbench, FormulaSheetState, LengthUnit};
+use crate::workbenches::{ActiveWorkbench, FormulaSheetState, LengthUnit, SeamCombMetric};
 
 struct PaletteCmd {
     cat: &'static str,
@@ -93,6 +94,12 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Outliner", name: "Hide Selected Bodies", kbd: "H", action: "hide" },
     PaletteCmd { cat: "Outliner", name: "Unhide All Bodies", kbd: "Alt+H", action: "show_all" },
     PaletteCmd { cat: "Outliner", name: "Isolate Selected Bodies", kbd: ".", action: "isolate" },
+    PaletteCmd { cat: "Analysis", name: "Class-A Seam Continuity Analysis (G0–G3)", kbd: "", action: "class_a_analyze" },
+    PaletteCmd { cat: "Analysis", name: "Class-A Surface Match (Selected Pair)", kbd: "", action: "class_a_match" },
+    PaletteCmd { cat: "Analysis", name: "Class-A Thin-Plate Variational Fairing", kbd: "", action: "class_a_fair" },
+    PaletteCmd { cat: "Analysis", name: "Promote NURBS Surface -> Class-A Bézier", kbd: "", action: "class_a_promote" },
+    PaletteCmd { cat: "Analysis", name: "Shader: Class-A Isophote Contours", kbd: "", action: "sh_12" },
+    PaletteCmd { cat: "Analysis", name: "Toggle Parametric U/V Iso-Curve Grid", kbd: "", action: "toggle_iso_grid" },
     PaletteCmd { cat: "Analysis", name: "Toggle Auto-Scale 3D Curvature Combs", kbd: "", action: "toggle_combs" },
     PaletteCmd { cat: "Analysis", name: "Curvature Shader: Gaussian K", kbd: "", action: "sh_3" },
     PaletteCmd { cat: "Analysis", name: "Curvature Shader: Mean H", kbd: "", action: "sh_9" },
@@ -347,6 +354,91 @@ impl StudioApp {
             "sh_9" => self.shader_mode = 9,
             "sh_10" => self.shader_mode = 10,
             "sh_11" => self.shader_mode = if self.shader_mode == 11 { 0 } else { 11 },
+            "sh_12" => {
+                self.shader_mode = if self.shader_mode == 12 { 0 } else { 12 };
+                self.set_toast(
+                    if self.shader_mode == 12 {
+                        "Class-A Isophote Reflection Contours ON"
+                    } else {
+                        "Studio Shading restored"
+                    },
+                    false,
+                );
+            }
+            "toggle_iso_grid" => {
+                self.eng.class_a.show_iso_grid = !self.eng.class_a.show_iso_grid;
+                self.set_toast(
+                    if self.eng.class_a.show_iso_grid {
+                        "Parametric U/V Iso-Curve Grid ON"
+                    } else {
+                        "Parametric U/V Iso-Curve Grid OFF"
+                    },
+                    false,
+                );
+            }
+            "class_a_analyze" => {
+                match self.eng.class_a.analyze_selection(&self.doc, &self.selected_ids) {
+                    Ok(msg) => {
+                        self.insp_collapsed = false;
+                        self.set_toast(msg, false);
+                    }
+                    Err(e) => self.set_toast(e, true),
+                }
+            }
+            "class_a_fair" => {
+                let target_id = self.active_target_body_id();
+                if let Some(id) = target_id {
+                    let lock = self.eng.class_a.fair_lock_rows;
+                    if self.exec_cmd(&format!(r#"{{"op":"fair_class_a","id":{id},"lock_rows":{lock}}}"#), false)
+                        && !self.eng.class_a.seam_reports.is_empty()
+                    {
+                        let _ = self.eng.class_a.analyze_selection(&self.doc, &self.selected_ids);
+                    }
+                } else {
+                    self.set_toast("Select a Class-A Bézier surface first", true);
+                }
+            }
+            "class_a_promote" => {
+                if let Some(id) = self.active_target_body_id() {
+                    self.exec_cmd(&format!(r#"{{"op":"promote_to_class_a","id":{id},"deg_u":5,"deg_v":5}}"#), false);
+                } else {
+                    self.set_toast("Select a NURBS surface first", true);
+                }
+            }
+            "class_a_match" => {
+                let lv = match self.eng.class_a.match_continuity {
+                    Continuity::G0 => "G0",
+                    Continuity::G1 => "G1",
+                    Continuity::G2 => "G2",
+                    Continuity::G3 => "G3",
+                };
+                if self.selected_ids.len() >= 2 {
+                    let a = self.selected_ids[0];
+                    let b = self.selected_ids[1];
+                    let cmd = format!(
+                        r#"{{"op":"match_class_a_pair","target_id":{a},"slave_id":{b},"continuity":"{lv}","beta1":{:.4},"beta2":{:.4},"beta3":{:.4},"fair":{},"lock_opposite":{}}}"#,
+                        self.eng.class_a.match_beta1,
+                        self.eng.class_a.match_beta2,
+                        self.eng.class_a.match_beta3,
+                        self.eng.class_a.match_fair_interior,
+                        self.eng.class_a.match_lock_opposite
+                    );
+                    if self.exec_cmd(&cmd, false) {
+                        let _ = self.eng.class_a.analyze_selection(&self.doc, &self.selected_ids);
+                    }
+                } else if let Some(id) = self.active_target_body_id() {
+                    let cmd = format!(
+                        r#"{{"op":"align_class_a","id":{id},"continuity":"{lv}","mode":"asymmetric","fair":{},"beta1":{:.4}}}"#,
+                        self.eng.class_a.match_fair_interior,
+                        self.eng.class_a.match_beta1
+                    );
+                    if self.exec_cmd(&cmd, false) {
+                        let _ = self.eng.class_a.analyze_selection(&self.doc, &self.selected_ids);
+                    }
+                } else {
+                    self.set_toast("Select a Class-A seam or 2 surface patches first", true);
+                }
+            }
             "toggle_rep" => self.shader_mode = if self.shader_mode == 6 { 0 } else { 6 },
             "toggle_wire" => self.show_wire = !self.show_wire,
             "toggle_tan_edges" => {
@@ -539,6 +631,7 @@ impl StudioApp {
                 9 => "Mean H",
                 10 => "Max κ",
                 11 => "Mold Draft",
+                12 => "Isophotes",
                 _ => "Shader",
             };
             pills.push(ViewportPill {
@@ -1607,15 +1700,50 @@ impl StudioApp {
                             }
                         });
 
-                        section_header(ui, "Curvature, Draft & Normals", None);
-                        ui.columns(5, |c| {
-                            for (idx, (mode, lbl)) in [(3, "Gauss"), (9, "Mean"), (10, "Max κ"), (11, "Draft"), (4, "Norm")].into_iter().enumerate() {
+                        section_header(ui, "Class-A, Curvature & Draft", None);
+                        ui.columns(3, |c| {
+                            for (idx, (mode, lbl)) in [(12, "Isophotes"), (3, "Gauss K"), (9, "Mean H")].into_iter().enumerate() {
+                                let col = if mode == 12 { TEAL } else { VIOLET };
+                                if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode, col).clicked() {
+                                    self.shader_mode = if self.shader_mode == mode { 0 } else { mode };
+                                }
+                            }
+                        });
+                        ui.columns(3, |c| {
+                            for (idx, (mode, lbl)) in [(10, "Max κ"), (11, "Draft"), (4, "Normals")].into_iter().enumerate() {
                                 let col = if mode == 11 { GREEN } else { theme.accent };
                                 if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode, col).clicked() {
                                     self.shader_mode = if self.shader_mode == mode { 0 } else { mode };
                                 }
                             }
                         });
+                        if matches!(self.shader_mode, 1 | 12) {
+                            ui.add(
+                                egui::Slider::new(
+                                    if self.shader_mode == 1 {
+                                        &mut self.eng.class_a.zebra_freq
+                                    } else {
+                                        &mut self.eng.class_a.isophote_freq
+                                    },
+                                    4.0..=48.0,
+                                )
+                                .text("Bands"),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Slider::new(&mut self.eng.class_a.zebra_angle_deg, 0.0..=180.0)
+                                        .suffix("°")
+                                        .text("Angle"),
+                                );
+                                ui.checkbox(&mut self.eng.class_a.zebra_animate, "Sweep");
+                            });
+                        } else if matches!(self.shader_mode, 3 | 9 | 10) {
+                            ui.add(
+                                egui::Slider::new(&mut self.eng.class_a.curv_gain, 0.15..=6.0)
+                                    .logarithmic(true)
+                                    .text("Curv Gain"),
+                            );
+                        }
 
                         section_header(ui, "Overlays & Analysis", None);
                         ui.columns(5, |c| {
@@ -2987,6 +3115,56 @@ impl StudioApp {
                     }
                     return;
                 }
+                let a_is_surf = matches!(a.kind, BodyKind::BezierGroup { .. } | BodyKind::NurbsGroup { .. });
+                let b_is_surf = matches!(b.kind, BodyKind::BezierGroup { .. } | BodyKind::NurbsGroup { .. });
+                if a_is_surf && b_is_surf {
+                    section_header(ui, "Cross-Body Class-A Surface Match", Some(("G0–G3", ORANGE)));
+                    theme.metric_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("[Target A]").color(theme.accent).strong().size(9.8));
+                            ui.label(RichText::new(&a.name).size(10.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("[Slave B]").color(ORANGE).strong().size(9.8));
+                            ui.label(RichText::new(&b.name).size(10.0));
+                        });
+                    });
+                    ui.columns(4, |c| {
+                        for (i, (lv, lbl)) in [
+                            (Continuity::G0, "G0"),
+                            (Continuity::G1, "G1"),
+                            (Continuity::G2, "G2"),
+                            (Continuity::G3, "G3"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if toggle_button(&mut c[i], theme, lbl, self.eng.class_a.match_continuity == lv, ORANGE).clicked() {
+                                self.eng.class_a.match_continuity = lv;
+                            }
+                        }
+                    });
+                    ui.add(egui::Slider::new(&mut self.eng.class_a.match_beta1, 0.0..=2.5).text("β₁ (0=Auto)"));
+                    ui.columns(2, |c| {
+                        c[0].add(egui::DragValue::new(&mut self.eng.class_a.match_beta2).range(-1.5..=1.5).speed(0.05).prefix("β₂: "));
+                        c[1].add(egui::DragValue::new(&mut self.eng.class_a.match_beta3).range(-1.5..=1.5).speed(0.05).prefix("β₃: "));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.eng.class_a.match_fair_interior, "Fair Interior");
+                        ui.checkbox(&mut self.eng.class_a.match_lock_opposite, "Lock Opp Edge");
+                    });
+                    ui.columns(2, |c| {
+                        if accent_button(&mut c[0], "Match [B] → [A]", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() {
+                            self.run_action("class_a_match");
+                        }
+                        if soft_button(&mut c[1], "Analyze Seam", GREEN).clicked() {
+                            self.run_action("class_a_analyze");
+                        }
+                    });
+                    hairline(ui, theme);
+                    self.show_class_a_seam_diagnostics_card(ui, theme);
+                    return;
+                }
                 section_header(ui, "Boolean / Join (Q)", None);
                 theme.metric_frame().show(ui, |ui| {
                     ui.horizontal(|ui| { ui.label(RichText::new("[A]").color(theme.accent).strong()); ui.label(&a.name); rep_pill(ui, a.kind.rep_info()); });
@@ -3379,13 +3557,19 @@ impl StudioApp {
                         }
                     });
                 }
-                BodyKind::BezierGroup { continuity, .. } => {
-                    section_header(ui, "Class-A Continuity & Edge Align", None);
+                BodyKind::BezierGroup { patches, continuity } => {
+                    let (du, dv) = patches.first().map(|p| (p.deg_u(), p.deg_v())).unwrap_or((0, 0));
+                    section_header(
+                        ui,
+                        "Class-A Continuity & Edge Align",
+                        Some((&format!("Deg {du}×{dv}"), ORANGE)),
+                    );
                     ui.columns(5, |c| {
                         for (i, lv) in ["RAW", "G0", "G1", "G2", "G3"].into_iter().enumerate() {
                             let act = continuity == lv;
                             if toggle_button(&mut c[i], theme, lv, act, ORANGE).clicked() {
                                 self.exec_cmd(&format!(r#"{{"op":"align_class_a","id":{},"continuity":"{lv}","mode":"asymmetric","fair":true}}"#, b.id), false);
+                                let _ = self.eng.class_a.analyze_selection(&self.doc, &self.selected_ids);
                             }
                         }
                     });
@@ -3393,21 +3577,97 @@ impl StudioApp {
                         for (i, (m, lbl)) in [("asymmetric", "Asym"), ("symmetric", "Symmetric"), ("collinear", "Collinear")].into_iter().enumerate() {
                             if c[i].button(lbl).clicked() {
                                 self.exec_cmd(&format!(r#"{{"op":"align_class_a","id":{},"continuity":"{continuity}","mode":"{m}","fair":true}}"#, b.id), false);
+                                let _ = self.eng.class_a.analyze_selection(&self.doc, &self.selected_ids);
+                            }
+                        }
+                    });
+
+                    section_header(ui, "Variational Fairing & Degree", None);
+                    ui.columns(5, |c| {
+                        for (i, lbl) in ["Free", "G0", "G1", "G2", "G3"].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, lbl, self.eng.class_a.fair_lock_rows == i, GREEN).clicked() {
+                                self.eng.class_a.fair_lock_rows = i;
                             }
                         }
                     });
                     ui.columns(2, |c| {
-                        if accent_button(&mut c[0], "Thicken Sheet", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() { self.open_tool(CreateTool::Thicken); }
-                        if soft_button(&mut c[1], "Combs", TEAL).clicked() { self.show_combs = !self.show_combs; }
+                        if accent_button(&mut c[0], "Fair Surface", GREEN, StudioTheme::contrast_ink(GREEN)).clicked() {
+                            self.run_action("class_a_fair");
+                        }
+                        if soft_button(&mut c[1], "Analyze Seam", TEAL).clicked() {
+                            self.run_action("class_a_analyze");
+                        }
                     });
+                    ui.columns(4, |c| {
+                        if c[0].button("+1 U").clicked() {
+                            self.exec_cmd(&format!(r#"{{"op":"elevate_class_a","id":{},"add_u":1}}"#, b.id), false);
+                        }
+                        if c[1].button("+1 V").clicked() {
+                            self.exec_cmd(&format!(r#"{{"op":"elevate_class_a","id":{},"add_v":1}}"#, b.id), false);
+                        }
+                        if c[2].button("5×5").clicked() {
+                            self.exec_cmd(&format!(r#"{{"op":"elevate_class_a","id":{},"deg_u":5,"deg_v":5}}"#, b.id), false);
+                        }
+                        if c[3].button("7×5").clicked() {
+                            self.exec_cmd(&format!(r#"{{"op":"elevate_class_a","id":{},"deg_u":7,"deg_v":5}}"#, b.id), false);
+                        }
+                    });
+                    ui.columns(2, |c| {
+                        if accent_button(&mut c[0], "Thicken Sheet", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() { self.open_tool(CreateTool::Thicken); }
+                        if soft_button(&mut c[1], if self.show_combs { "Hide Combs" } else { "Combs" }, TEAL).clicked() { self.show_combs = !self.show_combs; }
+                    });
+                    hairline(ui, theme);
+                    self.show_class_a_seam_diagnostics_card(ui, theme);
                 }
-                BodyKind::MultiSided { .. } => {
-                    section_header(ui, "Live Multi-Sided xNURBS Sculpt", None);
+                BodyKind::MultiSided { patch, continuity, .. } => {
+                    let (n_sides, loop_gap, g1_c, g2_c) = patch.boundary_loop_report();
+                    section_header(
+                        ui,
+                        "Live Multi-Sided xNURBS Sculpt",
+                        Some((&format!("{n_sides}-Side {continuity}"), VIOLET)),
+                    );
+                    theme.metric_frame().show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Loop: {n_sides} edges · Gap: {loop_gap:.2e} · G1: {g1_c}/{n_sides} · G2: {g2_c}/{n_sides}"
+                            ))
+                            .monospace()
+                            .size(9.5)
+                            .color(if loop_gap < 1e-3 { GREEN } else { GOLD }),
+                        );
+                    });
+                    ui.columns(3, |c| {
+                        for (i, lv) in ["G0", "G1", "G2"].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, lv, continuity == lv, ORANGE).clicked() {
+                                self.exec_cmd(
+                                    &format!(
+                                        r#"{{"op":"update_multisided","id":{},"bubble":{:.3},"fullness":{:.3},"continuity":"{lv}"}}"#,
+                                        b.id, self.params.ms_bubble, self.params.ms_fullness
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
+                    });
                     let mut ch = ui.add(egui::Slider::new(&mut self.params.ms_bubble, -1.5..=1.8).text("Bubble Dome")).changed();
                     ch |= ui.add(egui::Slider::new(&mut self.params.ms_fullness, 0.15..=1.2).text("Tension")).changed();
+                    ui.add(egui::Slider::new(&mut self.eng.class_a.ms_tangent_scale, 0.4..=2.0).text("Ribbon Scale"));
                     if ch || accent_button(ui, "Apply xNURBS Update", theme.accent, theme.accent_ink).clicked() {
                         self.exec_cmd(
-                            &format!(r#"{{"op":"update_multisided","id":{},"bubble":{:.3},"fullness":{:.3}}}"#, b.id, self.params.ms_bubble, self.params.ms_fullness),
+                            &format!(
+                                r#"{{"op":"update_multisided","id":{},"bubble":{:.3},"fullness":{:.3},"tangent_scale":{:.3}}}"#,
+                                b.id, self.params.ms_bubble, self.params.ms_fullness, self.eng.class_a.ms_tangent_scale
+                            ),
+                            false,
+                        );
+                        self.eng.class_a.ms_tangent_scale = 1.0;
+                    }
+                    if soft_button(ui, "Optimize Biharmonic Center", GREEN).clicked() {
+                        self.exec_cmd(
+                            &format!(
+                                r#"{{"op":"update_multisided","id":{},"bubble":{:.3},"fullness":{:.3},"optimize":true}}"#,
+                                b.id, self.params.ms_bubble, self.params.ms_fullness
+                            ),
                             false,
                         );
                     }
@@ -3418,8 +3678,15 @@ impl StudioApp {
                         if accent_button(&mut c[1], "Thicken Sheet", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked() { self.open_tool(CreateTool::Thicken); }
                     });
                     ui.columns(2, |c| {
-                        if c[0].button("Unjoin Sheets").clicked() { self.run_action("unjoin"); }
-                        if soft_button(&mut c[1], "Combs", TEAL).clicked() { self.show_combs = !self.show_combs; }
+                        if soft_button(&mut c[0], "Promote -> Class-A", GREEN).clicked() { self.run_action("class_a_promote"); }
+                        if soft_button(&mut c[1], "Analyze Seam", TEAL).clicked() { self.run_action("class_a_analyze"); }
+                    });
+                    ui.columns(3, |c| {
+                        if c[0].button("Unjoin").clicked() { self.run_action("unjoin"); }
+                        if toggle_button(&mut c[1], theme, "Combs", self.show_combs, TEAL).clicked() { self.show_combs = !self.show_combs; }
+                        if toggle_button(&mut c[2], theme, "Iso-Grid", self.eng.class_a.show_iso_grid, GOLD).clicked() {
+                            self.run_action("toggle_iso_grid");
+                        }
                     });
                 }
                 BodyKind::SubdCage { levels, polynomial, .. } => {
@@ -3506,7 +3773,14 @@ impl StudioApp {
             return;
         }
 
-        // 8. Clean Minimalist Direct-Modeling Quick Guide
+        // 8. Active Class-A Continuity Diagnostics (when triggered with no body selected)
+        if !self.eng.class_a.seam_reports.is_empty() {
+            card_header_band(ui, theme, "Class-A Seam Diagnostics", Some(("G0–G3", GREEN)));
+            self.show_class_a_seam_diagnostics_card(ui, theme);
+            return;
+        }
+
+        // 9. Clean Minimalist Direct-Modeling Quick Guide
         card_header_band(ui, theme, "Aether Studio · wgpu + egui", Some(("4× MSAA", GREEN)));
         ui.label(
             RichText::new(
@@ -3531,6 +3805,133 @@ impl StudioApp {
         ui.columns(2, |c| {
             if c[0].button("Rep Colors (T)").clicked() { self.run_action("toggle_rep"); }
             if c[1].button("2D .SVG Drawing").clicked() { self.export_file_dialog("svg"); }
+        });
+    }
+
+    /// Reusable Class-A Seam Continuity Diagnostics, Reflection Shaders & 3D Comb Cockpit.
+    pub(crate) fn show_class_a_seam_diagnostics_card(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        section_header(ui, "Class-A Seam Continuity & Reflection", Some(("Live 3D", TEAL)));
+        ui.columns(4, |c| {
+            for (i, (lv, lbl)) in [
+                (Continuity::G0, "G0"),
+                (Continuity::G1, "G1"),
+                (Continuity::G2, "G2"),
+                (Continuity::G3, "G3"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if toggle_button(&mut c[i], theme, lbl, self.eng.class_a.target_level == lv, TEAL).clicked() {
+                    self.eng.class_a.target_level = lv;
+                }
+            }
+        });
+        ui.columns(2, |c| {
+            if soft_button(&mut c[0], "Analyze Seams", GREEN).clicked() {
+                self.run_action("class_a_analyze");
+            }
+            if c[1].button("Clear Overlays").clicked() {
+                self.eng.class_a.clear_seams();
+            }
+        });
+
+        let mut select_seam_bodies: Option<(u64, u64)> = None;
+        for seam in &self.eng.class_a.seam_reports {
+            let s = seam.report.summary;
+            let grade = seam.report.achieved_engineering_grade();
+            let pass_target = seam.report.meets_engineering_grade(self.eng.class_a.target_level);
+            let border_col = if pass_target { GREEN } else { RED };
+            egui::Frame::NONE
+                .fill(theme.card_bg)
+                .stroke(Stroke::new(1.0, border_col))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let lbl = if seam.body_a == seam.body_b {
+                            format!("{} (#{})", seam.label, seam.body_a)
+                        } else {
+                            format!("{} (#{}↔#{})", seam.label, seam.body_a, seam.body_b)
+                        };
+                        if ui
+                            .add(egui::Label::new(RichText::new(lbl).strong().size(9.6).color(theme.text)).sense(egui::Sense::click()))
+                            .on_hover_text("Click to select seam body/pair")
+                            .clicked()
+                        {
+                            select_seam_bodies = Some((seam.body_a, seam.body_b));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        for (lv, lbl) in [
+                            (Continuity::G0, "G0"),
+                            (Continuity::G1, "G1"),
+                            (Continuity::G2, "G2"),
+                            (Continuity::G3, "G3"),
+                        ] {
+                            let ok = grade.is_some_and(|g| g >= lv);
+                            let col = if ok { GREEN } else { RED };
+                            ui.label(
+                                RichText::new(format!("{lbl}{}", if ok { "✓" } else { "✗" }))
+                                    .monospace()
+                                    .strong()
+                                    .size(9.5)
+                                    .color(col),
+                            );
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "Gap: {:.2e}  ·  G1: {:.3}°\nG2 Δκ_n: {:.2e}  ·  G3 Δdκ: {:.2e}",
+                            s.max_position_gap,
+                            s.max_normal_angle_deg,
+                            s.max_normal_curvature_diff,
+                            s.max_cross_curvature_rate_diff
+                        ))
+                        .monospace()
+                        .size(9.2)
+                        .color(theme.muted),
+                    );
+                });
+        }
+        if let Some((a, b)) = select_seam_bodies {
+            self.selected_ids = if a == b { vec![a] } else { vec![a, b] };
+        }
+
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.eng.class_a.show_seam_overlay, "3D Combs");
+            ui.checkbox(&mut self.eng.class_a.show_iso_grid, "U/V Iso-Grid");
+        });
+        ui.columns(4, |c| {
+            for (i, m) in SeamCombMetric::ALL.into_iter().enumerate() {
+                if toggle_button(&mut c[i], theme, m.label(), self.eng.class_a.comb_metric == m, ACCENT).clicked() {
+                    self.eng.class_a.comb_metric = m;
+                }
+            }
+        });
+        ui.add(egui::Slider::new(&mut self.eng.class_a.comb_scale, 0.2..=4.0).text("Comb Scale"));
+
+        ui.columns(4, |c| {
+            if toggle_button(&mut c[0], theme, "Zebra", self.shader_mode == 1, VIOLET).clicked() {
+                self.shader_mode = if self.shader_mode == 1 { 0 } else { 1 };
+            }
+            if toggle_button(&mut c[1], theme, "Isophote", self.shader_mode == 12, TEAL).clicked() {
+                self.run_action("sh_12");
+            }
+            if toggle_button(&mut c[2], theme, "Gauss K", self.shader_mode == 3, ORANGE).clicked() {
+                self.shader_mode = if self.shader_mode == 3 { 0 } else { 3 };
+            }
+            if toggle_button(&mut c[3], theme, "Mean H", self.shader_mode == 9, GOLD).clicked() {
+                self.shader_mode = if self.shader_mode == 9 { 0 } else { 9 };
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut self.eng.class_a.zebra_freq).range(4.0..=48.0).speed(0.5).prefix("Z-Freq: "));
+            ui.add(egui::DragValue::new(&mut self.eng.class_a.zebra_angle_deg).range(0.0..=180.0).speed(1.0).prefix("Ang: ").suffix("°"));
+            ui.checkbox(&mut self.eng.class_a.zebra_animate, "Sweep");
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut self.eng.class_a.isophote_freq).range(4.0..=36.0).speed(0.5).prefix("Iso: "));
+            ui.add(egui::DragValue::new(&mut self.eng.class_a.curv_gain).range(0.15..=6.0).speed(0.05).prefix("K-Gain: "));
         });
     }
 

@@ -1159,6 +1159,12 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::ClassA, Some(IconAccent::Orange), "Class-A", self.create_tool == Some(CreateTool::ClassA), "Class-A G3 Fender Surface Pair").clicked() {
                                                         pending_tool = Some(CreateTool::ClassA);
                                                     }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CoonsSquare, Some(IconAccent::Teal), "Match", false, "Match Selected Class-A / NURBS Surface Seam (G0–G3)").clicked() {
+                                                        pending_action = Some("class_a_match");
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Spline, Some(IconAccent::Green), "Fair", false, "Variational Thin-Plate Energy Fairing (Locks G2 Boundaries)").clicked() {
+                                                        pending_action = Some("class_a_fair");
+                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Subd, Some(IconAccent::Gold), "SubD", self.create_tool == Some(CreateTool::Subd), "Catmull-Clark SubD -> Exact NURBS").clicked() {
                                                         pending_tool = Some(CreateTool::Subd);
                                                     }
@@ -1171,11 +1177,20 @@ impl StudioApp {
                                                 });
                                                 ribbon_group_divider(ui, &theme);
                                                 ribbon_group(ui, &theme, Some("Analyze"), "Analyze", &mut open_group, &mut open_x, |ui| {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Green), "Continuity", !self.eng.class_a.seam_reports.is_empty(), "Analyze Live G0/G1/G2/G3 Boundary Seam Continuity").clicked() {
+                                                        pending_action = Some("class_a_analyze");
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatDisplay, Some(IconAccent::Violet), "Zebra", self.shader_mode == 1, "Toggle Rotatable GPU Zebra Reflection Stripes").clicked() {
+                                                        self.shader_mode = if self.shader_mode == 1 { 0 } else { 1 };
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::DrawingHlr, Some(IconAccent::Blue), "Isophotes", self.shader_mode == 12, "Toggle Real-Time GPU Class-A Isophote Contour Lines").clicked() {
+                                                        pending_action = Some("sh_12");
+                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::CurvatureComb, Some(IconAccent::Teal), "Combs", self.show_combs, "Toggle Auto-Scale 3D Curvature Combs").clicked() {
                                                         pending_action = Some("toggle_combs");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatDisplay, Some(IconAccent::Violet), "Zebra", self.shader_mode == 1, "Toggle Zebra Reflection Stripes").clicked() {
-                                                        self.shader_mode = if self.shader_mode == 1 { 0 } else { 1 };
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatWireframe, Some(IconAccent::Gold), "Iso-Grid", self.eng.class_a.show_iso_grid, "Toggle Parametric U/V Surface Iso-Curve Grid").clicked() {
+                                                        pending_action = Some("toggle_iso_grid");
                                                     }
                                                 });
                                             }
@@ -1558,11 +1573,20 @@ impl StudioApp {
                             }
                         }
                         "Analyze" => {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::MeasureDist, "Class-A Seam Continuity Check (G0–G3)", "") {
+                                *pending_action = Some("class_a_analyze");
+                            }
                             if dropdown_cmd_row(ui, theme, StudioIcon::CurvatureComb, "Toggle 3D Curvature Combs", "") {
                                 *pending_action = Some("toggle_combs");
                             }
+                            if dropdown_cmd_row(ui, theme, StudioIcon::FlatWireframe, "Toggle Parametric U/V Iso-Grid", "") {
+                                *pending_action = Some("toggle_iso_grid");
+                            }
                             if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Zebra Reflection Stripes", "") {
                                 *pending_action = Some("sh_1");
+                            }
+                            if dropdown_cmd_row(ui, theme, StudioIcon::DrawingHlr, "Isophote Reflection Contours", "") {
+                                *pending_action = Some("sh_12");
                             }
                             if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Gaussian Curvature K", "") {
                                 *pending_action = Some("sh_3");

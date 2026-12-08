@@ -585,6 +585,7 @@ impl StudioApp {
             || self.picked_face.is_some()
             || self.picked_edges.is_some()
             || self.picked_cv.is_some()
+            || !self.eng.class_a.seam_reports.is_empty()
             || self.eng.workbench != ActiveWorkbench::Modeling
     }
 
@@ -2018,6 +2019,10 @@ impl StudioApp {
             clip_pos: self.section_pos,
             clip_sign: self.section_sign,
             draft_min_deg: self.eng.inspect.min_draft_deg as f32,
+            zebra_freq: self.eng.class_a.zebra_freq,
+            zebra_angle_deg: self.eng.class_a.effective_zebra_angle(elapsed),
+            curv_gain: self.eng.class_a.curv_gain,
+            isophote_freq: self.eng.class_a.isophote_freq,
             backdrop_center: theme.viewport_center,
             backdrop_edge: theme.viewport_edge,
             grid_color: theme.grid_col,
@@ -3458,10 +3463,13 @@ impl eframe::App for StudioApp {
             && (self.eng.fea.animate_load
                 || (self.eng.fea.contour_field == crate::workbenches::FeaContourField::ModalMode
                     && !self.eng.fea.modal_results.is_empty()));
+        let zebra_animating =
+            self.eng.class_a.zebra_animate && matches!(self.shader_mode, 1 | 12);
         if cam_animating
             || self.cam.is_animating()
             || cam_sim_active
             || fea_animating
+            || zebra_animating
             || self.fail_flash.is_some()
             || self.modal.is_some()
             || self.sketch.open
@@ -5553,5 +5561,168 @@ mod tests {
         assert!(reloaded.exec_cmd(r#"{"op":"create_box","w":1.0,"d":1.0,"h":1.0,"x":0,"y":0,"z":5}"#, false));
         let newest_id = reloaded.doc.bodies.last().unwrap().id;
         assert!(newest_id > id3, "next_id must stay above max restored ID ({id3}), got {newest_id}");
+    }
+
+    #[test]
+    fn class_a_surfacing_continuity_analyzer_cross_body_match_fairing_isophotes_and_xnurbs_upgrade() {
+        use crate::document::BodyKind;
+        use crate::project_io::encode_project_v4_bytes;
+        use crate::workbenches::{ActiveWorkbench, SeamCombMetric};
+        use kernel_class_a::Continuity;
+
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+
+        // 1. Live Class-A G0-G3 Seam Continuity Analyzer + Variational Fairing + Degree Elevation
+        assert!(app.exec_cmd(
+            r#"{"op":"create_class_a","crown_a":0.35,"crown_b":-0.65,"continuity":"RAW","fair":false}"#,
+            false
+        ));
+        let ca_id = app.doc.bodies.last().unwrap().id;
+        app.selected_ids = vec![ca_id];
+
+        let raw_msg = app.eng.class_a.analyze_selection(&app.doc, &app.selected_ids).expect("RAW seam check");
+        assert_eq!(app.eng.class_a.seam_reports.len(), 1);
+        assert!(
+            !app.eng.class_a.seam_reports[0].report.meets_engineering_grade(Continuity::G2),
+            "Unaligned RAW pair must fail G2 check: {raw_msg}"
+        );
+
+        // Align to G3 -> must achieve G3 PASS across all 36 stations!
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"align_class_a","id":{ca_id},"continuity":"G3","mode":"asymmetric","fair":true}}"#),
+            false
+        ));
+        let g3_msg = app.eng.class_a.analyze_selection(&app.doc, &app.selected_ids).expect("G3 seam check");
+        assert!(g3_msg.contains("G3 PASS"), "Expected G3 PASS after alignment, got {g3_msg}");
+        assert!(app.eng.class_a.seam_reports[0].report.meets_engineering_grade(Continuity::G3));
+
+        // Elevate to Deg 7x7, run Thin-Plate Variational Fairing locking G2 boundaries (3 rows)
+        assert!(app.exec_cmd(&format!(r#"{{"op":"elevate_class_a","id":{ca_id},"deg_u":7,"deg_v":7}}"#), false));
+        if let BodyKind::BezierGroup { patches, .. } = &app.doc.bodies.iter().find(|b| b.id == ca_id).unwrap().kind {
+            assert_eq!((patches[0].deg_u(), patches[0].deg_v()), (7, 7));
+        } else {
+            panic!("Expected BezierGroup");
+        }
+        assert!(app.exec_cmd(&format!(r#"{{"op":"fair_class_a","id":{ca_id},"lock_rows":3}}"#), false));
+        assert!(app.doc.last_message.contains("Faired Class-A") && app.doc.last_message.contains("free CVs"));
+        app.eng.class_a.analyze_selection(&app.doc, &app.selected_ids).expect("post-fair seam check");
+        assert!(
+            app.eng.class_a.seam_reports[0].report.meets_engineering_grade(Continuity::G2),
+            "Locking 3 boundary rows during fairing must preserve G2 seam continuity"
+        );
+
+        // 2. NURBS -> Class-A Single-Span Promotion + Cross-Body Patch Matching (auto closest-edge detection!)
+        assert!(app.exec_cmd(r#"{"op":"create_curve","kind":"spline","z":0.0}"#, false));
+        let c1 = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(r#"{"op":"create_curve","kind":"spline","z":2.2}"#, false));
+        let c2 = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(&format!(r#"{{"op":"loft","ids":[{c1},{c2}]}}"#), false));
+        let loft_a = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(&format!(r#"{{"op":"promote_to_class_a","id":{loft_a},"deg_u":5,"deg_v":5}}"#), false));
+        assert!(matches!(
+            app.doc.bodies.iter().find(|b| b.id == loft_a).unwrap().kind,
+            BodyKind::BezierGroup { .. }
+        ));
+
+        // Duplicate loft_a, translate it away in X to create a visible cross-body gap, then Match [B] -> [A] at G2!
+        assert!(app.exec_cmd(&format!(r#"{{"op":"duplicate","ids":[{loft_a}]}}"#), false));
+        let loft_b = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(&format!(r#"{{"op":"translate","ids":[{loft_b}],"dx":5.2,"dy":0.0,"dz":0.4}}"#), false));
+        app.selected_ids = vec![loft_a, loft_b];
+        app.eng.class_a.analyze_selection(&app.doc, &app.selected_ids).expect("cross-body gap check");
+        assert!(
+            app.eng.class_a.seam_reports[0].report.summary.max_position_gap > 0.2,
+            "Offset patch pair must initially have a measurable gap"
+        );
+        app.eng.class_a.match_continuity = Continuity::G2;
+        app.run_action("class_a_match");
+        assert!(
+            app.eng.class_a.seam_reports[0].report.meets_engineering_grade(Continuity::G2),
+            "Cross-body Match [B] -> [A] must achieve exact G2 continuity: {:?}",
+            app.eng.class_a.seam_reports[0].report.summary
+        );
+
+        // 3. Live Multi-Sided xNURBS Continuity Upgrade (G0 -> G2), Ribbon Scaling & Biharmonic Center Optimization
+        assert!(app.exec_cmd(r#"{"op":"xnurbs_patch","sides":5,"continuity":"G0","bubble":0.5,"tension":0.55}"#, false));
+        let xn_id = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"update_multisided","id":{xn_id},"bubble":0.7,"fullness":0.6,"continuity":"G2","tangent_scale":1.2,"optimize":true}}"#),
+            false
+        ));
+        assert!(app.doc.last_message.contains("G2=5/5"), "msg={}", app.doc.last_message);
+
+        // 4. GPU Isophote Shader (mode 12), Custom Zebra Freq/Angle, Curvature Legend, Iso-Grid & v4 Persistence
+        app.run_action("sh_12");
+        assert_eq!(app.shader_mode, 12);
+        app.run_action("toggle_iso_grid");
+        assert!(app.eng.class_a.show_iso_grid);
+        app.eng.class_a.zebra_freq = 24.0;
+        app.eng.class_a.zebra_angle_deg = 45.0;
+        app.eng.class_a.curv_gain = 2.5;
+        app.eng.class_a.isophote_freq = 18.0;
+        app.eng.class_a.comb_metric = SeamCombMetric::TangentAngle;
+
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let frame = app.build_viewport_frame(vp_rect);
+        assert_eq!(frame.shader_mode, 12);
+        assert!((frame.zebra_freq - 24.0).abs() < 1e-5);
+        assert!((frame.zebra_angle_deg - 45.0).abs() < 1e-5);
+        assert!((frame.curv_gain - 2.5).abs() < 1e-5);
+        assert!((frame.isophote_freq - 18.0).abs() < 1e-5);
+        assert!(frame.dyn_lines.len() >= 2, "Must emit 3D seam continuity overlay + U/V iso-grid lines");
+        assert!(!frame.dyn_points.is_empty(), "Must emit worst-deviation station pin");
+
+        let k_leg = app.eng.active_contour_legend(3).expect("Gaussian K legend");
+        assert!(k_leg.title.contains("Gaussian") && k_leg.badge.as_ref().unwrap().0.contains("2.50"));
+
+        // Verify Class-A diagnostics persist cleanly across .aetherproj v4 save/load
+        let v4_bytes = encode_project_v4_bytes(
+            &app.doc,
+            &app.cam,
+            &app.named_views,
+            &app.eng.formulas.rows,
+            Some(&app.eng),
+        )
+        .expect("encode v4 with Class-A diagnostics");
+        let mut reloaded = StudioApp::new_headless();
+        reloaded.load_project_bytes("ClassAV4", &v4_bytes).expect("reload v4");
+        assert!((reloaded.eng.class_a.zebra_freq - 24.0).abs() < 1e-5);
+        assert!((reloaded.eng.class_a.zebra_angle_deg - 45.0).abs() < 1e-5);
+        assert!((reloaded.eng.class_a.curv_gain - 2.5).abs() < 1e-5);
+        assert!((reloaded.eng.class_a.isophote_freq - 18.0).abs() < 1e-5);
+        assert!(reloaded.eng.class_a.show_iso_grid);
+        assert_eq!(reloaded.eng.class_a.comb_metric, SeamCombMetric::TangentAngle);
+
+        // 5. Headless egui pass across Surface Ribbon, Cross-Body Match, BezierGroup, MultiSided & Inspect Cockpit
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        app.select_ribbon_tab(RibbonTab::Surface);
+        for sel in [vec![loft_a, loft_b], vec![ca_id], vec![xn_id]] {
+            app.selected_ids = sel;
+            let input = egui::RawInput {
+                screen_rect: Some(vp_rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let c = ui.ctx().clone();
+                app.show_solidcraft_ribbon(&c);
+                app.show_inspector(&c);
+            });
+            assert!(!out.shapes.is_empty(), "Class-A UI pass must emit shapes cleanly");
+            out.textures_delta.clear();
+        }
+        app.set_workbench(ActiveWorkbench::Inspect);
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            app.show_inspector(&c);
+        });
+        assert!(!out.shapes.is_empty(), "Inspect cockpit with Class-A diagnostics must emit shapes cleanly");
+        out.textures_delta.clear();
     }
 }

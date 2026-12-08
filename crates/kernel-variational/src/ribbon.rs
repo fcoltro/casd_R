@@ -378,6 +378,80 @@ impl MultiSidedPatch {
             self.center_point = num / den;
         }
     }
+
+    /// Switches boundary continuity order across all `N` ribbons (`G0`, `G1`, or `G2`),
+    /// synthesizing smooth inward cross-tangent / cross-curvature ribbons when upgrading from G0/G1.
+    pub fn set_continuity_order(&mut self, level: Continuity) {
+        let clamped = match level {
+            Continuity::G0 => Continuity::G0,
+            Continuity::G1 => Continuity::G1,
+            Continuity::G2 | Continuity::G3 => Continuity::G2,
+        };
+        let center = self.center_point;
+        for r in &mut self.ribbons {
+            r.continuity = clamped;
+            if clamped >= Continuity::G1 && r.cross_d1.is_none() {
+                let cps = r.position.control_points();
+                let d1_pts: Vec<DVec3> = cps.iter().map(|&p| (center - p) * 0.65).collect();
+                if let Ok(c) = BezierCurve::new(d1_pts) {
+                    r.cross_d1 = Some(c);
+                }
+            }
+            if clamped >= Continuity::G2 && r.cross_d2.is_none() {
+                let d2_pts = if let Some(d1) = &r.cross_d1 {
+                    d1.control_points().iter().map(|&v| -v * 0.25).collect()
+                } else {
+                    vec![DVec3::ZERO; 2]
+                };
+                if let Ok(c) = BezierCurve::new(d2_pts) {
+                    r.cross_d2 = Some(c);
+                }
+            }
+        }
+    }
+
+    /// Scales inward cross-boundary tangent ribbons globally (`side_idx == None`) or on a single
+    /// edge (`Some(i)`), maintaining quadratic `s²` scaling on `cross_d2` for consistent G2 flow.
+    pub fn scale_ribbon_tangents(&mut self, side_idx: Option<usize>, factor: f64) {
+        let s = factor.clamp(0.15, 3.0);
+        for (idx, r) in self.ribbons.iter_mut().enumerate() {
+            if let Some(target) = side_idx
+                && idx != target
+            {
+                continue;
+            }
+            if let Some(d1) = &mut r.cross_d1 {
+                for p in d1.control_points_mut() {
+                    *p = *p * s;
+                }
+            }
+            if let Some(d2) = &mut r.cross_d2 {
+                for p in d2.control_points_mut() {
+                    *p = *p * (s * s);
+                }
+            }
+        }
+    }
+
+    /// Reports `(sides, max_corner_gap, g1_or_higher_count, g2_count)` across the closed N-gon loop.
+    pub fn boundary_loop_report(&self) -> (usize, f64, usize, usize) {
+        let n = self.ribbons.len();
+        let mut max_gap = 0.0_f64;
+        let mut g1_cnt = 0usize;
+        let mut g2_cnt = 0usize;
+        for i in 0..n {
+            let p_end = self.ribbons[i].position.evaluate(1.0).point;
+            let p_next = self.ribbons[(i + 1) % n].position.evaluate(0.0).point;
+            max_gap = max_gap.max((p_end - p_next).length());
+            if self.ribbons[i].continuity >= Continuity::G1 && self.ribbons[i].cross_d1.is_some() {
+                g1_cnt += 1;
+            }
+            if self.ribbons[i].continuity >= Continuity::G2 && self.ribbons[i].cross_d2.is_some() {
+                g2_cnt += 1;
+            }
+        }
+        (n, max_gap, g1_cnt, g2_cnt)
+    }
 }
 
 #[cfg(test)]
@@ -426,6 +500,33 @@ mod tests {
                     (got - expected).length()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn multisided_live_continuity_upgrade_and_tangent_scaling_preserve_boundaries() {
+        let mut patch = make_pentagonal_hole();
+        patch.set_continuity_order(Continuity::G2);
+        let (sides, gap, g1_cnt, g2_cnt) = patch.boundary_loop_report();
+        assert_eq!(sides, 5);
+        assert!(gap < 1e-10);
+        assert_eq!(g1_cnt, 5);
+        assert_eq!(g2_cnt, 5);
+
+        let mid_before = patch.evaluate_point(DVec2::new(0.25, 0.15));
+        patch.scale_ribbon_tangents(None, 1.35);
+        let mid_after = patch.evaluate_point(DVec2::new(0.25, 0.15));
+        assert!((mid_before - mid_after).length() > 1e-4, "Ribbon scaling must sculpt interior");
+
+        // Boundaries stay strictly interpolated after scaling & switching to G0
+        patch.set_continuity_order(Continuity::G0);
+        let (_, _, g1_after, g2_after) = patch.boundary_loop_report();
+        assert_eq!(g1_after, 0);
+        assert_eq!(g2_after, 0);
+        for side in 0..5 {
+            let got = patch.evaluate_point(patch.domain().edge_point(side, 0.5));
+            let expected = patch.ribbons()[side].position.evaluate(0.5).point;
+            assert!((got - expected).length() < 1e-10);
         }
     }
 }
