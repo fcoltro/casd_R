@@ -1,6 +1,7 @@
 mod app;
 mod camera;
 mod document;
+mod features;
 mod icons;
 mod measure;
 mod menubar;

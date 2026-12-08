@@ -7,8 +7,9 @@ use crate::app::{
     CreateTool, ModalAxis, ModalKind, OutlinerTab, RepFilter, SelectMode, StudioApp, TopPopover,
 };
 use crate::document::{BodyKind, RepInfo};
+use crate::features::{FeatureRecipe, FeatureStatus};
 use crate::icons::{CadIcon, icon_button, icon_label_button, paint_icon};
-use crate::ribbon::{APP_BAR_H, HISTORY_BAR_H, TOP_CHROME_H};
+use crate::ribbon::{APP_BAR_H, HISTORY_BAR_H, TOP_CHROME_H, icon_for_history_op};
 use crate::svg_icons::{StudioIcon, icon_for_body_kind, paint_studio_icon};
 use crate::theme::{
     ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, ThemePreset, VIOLET,
@@ -20,7 +21,7 @@ use crate::widgets::{
     NavAction, PieItem, ViewportPill, show_radial_pie_menu, show_view_navigator,
     show_viewport_status_pills,
 };
-use crate::workbenches::ActiveWorkbench;
+use crate::workbenches::{ActiveWorkbench, FormulaSheetState, LengthUnit};
 
 struct PaletteCmd {
     cat: &'static str,
@@ -659,18 +660,34 @@ impl StudioApp {
                             });
                         });
 
-                    // Browser | Assets Library segmented tabs
-                    ui.columns(2, |c| {
+                    // Browser | Features | Assets segmented tabs
+                    let feat_n = self.doc.features.len();
+                    let has_feat_err = self.doc.features.iter().any(|f| f.status.is_error());
+                    let feat_tab_lbl = if feat_n > 0 {
+                        format!("Features ({feat_n})")
+                    } else {
+                        "Features".into()
+                    };
+                    ui.columns(3, |c| {
                         let s_act = self.ol_tab == OutlinerTab::Scene;
                         if toggle_button(&mut c[0], &theme, "Browser", s_act, theme.accent).clicked() {
                             self.ol_tab = OutlinerTab::Scene;
                         }
+                        let f_act = self.ol_tab == OutlinerTab::Features;
+                        let f_col = if has_feat_err { RED } else { VIOLET };
+                        if toggle_button(&mut c[1], &theme, &feat_tab_lbl, f_act, f_col).clicked() {
+                            self.ol_tab = OutlinerTab::Features;
+                        }
                         let a_act = self.ol_tab == OutlinerTab::Assets;
-                        if toggle_button(&mut c[1], &theme, "Assets", a_act, TEAL).clicked() {
+                        if toggle_button(&mut c[2], &theme, "Assets", a_act, TEAL).clicked() {
                             self.ol_tab = OutlinerTab::Assets;
                         }
                     });
 
+                    if self.ol_tab == OutlinerTab::Features {
+                        self.show_features_tab(ui, &theme);
+                        return;
+                    }
                     if self.ol_tab == OutlinerTab::Assets {
                         self.show_assets_tab(ui, &theme);
                         return;
@@ -987,6 +1004,7 @@ impl StudioApp {
                     if let Some((bid, add)) = pending_select {
                         self.cancel_modal(true);
                         self.create_tool = None;
+                        self.editing_feature_id = None;
                         self.select_body(bid, add);
                     }
                     if let Some(pos) = pending_ctx_pos {
@@ -1126,6 +1144,274 @@ impl StudioApp {
                     });
                 });
             });
+    }
+
+    fn show_features_tab(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        let is_dark = theme.mode == ThemeMode::Dark;
+        let feat_count = self.doc.features.len();
+        let active_limit = self.doc.rollback_limit.unwrap_or(feat_count).min(feat_count);
+
+        let mut do_rebuild = false;
+        let mut open_edit: Option<u64> = None;
+        let mut toggle_sup: Option<u64> = None;
+        let mut del_feat: Option<u64> = None;
+        let mut set_rollback: Option<Option<usize>> = None;
+
+        ui.horizontal(|ui| {
+            section_header(ui, "Parametric Feature Tree", None);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("↻ Rebuild")
+                    .on_hover_text("Replay all active features & re-evaluate fx formulas")
+                    .clicked()
+                {
+                    do_rebuild = true;
+                }
+                if self.doc.rollback_limit.is_some()
+                    && ui
+                        .small_button(RichText::new("Roll End").color(GOLD))
+                        .on_hover_text("Roll forward past all features")
+                        .clicked()
+                {
+                    set_rollback = Some(None);
+                }
+            });
+        });
+
+        // Base Seed Scene node (rollback step 0)
+        theme.metric_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Base Seed · {} body(s)",
+                        self.doc.feature_seed_bodies.len()
+                    ))
+                    .size(10.2)
+                    .strong()
+                    .color(theme.muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if feat_count > 0
+                        && ui
+                            .small_button("|◀")
+                            .on_hover_text("Roll back before Feature #1")
+                            .clicked()
+                    {
+                        set_rollback = Some(Some(0));
+                    }
+                });
+            });
+        });
+
+        if feat_count == 0 {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "No parametric features recorded yet.\n\nCreate a Box, Cylinder, Sketch Extrude, Fillet, Chamfer, Shell, or Boolean — every step appears here as an editable, formula-bindable feature.",
+                )
+                .size(10.2)
+                .color(theme.muted),
+            );
+        } else {
+            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                if active_limit == 0 {
+                    draw_rollback_divider(ui, GOLD, "Rollback Bar (Seed)");
+                }
+                for (idx, feat) in self.doc.features.iter().enumerate() {
+                    let is_editing = self.editing_feature_id == Some(feat.id);
+                    let is_err = feat.status.is_error();
+                    let is_sup = feat.suppressed;
+                    let is_rolled = matches!(feat.status, FeatureStatus::RolledBack);
+                    let has_fx = feat.has_fx_bindings();
+
+                    let row_bg = if is_err {
+                        Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 28)
+                    } else if is_editing {
+                        Color32::from_rgba_unmultiplied(
+                            theme.accent.r(),
+                            theme.accent.g(),
+                            theme.accent.b(),
+                            36,
+                        )
+                    } else {
+                        theme.row_bg
+                    };
+                    let row_stroke = if is_err {
+                        Stroke::new(1.2, RED)
+                    } else if is_editing {
+                        Stroke::new(1.2, theme.accent)
+                    } else {
+                        Stroke::new(1.0, theme.divider)
+                    };
+
+                    egui::Frame::NONE
+                        .fill(row_bg)
+                        .stroke(row_stroke)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(5, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let (ic_r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                                paint_studio_icon(
+                                    ui,
+                                    ic_r,
+                                    icon_for_history_op(&feat.op),
+                                    None,
+                                    is_dark,
+                                    if is_sup || is_rolled {
+                                        Color32::from_white_alpha(105)
+                                    } else {
+                                        Color32::WHITE
+                                    },
+                                );
+
+                                // Status dot
+                                let (dot_col, dot_tip) = match &feat.status {
+                                    FeatureStatus::Ok => (GREEN, "Active — regenerated cleanly".to_string()),
+                                    FeatureStatus::Suppressed => (ORANGE, "Suppressed — skipped during replay".to_string()),
+                                    FeatureStatus::RolledBack => (GOLD, "Rolled Back — after active rollback bar".to_string()),
+                                    FeatureStatus::Error(e) => (RED, format!("Rebuild Error: {e}")),
+                                };
+                                let (dr, dresp) =
+                                    ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dr.center(), 3.2, dot_col);
+                                dresp.on_hover_text(dot_tip);
+
+                                let name_col = if is_err {
+                                    RED
+                                } else if is_sup || is_rolled {
+                                    theme.muted
+                                } else {
+                                    theme.text
+                                };
+                                let mut rt = RichText::new(format!("{}. {}", idx + 1, feat.name))
+                                    .size(10.5)
+                                    .color(name_col);
+                                if is_sup {
+                                    rt = rt.strikethrough();
+                                }
+                                let lbl_r = ui
+                                    .add_sized(
+                                        Vec2::new(118.0, 17.0),
+                                        egui::Label::new(rt).truncate().sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!(
+                                        "{}\n{}\nClick to Edit Feature",
+                                        feat.recipe.title(),
+                                        feat.summary_text()
+                                    ));
+                                if lbl_r.clicked() {
+                                    open_edit = Some(feat.id);
+                                }
+
+                                if has_fx {
+                                    ui.label(
+                                        RichText::new("fx")
+                                            .monospace()
+                                            .strong()
+                                            .size(9.0)
+                                            .color(TEAL),
+                                    )
+                                    .on_hover_text("Driven by live fx Formula Sheet binding(s)");
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        if icon_button(
+                                            ui,
+                                            theme,
+                                            CadIcon::Close,
+                                            17.0,
+                                            Some(theme.muted),
+                                            false,
+                                            "Delete Feature",
+                                        )
+                                        .clicked()
+                                        {
+                                            del_feat = Some(feat.id);
+                                        }
+                                        let eye_ic = if is_sup {
+                                            CadIcon::EyeOff
+                                        } else {
+                                            CadIcon::Eye
+                                        };
+                                        let eye_tint = if is_sup {
+                                            Some(ORANGE)
+                                        } else {
+                                            Some(theme.text)
+                                        };
+                                        if icon_button(
+                                            ui,
+                                            theme,
+                                            eye_ic,
+                                            17.0,
+                                            eye_tint,
+                                            false,
+                                            if is_sup {
+                                                "Unsuppress Feature"
+                                            } else {
+                                                "Suppress Feature"
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            toggle_sup = Some(feat.id);
+                                        }
+                                    },
+                                );
+                            });
+                            // Compact parameter summary / error line
+                            if let Some(err) = feat.status.error_msg() {
+                                ui.label(RichText::new(format!("⚠ {err}")).size(9.2).color(RED));
+                            } else {
+                                ui.label(
+                                    RichText::new(feat.summary_text())
+                                        .monospace()
+                                        .size(9.1)
+                                        .color(theme.muted),
+                                );
+                            }
+                        });
+
+                    if self.doc.rollback_limit.is_some() && idx + 1 == active_limit {
+                        draw_rollback_divider(ui, GOLD, "Rollback Bar");
+                    }
+                }
+            });
+        }
+
+        if do_rebuild {
+            self.rebuild_parametric_features();
+        }
+        if let Some(fid) = open_edit {
+            self.open_feature_editor(fid);
+        }
+        if let Some(fid) = toggle_sup
+            && let Some((_, err)) = self.doc.toggle_suppress_feature(fid, &self.eng.formulas)
+        {
+            self.sync_doc_changed();
+            self.set_toast(self.doc.last_message.clone(), err > 0);
+        }
+        if let Some(fid) = del_feat
+            && let Some((_, err)) = self.doc.delete_feature(fid, &self.eng.formulas)
+        {
+            if self.editing_feature_id == Some(fid) {
+                self.editing_feature_id = None;
+            }
+            self.sync_doc_changed();
+            self.set_toast(self.doc.last_message.clone(), err > 0);
+        }
+        if let Some(lim) = set_rollback {
+            let (_, err) = self.doc.set_rollback_limit(lim, &self.eng.formulas);
+            self.sync_doc_changed();
+            self.set_toast(self.doc.last_message.clone(), err > 0);
+        }
     }
 
     fn show_assets_tab(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
@@ -1446,6 +1732,8 @@ impl StudioApp {
                                 self.show_measure_inspector(ui, &theme);
                             } else if let Some(tool) = self.create_tool {
                                 self.show_create_tool_inspector(ui, &theme, tool);
+                            } else if let Some(fid) = self.editing_feature_id {
+                                self.show_feature_editor_inspector(ui, &theme, fid);
                             } else if self.eng.workbench != ActiveWorkbench::Modeling {
                                 self.show_workbench_inspector(ui, &theme);
                             } else if !self.measure.pinned.is_empty()
@@ -1461,6 +1749,486 @@ impl StudioApp {
                         });
                 });
             });
+    }
+
+    /// Renders the live Edit Feature dialog inside the Right Context Inspector, supporting
+    /// parameter sliders/drags, persistent `fx` Formula Sheet expression bindings, Suppress,
+    /// Rollback, Delete, and deterministic downstream regeneration.
+    fn show_feature_editor_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &StudioTheme,
+        feat_id: u64,
+    ) {
+        let Some(feat_idx) = self.doc.features.iter().position(|f| f.id == feat_id) else {
+            self.editing_feature_id = None;
+            return;
+        };
+
+        let mut draft = self.doc.features[feat_idx].clone();
+        let unit = self.eng.unit;
+        let formulas = self.eng.formulas.clone();
+
+        let (badge_txt, badge_col) = match &draft.status {
+            FeatureStatus::Ok if draft.has_fx_bindings() => ("fx LIVE", TEAL),
+            FeatureStatus::Ok => ("ACTIVE", GREEN),
+            FeatureStatus::Suppressed => ("SUPPRESSED", ORANGE),
+            FeatureStatus::RolledBack => ("ROLLED BACK", GOLD),
+            FeatureStatus::Error(_) => ("ERROR", RED),
+        };
+        card_header_band(ui, theme, draft.recipe.title(), Some((badge_txt, badge_col)));
+
+        if let Some(err) = draft.status.error_msg() {
+            egui::Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 26))
+                .stroke(Stroke::new(1.0, RED))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(format!("⚠ {err}")).size(10.0).color(RED));
+                });
+            ui.add_space(4.0);
+        }
+
+        let mut dirty_meta = false;
+        let mut commit_rebuild = false;
+        let mut do_toggle_sup = false;
+        let mut do_rollback_here = false;
+        let mut do_delete = false;
+        let mut do_close = false;
+
+        prop_row(ui, theme, "Feature Name", |ui| {
+            let te = ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(152.0));
+            if te.changed() {
+                dirty_meta = true;
+            }
+        });
+
+        hairline(ui, theme);
+        section_header(ui, "Parameters & Live fx Bindings", None);
+
+        let salt_base = format!("feat_{feat_id}");
+        match &mut draft.recipe {
+            FeatureRecipe::CreateBox { w, d, h, x, y, z } => {
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Width (X)", "w", w, 0.2..=30.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Depth (Y)", "d", d, 0.2..=30.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Height (Z)", "h", h, 0.2..=30.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                hairline(ui, theme);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Center X", "x", x, -25.0..=25.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Center Y", "y", y, -25.0..=25.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Base Z", "z", z, -25.0..=25.0, unit, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::CreateCylinder { r, h, x, y, z } => {
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Radius", "r", r, 0.15..=15.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Height", "h", h, 0.2..=30.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                hairline(ui, theme);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Center X", "x", x, -25.0..=25.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Center Y", "y", y, -25.0..=25.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Base Z", "z", z, -25.0..=25.0, unit, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::CreateSphere { r, x, y, z } => {
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Radius", "r", r, 0.2..=15.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                hairline(ui, theme);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Center X", "x", x, -25.0..=25.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Center Y", "y", y, -25.0..=25.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Center Z", "z", z, -25.0..=25.0, unit, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::FilletEdges {
+                body_id,
+                edges,
+                radius,
+                segments,
+            } => {
+                prop_row(ui, theme, "Target", |ui| {
+                    ui.label(RichText::new(format!("Body #{body_id} · {} edge(s)", edges.len())).monospace().size(10.2));
+                });
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Radius", "radius", radius, 0.02..=5.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                prop_row(ui, theme, "Segments", |ui| {
+                    let r = ui.add(egui::Slider::new(segments, 6..=24));
+                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                        commit_rebuild = true;
+                    }
+                });
+            }
+            FeatureRecipe::ChamferEdges {
+                body_id,
+                edges,
+                d1,
+                d2,
+            } => {
+                prop_row(ui, theme, "Target", |ui| {
+                    ui.label(RichText::new(format!("Body #{body_id} · {} edge(s)", edges.len())).monospace().size(10.2));
+                });
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Dist 1", "d1", d1, 0.02..=5.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Dist 2", "d2", d2, 0.02..=5.0, unit, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::PushPull {
+                body_id,
+                face_index,
+                distance,
+            } => {
+                prop_row(ui, theme, "Target", |ui| {
+                    ui.label(RichText::new(format!("Body #{body_id} · Face #{face_index}")).monospace().size(10.2));
+                });
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Offset", "distance", distance, -10.0..=10.0, unit, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::Shell {
+                body_id,
+                face_indices,
+                thickness,
+            } => {
+                prop_row(ui, theme, "Target", |ui| {
+                    ui.label(RichText::new(format!("Body #{body_id} · {} open face(s)", face_indices.len())).monospace().size(10.2));
+                });
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Wall Thick", "thickness", thickness, 0.05..=2.0, unit, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::DraftFace {
+                body_id,
+                face_index,
+                angle_deg,
+                axis,
+            } => {
+                prop_row(ui, theme, "Target", |ui| {
+                    ui.label(RichText::new(format!("Body #{body_id} · Face #{face_index}")).monospace().size(10.2));
+                });
+                commit_rebuild |= feature_deg_fx_row(ui, theme, "Draft Angle", "angle_deg", angle_deg, -45.0..=45.0, &formulas, &mut draft.bindings, &salt_base);
+                prop_row(ui, theme, "Pull Axis", |ui| {
+                    ui.columns(3, |c| {
+                        for (i, ax) in ["x", "y", "z"].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, &ax.to_uppercase(), axis.eq_ignore_ascii_case(ax), theme.accent).clicked() {
+                                *axis = ax.to_string();
+                                commit_rebuild = true;
+                            }
+                        }
+                    });
+                });
+            }
+            FeatureRecipe::Boolean {
+                target_id,
+                tool_id,
+                bool_op,
+                keep_tool,
+            } => {
+                prop_row(ui, theme, "Bodies", |ui| {
+                    ui.label(RichText::new(format!("Target #{target_id} · Tool #{tool_id}")).monospace().size(10.2));
+                });
+                prop_row(ui, theme, "Operation", |ui| {
+                    ui.columns(3, |c| {
+                        for (i, (k, l)) in [("union", "Union"), ("difference", "Cut"), ("intersection", "Int")].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, l, bool_op == k, theme.accent).clicked() {
+                                *bool_op = k.to_string();
+                                commit_rebuild = true;
+                            }
+                        }
+                    });
+                });
+                prop_row(ui, theme, "Keep Tool", |ui| {
+                    if ui.checkbox(keep_tool, "Keep tool body").changed() {
+                        commit_rebuild = true;
+                    }
+                });
+            }
+            FeatureRecipe::PlaneCut {
+                body_id,
+                axis,
+                pos,
+                keep,
+            } => {
+                prop_row(ui, theme, "Target", |ui| {
+                    ui.label(RichText::new(format!("Body #{body_id}")).monospace().size(10.2));
+                });
+                prop_row(ui, theme, "Cut Axis", |ui| {
+                    ui.columns(3, |c| {
+                        for (i, ax) in ["x", "y", "z"].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, &ax.to_uppercase(), axis.eq_ignore_ascii_case(ax), theme.accent).clicked() {
+                                *axis = ax.to_string();
+                                commit_rebuild = true;
+                            }
+                        }
+                    });
+                });
+                prop_row(ui, theme, "Keep", |ui| {
+                    ui.columns(3, |c| {
+                        for (i, (k, l)) in [("both", "Both"), ("neg", "-Half"), ("pos", "+Half")].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, l, keep == k, theme.accent).clicked() {
+                                *keep = k.to_string();
+                                commit_rebuild = true;
+                            }
+                        }
+                    });
+                });
+                let mut use_custom = pos.is_some();
+                prop_row(ui, theme, "Cut Offset", |ui| {
+                    if ui.checkbox(&mut use_custom, "Explicit position").changed() {
+                        *pos = if use_custom { Some(0.0) } else { None };
+                        commit_rebuild = true;
+                    }
+                });
+                if let Some(p_val) = pos {
+                    commit_rebuild |= feature_len_fx_row(ui, theme, "Plane Pos", "pos", p_val, -25.0..=25.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                }
+            }
+            FeatureRecipe::Mirror {
+                ids,
+                plane,
+                keep_original,
+                union,
+            } => {
+                prop_row(ui, theme, "Targets", |ui| {
+                    ui.label(RichText::new(format!("{} body(s)", ids.len())).monospace().size(10.2));
+                });
+                prop_row(ui, theme, "Plane", |ui| {
+                    ui.columns(3, |c| {
+                        for (i, pl) in ["yz", "xz", "xy"].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, &pl.to_uppercase(), plane == pl, theme.accent).clicked() {
+                                *plane = pl.to_string();
+                                commit_rebuild = true;
+                            }
+                        }
+                    });
+                });
+                prop_row(ui, theme, "Options", |ui| {
+                    if ui.checkbox(keep_original, "Keep original").changed() {
+                        commit_rebuild = true;
+                    }
+                    if ui.checkbox(union, "Union halves").changed() {
+                        commit_rebuild = true;
+                    }
+                });
+            }
+            FeatureRecipe::ArrayLinear {
+                count, dx, dy, dz, ..
+            } => {
+                prop_row(ui, theme, "Count", |ui| {
+                    let r = ui.add(egui::Slider::new(count, 2..=16));
+                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                        commit_rebuild = true;
+                    }
+                });
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Step X", "dx", dx, -20.0..=20.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Step Y", "dy", dy, -20.0..=20.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Step Z", "dz", dz, -20.0..=20.0, unit, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::ArrayRadial {
+                count,
+                axis,
+                total_deg,
+                ..
+            } => {
+                prop_row(ui, theme, "Count", |ui| {
+                    let r = ui.add(egui::Slider::new(count, 2..=24));
+                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                        commit_rebuild = true;
+                    }
+                });
+                prop_row(ui, theme, "Axis", |ui| {
+                    ui.columns(3, |c| {
+                        for (i, ax) in ["x", "y", "z"].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, &ax.to_uppercase(), axis.eq_ignore_ascii_case(ax), theme.accent).clicked() {
+                                *axis = ax.to_string();
+                                commit_rebuild = true;
+                            }
+                        }
+                    });
+                });
+                commit_rebuild |= feature_deg_fx_row(ui, theme, "Total Angle", "total_deg", total_deg, 15.0..=360.0, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::Translate { dx, dy, dz, .. } => {
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Move X", "dx", dx, -30.0..=30.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Move Y", "dy", dy, -30.0..=30.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Move Z", "dz", dz, -30.0..=30.0, unit, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::Rotate { axis, deg, .. } => {
+                prop_row(ui, theme, "Axis", |ui| {
+                    ui.columns(3, |c| {
+                        for (i, ax) in ["x", "y", "z"].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, &ax.to_uppercase(), axis.eq_ignore_ascii_case(ax), theme.accent).clicked() {
+                                *axis = ax.to_string();
+                                commit_rebuild = true;
+                            }
+                        }
+                    });
+                });
+                commit_rebuild |= feature_deg_fx_row(ui, theme, "Angle", "deg", deg, -360.0..=360.0, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::Scale { sx, sy, sz, .. } => {
+                commit_rebuild |= feature_deg_fx_row(ui, theme, "Scale X", "sx", sx, 0.05..=20.0, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_deg_fx_row(ui, theme, "Scale Y", "sy", sy, 0.05..=20.0, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_deg_fx_row(ui, theme, "Scale Z", "sz", sz, 0.05..=20.0, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::Thicken { body_id, thickness } => {
+                prop_row(ui, theme, "Surface", |ui| {
+                    ui.label(RichText::new(format!("Body #{body_id}")).monospace().size(10.2));
+                });
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Thickness", "thickness", thickness, 0.03..=3.0, unit, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::Pipe {
+                curve_id,
+                radius,
+                solid,
+            } => {
+                prop_row(ui, theme, "Rail Curve", |ui| {
+                    ui.label(RichText::new(format!("Curve #{curve_id}")).monospace().size(10.2));
+                });
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Radius", "radius", radius, 0.04..=4.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                prop_row(ui, theme, "Output", |ui| {
+                    if ui.checkbox(solid, "Watertight Solid B-Rep").changed() {
+                        commit_rebuild = true;
+                    }
+                });
+            }
+            FeatureRecipe::ExtrudeCurve {
+                body_id,
+                depth,
+                draft_deg,
+                symmetric,
+            } => {
+                prop_row(ui, theme, "Curve", |ui| {
+                    ui.label(RichText::new(format!("Curve #{body_id}")).monospace().size(10.2));
+                });
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Depth", "depth", depth, 0.05..=25.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_deg_fx_row(ui, theme, "Draft", "draft_deg", draft_deg, 0.0..=20.0, &formulas, &mut draft.bindings, &salt_base);
+                prop_row(ui, theme, "Direction", |ui| {
+                    if ui.checkbox(symmetric, "Symmetric both sides").changed() {
+                        commit_rebuild = true;
+                    }
+                });
+            }
+            FeatureRecipe::SketchExtrude {
+                profiles,
+                depth,
+                draft_deg,
+                symmetric,
+                ..
+            } => {
+                prop_row(ui, theme, "Profiles", |ui| {
+                    ui.label(RichText::new(format!("{} closed loop(s)", profiles.len())).monospace().size(10.2));
+                });
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Depth", "depth", depth, 0.05..=30.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_deg_fx_row(ui, theme, "Draft", "draft_deg", draft_deg, 0.0..=20.0, &formulas, &mut draft.bindings, &salt_base);
+                prop_row(ui, theme, "Direction", |ui| {
+                    if ui.checkbox(symmetric, "Symmetric both sides").changed() {
+                        commit_rebuild = true;
+                    }
+                });
+            }
+            FeatureRecipe::SketchOnFace {
+                body_id,
+                face_index,
+                depth,
+                draft_deg,
+                boss,
+                ..
+            } => {
+                prop_row(ui, theme, "Target", |ui| {
+                    ui.label(RichText::new(format!("Body #{body_id} · Face #{face_index}")).monospace().size(10.2));
+                });
+                prop_row(ui, theme, "Operation", |ui| {
+                    ui.columns(2, |c| {
+                        if toggle_button(&mut c[0], theme, "Boss +", *boss, GREEN).clicked() {
+                            *boss = true;
+                            commit_rebuild = true;
+                        }
+                        if toggle_button(&mut c[1], theme, "Pocket −", !*boss, ORANGE).clicked() {
+                            *boss = false;
+                            commit_rebuild = true;
+                        }
+                    });
+                });
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Depth", "depth", depth, 0.05..=20.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_deg_fx_row(ui, theme, "Draft", "draft_deg", draft_deg, 0.0..=20.0, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::SketchRevolve { angle_deg, .. } => {
+                commit_rebuild |= feature_deg_fx_row(ui, theme, "Sweep Angle", "angle_deg", angle_deg, 15.0..=360.0, &formulas, &mut draft.bindings, &salt_base);
+            }
+            FeatureRecipe::SketchCurves { .. }
+            | FeatureRecipe::SnapshotBodies { .. }
+            | FeatureRecipe::ReplaceBodySnapshot { .. }
+            | FeatureRecipe::RawCommand { .. } => {
+                theme.metric_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Recorded step: {}\nSuppress, roll back, or delete this feature to replay downstream geometry.",
+                            draft.summary_text()
+                        ))
+                        .size(10.0)
+                        .color(theme.muted),
+                    );
+                });
+            }
+        }
+
+        if !draft.bindings.is_empty() {
+            hairline(ui, theme);
+            ui.label(
+                RichText::new("ACTIVE fx FORMULA LINKS")
+                    .size(9.0)
+                    .strong()
+                    .color(TEAL),
+            );
+            for (k, ex) in &draft.bindings {
+                let eval_str = match formulas.eval_expr(ex) {
+                    Ok(v) => format!("→ {:.3}", v),
+                    Err(e) => format!("⚠ {e}"),
+                };
+                ui.label(
+                    RichText::new(format!("  {k} = {ex}  {eval_str}"))
+                        .monospace()
+                        .size(9.4)
+                        .color(TEAL),
+                );
+            }
+        }
+
+        hairline(ui, theme);
+        ui.columns(3, |c| {
+            let sup_lbl = if draft.suppressed { "Unsuppress" } else { "Suppress" };
+            if soft_button(&mut c[0], sup_lbl, ORANGE).clicked() {
+                do_toggle_sup = true;
+            }
+            if soft_button(&mut c[1], "Roll Here", GOLD).clicked() {
+                do_rollback_here = true;
+            }
+            if soft_button(&mut c[2], "Delete", RED).clicked() {
+                do_delete = true;
+            }
+        });
+
+        let (do_rebuild_btn, cancel_btn) = dialog_footer(ui, theme, "Rebuild", theme.accent);
+        if cancel_btn {
+            do_close = true;
+        }
+
+        if commit_rebuild || do_rebuild_btn {
+            let fname = draft.name.clone();
+            self.doc.push_feature_edit_undo("feature_edit", format!("Edit {fname}"));
+            self.doc.features[feat_idx] = draft;
+            self.rebuild_parametric_features();
+        } else if dirty_meta {
+            self.doc.features[feat_idx].name = draft.name;
+        }
+
+        if do_toggle_sup
+            && let Some((_, err)) = self.doc.toggle_suppress_feature(feat_id, &self.eng.formulas)
+        {
+            self.sync_doc_changed();
+            self.set_toast(self.doc.last_message.clone(), err > 0);
+        }
+        if do_rollback_here {
+            let (_, err) = self.doc.set_rollback_limit(Some(feat_idx + 1), &self.eng.formulas);
+            self.sync_doc_changed();
+            self.set_toast(self.doc.last_message.clone(), err > 0);
+        }
+        if do_delete
+            && let Some((_, err)) = self.doc.delete_feature(feat_id, &self.eng.formulas)
+        {
+            self.editing_feature_id = None;
+            self.sync_doc_changed();
+            self.set_toast(self.doc.last_message.clone(), err > 0);
+        }
+        if do_close {
+            self.editing_feature_id = None;
+        }
     }
 
     fn show_modal_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
@@ -2886,4 +3654,231 @@ impl StudioApp {
             }
         }
     }
+}
+
+fn draw_rollback_divider(ui: &mut egui::Ui, color: Color32, label: &str) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), egui::Sense::hover());
+        let y = r.center().y;
+        ui.painter().line_segment([egui::Pos2::new(r.left(), y), egui::Pos2::new(r.right(), y)], Stroke::new(1.8, color));
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(r.center(), Vec2::new(108.0, 13.0)),
+            CornerRadius::same(4),
+            color,
+        );
+        ui.painter().text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(8.8),
+            Color32::from_rgb(18, 22, 28),
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feature_len_fx_row(
+    ui: &mut egui::Ui,
+    theme: &StudioTheme,
+    label: &str,
+    param_key: &str,
+    val: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    unit: LengthUnit,
+    formulas: &FormulaSheetState,
+    bindings: &mut BTreeMap<String, String>,
+    salt_base: &str,
+) -> bool {
+    let mut committed = false;
+    let is_bound = bindings.contains_key(param_key);
+    prop_row(ui, theme, label, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let prev_w = ui.spacing().slider_width;
+            ui.spacing_mut().slider_width = 74.0;
+            let r = unit_slider(ui, val, range.clone(), unit);
+            ui.spacing_mut().slider_width = prev_w;
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                bindings.remove(param_key);
+                committed = true;
+            }
+            if feature_fx_bind_popover(
+                ui,
+                theme,
+                param_key,
+                val,
+                range,
+                Some(unit),
+                formulas,
+                bindings,
+                &format!("{salt_base}_{param_key}"),
+                is_bound,
+            ) {
+                committed = true;
+            }
+        });
+    });
+    committed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feature_deg_fx_row(
+    ui: &mut egui::Ui,
+    theme: &StudioTheme,
+    label: &str,
+    param_key: &str,
+    val: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    formulas: &FormulaSheetState,
+    bindings: &mut BTreeMap<String, String>,
+    salt_base: &str,
+) -> bool {
+    let mut committed = false;
+    let is_bound = bindings.contains_key(param_key);
+    let suffix = if param_key.starts_with('s') { "×" } else { "°" };
+    prop_row(ui, theme, label, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let prev_w = ui.spacing().slider_width;
+            ui.spacing_mut().slider_width = 74.0;
+            let r = ui.add(egui::Slider::new(val, range.clone()).suffix(suffix).fixed_decimals(2));
+            ui.spacing_mut().slider_width = prev_w;
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                bindings.remove(param_key);
+                committed = true;
+            }
+            if feature_fx_bind_popover(
+                ui,
+                theme,
+                param_key,
+                val,
+                range,
+                None,
+                formulas,
+                bindings,
+                &format!("{salt_base}_{param_key}"),
+                is_bound,
+            ) {
+                committed = true;
+            }
+        });
+    });
+    committed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feature_fx_bind_popover(
+    ui: &mut egui::Ui,
+    theme: &StudioTheme,
+    param_key: &str,
+    val: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    unit: Option<LengthUnit>,
+    formulas: &FormulaSheetState,
+    bindings: &mut BTreeMap<String, String>,
+    id_salt: &str,
+    is_bound: bool,
+) -> bool {
+    let mut changed = false;
+    let expr_id = egui::Id::unique(("aether_feat_fx_expr", id_salt));
+    let err_id = egui::Id::unique(("aether_feat_fx_err", id_salt));
+    let fx_col = if is_bound { TEAL } else { theme.muted };
+    let btn_txt = if is_bound {
+        RichText::new("fx●").monospace().strong().size(9.2).color(fx_col)
+    } else {
+        RichText::new("fx").monospace().strong().size(9.2).color(fx_col)
+    };
+    let menu_resp = ui.menu_button(btn_txt, |ui| {
+        ui.set_min_width(220.0);
+        ui.label(
+            RichText::new(format!("LIVE fx BINDING FOR '{param_key}'"))
+                .size(9.0)
+                .strong()
+                .color(theme.muted),
+        );
+        let mut expr_buf: String = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(expr_id))
+            .unwrap_or_else(|| bindings.get(param_key).cloned().unwrap_or_default());
+        let mut err_msg: Option<String> = ui.ctx().data(|d| d.get_temp::<String>(err_id));
+
+        let mut apply_expr = false;
+        ui.horizontal(|ui| {
+            let te = ui.add(
+                egui::TextEdit::singleline(&mut expr_buf)
+                    .desired_width(148.0)
+                    .hint_text("=base_w / 10"),
+            );
+            if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                apply_expr = true;
+            }
+            if ui.small_button("Bind").clicked() {
+                apply_expr = true;
+            }
+        });
+        if apply_expr {
+            let cleaned = expr_buf.trim().trim_start_matches('=').trim().to_string();
+            match formulas.eval_expr(&cleaned) {
+                Ok(v) => {
+                    *val = v.clamp(*range.start(), *range.end());
+                    bindings.insert(param_key.to_string(), cleaned.clone());
+                    expr_buf = cleaned;
+                    err_msg = None;
+                    changed = true;
+                    ui.close();
+                }
+                Err(e) => {
+                    err_msg = Some(e);
+                }
+            }
+        }
+        if is_bound && ui.small_button(RichText::new("× Unbind fx").color(ORANGE)).clicked() {
+            bindings.remove(param_key);
+            expr_buf.clear();
+            err_msg = None;
+            changed = true;
+            ui.close();
+        }
+        if let Some(ref e) = err_msg {
+            ui.label(RichText::new(e).size(9.2).color(RED));
+        }
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(expr_id, expr_buf);
+            if let Some(e) = err_msg {
+                d.insert_temp(err_id, e);
+            } else {
+                d.remove_temp::<String>(err_id);
+            }
+        });
+
+        if !formulas.rows.is_empty() {
+            ui.separator();
+            for row in &formulas.rows {
+                let name = row.name.trim();
+                if let Some(&fv) = formulas.evaluated.get(name) {
+                    let lbl = if let Some(u) = unit {
+                        format!("{name}  =  {:.2} {}", fv * u.factor(), u.suffix())
+                    } else {
+                        format!("{name}  =  {fv:.2}")
+                    };
+                    if ui
+                        .button(RichText::new(lbl).monospace().size(10.0))
+                        .on_hover_text(format!("Bind '{param_key} = {name}' ({} = {})", name, row.expr))
+                        .clicked()
+                    {
+                        *val = fv.clamp(*range.start(), *range.end());
+                        bindings.insert(param_key.to_string(), name.to_string());
+                        changed = true;
+                        ui.close();
+                    }
+                }
+            }
+        }
+    });
+    let hover = match bindings.get(param_key) {
+        Some(expr) => format!("Bound to live fx formula: '{param_key} = {expr}'\nClick to edit or unbind"),
+        None => "Bind this parameter live to an fx Formula Sheet variable or expression".to_string(),
+    };
+    menu_resp.response.on_hover_text(hover);
+    changed
 }

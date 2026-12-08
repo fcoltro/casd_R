@@ -42,7 +42,15 @@ pub enum SelectMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutlinerTab {
     Scene,
+    Features,
     Assets,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineMode {
+    Features,
+    Undo,
+    Bodies,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,7 +330,8 @@ pub struct StudioApp {
     pub open_ribbon_group: Option<&'static str>,
     pub ribbon_dropdown_x: f32,
     pub inspector_pinned: bool,
-    pub timeline_show_ops: bool,
+    pub timeline_mode: TimelineMode,
+    pub editing_feature_id: Option<u64>,
     pub preset_name: String,
 
     // Multi-Document Tabs & Persistent User Preferences
@@ -441,7 +450,8 @@ impl StudioApp {
             open_ribbon_group: None,
             ribbon_dropdown_x: 12.0,
             inspector_pinned: false,
-            timeline_show_ops: true,
+            timeline_mode: TimelineMode::Features,
+            editing_feature_id: None,
             preset_name: "starter".into(),
             bg_tabs: Vec::new(),
             tab_order: vec![1],
@@ -509,6 +519,24 @@ impl StudioApp {
         self.reconcile_selection();
     }
 
+    /// Deterministically replays the active document's Parametric Feature Tree against the
+    /// current `fx` Formula Sheet, refreshes GPU meshes, and updates status toast.
+    pub fn rebuild_parametric_features(&mut self) -> (usize, usize) {
+        let (ok, err) = self.doc.rebuild_features(&self.eng.formulas);
+        self.sync_doc_changed();
+        self.set_toast(self.doc.last_message.clone(), err > 0);
+        (ok, err)
+    }
+
+    /// Opens the Right Context Inspector in Edit Feature mode for the specified feature ID.
+    pub fn open_feature_editor(&mut self, feat_id: u64) {
+        self.cancel_modal(true);
+        self.create_tool = None;
+        self.measure.active = false;
+        self.editing_feature_id = Some(feat_id);
+        self.insp_collapsed = false;
+    }
+
     /// Switches the active CAD/CAE/CAM desktop workbench and syncs the contextual Ribbon tab.
     pub fn set_workbench(&mut self, wb: ActiveWorkbench) {
         self.eng.workbench = wb;
@@ -550,6 +578,7 @@ impl StudioApp {
             return false;
         }
         self.create_tool.is_some()
+            || self.editing_feature_id.is_some()
             || self.measure.active
             || !self.measure.pinned.is_empty()
             || !self.selected_ids.is_empty()
@@ -733,6 +762,11 @@ impl StudioApp {
     fn reconcile_selection(&mut self) {
         let live: HashSet<u64> = self.doc.bodies.iter().map(|b| b.id).collect();
         self.selected_ids.retain(|id| live.contains(id));
+        if let Some(fid) = self.editing_feature_id
+            && !self.doc.features.iter().any(|f| f.id == fid)
+        {
+            self.editing_feature_id = None;
+        }
         if self.picked_face.as_ref().is_some_and(|p| !live.contains(&p.body_id)) {
             self.picked_face = None;
         }
@@ -4097,6 +4131,191 @@ mod tests {
             app.show_inspector(&c);
         });
         assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn parametric_feature_tree_edit_fx_live_regeneration_suppress_error_isolation_and_v2_io() {
+        use crate::features::{FeatureRecipe, FeatureStatus};
+        use crate::project_io::{decode_project_bytes, encode_project_bytes};
+
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        assert!(app.doc.features.is_empty());
+
+        // Build a 3-feature parametric chain: Box -> Fillet -> Shell
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":3.0,"d":3.0,"h":2.0,"x":0,"y":0,"z":0}"#, false));
+        let box_id = app.doc.bodies[0].id;
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"fillet_edges","id":{box_id},"edges":[0,1],"radius":0.22,"segments":8}}"#),
+            false
+        ));
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"shell","id":{box_id},"face_index":1,"thickness":0.18}}"#),
+            false
+        ));
+        assert_eq!(app.doc.features.len(), 3);
+        assert!(app.doc.features.iter().all(|f| f.status == FeatureStatus::Ok));
+
+        let x_span = |a: &StudioApp| -> f64 {
+            let b = &a.doc.bodies[0];
+            b.cache.aabb_max.x - b.cache.aabb_min.x
+        };
+        let face_count = |a: &StudioApp| -> usize {
+            match &a.doc.bodies[0].kind {
+                crate::document::BodyKind::SolidBRep { brep, solid } => {
+                    brep.solids.get(*solid).map_or(0, |s| s.faces.len())
+                }
+                _ => 0,
+            }
+        };
+        assert!((x_span(&app) - 3.0).abs() < 1e-3);
+        let shelled_faces = face_count(&app);
+        assert!(shelled_faces > 10, "filleted + shelled box must have >10 faces, got {shelled_faces}");
+
+        // 1. Direct upstream parameter edit -> automatic downstream regeneration of Fillet + Shell
+        if let FeatureRecipe::CreateBox { ref mut w, .. } = app.doc.features[0].recipe {
+            *w = 6.0;
+        }
+        let (ok1, err1) = app.rebuild_parametric_features();
+        assert_eq!((ok1, err1), (3, 0));
+        assert!(
+            (x_span(&app) - 6.0).abs() < 1e-3,
+            "Upstream Box edit must regenerate filleted+shelled solid to width 6.0, got {}",
+            x_span(&app)
+        );
+        assert_eq!(face_count(&app), shelled_faces);
+
+        // 2. Live fx Formula Sheet binding -> changing `base_w` regenerates entire chain!
+        app.doc.features[0]
+            .bindings
+            .insert("w".into(), "base_w / 10".into());
+        assert!(app.doc.has_fx_bound_features());
+        for row in &mut app.eng.formulas.rows {
+            if row.name.trim() == "base_w" {
+                row.expr = "55".into();
+            }
+        }
+        app.eng.formulas.recompute();
+        assert!(app.eng.formulas.error.is_none());
+        let (ok2, err2) = app.rebuild_parametric_features();
+        assert_eq!((ok2, err2), (3, 0));
+        assert!(
+            (x_span(&app) - 5.5).abs() < 1e-3,
+            "fx binding 'w = base_w / 10' with base_w=55 must rebuild solid to 5.5, got {}",
+            x_span(&app)
+        );
+
+        // 3. Suppress / Unsuppress & Rollback Bar
+        let shell_feat_id = app.doc.features[2].id;
+        let (ok_sup, err_sup) = app
+            .doc
+            .toggle_suppress_feature(shell_feat_id, &app.eng.formulas)
+            .expect("toggle suppress shell");
+        assert_eq!((ok_sup, err_sup), (2, 0));
+        assert_eq!(app.doc.features[2].status, FeatureStatus::Suppressed);
+        assert!(face_count(&app) < shelled_faces, "suppressing Shell must reduce face count");
+
+        // Undo restores unsuppressed state & feature tree in lockstep!
+        app.run_action("undo");
+        assert!(!app.doc.features[2].suppressed);
+        assert_eq!(face_count(&app), shelled_faces);
+
+        // Roll back to Feature #1 (Box only)
+        let (ok_rb, err_rb) = app.doc.set_rollback_limit(Some(1), &app.eng.formulas);
+        assert_eq!((ok_rb, err_rb), (1, 0));
+        assert_eq!(app.doc.features[1].status, FeatureStatus::RolledBack);
+        assert_eq!(app.doc.features[2].status, FeatureStatus::RolledBack);
+        assert_eq!(face_count(&app), 6, "rolled-back Box must have exactly 6 sharp faces");
+        let (ok_rf, err_rf) = app.doc.set_rollback_limit(None, &app.eng.formulas);
+        assert_eq!((ok_rf, err_rf), (3, 0));
+        assert_eq!(face_count(&app), shelled_faces);
+
+        // 4. Failed downstream feature isolation (must not crash or destroy valid upstream geometry)
+        app.doc.features.push(crate::features::ParametricFeature {
+            id: 999,
+            name: "Broken Fillet".into(),
+            op: "fillet_edges".into(),
+            suppressed: false,
+            recipe: FeatureRecipe::FilletEdges {
+                body_id: 99999,
+                edges: vec![0],
+                radius: 0.25,
+                segments: 8,
+            },
+            bindings: std::collections::BTreeMap::new(),
+            status: FeatureStatus::Ok,
+        });
+        let (ok_err, err_cnt) = app.rebuild_parametric_features();
+        assert_eq!((ok_err, err_cnt), (3, 1));
+        assert!(app.doc.features[3].status.is_error());
+        assert_eq!(face_count(&app), shelled_faces);
+        let (ok_del, err_del) = app
+            .doc
+            .delete_feature(999, &app.eng.formulas)
+            .expect("delete broken feature");
+        assert_eq!((ok_del, err_del), (3, 0));
+
+        // 5. .aetherproj v2 Round-Trip Persistence + Live fx Re-Evaluation after Re-Open + CRC check
+        let bytes = encode_project_bytes(
+            &app.doc,
+            &app.cam,
+            &app.named_views,
+            &app.eng.formulas.rows,
+        )
+        .expect("encode v2 .aetherproj");
+        let mut tampered = bytes.clone();
+        tampered[20] ^= 0x5A;
+        assert!(decode_project_bytes(&tampered).is_err(), "CRC must reject corrupt v2 archive");
+
+        let mut reopened = StudioApp::new_headless();
+        reopened
+            .load_project_bytes("ParametricPart", &bytes)
+            .expect("load v2 .aetherproj");
+        assert_eq!(reopened.doc.features.len(), 3);
+        assert_eq!(
+            reopened.doc.features[0].bindings.get("w").map(String::as_str),
+            Some("base_w / 10")
+        );
+        // Edit `base_w` in the reopened document and verify live downstream regeneration works!
+        for row in &mut reopened.eng.formulas.rows {
+            if row.name.trim() == "base_w" {
+                row.expr = "70".into();
+            }
+        }
+        reopened.eng.formulas.recompute();
+        let (ok_re, err_re) = reopened.rebuild_parametric_features();
+        assert_eq!((ok_re, err_re), (3, 0));
+        assert!(
+            (x_span(&reopened) - 7.0).abs() < 1e-3,
+            "Reopened v2 project must regenerate to width 7.0 when base_w=70, got {}",
+            x_span(&reopened)
+        );
+
+        // 6. Headless egui pass of Features Browser Tab, Timeline Features Mode, Edit Feature Inspector & fx Sheet
+        reopened.ol_tab = OutlinerTab::Features;
+        reopened.timeline_mode = TimelineMode::Features;
+        reopened.eng.formulas.open = true;
+        let f0_id = reopened.doc.features[0].id;
+        reopened.open_feature_editor(f0_id);
+        assert!(reopened.inspector_visible());
+
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            reopened.show_outliner(&c);
+            reopened.show_history_timeline_bar(&c);
+            reopened.show_inspector(&c);
+            reopened.show_engineering_windows(&c);
+        });
+        assert!(!out.shapes.is_empty(), "Parametric Feature Tree UI must emit shapes cleanly");
         out.textures_delta.clear();
     }
 }

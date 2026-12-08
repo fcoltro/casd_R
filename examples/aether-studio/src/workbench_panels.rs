@@ -919,6 +919,13 @@ impl StudioApp {
         let mut changed = false;
         let mut del_idx: Option<usize> = None;
         let mut apply_to_sm = false;
+        let mut rebuild_linked = false;
+        let linked_feat_count = self
+            .doc
+            .features
+            .iter()
+            .filter(|f| f.has_fx_bindings())
+            .count();
 
         egui::Window::new("fx Symbolic Formula & Parameter Sheet")
             .open(&mut open)
@@ -979,6 +986,9 @@ impl StudioApp {
 
                 if changed {
                     self.eng.formulas.recompute();
+                    if self.eng.formulas.error.is_none() && self.doc.has_fx_bound_features() {
+                        rebuild_linked = true;
+                    }
                 }
 
                 if let Some(err) = &self.eng.formulas.error {
@@ -989,11 +999,24 @@ impl StudioApp {
                         if ui.button("Apply to Sheet Metal").clicked() {
                             apply_to_sm = true;
                         }
+                        if linked_feat_count > 0
+                            && soft_button(
+                                ui,
+                                &format!("↻ Rebuild ({linked_feat_count} fx)"),
+                                TEAL,
+                            )
+                            .clicked()
+                        {
+                            rebuild_linked = true;
+                        }
                     });
                 }
             });
 
         self.eng.formulas.open = open;
+        if rebuild_linked {
+            self.rebuild_parametric_features();
+        }
         if apply_to_sm {
             if let Some(&w) = self.eng.formulas.evaluated.get("base_w") {
                 self.eng.sheet_metal.base_width = w.clamp(10.0, 200.0);

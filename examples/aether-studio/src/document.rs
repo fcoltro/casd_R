@@ -1,7 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
+
+use crate::features::{
+    FeatureRecipe, FeatureStatus, ParametricFeature, is_recordable_feature_op,
+};
+use crate::workbenches::FormulaSheetState;
 
 use kernel_brep::{
     BRep, BooleanOp, FeatureId, SolidId, SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid,
@@ -345,15 +351,35 @@ pub struct HistoryOp {
     pub label: String,
 }
 
-/// Complete direct-modeling CAD document with undo/redo history and kernel operations.
+/// Full undo/redo snapshot capturing both geometry and the parametric feature tree in lockstep.
+#[derive(Debug, Clone)]
+struct DocSnapshot {
+    bodies: Vec<SceneBody>,
+    features: Vec<ParametricFeature>,
+    feature_seed_bodies: Vec<SceneBody>,
+    feature_seed_next_id: u64,
+    next_id: u64,
+    rollback_limit: Option<usize>,
+}
+
+/// Complete direct-modeling CAD document with parametric feature tree, replay engine, and undo/redo.
 #[derive(Debug, Clone)]
 pub struct StudioDoc {
     pub bodies: Vec<SceneBody>,
     pub custom_assets: Vec<SavedAsset>,
+    /// Base geometry snapshot from which `features` deterministically replay.
+    pub feature_seed_bodies: Vec<SceneBody>,
+    pub feature_seed_next_id: u64,
+    /// Ordered live parametric feature tree recorded from user modeling commands & sketches.
+    pub features: Vec<ParametricFeature>,
+    /// Optional rollback bar limit (`Some(k)` replays only `features[0..k]`).
+    pub rollback_limit: Option<usize>,
     next_id: u64,
     next_feature: u64,
-    undo_stack: Vec<Vec<SceneBody>>,
-    redo_stack: Vec<Vec<SceneBody>>,
+    next_param_feat_id: u64,
+    replaying: bool,
+    undo_stack: Vec<DocSnapshot>,
+    redo_stack: Vec<DocSnapshot>,
     undo_ops: Vec<HistoryOp>,
     redo_ops: Vec<HistoryOp>,
     pub last_message: String,
@@ -383,8 +409,14 @@ impl StudioDoc {
         let mut doc = Self {
             bodies: Vec::new(),
             custom_assets: Vec::new(),
+            feature_seed_bodies: Vec::new(),
+            feature_seed_next_id: 1,
+            features: Vec::new(),
+            rollback_limit: None,
             next_id: 1,
             next_feature: 10,
+            next_param_feat_id: 1,
+            replaying: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             undo_ops: Vec::new(),
@@ -433,9 +465,39 @@ impl StudioDoc {
                 cache,
             });
         }
+        self.feature_seed_bodies = self.bodies.clone();
+        self.feature_seed_next_id = self.next_id;
+        self.features.clear();
+        self.rollback_limit = None;
+        self.next_param_feat_id = 1;
         self.clear_history();
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = format!("Opened project ({} bodies)", self.bodies.len());
+    }
+
+    /// Replaces the scene and restores a `.aetherproj` v2 parametric feature tree + base seed snapshot.
+    pub fn load_project_with_features(
+        &mut self,
+        items: Vec<ProjectBodyRecord>,
+        seed_bodies: Vec<SceneBody>,
+        seed_next_id: u64,
+        features: Vec<ParametricFeature>,
+        rollback_limit: Option<usize>,
+    ) {
+        self.load_project_bodies(items);
+        if !features.is_empty() || !seed_bodies.is_empty() {
+            self.feature_seed_bodies = seed_bodies;
+            self.feature_seed_next_id = seed_next_id.max(1);
+            let max_fid = features.iter().map(|f| f.id).max().unwrap_or(0);
+            self.features = features;
+            self.next_param_feat_id = max_fid + 1;
+            self.rollback_limit = rollback_limit.map(|l| l.min(self.features.len()));
+            self.last_message = format!(
+                "Opened parametric project ({} bodies, {} features)",
+                self.bodies.len(),
+                self.features.len()
+            );
+        }
     }
 
     /// Returns `(past_ops, future_redo_ops)` in chronological order for timeline scrubbing.
@@ -443,6 +505,34 @@ impl StudioDoc {
         let mut future = self.redo_ops.clone();
         future.reverse();
         (self.undo_ops.clone(), future)
+    }
+
+    fn take_snapshot(&self) -> DocSnapshot {
+        DocSnapshot {
+            bodies: self.bodies.clone(),
+            features: self.features.clone(),
+            feature_seed_bodies: self.feature_seed_bodies.clone(),
+            feature_seed_next_id: self.feature_seed_next_id,
+            next_id: self.next_id,
+            rollback_limit: self.rollback_limit,
+        }
+    }
+
+    fn swap_snapshot(&mut self, snap: DocSnapshot) -> DocSnapshot {
+        DocSnapshot {
+            bodies: std::mem::replace(&mut self.bodies, snap.bodies),
+            features: std::mem::replace(&mut self.features, snap.features),
+            feature_seed_bodies: std::mem::replace(
+                &mut self.feature_seed_bodies,
+                snap.feature_seed_bodies,
+            ),
+            feature_seed_next_id: std::mem::replace(
+                &mut self.feature_seed_next_id,
+                snap.feature_seed_next_id,
+            ),
+            next_id: std::mem::replace(&mut self.next_id, snap.next_id),
+            rollback_limit: std::mem::replace(&mut self.rollback_limit, snap.rollback_limit),
+        }
     }
 
     /// Steps undo/redo forward or backward until `self.undo_depth() == target_undo_depth`.
@@ -457,7 +547,8 @@ impl StudioDoc {
                 op: "edit".into(),
                 label: "Edit".into(),
             });
-            self.redo_stack.push(std::mem::replace(&mut self.bodies, prev));
+            let cur = self.swap_snapshot(prev);
+            self.redo_stack.push(cur);
             self.redo_ops.push(op);
             steps += 1;
         }
@@ -467,7 +558,8 @@ impl StudioDoc {
                 op: "edit".into(),
                 label: "Edit".into(),
             });
-            self.undo_stack.push(std::mem::replace(&mut self.bodies, next));
+            let cur = self.swap_snapshot(next);
+            self.undo_stack.push(cur);
             self.undo_ops.push(op);
             steps += 1;
         }
@@ -475,6 +567,241 @@ impl StudioDoc {
             self.last_message = format!("Timeline jumped to step {}/{}", self.undo_stack.len(), max_depth);
         }
         steps
+    }
+
+    /// Pushes a labelled undo snapshot before editing, suppressing, or deleting a parametric feature.
+    pub fn push_feature_edit_undo(&mut self, op: &str, label: impl Into<String>) {
+        self.push_undo();
+        self.stamp_last_op(op, label);
+    }
+
+    /// Returns whether any parametric feature carries a live `fx` formula binding.
+    pub fn has_fx_bound_features(&self) -> bool {
+        self.features.iter().any(|f| f.has_fx_bindings())
+    }
+
+    fn record_parametric_feature(
+        &mut self,
+        op: &str,
+        name: impl Into<String>,
+        recipe: FeatureRecipe,
+    ) {
+        if self.replaying {
+            return;
+        }
+        if let Some(lim) = self.rollback_limit.take() {
+            self.features.truncate(lim.min(self.features.len()));
+        }
+        let id = self.next_param_feat_id;
+        self.next_param_feat_id += 1;
+        self.features.push(ParametricFeature {
+            id,
+            name: name.into(),
+            op: op.to_string(),
+            suppressed: false,
+            recipe,
+            bindings: BTreeMap::new(),
+            status: FeatureStatus::Ok,
+        });
+    }
+
+    /// Deterministically replays all active parametric features from the base seed snapshot,
+    /// evaluating live `fx` Formula Sheet bindings and isolating any failed downstream features
+    /// cleanly without crashing or corrupting valid upstream bodies.
+    ///
+    /// Returns `(ok_count, error_count)`.
+    pub fn rebuild_features(&mut self, formulas: &FormulaSheetState) -> (usize, usize) {
+        let t0 = Instant::now();
+        let vis_lock: HashMap<u64, (bool, bool)> = self
+            .bodies
+            .iter()
+            .map(|b| (b.id, (b.visible, b.locked)))
+            .collect();
+
+        self.bodies = self.feature_seed_bodies.clone();
+        self.next_id = self.feature_seed_next_id;
+        self.next_feature = 10;
+
+        let total = self.features.len();
+        let active_limit = self.rollback_limit.unwrap_or(total).min(total);
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+
+        for idx in 0..total {
+            if idx >= active_limit {
+                self.features[idx].status = FeatureStatus::RolledBack;
+                continue;
+            }
+            if self.features[idx].suppressed {
+                self.features[idx].status = FeatureStatus::Suppressed;
+                continue;
+            }
+            if let Err(bind_err) = self.features[idx].apply_formula_bindings(formulas) {
+                self.features[idx].status = FeatureStatus::Error(bind_err);
+                err_count += 1;
+                continue;
+            }
+
+            let recipe = self.features[idx].recipe.clone();
+            let saved_bodies = self.bodies.clone();
+            let saved_next_id = self.next_id;
+            let saved_next_feat = self.next_feature;
+
+            self.replaying = true;
+            let outcome = catch_unwind(AssertUnwindSafe(|| self.replay_single_recipe(&recipe)));
+            self.replaying = false;
+
+            match outcome {
+                Ok(Ok(())) => {
+                    self.features[idx].status = FeatureStatus::Ok;
+                    ok_count += 1;
+                }
+                Ok(Err(err_msg)) => {
+                    self.bodies = saved_bodies;
+                    self.next_id = saved_next_id;
+                    self.next_feature = saved_next_feat;
+                    self.features[idx].status = FeatureStatus::Error(err_msg);
+                    err_count += 1;
+                }
+                Err(_) => {
+                    self.bodies = saved_bodies;
+                    self.next_id = saved_next_id;
+                    self.next_feature = saved_next_feat;
+                    self.features[idx].status = FeatureStatus::Error(
+                        "Kernel limit reached during regeneration (try smaller radius or thickness)"
+                            .into(),
+                    );
+                    err_count += 1;
+                }
+            }
+        }
+
+        // Preserve user visibility/lock overrides for matching body IDs across rebuilds
+        for b in &mut self.bodies {
+            if let Some(&(vis, lck)) = vis_lock.get(&b.id) {
+                b.visible = vis;
+                b.locked = lck;
+            }
+        }
+
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_message = if err_count == 0 {
+            format!(
+                "Rebuilt {ok_count} parametric feature(s) in {:.1} ms",
+                self.last_ms
+            )
+        } else {
+            format!(
+                "Rebuilt {ok_count} feature(s), {err_count} failed (check red tiles in Timeline)"
+            )
+        };
+        (ok_count, err_count)
+    }
+
+    fn replay_single_recipe(&mut self, recipe: &FeatureRecipe) -> Result<(), String> {
+        if let Some(cmd_json) = recipe.to_command_json() {
+            self.execute_command_inner(&cmd_json).map(|_| ())
+        } else {
+            match recipe {
+                FeatureRecipe::SketchExtrude {
+                    plane,
+                    profiles,
+                    depth,
+                    draft_deg,
+                    symmetric,
+                } => self
+                    .extrude_sketch_profiles(*plane, profiles, *depth, *draft_deg, *symmetric)
+                    .map(|_| ()),
+                FeatureRecipe::SketchOnFace {
+                    body_id,
+                    face_index,
+                    profiles,
+                    depth,
+                    draft_deg,
+                    boss,
+                } => self
+                    .sketch_profiles_on_face(*body_id, *face_index, profiles, *depth, *draft_deg, *boss)
+                    .map(|_| ()),
+                FeatureRecipe::SketchRevolve {
+                    plane,
+                    profile,
+                    axis_origin_2d,
+                    axis_dir_2d,
+                    angle_deg,
+                } => self
+                    .revolve_sketch_profile(*plane, profile, *axis_origin_2d, *axis_dir_2d, *angle_deg)
+                    .map(|_| ()),
+                FeatureRecipe::SketchCurves {
+                    plane,
+                    closed_loops,
+                    open_polylines,
+                } => self
+                    .commit_sketch_curves(*plane, closed_loops, open_polylines)
+                    .map(|_| ()),
+                FeatureRecipe::SnapshotBodies { bodies } => {
+                    for b in bodies {
+                        let mut c = b.clone();
+                        c.id = self.alloc_id();
+                        self.bodies.push(c);
+                    }
+                    Ok(())
+                }
+                FeatureRecipe::ReplaceBodySnapshot { body_id, kind, .. } => {
+                    let idx = self.find_idx(*body_id)?;
+                    self.bodies[idx].kind = (**kind).clone();
+                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+
+    /// Toggles suppression on a parametric feature (with undo) and replays the feature tree.
+    pub fn toggle_suppress_feature(
+        &mut self,
+        feat_id: u64,
+        formulas: &FormulaSheetState,
+    ) -> Option<(usize, usize)> {
+        let idx = self.features.iter().position(|f| f.id == feat_id)?;
+        let next_sup = !self.features[idx].suppressed;
+        let fname = self.features[idx].name.clone();
+        self.push_feature_edit_undo(
+            "feature_edit",
+            if next_sup {
+                format!("Suppress {fname}")
+            } else {
+                format!("Unsuppress {fname}")
+            },
+        );
+        self.features[idx].suppressed = next_sup;
+        Some(self.rebuild_features(formulas))
+    }
+
+    /// Deletes a parametric feature (with undo) and replays the remaining feature tree.
+    pub fn delete_feature(
+        &mut self,
+        feat_id: u64,
+        formulas: &FormulaSheetState,
+    ) -> Option<(usize, usize)> {
+        let idx = self.features.iter().position(|f| f.id == feat_id)?;
+        let fname = self.features[idx].name.clone();
+        self.push_feature_edit_undo("delete", format!("Delete Feature: {fname}"));
+        self.features.remove(idx);
+        if let Some(lim) = self.rollback_limit {
+            self.rollback_limit = Some(lim.min(self.features.len()));
+        }
+        Some(self.rebuild_features(formulas))
+    }
+
+    /// Moves the parametric rollback bar to `limit` (`None` = roll forward to end) and replays.
+    pub fn set_rollback_limit(
+        &mut self,
+        limit: Option<usize>,
+        formulas: &FormulaSheetState,
+    ) -> (usize, usize) {
+        self.rollback_limit = limit.filter(|&l| l < self.features.len());
+        self.rebuild_features(formulas)
     }
 
     fn stamp_last_op(&mut self, op: &str, label: impl Into<String>) {
@@ -503,9 +830,17 @@ impl StudioDoc {
             kind,
             cache,
         });
+        let body_snap = self.bodies.last().cloned();
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = format!("Inserted B-Rep solid '{name}' (#{id})");
         self.stamp_last_op("sheet_metal", format!("Solid: {name}"));
+        if let Some(bs) = body_snap {
+            self.record_parametric_feature(
+                "sheet_metal",
+                format!("Solid: {name}"),
+                FeatureRecipe::SnapshotBodies { bodies: vec![bs] },
+            );
+        }
         id
     }
 
@@ -540,9 +875,17 @@ impl StudioDoc {
             kind,
             cache,
         });
+        let body_snap = self.bodies.last().cloned();
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = format!("Inserted polygon mesh '{name}' (#{id})");
         self.stamp_last_op("polygon_mesh", format!("Mesh: {name}"));
+        if let Some(bs) = body_snap {
+            self.record_parametric_feature(
+                "polygon_mesh",
+                format!("Mesh: {name}"),
+                FeatureRecipe::SnapshotBodies { bodies: vec![bs] },
+            );
+        }
         id
     }
 
@@ -559,10 +902,21 @@ impl StudioDoc {
         self.push_undo();
         let kind = BodyKind::SolidBRep { brep, solid };
         let cache = build_display_cache(&kind);
-        self.bodies[idx].kind = kind;
+        self.bodies[idx].kind = kind.clone();
         self.bodies[idx].cache = cache;
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let m = msg.into();
+        let short_lbl: String = m.chars().take(46).collect();
+        self.stamp_last_op("edit", short_lbl.clone());
+        self.record_parametric_feature(
+            "edit",
+            short_lbl.clone(),
+            FeatureRecipe::ReplaceBodySnapshot {
+                body_id: id,
+                kind: Box::new(kind),
+                label: short_lbl,
+            },
+        );
         self.last_message = m.clone();
         Ok(m)
     }
@@ -587,10 +941,21 @@ impl StudioDoc {
             source: source.into(),
         };
         let cache = build_display_cache(&kind);
-        self.bodies[idx].kind = kind;
+        self.bodies[idx].kind = kind.clone();
         self.bodies[idx].cache = cache;
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let m = msg.into();
+        let short_lbl: String = m.chars().take(46).collect();
+        self.stamp_last_op("polygon_mesh", short_lbl.clone());
+        self.record_parametric_feature(
+            "polygon_mesh",
+            short_lbl.clone(),
+            FeatureRecipe::ReplaceBodySnapshot {
+                body_id: id,
+                kind: Box::new(kind),
+                label: short_lbl,
+            },
+        );
         self.last_message = m.clone();
         Ok(m)
     }
@@ -608,7 +973,10 @@ impl StudioDoc {
     }
 
     fn push_undo(&mut self) {
-        self.undo_stack.push(self.bodies.clone());
+        if self.replaying {
+            return;
+        }
+        self.undo_stack.push(self.take_snapshot());
         self.undo_ops.push(HistoryOp {
             op: "edit".into(),
             label: "Edit".into(),
@@ -795,12 +1163,32 @@ impl StudioDoc {
                     "Starter Scene: Shift-select Block + Cylinder → Cut (Q), Face (2) → Push/Pull/Sketch, Edge (3) → Chamfer/Fillet!".into();
             }
         }
+        self.feature_seed_bodies = self.bodies.clone();
+        self.feature_seed_next_id = self.next_id;
+        self.features.clear();
+        self.rollback_limit = None;
+        self.next_param_feat_id = 1;
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(self.last_message.clone())
     }
 
-    /// Executes a JSON direct-modeling command from the Aether Studio frontend.
+    /// Executes a JSON direct-modeling command from the Aether Studio frontend and records
+    /// it into the live Parametric Feature Tree.
     pub fn execute_command(&mut self, json: &str) -> Result<String, String> {
+        let op = json_str(json, "op", "");
+        let msg = self.execute_command_inner(json)?;
+        if !self.replaying && !matches!(op.as_str(), "undo" | "redo" | "preset") {
+            let short_lbl: String = msg.chars().take(46).collect();
+            self.stamp_last_op(&op, short_lbl.clone());
+            if is_recordable_feature_op(&op) {
+                let recipe = FeatureRecipe::from_command_json(&op, json);
+                self.record_parametric_feature(&op, short_lbl, recipe);
+            }
+        }
+        Ok(msg)
+    }
+
+    fn execute_command_inner(&mut self, json: &str) -> Result<String, String> {
         let t0 = Instant::now();
         let op = json_str(json, "op", "");
         let msg = match op.as_str() {
@@ -816,7 +1204,8 @@ impl StudioDoc {
                     op: "edit".into(),
                     label: "Edit".into(),
                 });
-                self.redo_stack.push(std::mem::replace(&mut self.bodies, prev));
+                let cur = self.swap_snapshot(prev);
+                self.redo_stack.push(cur);
                 self.redo_ops.push(hist);
                 "Undo applied".into()
             }
@@ -828,7 +1217,8 @@ impl StudioDoc {
                     op: "edit".into(),
                     label: "Edit".into(),
                 });
-                self.undo_stack.push(std::mem::replace(&mut self.bodies, next));
+                let cur = self.swap_snapshot(next);
+                self.undo_stack.push(cur);
                 self.undo_ops.push(hist);
                 "Redo applied".into()
             }
@@ -3027,10 +3417,6 @@ impl StudioDoc {
             }
             _ => return Err(format!("Unknown command op: '{op}'")),
         };
-        if !matches!(op.as_str(), "undo" | "redo" | "preset") {
-            let short_lbl: String = msg.chars().take(46).collect();
-            self.stamp_last_op(&op, short_lbl);
-        }
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
         Ok(msg)
@@ -3100,8 +3486,16 @@ impl StudioDoc {
             self.undo_ops.pop();
             return Err("No supported B-Rep solids, B-Spline surfaces, or analytic primitives found in STEP file".into());
         }
+        let added_snaps: Vec<SceneBody> = self.bodies[self.bodies.len() - added..].to_vec();
         let msg = format!("Imported STEP '{filename}' -> {added} live kernel object(s)");
         self.stamp_last_op("import_step", format!("STEP: {filename}"));
+        self.record_parametric_feature(
+            "import_step",
+            format!("STEP: {filename}"),
+            FeatureRecipe::SnapshotBodies {
+                bodies: added_snaps,
+            },
+        );
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
         Ok(msg)
@@ -3858,7 +4252,7 @@ impl StudioDoc {
 
 // ============================= Direct-Modeling Kernel Helpers =============================
 
-fn build_display_cache(kind: &BodyKind) -> DisplayCache {
+pub(crate) fn build_display_cache(kind: &BodyKind) -> DisplayCache {
     match kind {
         BodyKind::SolidBRep { brep, solid } => build_brep_cache(brep, *solid),
         BodyKind::CurvedTrimmed { tbrep, solid } => build_trimmed_cache(tbrep, solid),
@@ -7352,6 +7746,17 @@ impl StudioDoc {
             created_ids.last().copied().unwrap_or(0)
         );
         self.stamp_last_op("sketch_extrude", format!("Sketch Extrude ({d:.1})"));
+        self.record_parametric_feature(
+            "sketch_extrude",
+            format!("Sketch Extrude ({d:.1})"),
+            FeatureRecipe::SketchExtrude {
+                plane,
+                profiles: profiles.to_vec(),
+                depth: d,
+                draft_deg: draft_deg.clamp(0.0, 20.0),
+                symmetric,
+            },
+        );
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
         Ok(msg)
@@ -7501,9 +7906,20 @@ impl StudioDoc {
             rep.euler_characteristic,
             rep.is_closed_manifold
         );
-        self.stamp_last_op(
-            if boss { "sketch_extrude" } else { "boolean" },
-            if boss { format!("Boss +{d:.1}") } else { format!("Pocket −{d:.1}") },
+        let f_op = if boss { "sketch_extrude" } else { "boolean" };
+        let f_lbl = if boss { format!("Boss +{d:.1}") } else { format!("Pocket −{d:.1}") };
+        self.stamp_last_op(f_op, f_lbl.clone());
+        self.record_parametric_feature(
+            f_op,
+            f_lbl,
+            FeatureRecipe::SketchOnFace {
+                body_id,
+                face_index: f_idx,
+                profiles: profiles.to_vec(),
+                depth: d,
+                draft_deg: draft_deg.clamp(0.0, 20.0),
+                boss,
+            },
         );
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
@@ -7578,6 +7994,17 @@ impl StudioDoc {
             rep.face_count, rep.euler_characteristic, rep.is_closed_manifold
         );
         self.stamp_last_op("revolve", format!("Sketch Revolve {angle_deg:.0}°"));
+        self.record_parametric_feature(
+            "revolve",
+            format!("Sketch Revolve {angle_deg:.0}°"),
+            FeatureRecipe::SketchRevolve {
+                plane,
+                profile: profile.to_vec(),
+                axis_origin_2d,
+                axis_dir_2d,
+                angle_deg: angle_deg.clamp(15.0, 360.0),
+            },
+        );
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
         Ok(msg)
@@ -7630,6 +8057,15 @@ impl StudioDoc {
         }
         let msg = format!("Committed {added} live 3D curve(s) from 2D sketch");
         self.stamp_last_op("create_curve", format!("Sketch Curves ({added})"));
+        self.record_parametric_feature(
+            "create_curve",
+            format!("Sketch Curves ({added})"),
+            FeatureRecipe::SketchCurves {
+                plane,
+                closed_loops: closed_loops.to_vec(),
+                open_polylines: open_polylines.to_vec(),
+            },
+        );
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
         Ok(msg)
@@ -8261,7 +8697,7 @@ fn pack_i32_slice(vals: &[i32]) -> String {
 
 // ============================= Lightweight Zero-Dep JSON Parsers =============================
 
-fn json_find_val<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn json_find_val<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("\"{key}\"");
     let pos = json.find(&needle)?;
     let rest = &json[pos + needle.len()..];
@@ -8269,7 +8705,7 @@ fn json_find_val<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     Some(rest[colon + 1..].trim_start())
 }
 
-fn json_str(json: &str, key: &str, default: &str) -> String {
+pub(crate) fn json_str(json: &str, key: &str, default: &str) -> String {
     let Some(val) = json_find_val(json, key) else {
         return default.to_string();
     };
@@ -8282,7 +8718,7 @@ fn json_str(json: &str, key: &str, default: &str) -> String {
     inner[..end].to_string()
 }
 
-fn json_f64(json: &str, key: &str, default: f64) -> f64 {
+pub(crate) fn json_f64(json: &str, key: &str, default: f64) -> f64 {
     let Some(val) = json_find_val(json, key) else {
         return default;
     };
@@ -8294,15 +8730,15 @@ fn json_f64(json: &str, key: &str, default: f64) -> f64 {
     val[..end].parse::<f64>().unwrap_or(default)
 }
 
-fn json_u64(json: &str, key: &str, default: u64) -> u64 {
+pub(crate) fn json_u64(json: &str, key: &str, default: u64) -> u64 {
     json_f64(json, key, default as f64).round().max(0.0) as u64
 }
 
-fn json_usize(json: &str, key: &str, default: usize) -> usize {
+pub(crate) fn json_usize(json: &str, key: &str, default: usize) -> usize {
     json_f64(json, key, default as f64).round().max(0.0) as usize
 }
 
-fn json_bool(json: &str, key: &str, default: bool) -> bool {
+pub(crate) fn json_bool(json: &str, key: &str, default: bool) -> bool {
     let Some(val) = json_find_val(json, key) else {
         return default;
     };
@@ -8338,7 +8774,7 @@ fn json_vec2_array(json: &str, key: &str) -> Vec<DVec2> {
 }
 
 /// Parses `"edges":[0,1,2]` numeric array into `Vec<usize>`.
-fn json_usize_array(json: &str, key: &str) -> Vec<usize> {
+pub(crate) fn json_usize_array(json: &str, key: &str) -> Vec<usize> {
     let Some(val) = json_find_val(json, key) else {
         return Vec::new();
     };
@@ -8372,7 +8808,7 @@ fn json_u64_array(json: &str, key: &str) -> Vec<u64> {
 }
 
 /// Resolves target body IDs from either `"ids":[...]` or fallback `"id":N`.
-fn target_ids_from_json(json: &str) -> Vec<u64> {
+pub(crate) fn target_ids_from_json(json: &str) -> Vec<u64> {
     let ids = json_u64_array(json, "ids");
     if !ids.is_empty() {
         return ids;

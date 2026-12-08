@@ -237,6 +237,7 @@ impl StudioApp {
         self.picked_face = None;
         self.picked_edges = None;
         self.create_tool = None;
+        self.editing_feature_id = None;
         self.modal = None;
         self.open_popover = None;
         self.open_ribbon_group = None;
@@ -526,7 +527,14 @@ impl StudioApp {
         let proj = decode_project_bytes(bytes)?;
         let n_bodies = proj.bodies.len();
         let n_views = proj.named_views.len();
-        self.doc.load_project_bodies(proj.bodies);
+        let n_feats = proj.features.len();
+        self.doc.load_project_with_features(
+            proj.bodies,
+            proj.feature_seed_bodies,
+            proj.feature_seed_next_id,
+            proj.features,
+            proj.rollback_limit,
+        );
         self.cam = proj.cam;
         self.named_views = proj.named_views;
         if !proj.formulas.is_empty() {
@@ -534,12 +542,19 @@ impl StudioApp {
             self.eng.formulas.recompute();
         }
         self.active_tab_title = title.to_string();
+        self.editing_feature_id = None;
         self.clear_selection();
         self.measure.clear_all();
         self.sync_doc_changed();
-        Ok(format!(
-            "Opened project '{title}' ({n_bodies} bodies, {n_views} saved views)"
-        ))
+        if n_feats > 0 {
+            Ok(format!(
+                "Opened project '{title}' ({n_bodies} bodies, {n_feats} features, {n_views} views)"
+            ))
+        } else {
+            Ok(format!(
+                "Opened project '{title}' ({n_bodies} bodies, {n_views} saved views)"
+            ))
+        }
     }
 
     /// Imports any supported CAD/Mesh/Project file by path (used by Drag-and-Drop & Recent Files).
