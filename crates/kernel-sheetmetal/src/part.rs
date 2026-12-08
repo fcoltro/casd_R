@@ -199,6 +199,58 @@ impl SheetMetalPart {
         });
     }
 
+    /// Adds a rectangular punch window (`width × height`) centered at `center_uv` on `flange`.
+    pub fn add_rect_cutout(&mut self, flange: FlangeId, center_uv: DVec2, width: f64, height: f64) {
+        let hw = (width * 0.5).max(0.2);
+        let hh = (height * 0.5).max(0.2);
+        let poly = vec![
+            DVec2::new(center_uv.x - hw, center_uv.y - hh),
+            DVec2::new(center_uv.x + hw, center_uv.y - hh),
+            DVec2::new(center_uv.x + hw, center_uv.y + hh),
+            DVec2::new(center_uv.x - hw, center_uv.y + hh),
+        ];
+        self.cutouts.push(SheetCutout {
+            flange,
+            polygon_uv: poly,
+        });
+    }
+
+    /// Adds an obround (stadium) mounting slot of total `length` (along U) and `width` (along V)
+    /// centered at `center_uv` on `flange`.
+    pub fn add_obround_slot(
+        &mut self,
+        flange: FlangeId,
+        center_uv: DVec2,
+        length: f64,
+        width: f64,
+        arc_segs: usize,
+    ) {
+        let r = (width * 0.5).max(0.2);
+        let half_flat = ((length - width) * 0.5).max(0.0);
+        let n = arc_segs.max(6);
+        let mut poly = Vec::with_capacity(2 * (n + 1));
+        // Right semicircle (-π/2 .. +π/2)
+        for i in 0..=n {
+            let a = -std::f64::consts::FRAC_PI_2 + PI * (i as f64 / n as f64);
+            poly.push(DVec2::new(
+                center_uv.x + half_flat + r * a.cos(),
+                center_uv.y + r * a.sin(),
+            ));
+        }
+        // Left semicircle (+π/2 .. 3π/2)
+        for i in 0..=n {
+            let a = std::f64::consts::FRAC_PI_2 + PI * (i as f64 / n as f64);
+            poly.push(DVec2::new(
+                center_uv.x - half_flat + r * a.cos(),
+                center_uv.y + r * a.sin(),
+            ));
+        }
+        self.cutouts.push(SheetCutout {
+            flange,
+            polygon_uv: poly,
+        });
+    }
+
     /// Resolves the edge start frame `(frame_3d, flat_orig, flat_out, flat_along, edge_len)` on a parent panel.
     fn parent_edge_frame(p: &PanelPlacement, edge: FlangeEdge) -> (Axis3, DVec2, DVec2, DVec2, f64) {
         let f = p.frame_3d;

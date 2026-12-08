@@ -1448,6 +1448,20 @@ impl StudioApp {
         }
     }
 
+    pub fn export_sheet_metal_svg_dialog(&mut self) {
+        match self.eng.sheet_metal.export_svg() {
+            Ok((stem, text)) => self.save_bytes_dialog(&stem, "svg", text.into_bytes()),
+            Err(e) => self.set_toast(e, true),
+        }
+    }
+
+    pub fn export_bend_table_csv_dialog(&mut self) {
+        match self.eng.sheet_metal.export_bend_table_csv() {
+            Ok((stem, text)) => self.save_bytes_dialog(&stem, "csv", text.into_bytes()),
+            Err(e) => self.set_toast(e, true),
+        }
+    }
+
     pub fn export_assembly_step_dialog(&mut self) {
         match self.eng.assembly.export_step() {
             Ok((stem, text)) => self.save_bytes_dialog(&stem, "step", text.into_bytes()),
@@ -5258,5 +5272,66 @@ mod tests {
         });
         assert!(!out.shapes.is_empty(), "Upgraded Drawing Inspector & Blueprint Sheet must emit shapes cleanly");
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn sheet_metal_flange_tree_gauges_bend_table_real_part_nesting_and_svg_csv_export() {
+        use crate::workbenches::{
+            ActiveWorkbench, Sheet2DTab, SheetCutoutKind, SheetOpKind,
+        };
+
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        app.set_workbench(ActiveWorkbench::SheetMetal);
+
+        // 1. Apply 16 GA Mild Steel gauge preset + load Z-Jog Bracket preset + add a 4th Flange & Rect Window
+        app.eng.sheet_metal.apply_gauge_preset(0); // 16 GA Mild Steel (1.52 mm)
+        assert!((app.eng.sheet_metal.thickness - 1.52).abs() < 1e-6);
+        app.eng.sheet_metal.load_preset_z_jog_bracket();
+        app.eng.sheet_metal.add_flange_node(SheetOpKind::EdgeFlange);
+        app.eng.sheet_metal.add_cutout_node(SheetCutoutKind::RectWindow);
+
+        // 2. Unfold 2D flat pattern & compute Press-Brake Bend Table
+        let umsg = app.eng.sheet_metal.unfold_now().expect("unfold flange tree");
+        assert!(umsg.contains("Unfolded") && umsg.contains("bends"), "umsg={umsg}");
+        assert_eq!(app.eng.sheet_metal.bend_table.len(), 4, "Z-Jog (2) + Anchor (1) + Extra Flange (1) = 4 bends");
+        let csv = app.eng.sheet_metal.export_bend_table_csv().expect("bend table csv").1;
+        assert!(csv.starts_with("Bend,Feature,Direction") && csv.contains("B1") && csv.contains("B4"));
+        let svg = app.eng.sheet_metal.export_svg().expect("flat pattern svg").1;
+        assert!(svg.contains("id=\"outer-contour\"") && svg.contains("id=\"bend-table\"") && svg.contains("FLAT BLANK:"));
+
+        // 3. Fold watertight 3D Sheet Metal B-Rep directly into StudioDoc
+        let (sm_id, fmsg) = app.eng.sheet_metal.fold_into_doc(&mut app.doc).expect("fold 3D BRep");
+        assert!(fmsg.contains("Folded watertight") && app.doc.bodies.iter().any(|b| b.id == sm_id));
+
+        // 4. Real-Part Multi-Quantity 2D True-Shape Nesting of the actual unfolded blank!
+        app.eng.sheet_metal.nest_use_current_part = true;
+        app.eng.sheet_metal.nest_qty = 3;
+        let nmsg = app.eng.sheet_metal.run_nesting();
+        assert!(nmsg.contains("Nested 3/3 blanks"), "Expected 3/3 real unfolded blanks placed, got {nmsg}");
+        let nest_dxf = app.eng.sheet_metal.export_dxf().expect("nested dxf").1;
+        assert!(nest_dxf.contains("PART_CONTOURS") && nest_dxf.contains("Blank_1") && nest_dxf.contains("Blank_3"));
+
+        // 5. Headless egui pass across Sheet Metal Inspector & all 3 tabs of the 2D Viewer (Flat, Nested, Bend Table)
+        app.eng.sheet_metal.preview_open = true;
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        for tab in [Sheet2DTab::FlatPattern, Sheet2DTab::NestedSheet, Sheet2DTab::BendTable] {
+            app.eng.sheet_metal.active_2d_tab = tab;
+            app.eng.sheet_metal.show_nesting_tab = tab == Sheet2DTab::NestedSheet;
+            let input = egui::RawInput {
+                screen_rect: Some(vp_rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let c = ui.ctx().clone();
+                app.show_inspector(&c);
+                app.show_engineering_windows(&c);
+            });
+            assert!(!out.shapes.is_empty(), "Sheet Metal 2D tab {tab:?} must emit shapes cleanly");
+            out.textures_delta.clear();
+        }
     }
 }

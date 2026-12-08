@@ -8,7 +8,7 @@ use kernel_hlr::{
     HlrDrawing, LinearDim2D, SectionView2D, SheetStandard, layout_linear_dim,
 };
 use kernel_math::DVec2;
-use kernel_sheetmetal::BendDirection;
+use kernel_sheetmetal::{BendDirection, FlangeEdge};
 
 use crate::app::StudioApp;
 use crate::theme::{
@@ -17,8 +17,9 @@ use crate::theme::{
 };
 use crate::workbenches::{
     ActiveWorkbench, BOM_MATERIALS, CamOpKind, CamSubMode, Canvas2DView, FeaBcPickMode,
-    FeaContourField, FeaState, FeaSubMode, FormulaRow, SceneMateKind, WcsOriginPreset,
-    safety_factor_rgba, thermal_rgba, turbo_rgba,
+    FeaContourField, FeaState, FeaSubMode, FormulaRow, SHEET_GAUGE_PRESETS, SceneMateKind,
+    Sheet2DTab, SheetCutoutKind, SheetOpKind, WcsOriginPreset, safety_factor_rgba, thermal_rgba,
+    turbo_rgba,
 };
 
 impl StudioApp {
@@ -46,9 +47,34 @@ impl StudioApp {
     // ===================== Sheet Metal & 2D Nesting Workbench =====================
 
     fn show_sheet_metal_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
-        card_header_band(ui, theme, "Sheet Metal & Nesting", Some(("DIN 6935", TEAL)));
+        let eff_k = self.eng.sheet_metal.effective_k_factor();
+        card_header_band(
+            ui,
+            theme,
+            "Sheet Metal & Nesting",
+            Some((&format!("K={eff_k:.2}"), TEAL)),
+        );
 
-        section_header(ui, "Base Tab & Material", None);
+        section_header(ui, "Gauge Preset & Base Tab", None);
+        let cur_gauge = SHEET_GAUGE_PRESETS
+            .get(self.eng.sheet_metal.gauge_idx)
+            .map(|g| g.0)
+            .unwrap_or("Custom Gauge");
+        let mut pick_gauge: Option<usize> = None;
+        egui::ComboBox::from_id_salt("sm_gauge_combo")
+            .width(268.0)
+            .selected_text(cur_gauge)
+            .show_ui(ui, |ui| {
+                for (gi, g) in SHEET_GAUGE_PRESETS.iter().enumerate() {
+                    if ui.selectable_label(self.eng.sheet_metal.gauge_idx == gi, g.0).clicked() {
+                        pick_gauge = Some(gi);
+                    }
+                }
+            });
+        if let Some(gi) = pick_gauge {
+            self.eng.sheet_metal.apply_gauge_preset(gi);
+        }
+
         ui.columns(2, |c| {
             c[0].add(egui::DragValue::new(&mut self.eng.sheet_metal.base_width).range(10.0..=200.0).speed(0.5).prefix("W: ").suffix(" mm"));
             c[1].add(egui::DragValue::new(&mut self.eng.sheet_metal.base_length).range(10.0..=200.0).speed(0.5).prefix("L: ").suffix(" mm"));
@@ -64,15 +90,119 @@ impl StudioApp {
             }
         });
 
-        section_header(ui, "Flanges, Hem & Cutout", None);
+        hairline(ui, theme);
         ui.columns(2, |c| {
-            c[0].add(egui::DragValue::new(&mut self.eng.sheet_metal.right_flange_len).range(0.0..=80.0).speed(0.5).prefix("+X: ").suffix(" mm"));
-            c[1].add(egui::DragValue::new(&mut self.eng.sheet_metal.left_flange_len).range(0.0..=80.0).speed(0.5).prefix("-X: ").suffix(" mm"));
+            if toggle_button(&mut c[0], theme, "Flange Tree", self.eng.sheet_metal.use_flange_tree, TEAL).clicked() {
+                self.eng.sheet_metal.use_flange_tree = true;
+            }
+            if toggle_button(&mut c[1], theme, "Quick Bracket", !self.eng.sheet_metal.use_flange_tree, ACCENT).clicked() {
+                self.eng.sheet_metal.use_flange_tree = false;
+            }
         });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.eng.sheet_metal.add_top_hem, "180° Top Hem");
-            ui.add(egui::DragValue::new(&mut self.eng.sheet_metal.hole_radius).range(0.0..=15.0).speed(0.2).prefix("Hole R: "));
-        });
+
+        if self.eng.sheet_metal.use_flange_tree {
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("U-Channel").clicked() {
+                    self.eng.sheet_metal.load_preset_u_channel();
+                }
+                if ui.small_button("Z-Jog").clicked() {
+                    self.eng.sheet_metal.load_preset_z_jog_bracket();
+                }
+                if ui.small_button("4-Wall Tray").clicked() {
+                    self.eng.sheet_metal.load_preset_box_tray();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if soft_button(ui, "+Flange", TEAL).clicked() {
+                    self.eng.sheet_metal.add_flange_node(SheetOpKind::EdgeFlange);
+                }
+                if soft_button(ui, "+Hem", ACCENT).clicked() {
+                    self.eng.sheet_metal.add_flange_node(SheetOpKind::Hem180);
+                }
+                if soft_button(ui, "+Z-Jog", VIOLET).clicked() {
+                    self.eng.sheet_metal.add_flange_node(SheetOpKind::ZJog);
+                }
+                if ui.small_button("+Hole").clicked() {
+                    self.eng.sheet_metal.add_cutout_node(SheetCutoutKind::Circle);
+                }
+                if ui.small_button("+Slot").clicked() {
+                    self.eng.sheet_metal.add_cutout_node(SheetCutoutKind::ObroundSlot);
+                }
+            });
+
+            let mut del_fl: Option<usize> = None;
+            let mut del_cut: Option<usize> = None;
+            theme.metric_frame().show(ui, |ui| {
+                for (fi, node) in self.eng.sheet_metal.flange_tree.iter_mut().enumerate() {
+                    ui.push_id(node.id, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut node.enabled, "");
+                            let edge_lbl = match node.edge {
+                                FlangeEdge::PosX => "+X",
+                                FlangeEdge::NegX => "-X",
+                                FlangeEdge::PosY => "+Y",
+                                FlangeEdge::NegY => "-Y",
+                            };
+                            if node.parent_idx == 0
+                                && ui.small_button(edge_lbl).on_hover_text("Cycle Base Edge").clicked()
+                            {
+                                node.edge = match node.edge {
+                                    FlangeEdge::PosX => FlangeEdge::NegX,
+                                    FlangeEdge::NegX => FlangeEdge::PosY,
+                                    FlangeEdge::PosY => FlangeEdge::NegY,
+                                    FlangeEdge::NegY => FlangeEdge::PosX,
+                                };
+                            }
+                            let dir_lbl = if node.direction == BendDirection::Up { "↑" } else { "↓" };
+                            if ui.small_button(dir_lbl).on_hover_text("Toggle UP / DOWN bend").clicked() {
+                                node.direction = if node.direction == BendDirection::Up {
+                                    BendDirection::Down
+                                } else {
+                                    BendDirection::Up
+                                };
+                            }
+                            ui.label(RichText::new(&node.name).size(9.4).color(if node.enabled { theme.text } else { theme.muted }));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").clicked() {
+                                    del_fl = Some(fi);
+                                }
+                                ui.add(egui::DragValue::new(&mut node.leg_len).range(2.0..=80.0).speed(0.5).suffix("mm"));
+                            });
+                        });
+                    });
+                }
+                for (ci, cut) in self.eng.sheet_metal.cutout_tree.iter_mut().enumerate() {
+                    ui.push_id(cut.id + 10_000, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut cut.enabled, "");
+                            ui.label(RichText::new(format!("○ {}", cut.name)).size(9.2).color(GOLD));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").clicked() {
+                                    del_cut = Some(ci);
+                                }
+                                ui.add(egui::DragValue::new(&mut cut.param_a).range(1.0..=30.0).speed(0.3).suffix("mm"));
+                            });
+                        });
+                    });
+                }
+            });
+            if let Some(i) = del_fl {
+                self.eng.sheet_metal.flange_tree.remove(i);
+            }
+            if let Some(i) = del_cut {
+                self.eng.sheet_metal.cutout_tree.remove(i);
+            }
+        } else {
+            section_header(ui, "Quick Bracket Parameters", None);
+            ui.columns(2, |c| {
+                c[0].add(egui::DragValue::new(&mut self.eng.sheet_metal.right_flange_len).range(0.0..=80.0).speed(0.5).prefix("+X: ").suffix(" mm"));
+                c[1].add(egui::DragValue::new(&mut self.eng.sheet_metal.left_flange_len).range(0.0..=80.0).speed(0.5).prefix("-X: ").suffix(" mm"));
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.eng.sheet_metal.add_top_hem, "180° Top Hem");
+                ui.add(egui::DragValue::new(&mut self.eng.sheet_metal.hole_radius).range(0.0..=15.0).speed(0.2).prefix("Hole R: "));
+            });
+        }
 
         ui.columns(2, |c| {
             if accent_button(&mut c[0], "Fold 3D B-Rep", TEAL, StudioTheme::contrast_ink(TEAL)).clicked() {
@@ -94,11 +224,41 @@ impl StudioApp {
             }
         });
 
+        // Compact Press-Brake Bend Table summary
+        if !self.eng.sheet_metal.bend_table.is_empty() {
+            section_header(
+                ui,
+                "Press-Brake Bend Table",
+                Some((&format!("{} bends", self.eng.sheet_metal.bend_table.len()), GOLD)),
+            );
+            theme.metric_frame().show(ui, |ui| {
+                for r in self.eng.sheet_metal.bend_table.iter().take(5) {
+                    let (dir, col) = match r.direction {
+                        BendDirection::Up => ("UP", TEAL),
+                        BendDirection::Down => ("DN", ORANGE),
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "B{} {dir} {:.0}° R{:.1} · BA={:.2} BD={:.2}",
+                            r.bend_no, r.angle_deg, r.inner_radius, r.bend_allowance, r.bend_deduction
+                        ))
+                        .monospace()
+                        .size(9.0)
+                        .color(col),
+                    );
+                }
+            });
+        }
+
         hairline(ui, theme);
-        section_header(ui, "2D True-Shape Concave Nesting", None);
+        section_header(ui, "2D True-Shape Sheet Nesting", None);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.eng.sheet_metal.nest_use_current_part, "Nest Active Blank");
+            ui.add(egui::DragValue::new(&mut self.eng.sheet_metal.nest_qty).range(1..=12).prefix("Qty: "));
+        });
         ui.columns(3, |c| {
-            c[0].add(egui::DragValue::new(&mut self.eng.sheet_metal.sheet_w).range(30.0..=300.0).prefix("W:"));
-            c[1].add(egui::DragValue::new(&mut self.eng.sheet_metal.sheet_h).range(20.0..=200.0).prefix("H:"));
+            c[0].add(egui::DragValue::new(&mut self.eng.sheet_metal.sheet_w).range(30.0..=500.0).prefix("W:"));
+            c[1].add(egui::DragValue::new(&mut self.eng.sheet_metal.sheet_h).range(20.0..=400.0).prefix("H:"));
             c[2].add(egui::DragValue::new(&mut self.eng.sheet_metal.kerf_mm).range(0.1..=5.0).speed(0.1).prefix("K:"));
         });
         ui.columns(2, |c| {
@@ -108,6 +268,14 @@ impl StudioApp {
             }
             if c[1].button("Export .DXF").clicked() {
                 self.export_sheet_metal_dxf_dialog();
+            }
+        });
+        ui.columns(2, |c| {
+            if c[0].button("Export Flat .SVG").clicked() {
+                self.export_sheet_metal_svg_dialog();
+            }
+            if c[1].button("Bend Table .CSV").clicked() {
+                self.export_bend_table_csv_dialog();
             }
         });
 
@@ -2456,107 +2624,163 @@ impl StudioApp {
         let mut open = self.eng.sheet_metal.preview_open;
         let mut view_cam = self.eng.sheet_metal.view;
         let mut do_dxf = false;
+        let mut do_svg = false;
+        let mut do_csv = false;
 
-        egui::Window::new("Sheet Metal 2D Flat Pattern & Concave Nesting")
+        egui::Window::new("Sheet Metal 2D Flat Pattern, Nesting & Bend Table")
             .open(&mut open)
             .resizable(true)
             .default_pos(Pos2::new(308.0, crate::ribbon::TOP_CHROME_H + 22.0))
-            .default_size(Vec2::new(620.0, 420.0))
+            .default_size(Vec2::new(680.0, 460.0))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if toggle_button(ui, theme, "Flat Pattern", !self.eng.sheet_metal.show_nesting_tab, TEAL).clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if toggle_button(ui, theme, "Flat Pattern", self.eng.sheet_metal.active_2d_tab == Sheet2DTab::FlatPattern, TEAL).clicked() {
+                        self.eng.sheet_metal.active_2d_tab = Sheet2DTab::FlatPattern;
                         self.eng.sheet_metal.show_nesting_tab = false;
                         view_cam.reset();
                     }
-                    if toggle_button(ui, theme, "2D Nested Sheet", self.eng.sheet_metal.show_nesting_tab, ACCENT).clicked() {
+                    if toggle_button(ui, theme, "2D Nested Sheet", self.eng.sheet_metal.active_2d_tab == Sheet2DTab::NestedSheet, ACCENT).clicked() {
+                        self.eng.sheet_metal.active_2d_tab = Sheet2DTab::NestedSheet;
                         self.eng.sheet_metal.show_nesting_tab = true;
                         view_cam.reset();
                     }
-                    if soft_button(ui, "Export .DXF", GOLD).clicked() {
-                        do_dxf = true;
+                    if toggle_button(ui, theme, "Bend Table", self.eng.sheet_metal.active_2d_tab == Sheet2DTab::BendTable, GOLD).clicked() {
+                        self.eng.sheet_metal.active_2d_tab = Sheet2DTab::BendTable;
                     }
                     ui.separator();
-                    if ui.small_button("−").on_hover_text("Zoom Out").clicked() {
-                        view_cam.zoom_by(0.8, [0.0, 0.0]);
+                    if soft_button(ui, ".DXF", GOLD).clicked() {
+                        do_dxf = true;
                     }
-                    if ui
-                        .small_button(format!("Fit ({:.0}%)", view_cam.zoom * 100.0))
-                        .on_hover_text("Reset 2D Zoom & Pan (Double-Click canvas)")
-                        .clicked()
-                    {
+                    if soft_button(ui, ".SVG", TEAL).clicked() {
+                        do_svg = true;
+                    }
+                    if ui.small_button("Table .CSV").clicked() {
+                        do_csv = true;
+                    }
+                    if self.eng.sheet_metal.active_2d_tab != Sheet2DTab::BendTable {
+                        ui.separator();
+                        if ui.small_button("−").on_hover_text("Zoom Out").clicked() {
+                            view_cam.zoom_by(0.8, [0.0, 0.0]);
+                        }
+                        if ui
+                            .small_button(format!("Fit ({:.0}%)", view_cam.zoom * 100.0))
+                            .on_hover_text("Reset 2D Zoom & Pan (Double-Click canvas)")
+                            .clicked()
+                        {
+                            view_cam.reset();
+                        }
+                        if ui.small_button("+").on_hover_text("Zoom In").clicked() {
+                            view_cam.zoom_by(1.25, [0.0, 0.0]);
+                        }
+                    }
+                });
+
+                if self.eng.sheet_metal.active_2d_tab == Sheet2DTab::BendTable {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::Grid::new("sm_bend_table_grid")
+                            .striped(true)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                for h in ["#", "Feature", "Dir", "Angle", "R_in", "K", "BA (mm)", "BD (mm)", "OSSB", "Length"] {
+                                    ui.label(RichText::new(h).strong().monospace().size(9.8).color(theme.muted));
+                                }
+                                ui.end_row();
+                                for r in &self.eng.sheet_metal.bend_table {
+                                    let (dir_s, col) = match r.direction {
+                                        BendDirection::Up => ("UP", TEAL),
+                                        BendDirection::Down => ("DOWN", ORANGE),
+                                    };
+                                    ui.label(RichText::new(format!("B{}", r.bend_no)).monospace().strong().color(GOLD));
+                                    ui.label(RichText::new(&r.label).size(10.0).color(theme.text));
+                                    ui.label(RichText::new(dir_s).monospace().strong().color(col));
+                                    ui.label(RichText::new(format!("{:.1}°", r.angle_deg)).monospace());
+                                    ui.label(RichText::new(format!("{:.2}", r.inner_radius)).monospace());
+                                    ui.label(RichText::new(format!("{:.3}", r.k_factor)).monospace());
+                                    ui.label(RichText::new(format!("{:.3}", r.bend_allowance)).monospace().color(TEAL));
+                                    ui.label(RichText::new(format!("{:.3}", r.bend_deduction)).monospace());
+                                    ui.label(RichText::new(format!("{:.3}", r.outside_setback)).monospace());
+                                    ui.label(RichText::new(format!("{:.2}", r.bend_line_length)).monospace());
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                } else {
+                    let avail = (ui.available_size() - Vec2::new(0.0, 18.0)).max(Vec2::new(300.0, 200.0));
+                    let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+                    if resp.double_clicked() {
                         view_cam.reset();
                     }
-                    if ui.small_button("+").on_hover_text("Zoom In").clicked() {
-                        view_cam.zoom_by(1.25, [0.0, 0.0]);
+                    if resp.dragged() {
+                        let d = resp.drag_delta();
+                        view_cam.pan_by(d.x, d.y);
                     }
-                });
-                let avail = (ui.available_size() - Vec2::new(0.0, 18.0)).max(Vec2::new(300.0, 200.0));
-                let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-                if resp.double_clicked() {
-                    view_cam.reset();
-                }
-                if resp.dragged() {
-                    let d = resp.drag_delta();
-                    view_cam.pan_by(d.x, d.y);
-                }
-                let hover_pos = resp.hover_pos();
-                if resp.hovered() {
-                    let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
-                    if scroll_y.abs() > 0.1 {
-                        let pivot = hover_pos
-                            .map(|hp| [hp.x - rect.center().x, hp.y - rect.center().y])
-                            .unwrap_or([0.0, 0.0]);
-                        let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
-                        view_cam.zoom_by(factor, pivot);
+                    let hover_pos = resp.hover_pos();
+                    if resp.hovered() {
+                        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                        if scroll_y.abs() > 0.1 {
+                            let pivot = hover_pos
+                                .map(|hp| [hp.x - rect.center().x, hp.y - rect.center().y])
+                                .unwrap_or([0.0, 0.0]);
+                            let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
+                            view_cam.zoom_by(factor, pivot);
+                        }
                     }
-                }
-                let p = ui.painter_at(rect);
-                p.rect(rect, CornerRadius::same(4), theme.card_bg, Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
+                    let p = ui.painter_at(rect);
+                    p.rect(rect, CornerRadius::same(4), theme.card_bg, Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
 
-                let cursor_mm = if self.eng.sheet_metal.show_nesting_tab {
-                    if let Some(nest) = &self.eng.sheet_metal.nesting {
-                        paint_nesting_2d(&p, rect.shrink(16.0), nest, theme, view_cam, hover_pos)
+                    let cursor_mm = if self.eng.sheet_metal.active_2d_tab == Sheet2DTab::NestedSheet
+                        || self.eng.sheet_metal.show_nesting_tab
+                    {
+                        if let Some(nest) = &self.eng.sheet_metal.nesting {
+                            paint_nesting_2d(&p, rect.shrink(16.0), nest, theme, view_cam, hover_pos)
+                        } else {
+                            p.text(rect.center(), Align2::CENTER_CENTER, "Click 'Run 2D Nesting' in Inspector", FontId::proportional(12.0), theme.muted);
+                            None
+                        }
+                    } else if let Some(flat) = &self.eng.sheet_metal.flat_pattern {
+                        paint_flat_pattern_2d(&p, rect.shrink(16.0), flat, theme, view_cam, hover_pos)
                     } else {
-                        p.text(rect.center(), Align2::CENTER_CENTER, "Click 'Run 2D Nesting' in Inspector", FontId::proportional(12.0), theme.muted);
+                        p.text(rect.center(), Align2::CENTER_CENTER, "Click 'Unfold 2D Flat' in Inspector", FontId::proportional(12.0), theme.muted);
                         None
-                    }
-                } else if let Some(flat) = &self.eng.sheet_metal.flat_pattern {
-                    paint_flat_pattern_2d(&p, rect.shrink(16.0), flat, theme, view_cam, hover_pos)
-                } else {
-                    p.text(rect.center(), Align2::CENTER_CENTER, "Click 'Unfold 2D Flat' in Inspector", FontId::proportional(12.0), theme.muted);
-                    None
-                };
+                    };
 
-                ui.horizontal(|ui| {
-                    if let Some(pt) = cursor_mm {
-                        ui.label(
-                            RichText::new(format!(
-                                "X: {:.2} mm   Y: {:.2} mm   ·  Scroll=Zoom  Drag=Pan  Dbl-Click=Fit ({:.0}%)",
-                                pt.x,
-                                pt.y,
-                                view_cam.zoom * 100.0
-                            ))
-                            .monospace()
-                            .size(9.6)
-                            .color(TEAL),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(format!(
-                                "Scroll=Zoom · Drag=Pan · Double-Click=Fit ({:.0}%)",
-                                view_cam.zoom * 100.0
-                            ))
-                            .monospace()
-                            .size(9.6)
-                            .color(theme.muted),
-                        );
-                    }
-                });
+                    ui.horizontal(|ui| {
+                        if let Some(pt) = cursor_mm {
+                            ui.label(
+                                RichText::new(format!(
+                                    "X: {:.2} mm   Y: {:.2} mm   ·  Scroll=Zoom  Drag=Pan  Dbl-Click=Fit ({:.0}%)",
+                                    pt.x,
+                                    pt.y,
+                                    view_cam.zoom * 100.0
+                                ))
+                                .monospace()
+                                .size(9.6)
+                                .color(TEAL),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Scroll=Zoom · Drag=Pan · Double-Click=Fit ({:.0}%)",
+                                    view_cam.zoom * 100.0
+                                ))
+                                .monospace()
+                                .size(9.6)
+                                .color(theme.muted),
+                            );
+                        }
+                    });
+                }
             });
         self.eng.sheet_metal.view = view_cam;
         self.eng.sheet_metal.preview_open = open;
         if do_dxf {
             self.export_sheet_metal_dxf_dialog();
+        }
+        if do_svg {
+            self.export_sheet_metal_svg_dialog();
+        }
+        if do_csv {
+            self.export_bend_table_csv_dialog();
         }
     }
 
@@ -3157,23 +3381,39 @@ fn paint_flat_pattern_2d(
             p.line_segment([a, b], Stroke::new(1.5, GOLD));
         }
     }
-    for bl in &flat.bend_lines {
-        let col = match bl.direction {
-            BendDirection::Up => TEAL,
-            BendDirection::Down => ORANGE,
+    for rel in &flat.reliefs {
+        let r_rect = Rect::from_two_pos(map(rel.min), map(rel.max));
+        p.rect_stroke(r_rect, CornerRadius::ZERO, Stroke::new(1.2, RED), egui::StrokeKind::Inside);
+    }
+    for (bi, bl) in flat.bend_lines.iter().enumerate() {
+        let (col, dir_s) = match bl.direction {
+            BendDirection::Up => (TEAL, "↑"),
+            BendDirection::Down => (ORANGE, "↓"),
         };
-        draw_dashed_line(p, map(bl.start), map(bl.end), 6.0, 4.0, Stroke::new(1.6, col));
+        let a = map(bl.start);
+        let b = map(bl.end);
+        draw_dashed_line(p, a, b, 6.0, 4.0, Stroke::new(1.6, col));
+        let mid = Pos2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+        p.text(
+            mid,
+            Align2::CENTER_BOTTOM,
+            format!("B{} {dir_s}{:.0}° R{:.1}", bi + 1, bl.angle_rad.to_degrees(), bl.inner_radius),
+            FontId::monospace(8.8),
+            col,
+        );
     }
     p.text(
         Pos2::new(rect.left() + 4.0, rect.bottom() - 4.0),
         Align2::LEFT_BOTTOM,
         format!(
-            "Flat Area: {:.1} mm² · Bends: {} (Teal=UP, Orange=DOWN) · Reliefs: {}",
+            "Blank {:.1}×{:.1} mm · Area: {:.1} mm² · Bends: {} (Teal=UP, Orange=DOWN) · Reliefs: {}",
+            flat.blank_width(),
+            flat.blank_height(),
             flat.total_area,
             flat.bend_lines.len(),
             flat.reliefs.len()
         ),
-        FontId::monospace(9.8),
+        FontId::monospace(9.6),
         theme.muted,
     );
 

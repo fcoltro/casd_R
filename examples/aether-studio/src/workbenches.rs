@@ -51,8 +51,9 @@ use kernel_sdk::{
     DistanceQueryResult, SectionSlice, section_slice_mesh, shortest_distance_meshes,
 };
 use kernel_sheetmetal::{
-    BendDirection, EdgeFlangeSpec, FlangeEdge, FlatPattern2D, NestPart2D, NestingReport,
-    SheetMetalParams, SheetMetalPart, din6935_k_factor, export_flat_pattern_dxf,
+    BendDirection, BendTableRow, EdgeFlangeSpec, FlangeEdge, FlangeId, FlatPattern2D, NestPart2D,
+    NestingReport, SheetMetalParams, SheetMetalPart, compute_bend_table, din6935_k_factor,
+    export_bend_table_csv, export_flat_pattern_dxf, export_flat_pattern_svg,
     export_nested_layout_dxf, nest_parts_on_sheet,
 };
 use kernel_sketch::ParamSheet;
@@ -305,32 +306,134 @@ impl FormulaSheetState {
 }
 
 /// Interactive Sheet Metal & 2D True-Shape Nesting workbench state.
+/// Industrial sheet-metal material gauge presets `(label, thickness_mm, default_bend_r_mm, k_factor)`.
+pub const SHEET_GAUGE_PRESETS: [(&str, f64, f64, f64); 5] = [
+    ("16 GA Mild Steel (1.52 mm)", 1.52, 1.52, 0.44),
+    ("14 GA Mild Steel (1.90 mm)", 1.90, 2.00, 0.45),
+    ("18 GA Stainless 304 (1.22 mm)", 1.22, 1.50, 0.46),
+    ("2.0 mm Aluminum 5052-H32", 2.00, 2.00, 0.42),
+    ("3.0 mm Aluminum 6061-T6", 3.00, 3.50, 0.45),
+];
+
+/// Feature type inside the dynamic Sheet Metal Flange Tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetOpKind {
+    EdgeFlange,
+    Hem180,
+    ZJog,
+}
+
+impl SheetOpKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EdgeFlange => "Edge Flange",
+            Self::Hem180 => "180° Hem",
+            Self::ZJog => "Z-Jog",
+        }
+    }
+}
+
+/// One bend/flange node inside the dynamic Sheet Metal Flange Tree.
+#[derive(Debug, Clone)]
+pub struct SheetFlangeNode {
+    pub id: u64,
+    pub name: String,
+    pub kind: SheetOpKind,
+    pub enabled: bool,
+    /// `0` attaches to the root Base Tab; `1..` attaches to an earlier flange node index (`parent_idx - 1`).
+    pub parent_idx: usize,
+    pub edge: FlangeEdge,
+    pub direction: BendDirection,
+    pub angle_deg: f64,
+    pub leg_len: f64,
+    pub jog_return_len: f64,
+    pub partial_span: bool,
+    pub span_margin: f64,
+}
+
+/// Punch cutout type placed in the base tab's local `(u, v)` frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetCutoutKind {
+    Circle,
+    RectWindow,
+    ObroundSlot,
+}
+
+impl SheetCutoutKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Circle => "Circle Hole",
+            Self::RectWindow => "Rect Window",
+            Self::ObroundSlot => "Obround Slot",
+        }
+    }
+}
+
+/// One punch cutout row inside the Sheet Metal workbench.
+#[derive(Debug, Clone)]
+pub struct SheetCutoutNode {
+    pub id: u64,
+    pub name: String,
+    pub enabled: bool,
+    pub kind: SheetCutoutKind,
+    pub u_frac: f64,
+    pub v_frac: f64,
+    /// Radius (for `Circle`) or Length (for `RectWindow` / `ObroundSlot`).
+    pub param_a: f64,
+    /// Width (for `RectWindow` / `ObroundSlot`).
+    pub param_b: f64,
+}
+
+/// Active tab inside the floating Sheet Metal 2D Viewer window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sheet2DTab {
+    #[default]
+    FlatPattern,
+    NestedSheet,
+    BendTable,
+}
+
+/// Interactive Sheet Metal Flange Tree, Press-Brake Bend Table & Real-Part 2D Nesting workbench state.
 #[derive(Debug, Clone)]
 pub struct SheetMetalState {
+    pub gauge_idx: usize,
     pub base_width: f64,
     pub base_length: f64,
     pub thickness: f64,
     pub bend_radius: f64,
     pub auto_din_k: bool,
     pub k_factor: f64,
+    // Classic quick-edit fields (preserved for backward compatibility & Formula Sheet apply)
     pub right_flange_len: f64,
     pub left_flange_len: f64,
     pub add_top_hem: bool,
     pub hole_radius: f64,
+    // Dynamic Flange & Cutout Tree
+    pub use_flange_tree: bool,
+    pub flange_tree: Vec<SheetFlangeNode>,
+    pub cutout_tree: Vec<SheetCutoutNode>,
+    next_node_id: u64,
+    // Real-Part 2D True-Shape Nesting
     pub sheet_w: f64,
     pub sheet_h: f64,
     pub kerf_mm: f64,
+    pub nest_qty: usize,
+    pub nest_use_current_part: bool,
+    // Computed outputs
     pub flat_pattern: Option<FlatPattern2D>,
+    pub bend_table: Vec<BendTableRow>,
     pub nesting: Option<NestingReport>,
     pub preview_open: bool,
     pub show_nesting_tab: bool,
+    pub active_2d_tab: Sheet2DTab,
     pub view: Canvas2DView,
     pub last_summary: String,
 }
 
 impl Default for SheetMetalState {
     fn default() -> Self {
-        Self {
+        let mut s = Self {
+            gauge_idx: 3, // 2.0 mm Aluminum 5052-H32
             base_width: 40.0,
             base_length: 25.0,
             thickness: 2.0,
@@ -341,26 +444,276 @@ impl Default for SheetMetalState {
             left_flange_len: 10.0,
             add_top_hem: true,
             hole_radius: 3.0,
-            sheet_w: 80.0,
-            sheet_h: 50.0,
+            use_flange_tree: false,
+            flange_tree: Vec::new(),
+            cutout_tree: Vec::new(),
+            next_node_id: 1,
+            sheet_w: 140.0,
+            sheet_h: 90.0,
             kerf_mm: 1.0,
+            nest_qty: 3,
+            nest_use_current_part: true,
             flat_pattern: None,
+            bend_table: Vec::new(),
             nesting: None,
             preview_open: false,
             show_nesting_tab: false,
+            active_2d_tab: Sheet2DTab::FlatPattern,
             view: Canvas2DView::default(),
-            last_summary: "Configure flanges and click Fold 3D or Unfold 2D".into(),
-        }
+            last_summary: "Configure gauge & flange tree, then Fold 3D or Unfold 2D".into(),
+        };
+        s.seed_default_tree_from_quick();
+        s
     }
 }
 
 impl SheetMetalState {
-    pub fn build_part(&self) -> Result<SheetMetalPart, String> {
-        let k = if self.auto_din_k {
-            din6935_k_factor(self.bend_radius, self.thickness)
+    pub fn effective_k_factor(&self) -> f64 {
+        if self.auto_din_k {
+            din6935_k_factor(self.bend_radius.clamp(0.2, 20.0), self.thickness.clamp(0.2, 12.0))
         } else {
             self.k_factor.clamp(0.1, 0.9)
+        }
+    }
+
+    pub fn apply_gauge_preset(&mut self, idx: usize) {
+        if let Some(&(_, t, r, k)) = SHEET_GAUGE_PRESETS.get(idx) {
+            self.gauge_idx = idx;
+            self.thickness = t;
+            self.bend_radius = r;
+            self.k_factor = k;
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_node_id;
+        self.next_node_id += 1;
+        id
+    }
+
+    fn seed_default_tree_from_quick(&mut self) {
+        self.flange_tree.clear();
+        self.cutout_tree.clear();
+        self.next_node_id = 1;
+        let id1 = self.alloc_id();
+        self.flange_tree.push(SheetFlangeNode {
+            id: id1,
+            name: "Right Wall (+X)".into(),
+            kind: SheetOpKind::EdgeFlange,
+            enabled: true,
+            parent_idx: 0,
+            edge: FlangeEdge::PosX,
+            direction: BendDirection::Up,
+            angle_deg: 90.0,
+            leg_len: self.right_flange_len,
+            jog_return_len: 8.0,
+            partial_span: false,
+            span_margin: 4.0,
+        });
+        let id2 = self.alloc_id();
+        self.flange_tree.push(SheetFlangeNode {
+            id: id2,
+            name: "Top Safety Hem".into(),
+            kind: SheetOpKind::Hem180,
+            enabled: self.add_top_hem,
+            parent_idx: 1, // Child of Right Wall!
+            edge: FlangeEdge::PosX,
+            direction: BendDirection::Up,
+            angle_deg: 180.0,
+            leg_len: 5.0,
+            jog_return_len: 5.0,
+            partial_span: false,
+            span_margin: 0.0,
+        });
+        let id3 = self.alloc_id();
+        self.flange_tree.push(SheetFlangeNode {
+            id: id3,
+            name: "Mount Tab (-X)".into(),
+            kind: SheetOpKind::EdgeFlange,
+            enabled: true,
+            parent_idx: 0,
+            edge: FlangeEdge::NegX,
+            direction: BendDirection::Down,
+            angle_deg: 90.0,
+            leg_len: self.left_flange_len,
+            jog_return_len: 8.0,
+            partial_span: true,
+            span_margin: 4.5,
+        });
+        let cid1 = self.alloc_id();
+        self.cutout_tree.push(SheetCutoutNode {
+            id: cid1,
+            name: "Center Bore".into(),
+            enabled: true,
+            kind: SheetCutoutKind::Circle,
+            u_frac: 0.50,
+            v_frac: 0.50,
+            param_a: self.hole_radius,
+            param_b: 4.0,
+        });
+    }
+
+    pub fn load_preset_u_channel(&mut self) {
+        self.use_flange_tree = true;
+        self.base_width = 45.0;
+        self.base_length = 28.0;
+        self.seed_default_tree_from_quick();
+    }
+
+    pub fn load_preset_z_jog_bracket(&mut self) {
+        self.use_flange_tree = true;
+        self.base_width = 40.0;
+        self.base_length = 26.0;
+        self.flange_tree.clear();
+        self.cutout_tree.clear();
+        self.next_node_id = 1;
+        let id1 = self.alloc_id();
+        self.flange_tree.push(SheetFlangeNode {
+            id: id1,
+            name: "Step Z-Jog (+X)".into(),
+            kind: SheetOpKind::ZJog,
+            enabled: true,
+            parent_idx: 0,
+            edge: FlangeEdge::PosX,
+            direction: BendDirection::Up,
+            angle_deg: 90.0,
+            leg_len: 9.0,
+            jog_return_len: 12.0,
+            partial_span: false,
+            span_margin: 0.0,
+        });
+        let id2 = self.alloc_id();
+        self.flange_tree.push(SheetFlangeNode {
+            id: id2,
+            name: "Anchor Wall (-X)".into(),
+            kind: SheetOpKind::EdgeFlange,
+            enabled: true,
+            parent_idx: 0,
+            edge: FlangeEdge::NegX,
+            direction: BendDirection::Down,
+            angle_deg: 90.0,
+            leg_len: 12.0,
+            jog_return_len: 8.0,
+            partial_span: true,
+            span_margin: 4.0,
+        });
+        let cid1 = self.alloc_id();
+        self.cutout_tree.push(SheetCutoutNode {
+            id: cid1,
+            name: "Mount Slot".into(),
+            enabled: true,
+            kind: SheetCutoutKind::ObroundSlot,
+            u_frac: 0.50,
+            v_frac: 0.50,
+            param_a: 12.0,
+            param_b: 4.5,
+        });
+    }
+
+    pub fn load_preset_box_tray(&mut self) {
+        self.use_flange_tree = true;
+        self.base_width = 46.0;
+        self.base_length = 32.0;
+        self.flange_tree.clear();
+        self.cutout_tree.clear();
+        self.next_node_id = 1;
+        for (edge, lbl) in [
+            (FlangeEdge::PosX, "Wall +X"),
+            (FlangeEdge::NegX, "Wall -X"),
+            (FlangeEdge::PosY, "Wall +Y"),
+            (FlangeEdge::NegY, "Wall -Y"),
+        ] {
+            let id = self.alloc_id();
+            self.flange_tree.push(SheetFlangeNode {
+                id,
+                name: lbl.into(),
+                kind: SheetOpKind::EdgeFlange,
+                enabled: true,
+                parent_idx: 0,
+                edge,
+                direction: BendDirection::Up,
+                angle_deg: 90.0,
+                leg_len: 11.0,
+                jog_return_len: 8.0,
+                partial_span: false,
+                span_margin: 0.0,
+            });
+        }
+        let cid = self.alloc_id();
+        self.cutout_tree.push(SheetCutoutNode {
+            id: cid,
+            name: "Vent Window".into(),
+            enabled: true,
+            kind: SheetCutoutKind::RectWindow,
+            u_frac: 0.50,
+            v_frac: 0.50,
+            param_a: 14.0,
+            param_b: 8.0,
+        });
+    }
+
+    pub fn add_flange_node(&mut self, kind: SheetOpKind) {
+        self.use_flange_tree = true;
+        let id = self.alloc_id();
+        let used_edges: Vec<FlangeEdge> = self
+            .flange_tree
+            .iter()
+            .filter(|f| f.parent_idx == 0)
+            .map(|f| f.edge)
+            .collect();
+        let next_edge = [
+            FlangeEdge::PosX,
+            FlangeEdge::NegX,
+            FlangeEdge::PosY,
+            FlangeEdge::NegY,
+        ]
+        .into_iter()
+        .find(|e| !used_edges.contains(e))
+        .unwrap_or(FlangeEdge::PosY);
+        let parent_idx = if kind == SheetOpKind::Hem180 && !self.flange_tree.is_empty() {
+            self.flange_tree.len()
+        } else {
+            0
         };
+        let edge = if parent_idx > 0 { FlangeEdge::PosX } else { next_edge };
+        self.flange_tree.push(SheetFlangeNode {
+            id,
+            name: format!("{} #{id}", kind.label()),
+            kind,
+            enabled: true,
+            parent_idx,
+            edge,
+            direction: BendDirection::Up,
+            angle_deg: if kind == SheetOpKind::Hem180 { 180.0 } else { 90.0 },
+            leg_len: if kind == SheetOpKind::Hem180 { 5.0 } else { 12.0 },
+            jog_return_len: 10.0,
+            partial_span: false,
+            span_margin: 4.0,
+        });
+    }
+
+    pub fn add_cutout_node(&mut self, kind: SheetCutoutKind) {
+        self.use_flange_tree = true;
+        let id = self.alloc_id();
+        let n = self.cutout_tree.len();
+        self.cutout_tree.push(SheetCutoutNode {
+            id,
+            name: format!("{} #{id}", kind.label()),
+            enabled: true,
+            kind,
+            u_frac: (0.30 + 0.22 * (n % 3) as f64).min(0.80),
+            v_frac: 0.50,
+            param_a: match kind {
+                SheetCutoutKind::Circle => 3.0,
+                SheetCutoutKind::RectWindow => 10.0,
+                SheetCutoutKind::ObroundSlot => 12.0,
+            },
+            param_b: 4.5,
+        });
+    }
+
+    pub fn build_part(&self) -> Result<SheetMetalPart, String> {
+        let k = self.effective_k_factor();
         let params = SheetMetalParams {
             thickness: self.thickness.clamp(0.2, 12.0),
             default_bend_radius: self.bend_radius.clamp(0.2, 20.0),
@@ -370,6 +723,120 @@ impl SheetMetalState {
         };
         let mut part = SheetMetalPart::new("studio_bracket", self.base_width, self.base_length, params);
         let base = part.base_tab();
+
+        if self.use_flange_tree {
+            let mut node_to_fid: Vec<Option<FlangeId>> = vec![None; self.flange_tree.len()];
+            for (idx, node) in self.flange_tree.iter().enumerate() {
+                if !node.enabled || node.leg_len <= 0.3 {
+                    continue;
+                }
+                let parent = if node.parent_idx == 0 {
+                    base
+                } else {
+                    node_to_fid
+                        .get(node.parent_idx - 1)
+                        .and_then(|o| *o)
+                        .unwrap_or(base)
+                };
+                let edge = if parent == base { node.edge } else { FlangeEdge::PosX };
+                let edge_len = if parent == base {
+                    match edge {
+                        FlangeEdge::PosX | FlangeEdge::NegX => self.base_length,
+                        FlangeEdge::PosY | FlangeEdge::NegY => self.base_width,
+                    }
+                } else {
+                    self.base_length
+                };
+                let span = if node.partial_span && parent == base {
+                    let m = node.span_margin.clamp(1.0, (edge_len * 0.35).max(1.5));
+                    Some((m, (edge_len - m).max(m + 3.0)))
+                } else {
+                    None
+                };
+                match node.kind {
+                    SheetOpKind::EdgeFlange => {
+                        let ang = node.angle_deg.clamp(15.0, 175.0).to_radians();
+                        let fid = part
+                            .add_flange(EdgeFlangeSpec {
+                                name: node.name.clone(),
+                                parent,
+                                edge,
+                                angle_rad: ang,
+                                inner_radius: params.default_bend_radius,
+                                flat_leg_length: node.leg_len,
+                                span_along_edge: span,
+                                direction: node.direction,
+                            })
+                            .map_err(|e| format!("Flange '{}' error: {e}", node.name))?;
+                        node_to_fid[idx] = Some(fid);
+                    }
+                    SheetOpKind::Hem180 => {
+                        let fid = part
+                            .add_hem(
+                                node.name.clone(),
+                                parent,
+                                edge,
+                                node.leg_len.max(2.0),
+                                (params.thickness * 0.5).max(0.6),
+                                node.direction,
+                            )
+                            .map_err(|e| format!("Hem '{}' error: {e}", node.name))?;
+                        node_to_fid[idx] = Some(fid);
+                    }
+                    SheetOpKind::ZJog => {
+                        let ang = node.angle_deg.clamp(20.0, 120.0).to_radians();
+                        let (_, f2) = part
+                            .add_jog(
+                                node.name.clone(),
+                                parent,
+                                edge,
+                                ang,
+                                node.leg_len.max(2.0),
+                                node.jog_return_len.max(2.0),
+                                node.direction,
+                            )
+                            .map_err(|e| format!("Z-Jog '{}' error: {e}", node.name))?;
+                        node_to_fid[idx] = Some(f2);
+                    }
+                }
+            }
+
+            for cut in &self.cutout_tree {
+                if !cut.enabled {
+                    continue;
+                }
+                let cen = DVec2::new(
+                    self.base_width * cut.u_frac.clamp(0.1, 0.9),
+                    self.base_length * cut.v_frac.clamp(0.1, 0.9),
+                );
+                let max_r = (self.base_width.min(self.base_length) * 0.36).max(0.5);
+                match cut.kind {
+                    SheetCutoutKind::Circle => {
+                        part.add_circular_hole(base, cen, cut.param_a.clamp(0.4, max_r), 16);
+                    }
+                    SheetCutoutKind::RectWindow => {
+                        part.add_rect_cutout(
+                            base,
+                            cen,
+                            cut.param_a.clamp(1.0, self.base_width * 0.65),
+                            cut.param_b.clamp(1.0, self.base_length * 0.65),
+                        );
+                    }
+                    SheetCutoutKind::ObroundSlot => {
+                        part.add_obround_slot(
+                            base,
+                            cen,
+                            cut.param_a.clamp(2.0, self.base_width * 0.70),
+                            cut.param_b.clamp(1.0, self.base_length * 0.55),
+                            8,
+                        );
+                    }
+                }
+            }
+            return Ok(part);
+        }
+
+        // Classic quick-bracket mode (preserves exact compatibility with Formula Sheet & existing tests)
         if self.right_flange_len > 0.5 {
             let rf = part
                 .add_flange(EdgeFlangeSpec {
@@ -415,22 +882,28 @@ impl SheetMetalState {
     pub fn unfold_now(&mut self) -> Result<String, String> {
         let part = self.build_part()?;
         let flat = part.unfold_flat_pattern();
+        let table = compute_bend_table(&flat, part.params.thickness, part.params.k_factor);
         let msg = format!(
-            "Unfolded flat pattern: {} bends, {} reliefs, area={:.1} mm²",
+            "Unfolded {:.1}×{:.1} mm blank: {} bends, {} reliefs, area={:.1} mm²",
+            flat.blank_width(),
+            flat.blank_height(),
             flat.bend_lines.len(),
             flat.reliefs.len(),
             flat.total_area
         );
         self.flat_pattern = Some(flat);
+        self.bend_table = table;
         self.last_summary = msg.clone();
         self.preview_open = true;
         self.show_nesting_tab = false;
+        self.active_2d_tab = Sheet2DTab::FlatPattern;
         Ok(msg)
     }
 
     pub fn fold_into_doc(&mut self, doc: &mut StudioDoc) -> Result<(u64, String), String> {
         let part = self.build_part()?;
         let flat = part.unfold_flat_pattern();
+        let table = compute_bend_table(&flat, part.params.thickness, part.params.k_factor);
         let mut brep = BRep::new();
         let solid = part
             .build_folded_brep(&mut brep, 10, FeatureId(1))
@@ -450,52 +923,90 @@ impl SheetMetalState {
             flat.bend_lines.len()
         );
         self.flat_pattern = Some(flat);
+        self.bend_table = table;
         self.last_summary = msg.clone();
         Ok((id, msg))
     }
 
     pub fn run_nesting(&mut self) -> String {
-        let l_shape = vec![
-            DVec2::new(0.0, 0.0),
-            DVec2::new(22.0, 0.0),
-            DVec2::new(22.0, 11.0),
-            DVec2::new(11.0, 11.0),
-            DVec2::new(11.0, 22.0),
-            DVec2::new(0.0, 22.0),
-        ];
-        let tab = vec![
-            DVec2::new(0.0, 0.0),
-            DVec2::new(14.0, 0.0),
-            DVec2::new(14.0, 9.0),
-            DVec2::new(0.0, 9.0),
-        ];
-        let parts = vec![
-            NestPart2D {
-                id: "L_Bracket_A".into(),
-                contour_ccw: l_shape.clone(),
-                allow_rotations_deg: vec![0.0, 90.0, 180.0, 270.0],
-            },
-            NestPart2D {
-                id: "L_Bracket_B".into(),
-                contour_ccw: l_shape,
-                allow_rotations_deg: vec![0.0, 90.0, 180.0, 270.0],
-            },
-            NestPart2D {
-                id: "Mount_Tab_1".into(),
-                contour_ccw: tab.clone(),
-                allow_rotations_deg: vec![0.0, 90.0],
-            },
-            NestPart2D {
-                id: "Mount_Tab_2".into(),
-                contour_ccw: tab,
-                allow_rotations_deg: vec![0.0, 90.0],
-            },
-        ];
-        let rep = nest_parts_on_sheet(&parts, self.sheet_w, self.sheet_h, self.kerf_mm);
+        let mut sw = self.sheet_w.max(30.0);
+        let mut sh = self.sheet_h.max(20.0);
+
+        let parts: Vec<NestPart2D> = if self.nest_use_current_part {
+            if self.flat_pattern.is_none() {
+                let _ = self.unfold_now();
+            }
+            if let Some(flat) = &self.flat_pattern {
+                let hull = flat.outer_blank_contour_ccw();
+                let bw = flat.blank_width();
+                let bh = flat.blank_height();
+                // Ensure the sheet is large enough to hold at least the unfolded blank cleanly
+                if sw < bw + self.kerf_mm * 2.0 {
+                    sw = (bw * 2.1 + self.kerf_mm * 4.0).ceil();
+                    self.sheet_w = sw;
+                }
+                if sh < bh + self.kerf_mm * 2.0 {
+                    sh = (bh * 2.1 + self.kerf_mm * 4.0).ceil();
+                    self.sheet_h = sh;
+                }
+                let qty = self.nest_qty.clamp(1, 12);
+                (1..=qty)
+                    .map(|k| NestPart2D {
+                        id: format!("Blank_{k}"),
+                        contour_ccw: hull.clone(),
+                        allow_rotations_deg: vec![0.0, 90.0, 180.0, 270.0],
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            let l_shape = vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(22.0, 0.0),
+                DVec2::new(22.0, 11.0),
+                DVec2::new(11.0, 11.0),
+                DVec2::new(11.0, 22.0),
+                DVec2::new(0.0, 22.0),
+            ];
+            let tab = vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(14.0, 0.0),
+                DVec2::new(14.0, 9.0),
+                DVec2::new(0.0, 9.0),
+            ];
+            vec![
+                NestPart2D {
+                    id: "L_Bracket_A".into(),
+                    contour_ccw: l_shape.clone(),
+                    allow_rotations_deg: vec![0.0, 90.0, 180.0, 270.0],
+                },
+                NestPart2D {
+                    id: "L_Bracket_B".into(),
+                    contour_ccw: l_shape,
+                    allow_rotations_deg: vec![0.0, 90.0, 180.0, 270.0],
+                },
+                NestPart2D {
+                    id: "Mount_Tab_1".into(),
+                    contour_ccw: tab.clone(),
+                    allow_rotations_deg: vec![0.0, 90.0],
+                },
+                NestPart2D {
+                    id: "Mount_Tab_2".into(),
+                    contour_ccw: tab,
+                    allow_rotations_deg: vec![0.0, 90.0],
+                },
+            ]
+        };
+
+        let rep = nest_parts_on_sheet(&parts, sw, sh, self.kerf_mm);
+        let scrap = ((1.0 - rep.strip_utilization).max(0.0)) * 100.0;
         let msg = format!(
-            "Nested {}/{} blanks · strip utilization {:.1}% · {} unplaced",
+            "Nested {}/{} blanks on {:.0}×{:.0} mm · util {:.1}% (scrap {scrap:.1}%) · {} unplaced",
             rep.placements.len(),
             parts.len(),
+            sw,
+            sh,
             rep.strip_utilization * 100.0,
             rep.unplaced.len()
         );
@@ -503,11 +1014,12 @@ impl SheetMetalState {
         self.last_summary = msg.clone();
         self.preview_open = true;
         self.show_nesting_tab = true;
+        self.active_2d_tab = Sheet2DTab::NestedSheet;
         msg
     }
 
     pub fn export_dxf(&self) -> Result<(String, String), String> {
-        if self.show_nesting_tab
+        if (self.show_nesting_tab || self.active_2d_tab == Sheet2DTab::NestedSheet)
             && let Some(nest) = &self.nesting
         {
             return Ok(("sheet_nested_layout".into(), export_nested_layout_dxf(nest)));
@@ -517,6 +1029,23 @@ impl SheetMetalState {
         } else {
             Err("Unfold a flat pattern or run 2D nesting first".into())
         }
+    }
+
+    pub fn export_svg(&self) -> Result<(String, String), String> {
+        let Some(flat) = &self.flat_pattern else {
+            return Err("Unfold a 2D flat pattern first".into());
+        };
+        Ok((
+            "sheet_flat_pattern".into(),
+            export_flat_pattern_svg(flat, &self.bend_table, 1080.0, 720.0),
+        ))
+    }
+
+    pub fn export_bend_table_csv(&self) -> Result<(String, String), String> {
+        if self.bend_table.is_empty() {
+            return Err("Unfold a sheet metal part to generate a Press-Brake Bend Table".into());
+        }
+        Ok(("sheet_bend_table".into(), export_bend_table_csv(&self.bend_table)))
     }
 }
 
