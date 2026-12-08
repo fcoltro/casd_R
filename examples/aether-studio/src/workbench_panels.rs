@@ -175,7 +175,7 @@ impl StudioApp {
                     ui.push_id(cut.id + 10_000, |ui| {
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut cut.enabled, "");
-                            ui.label(RichText::new(format!("○ {}", cut.name)).size(9.2).color(GOLD));
+                            ui.label(RichText::new(format!("○ {}", cut.name)).size(9.2).color(theme.readable_accent(GOLD)));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("×").clicked() {
                                     del_cut = Some(ci);
@@ -570,7 +570,7 @@ impl StudioApp {
                                 edit_toggle = Some(m.id);
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button(RichText::new("×").color(RED)).clicked() {
+                                if ui.small_button(RichText::new("×").color(theme.readable_accent(RED))).clicked() {
                                     del_mate = Some(m.id);
                                 }
                             });
@@ -607,7 +607,7 @@ impl StudioApp {
                     RichText::new(format!("Edit Mate #{eid} ({})", m.kind.label()))
                         .strong()
                         .size(9.6)
-                        .color(GOLD),
+                        .color(theme.readable_accent(GOLD)),
                 );
                 ui.columns(3, |c| {
                     for (i, lbl) in ["X", "Y", "Z"].into_iter().enumerate() {
@@ -732,7 +732,7 @@ impl StudioApp {
                 RichText::new("⚠ Motion halted on BVH solid contact")
                     .strong()
                     .size(9.5)
-                    .color(RED),
+                    .color(theme.readable_accent(RED)),
             );
         }
 
@@ -1137,7 +1137,7 @@ impl StudioApp {
                 ui.label(
                     RichText::new("Click 2 snapped endpoints inside any Blueprint quadrant · Esc/Right-Click cancels")
                         .size(9.6)
-                        .color(GOLD),
+                        .color(theme.readable_accent(GOLD)),
                 );
             }
         }
@@ -1206,7 +1206,7 @@ impl StudioApp {
                     ))
                     .size(9.6)
                     .monospace()
-                    .color(TEAL),
+                    .color(theme.readable_accent(TEAL)),
                 );
             }
         });
@@ -1548,7 +1548,7 @@ impl StudioApp {
                         ))
                         .monospace()
                         .size(9.5)
-                        .color(GOLD),
+                        .color(theme.readable_accent(GOLD)),
                     );
                 });
             }
@@ -1687,7 +1687,7 @@ impl StudioApp {
                     self.eng.fea.bc_pick_mode.label()
                 ))
                 .size(9.4)
-                .color(GOLD),
+                .color(theme.readable_accent(GOLD)),
             );
         }
 
@@ -1717,7 +1717,7 @@ impl StudioApp {
                         continue;
                     }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("● {}", bc.label)).size(9.4).color(GREEN));
+                        ui.label(RichText::new(format!("● {}", bc.label)).size(9.4).color(theme.readable_accent(GREEN)));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("×").clicked() {
                                 rm_fix = Some(i);
@@ -1747,7 +1747,7 @@ impl StudioApp {
                         continue;
                     }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("● {}", bc.label)).size(9.4).color(ORANGE));
+                        ui.label(RichText::new(format!("● {}", bc.label)).size(9.4).color(theme.readable_accent(ORANGE)));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("×").clicked() {
                                 rm_th = Some(i);
@@ -1868,7 +1868,7 @@ impl StudioApp {
                     theme.metric_frame().show(ui, |ui| {
                         ui.label(RichText::new(format!("Max Displacement: {:.4e}", st.max_displacement)).monospace().size(9.8));
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("Max von Mises: {:.2} MPa", st.max_von_mises / 1e6)).monospace().size(9.8).color(ORANGE));
+                            ui.label(RichText::new(format!("Max von Mises: {:.2} MPa", st.max_von_mises / 1e6)).monospace().size(9.8).color(theme.readable_accent(ORANGE)));
                             if let Some(sf) = self.eng.fea.safety_factor() {
                                 let sf_col = if sf >= 2.0 { GREEN } else if sf >= 1.2 { GOLD } else { RED };
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1885,7 +1885,7 @@ impl StudioApp {
                                 .enumerate()
                                 .map(|(i, f)| format!("f{}={f:.1} Hz", i + 1))
                                 .collect();
-                            ui.label(RichText::new(format!("Modes: {}", fstr.join(" · "))).monospace().size(9.6).color(TEAL));
+                            ui.label(RichText::new(format!("Modes: {}", fstr.join(" · "))).monospace().size(9.6).color(theme.readable_accent(TEAL)));
                         }
                     });
                 }
@@ -2044,7 +2044,7 @@ impl StudioApp {
             theme.metric_frame().show(ui, |ui| {
                 ui.label(RichText::new(format!("Vol: {:.4} · Mass: {:.3} · Area: {:.3}", mp.volume, mp.mass, mp.surface_area)).monospace().size(9.5));
                 ui.label(RichText::new(format!("CoM: ({:.3}, {:.3}, {:.3})", mp.centroid.x, mp.centroid.y, mp.centroid.z)).monospace().size(9.5));
-                ui.label(RichText::new(format!("I_p: [{:.2}, {:.2}, {:.2}]", mp.principal_moments[0], mp.principal_moments[1], mp.principal_moments[2])).monospace().size(9.5).color(TEAL));
+                ui.label(RichText::new(format!("I_p: [{:.2}, {:.2}, {:.2}]", mp.principal_moments[0], mp.principal_moments[1], mp.principal_moments[2])).monospace().size(9.5).color(theme.readable_accent(TEAL)));
             });
         }
 
@@ -2264,7 +2264,7 @@ impl StudioApp {
                                 );
                                 ui.label(RichText::new(r.rep_pill).monospace().size(9.2).color(theme.accent));
                                 ui.label(RichText::new(format!("{:.2}", r.volume)).monospace().size(10.0));
-                                ui.label(RichText::new(format!("{:.1} g", r.mass_g)).monospace().size(10.0).color(TEAL));
+                                ui.label(RichText::new(format!("{:.1} g", r.mass_g)).monospace().size(10.0).color(theme.readable_accent(TEAL)));
                                 ui.label(
                                     RichText::new(format!(
                                         "{:.1}×{:.1}×{:.1}",
@@ -2302,7 +2302,7 @@ impl StudioApp {
                         .monospace()
                         .strong()
                         .size(10.2)
-                        .color(GOLD),
+                        .color(theme.readable_accent(GOLD)),
                     );
                 });
             });
@@ -2452,7 +2452,7 @@ impl StudioApp {
                                 .get(row.name.trim())
                                 .map(|v| format!("{v:.3}"))
                                 .unwrap_or_else(|| "ERR".into());
-                            ui.label(RichText::new(format!("→ {val_txt}")).monospace().size(10.2).color(TEAL));
+                            ui.label(RichText::new(format!("→ {val_txt}")).monospace().size(10.2).color(theme.readable_accent(TEAL)));
                             if ui.small_button("×").clicked() {
                                 del_idx = Some(i);
                             }
@@ -2488,10 +2488,10 @@ impl StudioApp {
                 }
 
                 if let Some(err) = &self.eng.formulas.error {
-                    ui.label(RichText::new(format!("⚠ {err}")).size(10.2).color(RED));
+                    ui.label(RichText::new(format!("⚠ {err}")).size(10.2).color(theme.readable_accent(RED)));
                 } else {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("✓ All equations solved cleanly").size(10.0).color(GREEN));
+                        ui.label(RichText::new("✓ All equations solved cleanly").size(10.0).color(theme.readable_accent(GREEN)));
                         if ui.button("Apply to Sheet Metal").clicked() {
                             apply_to_sm = true;
                         }
@@ -2821,7 +2821,7 @@ impl StudioApp {
                             })
                             .monospace()
                             .size(9.6)
-                            .color(GOLD),
+                            .color(theme.readable_accent(GOLD)),
                         );
                     } else {
                         ui.label(
@@ -2933,13 +2933,13 @@ impl StudioApp {
                                         BendDirection::Up => ("UP", TEAL),
                                         BendDirection::Down => ("DOWN", ORANGE),
                                     };
-                                    ui.label(RichText::new(format!("B{}", r.bend_no)).monospace().strong().color(GOLD));
+                                    ui.label(RichText::new(format!("B{}", r.bend_no)).monospace().strong().color(theme.readable_accent(GOLD)));
                                     ui.label(RichText::new(&r.label).size(10.0).color(theme.text));
                                     ui.label(RichText::new(dir_s).monospace().strong().color(col));
                                     ui.label(RichText::new(format!("{:.1}°", r.angle_deg)).monospace());
                                     ui.label(RichText::new(format!("{:.2}", r.inner_radius)).monospace());
                                     ui.label(RichText::new(format!("{:.3}", r.k_factor)).monospace());
-                                    ui.label(RichText::new(format!("{:.3}", r.bend_allowance)).monospace().color(TEAL));
+                                    ui.label(RichText::new(format!("{:.3}", r.bend_allowance)).monospace().color(theme.readable_accent(TEAL)));
                                     ui.label(RichText::new(format!("{:.3}", r.bend_deduction)).monospace());
                                     ui.label(RichText::new(format!("{:.3}", r.outside_setback)).monospace());
                                     ui.label(RichText::new(format!("{:.2}", r.bend_line_length)).monospace());
@@ -2998,7 +2998,7 @@ impl StudioApp {
                                 ))
                                 .monospace()
                                 .size(9.6)
-                                .color(TEAL),
+                                .color(theme.readable_accent(TEAL)),
                             );
                         } else {
                             ui.label(
@@ -3047,9 +3047,9 @@ impl StudioApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Nom: {:.3} mm", rep.nominal_gap)).monospace().color(theme.text));
-                    ui.label(RichText::new(format!("RSS σ: {:.4}", rep.rss_std_dev)).monospace().color(TEAL));
+                    ui.label(RichText::new(format!("RSS σ: {:.4}", rep.rss_std_dev)).monospace().color(theme.readable_accent(TEAL)));
                     ui.label(RichText::new(format!("MC σ: {:.4}", rep.mc_std_dev)).monospace().color(ACCENT));
-                    ui.label(RichText::new(format!("Cpk: {:.2} · Yield: {:.2}%", rep.cpk.unwrap_or(0.0), rep.yield_pct)).monospace().strong().color(GREEN));
+                    ui.label(RichText::new(format!("Cpk: {:.2} · Yield: {:.2}%", rep.cpk.unwrap_or(0.0), rep.yield_pct)).monospace().strong().color(theme.readable_accent(GREEN)));
                 });
                 let avail = ui.available_size().max(Vec2::new(300.0, 140.0));
                 let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());

@@ -328,6 +328,26 @@ impl StudioTheme {
             Color32::from_rgb(248, 251, 255)
         }
     }
+
+    /// Returns a contrast-safe foreground/border version of a semantic accent color (`GOLD`,
+    /// `TEAL`, `GREEN`, `ORANGE`, etc.) so badges, headers, and pills stay WCAG-legible on
+    /// `DaylightStudio` light panels while keeping full vibrancy in dark presets.
+    pub fn readable_accent(&self, col: Color32) -> Color32 {
+        if self.mode == ThemeMode::Dark {
+            return col;
+        }
+        let lum = 0.299 * f32::from(col.r()) + 0.587 * f32::from(col.g()) + 0.114 * f32::from(col.b());
+        if lum <= 118.0 {
+            return col;
+        }
+        let scale = (108.0 / lum).clamp(0.56, 0.78);
+        Color32::from_rgba_unmultiplied(
+            (f32::from(col.r()) * scale).round() as u8,
+            (f32::from(col.g()) * scale).round() as u8,
+            (f32::from(col.b()) * scale).round() as u8,
+            col.a(),
+        )
+    }
 }
 
 /// Installs Aether Studio's crisp architectural CAD theme (`Dark` or `Light`) onto `egui::Context`.
@@ -355,6 +375,12 @@ pub fn apply_studio_preset(ctx: &egui::Context, preset: ThemePreset) {
     style.spacing.button_padding = egui::vec2(8.0, 4.5);
     style.spacing.interact_size.y = 24.0;
     style.spacing.slider_width = 148.0;
+    style.spacing.tooltip_width = 320.0;
+    style.spacing.scroll.floating = true;
+    style.spacing.scroll.bar_width = 6.0;
+    style.spacing.scroll.handle_min_length = 24.0;
+    style.spacing.scroll.floating_width = 3.0;
+    style.spacing.scroll.floating_allocated_width = 0.0;
 
     let mut v = match t.mode {
         ThemeMode::Dark => Visuals::dark(),
@@ -397,6 +423,19 @@ pub fn apply_studio_preset(ctx: &egui::Context, preset: ThemePreset) {
     v.widgets.active.fg_stroke = Stroke::new(1.0, t.accent_ink);
     v.widgets.active.corner_radius = CornerRadius::same(6);
 
+    v.widgets.open.bg_fill = t.control_hover_fill;
+    v.widgets.open.weak_bg_fill = t.control_hover_fill;
+    v.widgets.open.bg_stroke = Stroke::new(1.0, t.border_hi);
+    v.widgets.open.fg_stroke = Stroke::new(1.0, t.text);
+    v.widgets.open.corner_radius = CornerRadius::same(6);
+
+    v.popup_shadow = Shadow {
+        offset: [0, 6],
+        blur: 16,
+        spread: 0,
+        color: t.shadow_color,
+    };
+
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 54);
     v.selection.stroke = Stroke::new(1.0, t.accent);
 
@@ -435,14 +474,16 @@ pub fn card_header_band(
                         .color(theme.text),
                 );
                 if let Some((tag, col)) = badge {
+                    let ink = theme.readable_accent(col);
+                    let fill_alpha = if theme.mode == ThemeMode::Light { 24 } else { 30 };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 30))
-                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110)))
+                            .fill(Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), fill_alpha))
+                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 115)))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(5, 1))
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new(tag).monospace().strong().size(9.4).color(col));
+                                ui.label(egui::RichText::new(tag).monospace().strong().size(9.4).color(ink));
                             });
                     });
                 }
@@ -459,15 +500,16 @@ pub fn selection_banner(
     accent: Color32,
 ) -> bool {
     let mut clear_clicked = false;
+    let ink = theme.readable_accent(accent);
     Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 24))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 115)))
+        .fill(Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 24))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 118)))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (dot_r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot_r.center(), 3.2, accent);
+                ui.painter().circle_filled(dot_r.center(), 3.2, ink);
                 ui.label(
                     egui::RichText::new(label)
                         .strong()
@@ -502,16 +544,7 @@ pub fn rep_colors(rgb: [f32; 3]) -> (Color32, Color32, Color32) {
 pub fn rep_pill(ui: &mut egui::Ui, rep: RepInfo) {
     let (solid, bg, border) = rep_colors(rep.rgb);
     let theme = StudioTheme::from_ctx(ui.ctx());
-    let text_col = if theme.mode == ThemeMode::Light {
-        // Darken bright pastels slightly on light cards for crisp WCAG contrast
-        Color32::from_rgb(
-            (f32::from(solid.r()) * 0.72) as u8,
-            (f32::from(solid.g()) * 0.72) as u8,
-            (f32::from(solid.b()) * 0.72) as u8,
-        )
-    } else {
-        solid
-    };
+    let text_col = theme.readable_accent(solid);
     Frame::NONE
         .fill(bg)
         .stroke(Stroke::new(1.0, border))
@@ -576,9 +609,10 @@ pub fn toggle_button(
 /// Subtle tinted pill button (contextual bottom action bar & inspector quick actions).
 pub fn soft_button(ui: &mut egui::Ui, label: &str, accent: Color32) -> egui::Response {
     let theme = StudioTheme::from_ctx(ui.ctx());
-    let alpha = if theme.mode == ThemeMode::Light { 26 } else { 34 };
-    let bg = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha);
-    let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 125);
+    let ink = theme.readable_accent(accent);
+    let alpha = if theme.mode == ThemeMode::Light { 24 } else { 34 };
+    let bg = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), alpha);
+    let border = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 128);
     ui.add(
         egui::Button::new(egui::RichText::new(label).strong().size(10.8).color(theme.text))
             .fill(bg)
@@ -600,11 +634,25 @@ pub fn section_header(ui: &mut egui::Ui, title: &str, right: Option<(&str, Color
                 .color(theme.muted),
         );
         if let Some((tag, col)) = right {
+            let ink = theme.readable_accent(col);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(tag).monospace().size(9.8).strong().color(col));
+                ui.label(egui::RichText::new(tag).monospace().size(9.8).strong().color(ink));
             });
         }
     });
+}
+
+/// Crisp `<kbd>` keyboard shortcut keycap pill for Command Palette, Help Modals, and hints.
+pub fn kbd_badge(ui: &mut egui::Ui, theme: &StudioTheme, keys: &str, accent: Option<Color32>) {
+    let fg = accent.map(|c| theme.readable_accent(c)).unwrap_or(theme.text);
+    Frame::NONE
+        .fill(theme.control_fill)
+        .stroke(Stroke::new(1.0, theme.control_border))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(keys).monospace().strong().size(9.6).color(fg));
+        });
 }
 
 /// Commercial CAD 2-column property row: fixed-width left label (`96 px`) + right-aligned control.
@@ -698,8 +746,9 @@ pub fn unit_slider_fx(
 
         let expr_id = egui::Id::unique(("aether_fx_expr", id_salt));
         let err_id = egui::Id::unique(("aether_fx_err", id_salt));
+        let fx_col = StudioTheme::from_ctx(ui.ctx()).readable_accent(TEAL);
         let menu_resp = ui.menu_button(
-            egui::RichText::new("fx").monospace().strong().size(9.4).color(TEAL),
+            egui::RichText::new("fx").monospace().strong().size(9.4).color(fx_col),
             |ui| {
                 ui.set_min_width(214.0);
                 ui.label(

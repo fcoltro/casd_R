@@ -6,7 +6,7 @@ use eframe::egui::{self, RichText, Vec2};
 use kernel_math::DVec3;
 
 use crate::app::StudioApp;
-use crate::theme::{ACCENT, GOLD, ORANGE, RED, TEAL, VIOLET, hairline};
+use crate::theme::{ACCENT, GOLD, GREEN, ORANGE, RED, TEAL, VIOLET, hairline, kbd_badge};
 
 impl StudioApp {
     /// Computes the live 3D cursor world coordinate by intersecting the pointer ray with the active
@@ -37,59 +37,75 @@ impl StudioApp {
     /// Renders Keyboard Shortcuts (`F1`) and About Aether Studio desktop modals.
     pub fn show_help_modals(&mut self, ctx: &egui::Context) {
         let theme = self.theme();
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if self.eng.shortcuts_open {
-            let mut open = self.eng.shortcuts_open;
+            let mut open = self.eng.shortcuts_open && !esc;
+            let modal_w = (ctx.content_rect().width() - 48.0).clamp(440.0, 620.0);
             egui::Window::new("Keyboard Shortcuts & Controls (F1)")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(540.0)
+                .default_width(modal_w)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.columns(2, |c| {
-                        c[0].label(RichText::new("VIEWPORT & NAVIGATION").size(10.0).strong().color(ACCENT));
+                        c[0].label(
+                            RichText::new("VIEWPORT & NAVIGATION")
+                                .size(9.8)
+                                .strong()
+                                .color(theme.readable_accent(ACCENT)),
+                        );
+                        c[0].add_space(3.0);
                         for (k, v) in [
-                            ("LMB / MMB Drag", "Orbit 3D Camera"),
+                            ("LMB / MMB", "Orbit 3D Camera"),
                             ("RMB / Alt+LMB", "Pan 3D Camera"),
-                            ("Ctrl+LMB / V", "Box Select (L→R Win / R→L Cross)"),
                             ("Scroll Wheel", "Smooth Zoom"),
-                            ("/", "Frame Scene / Selection"),
+                            ("/ · Home · ⇧F", "Frame Scene / Selection (or MMB×2)"),
+                            ("Ctrl+LMB / V", "Box Select (L→R Win / R→L Cross)"),
                             ("M", "3D Point-to-Point Caliper"),
                             ("Space", "Align / Clear CPlane"),
                             ("[  /  ]", "Toggle Browser / Inspector"),
                             ("F / Ctrl+K", "Fuzzy Command Palette"),
                             ("Shift+Q / RMB", "Pie Menu / Context Menu"),
+                            ("Esc", "Step-Back Cancel / Clear Selection"),
                         ] {
                             c[0].horizontal(|ui| {
-                                ui.label(RichText::new(format!("{k:<15}")).monospace().size(10.3).color(GOLD));
-                                ui.label(RichText::new(v).size(10.5).color(theme.text));
+                                kbd_badge(ui, &theme, k, Some(GOLD));
+                                ui.label(RichText::new(v).size(10.3).color(theme.text));
                             });
                         }
 
-                        c[1].label(RichText::new("MODELING & WORKBENCHES").size(10.0).strong().color(TEAL));
+                        c[1].label(
+                            RichText::new("MODELING, ANALYSIS & PROJECT")
+                                .size(9.8)
+                                .strong()
+                                .color(theme.readable_accent(TEAL)),
+                        );
+                        c[1].add_space(3.0);
                         for (k, v) in [
                             ("1 / 2 / 3 / 4 / 5", "CV / Edge / Face / Body / All"),
-                            ("K", "Open 2D Sketcher / On Face"),
+                            ("K", "2D Parametric Sketch / On Face"),
                             ("G / R / S", "Modal Move / Rotate / Scale"),
                             ("B / E / O", "Fillet / Push-Pull / Shell"),
-                            ("Q / C / L", "Boolean Cut / Plane Cut / Loft"),
+                            ("Q / C / L / ⇧P", "Boolean Cut / Split / Loft / Sweep"),
+                            ("T / W", "Rep Colors / Wireframe Overlay"),
                             ("F2 / Dbl-Click", "Inline Rename Body"),
                             ("Alt+1 .. Alt+7", "Switch CAD/CAE/CAM Workbench"),
-                            ("Ctrl+T / Ctrl+N", "New Tab / Clear Scene"),
-                            ("Ctrl+⇧S / ⇧O", "Save / Open .aetherproj"),
-                            ("Ctrl+Z / Ctrl+Y", "Undo / Redo History"),
+                            ("Ctrl+T / Ctrl+W", "New Document Tab / Close Tab"),
+                            ("Ctrl+S / Ctrl+O", "Save / Open .aetherproj v4"),
+                            ("Ctrl+Z / Ctrl+Y", "Undo / Redo Timeline"),
                         ] {
                             c[1].horizontal(|ui| {
-                                ui.label(RichText::new(format!("{k:<16}")).monospace().size(10.3).color(ORANGE));
-                                ui.label(RichText::new(v).size(10.5).color(theme.text));
+                                kbd_badge(ui, &theme, k, Some(ORANGE));
+                                ui.label(RichText::new(v).size(10.3).color(theme.text));
                             });
                         }
                     });
                     hairline(ui, &theme);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Tip: Press F or Ctrl+K anytime to search all 100+ CAD/CAE/CAM commands.")
-                                .size(10.2)
+                            RichText::new("Tip: Press F or Ctrl+K anytime to search all 100+ CAD/CAE/CAM commands · Press Esc to close.")
+                                .size(10.0)
                                 .color(theme.muted),
                         );
                     });
@@ -98,28 +114,43 @@ impl StudioApp {
         }
 
         if self.eng.about_open {
-            let mut open = self.eng.about_open;
+            let mut open = self.eng.about_open && !esc;
             egui::Window::new("About Aether Studio")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(430.0)
+                .default_width(452.0)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("Aether Studio · Pure-Rust CAD / CAE / CAM").size(14.5).strong().color(theme.accent));
-                    ui.label(RichText::new("Powered by aether-kernel (20 zero-dependency Rust crates, #![forbid(unsafe_code)])").size(10.8).color(theme.muted));
+                    ui.label(
+                        RichText::new("Aether Studio · Pure-Rust CAD / CAE / CAM")
+                            .size(14.5)
+                            .strong()
+                            .color(theme.accent),
+                    );
+                    ui.label(
+                        RichText::new("Powered by aether-kernel (20 zero-dependency Rust crates · #![forbid(unsafe_code)])")
+                            .size(10.6)
+                            .color(theme.muted),
+                    );
                     hairline(ui, &theme);
                     for (tag, desc, col) in [
-                        ("Geometry & B-Rep", "Exact NURBS, Class-A G0–G3, xNURBS, SubD, SSI, Curved Booleans, Choi-Ju Fillets", ACCENT),
-                        ("Sheet Metal & HLR", "DIN 6935 K-Factor Fold/Unfold, Concave Nesting, BVH Hidden-Line 4-View SVG/DXF", TEAL),
-                        ("Assembly & GD&T", "SE(3) Lie-Algebra Mates, Kinematics, BVH Clearance, 10k Monte-Carlo Stack-Up", GOLD),
-                        ("CAM & 3D Printing", "2.5D Pocket, 3-Axis & 3+2 5-Axis Gouge-Checked Milling, Gyroid FDM Slicer", ORANGE),
-                        ("FEA & Generative", "TET4/TET10 Static & Modal, Fourier Thermal, 3D SIMP Topology Optimization", RED),
-                        ("Interchange & SDK", "STEP AP242+PMI, IGES 5.3, 3MF, GLB, STL, OBJ, PLY, .aetherb, JSON-RPC & C-ABI", VIOLET),
+                        ("Geometry & B-Rep", "Exact NURBS, Class-A G0–G3 + Isophotes, xNURBS, SubD, SSI, Curved Booleans, Fillets", ACCENT),
+                        ("Parametric Sketch", "Live Feature Tree & Replay, 3D Projection, Patterns, =fx Smart Dimensions", GREEN),
+                        ("Sheet Metal & HLR", "DIN 6935 Gauge/K-Factor Flange Tree, Multi-Qty Nesting, Section A-A, Detail B & GD&T", TEAL),
+                        ("Assembly & Motion", "SE(3) Mates, Gear/Rack-Pinion, Joint Limits, Rigid Sub-Assemblies, 60 FPS BVH Playback", GOLD),
+                        ("CAM & 3D Printing", "Multi-Op Setup Tree, Tool Library, Gouge-Checked Milling, Post-Processors & Gyroid Slicer", ORANGE),
+                        ("FEA & Generative", "TET4/TET10 Static & Modal Modes, Thermal-Mech, 3D SIMP Topology Optimization → B-Rep", RED),
+                        ("Interchange & SDK", "STEP AP242 Sub-Assemblies+PMI, IGES 5.3, 3MF, GLB, STL, OBJ, PLY, .aetherproj v4 & C-ABI", VIOLET),
                     ] {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(format!("{tag}:")).strong().size(10.5).color(col));
-                            ui.label(RichText::new(desc).size(10.2).color(theme.text));
+                            ui.label(
+                                RichText::new(format!("{tag}:"))
+                                    .strong()
+                                    .size(10.4)
+                                    .color(theme.readable_accent(col)),
+                            );
+                            ui.label(RichText::new(desc).size(10.1).color(theme.text));
                         });
                     }
                 });

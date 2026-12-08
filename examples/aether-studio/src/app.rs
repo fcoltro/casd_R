@@ -2271,8 +2271,23 @@ impl StudioApp {
         if let Some(pos) = ctx.pointer_hover_pos() {
             self.last_pointer = pos;
         }
+        // Prevent clicks, drags, or scroll wheels from leaking into the 3D scene behind modal overlays
+        if self.palette_open
+            || self.pie_open
+            || self.eng.shortcuts_open
+            || self.eng.about_open
+            || self.pending_close_tab.is_some()
+        {
+            return;
+        }
         let mods = ctx.input(|i| i.modifiers);
         let ptr_pos = ctx.pointer_interact_pos().or_else(|| ctx.pointer_hover_pos());
+
+        // Middle-Mouse Double-Click -> universal CAD Zoom-to-Fit
+        if resp.double_clicked_by(egui::PointerButton::Middle) {
+            self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
+            return;
+        }
 
         // Scroll wheel zooms smoothly when hovering viewport
         if resp.hovered() {
@@ -2539,10 +2554,16 @@ impl StudioApp {
             && !mods.alt
             && let Some(pos) = ptr_pos
         {
-            self.open_popover = None;
-            self.open_ribbon_group = None;
-            self.context_menu_pos = None;
-            self.create_tool = None;
+            // First click outside an open popup/dropdown/context menu dismisses it without wiping selection
+            if self.open_popover.is_some()
+                || self.open_ribbon_group.is_some()
+                || self.context_menu_pos.is_some()
+            {
+                self.open_popover = None;
+                self.open_ribbon_group = None;
+                self.context_menu_pos = None;
+                return;
+            }
             self.handle_viewport_click(rect, pos, mods.shift);
         }
     }
@@ -2797,7 +2818,10 @@ impl StudioApp {
             if mods.ctrl && key == egui::Key::K {
                 self.pie_open = false;
                 self.open_popover = None;
+                self.open_ribbon_group = None;
+                self.context_menu_pos = None;
                 self.palette_open = true;
+                self.popover_opened_this_frame = true;
                 self.palette_query.clear();
                 self.palette_sel = 0;
                 continue;
@@ -2878,22 +2902,7 @@ impl StudioApp {
             // Single-key CAD direct-modeling hotkeys
             match key {
                 egui::Key::Escape => {
-                    self.pie_open = false;
-                    self.open_popover = None;
-                    self.open_ribbon_group = None;
-                    self.context_menu_pos = None;
-                    self.renaming_body_id = None;
-                    self.measure.active = false;
-                    self.measure.first = None;
-                    self.measure.hover = None;
-                    self.box_select_mode = false;
-                    self.marquee_drag = None;
-                    self.create_tool = None;
-                    self.eng.fea.bc_pick_mode = crate::workbenches::FeaBcPickMode::None;
-                    self.selected_ids.clear();
-                    self.picked_face = None;
-                    self.picked_edges = None;
-                    self.picked_cv = None;
+                    self.handle_escape_cascade();
                 }
                 egui::Key::M => {
                     self.create_tool = None;
@@ -2938,11 +2947,21 @@ impl StudioApp {
                     }
                 }
                 egui::Key::F => {
-                    self.pie_open = false;
-                    self.open_popover = None;
-                    self.palette_open = true;
-                    self.palette_query.clear();
-                    self.palette_sel = 0;
+                    if mods.shift {
+                        self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
+                    } else {
+                        self.pie_open = false;
+                        self.open_popover = None;
+                        self.open_ribbon_group = None;
+                        self.context_menu_pos = None;
+                        self.palette_open = true;
+                        self.popover_opened_this_frame = true;
+                        self.palette_query.clear();
+                        self.palette_sel = 0;
+                    }
+                }
+                egui::Key::Home => {
+                    self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
                 }
                 egui::Key::G => self.start_modal_move(),
                 egui::Key::R => {
@@ -3003,6 +3022,59 @@ impl StudioApp {
                 _ => {}
             }
         }
+    }
+
+    /// Predictable 5-stage CAD `Esc` step-back cascade:
+    /// 1. Transient menus/popovers/inline rename -> 2. Help modals -> 3. Active modal ->
+    /// 4. Active tool/editor/caliper/picker -> 5. Clear viewport selection.
+    pub fn handle_escape_cascade(&mut self) {
+        if self.context_menu_pos.is_some()
+            || self.pie_open
+            || self.open_popover.is_some()
+            || self.open_ribbon_group.is_some()
+            || self.renaming_body_id.is_some()
+        {
+            self.context_menu_pos = None;
+            self.pie_open = false;
+            self.open_popover = None;
+            self.open_ribbon_group = None;
+            self.renaming_body_id = None;
+            return;
+        }
+        if self.pending_close_tab.is_some() {
+            self.pending_close_tab = None;
+            return;
+        }
+        if self.eng.shortcuts_open || self.eng.about_open {
+            self.eng.shortcuts_open = false;
+            self.eng.about_open = false;
+            return;
+        }
+        if self.modal.is_some() {
+            self.cancel_modal(false);
+            return;
+        }
+        if self.measure.active
+            || self.box_select_mode
+            || self.marquee_drag.is_some()
+            || self.create_tool.is_some()
+            || self.editing_feature_id.is_some()
+            || self.eng.fea.bc_pick_mode != crate::workbenches::FeaBcPickMode::None
+        {
+            self.measure.active = false;
+            self.measure.first = None;
+            self.measure.hover = None;
+            self.box_select_mode = false;
+            self.marquee_drag = None;
+            self.create_tool = None;
+            self.editing_feature_id = None;
+            self.eng.fea.bc_pick_mode = crate::workbenches::FeaBcPickMode::None;
+            return;
+        }
+        self.selected_ids.clear();
+        self.picked_face = None;
+        self.picked_edges = None;
+        self.picked_cv = None;
     }
 
     pub fn open_sketch_context(&mut self) {
@@ -5916,5 +5988,146 @@ mod tests {
         });
         assert!(!out.shapes.is_empty(), "Upgraded Assembly Inspector, Ribbon & BOM must emit shapes cleanly");
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn ui_polish_m12_contrast_responsive_ribbon_inspector_reopen_palette_scrim_empty_states_and_esc_cascade() {
+        use crate::ribbon::RibbonTab;
+        use crate::theme::{GOLD, GREEN, ORANGE, StudioTheme, TEAL, ThemePreset};
+
+        // 1. Light-Mode WCAG semantic accent readability (`StudioTheme::readable_accent`)
+        let dark = StudioTheme::for_preset(ThemePreset::DarkSlate);
+        let light = StudioTheme::for_preset(ThemePreset::DaylightStudio);
+        let luma = |c: egui::Color32| {
+            0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b())
+        };
+        assert_eq!(dark.readable_accent(GOLD), GOLD);
+        assert_eq!(dark.readable_accent(TEAL), TEAL);
+        for bright in [GOLD, TEAL, GREEN, ORANGE] {
+            let darkened = light.readable_accent(bright);
+            assert!(
+                luma(darkened) < luma(bright) && luma(darkened) <= 122.0,
+                "Daylight readable_accent must darken bright hue {bright:?} -> {darkened:?} (luma {:.1})",
+                luma(darkened)
+            );
+        }
+
+        // 2. Deterministic 5-Stage `Esc` Step-Back Cascade
+        let mut app = StudioApp::new_headless();
+        assert!(!app.doc.bodies.is_empty());
+        let b0 = app.doc.bodies[0].id;
+        app.selected_ids = vec![b0];
+        app.create_tool = Some(CreateTool::Box);
+        app.eng.shortcuts_open = true;
+        app.open_popover = Some(TopPopover::Shade);
+
+        // Stage 1: dismisses transient popover while preserving help modal, create tool & selection
+        app.handle_escape_cascade();
+        assert!(app.open_popover.is_none());
+        assert!(app.eng.shortcuts_open);
+        assert_eq!(app.create_tool, Some(CreateTool::Box));
+        assert_eq!(app.selected_ids, vec![b0]);
+
+        // Stage 2: closes help modal while preserving create tool & selection
+        app.handle_escape_cascade();
+        assert!(!app.eng.shortcuts_open);
+        assert_eq!(app.create_tool, Some(CreateTool::Box));
+        assert_eq!(app.selected_ids, vec![b0]);
+
+        // Stage 3: exits active create tool while preserving selection
+        app.handle_escape_cascade();
+        assert!(app.create_tool.is_none());
+        assert_eq!(app.selected_ids, vec![b0]);
+
+        // Stage 4: clears selection cleanly
+        app.handle_escape_cascade();
+        assert!(app.selected_ids.is_empty());
+
+        // 3. Command Palette action enforces popover mutual exclusion & same-frame guard
+        app.open_popover = Some(TopPopover::File);
+        app.open_ribbon_group = Some("Create");
+        app.run_action("search");
+        assert!(app.palette_open);
+        assert!(app.popover_opened_this_frame);
+        assert!(app.open_popover.is_none());
+        assert!(app.open_ribbon_group.is_none());
+
+        // 4. Headless egui pass across narrow (960x660) & wide (1440x900) windows, all 4 themes,
+        //    all 8 RibbonTabs, empty/filtered Outliner states, collapsed Inspector reopen pill,
+        //    Command Palette (populated + empty query), wrapped long toast & F1/About modals
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        for (preset, size) in [
+            (ThemePreset::DarkSlate, Vec2::new(1440.0, 900.0)),
+            (ThemePreset::DaylightStudio, Vec2::new(960.0, 660.0)),
+            (ThemePreset::Graphite, Vec2::new(1100.0, 720.0)),
+            (ThemePreset::Blueprint, Vec2::new(1280.0, 800.0)),
+        ] {
+            app.set_theme_preset(preset);
+            apply_studio_preset(&ctx, preset);
+
+            // Empty-filter Outliner + collapsed Inspector reopen pill + populated Command Palette
+            app.search_query = "__no_such_body_xyz__".into();
+            app.insp_collapsed = true;
+            app.palette_open = true;
+            app.palette_query = "sheet".into();
+            app.set_toast(
+                "Long engineering kernel diagnostic toast message verifying graceful multi-line wrapping inside the centered bottom toast pill without overflowing narrow viewports",
+                false,
+            );
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                let c = ui.ctx().clone();
+                app.show_solidcraft_app_bar(&c);
+                app.show_solidcraft_ribbon(&c);
+                app.show_history_timeline_bar(&c);
+                app.show_outliner(&c);
+                app.show_inspector(&c);
+                app.show_viewport_nav_bar(&c);
+                app.show_command_palette(&c);
+            });
+            assert!(!out.shapes.is_empty(), "Preset {preset:?} narrow/wide pass must emit shapes");
+            out.textures_delta.clear();
+
+            // Expanded Inspector utility header + zero-match Command Palette + F1/About modals
+            app.insp_collapsed = false;
+            app.inspector_pinned = true;
+            app.palette_query = "zzzz_nonexistent_cmd".into();
+            app.eng.shortcuts_open = true;
+            app.eng.about_open = true;
+            let mut out2 = ctx.run_ui(input, |ui| {
+                let c = ui.ctx().clone();
+                app.show_inspector(&c);
+                app.show_command_palette(&c);
+                app.show_help_modals(&c);
+            });
+            assert!(!out2.shapes.is_empty());
+            out2.textures_delta.clear();
+            app.eng.shortcuts_open = false;
+            app.eng.about_open = false;
+            app.palette_open = false;
+            app.search_query.clear();
+        }
+
+        // Empty-scene Outliner quick-create card + all 8 RibbonTabs on narrow 960px screen
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        assert!(app.doc.bodies.is_empty());
+        let narrow = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 660.0))),
+            ..Default::default()
+        };
+        for tab in RibbonTab::ALL {
+            app.select_ribbon_tab(tab);
+            let mut out = ctx.run_ui(narrow.clone(), |ui| {
+                let c = ui.ctx().clone();
+                app.show_solidcraft_ribbon(&c);
+                app.show_outliner(&c);
+            });
+            assert!(!out.shapes.is_empty(), "Narrow RibbonTab::{tab:?} + empty Outliner must emit shapes");
+            out.textures_delta.clear();
+        }
     }
 }

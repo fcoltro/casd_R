@@ -194,8 +194,26 @@ pub(crate) fn flat_svg_btn(
     accent: Color32,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let bg = if active {
+    flat_svg_btn_enabled(ui, icon, size, active, true, dark_surface, accent, tooltip)
+}
+
+/// Flat monochrome `StudioIcon` button with explicit enabled/disabled affordance (dims gracefully when unavailable).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flat_svg_btn_enabled(
+    ui: &mut egui::Ui,
+    icon: StudioIcon,
+    size: f32,
+    active: bool,
+    enabled: bool,
+    dark_surface: bool,
+    accent: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), sense);
+    let bg = if !enabled {
+        Color32::TRANSPARENT
+    } else if active {
         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 46)
     } else if resp.hovered() {
         if dark_surface {
@@ -206,7 +224,7 @@ pub(crate) fn flat_svg_btn(
     } else {
         Color32::TRANSPARENT
     };
-    let stroke = if active {
+    let stroke = if enabled && active {
         Stroke::new(1.0, accent)
     } else {
         Stroke::NONE
@@ -221,9 +239,18 @@ pub(crate) fn flat_svg_btn(
         );
     }
     let ico_rect = rect.shrink((size * 0.16).clamp(2.5, 5.0));
-    paint_studio_icon(ui, ico_rect, icon, None, dark_surface, Color32::WHITE);
-    resp.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
+    let tint = if enabled {
+        Color32::WHITE
+    } else {
+        Color32::from_white_alpha(86)
+    };
+    paint_studio_icon(ui, ico_rect, icon, None, dark_surface, tint);
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    resp.on_hover_text(tooltip)
 }
 
 /// Large `26px` HiDPI CAD icon centered above a concise `9.8px` label inside a Ribbon group.
@@ -571,6 +598,8 @@ impl StudioApp {
                         {
                             self.open_popover = if file_pop_open { None } else { Some(TopPopover::File) };
                             if self.open_popover.is_some() {
+                                self.open_ribbon_group = None;
+                                self.context_menu_pos = None;
                                 self.popover_opened_this_frame = true;
                             }
                         }
@@ -587,27 +616,38 @@ impl StudioApp {
                         {
                             self.save_project_quick();
                         }
-                        if flat_svg_btn(
+                        let (past_ops_bar, future_ops_bar) = self.doc.history_timeline();
+                        let undo_tip = past_ops_bar
+                            .last()
+                            .map(|op| format!("Undo: {} (Ctrl+Z)", op.label))
+                            .unwrap_or_else(|| "Nothing to undo (Ctrl+Z)".to_string());
+                        if flat_svg_btn_enabled(
                             ui,
                             StudioIcon::FlatUndo,
                             23.0,
                             false,
+                            !past_ops_bar.is_empty(),
                             true,
                             theme.accent,
-                            "Undo (Ctrl+Z)",
+                            &undo_tip,
                         )
                         .clicked()
                         {
                             self.run_action("undo");
                         }
-                        if flat_svg_btn(
+                        let redo_tip = future_ops_bar
+                            .first()
+                            .map(|op| format!("Redo: {} (Ctrl+Y)", op.label))
+                            .unwrap_or_else(|| "Nothing to redo (Ctrl+Y)".to_string());
+                        if flat_svg_btn_enabled(
                             ui,
                             StudioIcon::FlatRedo,
                             23.0,
                             false,
+                            !future_ops_bar.is_empty(),
                             true,
                             theme.accent,
-                            "Redo (Ctrl+Y)",
+                            &redo_tip,
                         )
                         .clicked()
                         {
@@ -953,13 +993,18 @@ impl StudioApp {
                             ui.spacing_mut().item_spacing.y = 2.0;
 
                             // --- Top Row: Contextual Ribbon Tabs + Search Commands [F] ---
+                            let screen_w = ctx.content_rect().width();
+                            let compact_tabs = screen_w < 1080.0;
+                            let compact_search = screen_w < 1140.0;
+                            let tiny_search = screen_w < 980.0;
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().item_spacing.x = if compact_tabs { 2.0 } else { 4.0 };
                                 for tab in RibbonTab::ALL {
                                     let active = self.ribbon_tab == tab;
-                                    let tab_acc = tab.accent();
+                                    let tab_acc = theme.readable_accent(tab.accent());
                                     let lbl = tab.label();
-                                    let tw = lbl.len() as f32 * 6.4 + 14.0;
+                                    let pad = if compact_tabs { 9.0 } else { 14.0 };
+                                    let tw = lbl.len() as f32 * 6.2 + pad;
                                     let (tr, tresp) = ui.allocate_exact_size(Vec2::new(tw, 20.0), Sense::click());
                                     if tresp.hovered() && !active {
                                         ui.painter().rect_filled(tr, CornerRadius::same(4), theme.control_hover_fill);
@@ -968,7 +1013,7 @@ impl StudioApp {
                                         tr.center(),
                                         Align2::CENTER_CENTER,
                                         lbl,
-                                        egui::FontId::proportional(10.8),
+                                        egui::FontId::proportional(if compact_tabs { 10.2 } else { 10.8 }),
                                         if active { theme.text } else { theme.muted },
                                     );
                                     if active {
@@ -987,9 +1032,23 @@ impl StudioApp {
                                     }
                                 }
 
-                                // Right-aligned "Search commands [F]" trigger pill
+                                // Right-aligned responsive "Search commands [F]" trigger pill
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let (sr, sresp) = ui.allocate_exact_size(Vec2::new(186.0, 20.0), Sense::click());
+                                    let search_w = if tiny_search {
+                                        84.0
+                                    } else if compact_search {
+                                        118.0
+                                    } else {
+                                        186.0
+                                    };
+                                    let search_lbl = if tiny_search {
+                                        "Search"
+                                    } else if compact_search {
+                                        "Commands..."
+                                    } else {
+                                        "Search commands..."
+                                    };
+                                    let (sr, sresp) = ui.allocate_exact_size(Vec2::new(search_w, 20.0), Sense::click());
                                     let sbg = if sresp.hovered() {
                                         theme.control_hover_fill
                                     } else {
@@ -1011,13 +1070,13 @@ impl StudioApp {
                                         Color32::WHITE,
                                     );
                                     ui.painter().text(
-                                        Pos2::new(sr.left() + 24.0, sr.center().y),
+                                        Pos2::new(sr.left() + 23.0, sr.center().y),
                                         Align2::LEFT_CENTER,
-                                        "Search commands...",
-                                        egui::FontId::proportional(10.0),
+                                        search_lbl,
+                                        egui::FontId::proportional(9.9),
                                         theme.muted,
                                     );
-                                    let key_r = Rect::from_min_size(Pos2::new(sr.right() - 23.0, sr.top() + 2.5), Vec2::new(17.0, 15.0));
+                                    let key_r = Rect::from_min_size(Pos2::new(sr.right() - 22.0, sr.top() + 2.5), Vec2::new(16.0, 15.0));
                                     ui.painter().rect(
                                         key_r,
                                         CornerRadius::same(4),
@@ -1049,7 +1108,7 @@ impl StudioApp {
                             // --- Bottom Row: Contextual Grouped HiDPI CAD Tool Strip ---
                             egui::ScrollArea::horizontal()
                                 .id_salt("aether_sc_ribbon_scroll")
-                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -1351,6 +1410,10 @@ impl StudioApp {
                 });
             });
 
+        if open_group != prev_open_group && open_group.is_some() {
+            self.open_popover = None;
+            self.context_menu_pos = None;
+        }
         self.open_ribbon_group = open_group;
         self.ribbon_dropdown_x = open_x;
 
@@ -1430,7 +1493,7 @@ impl StudioApp {
                                     Align2::LEFT_CENTER,
                                     wb.title(),
                                     egui::FontId::proportional(10.8),
-                                    if active { wb.accent() } else { theme.text },
+                                    if active { theme.readable_accent(wb.accent()) } else { theme.text },
                                 );
                                 ui.painter().text(
                                     Pos2::new(r.right() - 6.0, r.center().y),
@@ -1885,7 +1948,16 @@ impl StudioApp {
                             .stroke(Stroke::new(1.0, theme.border.gamma_multiply(toast_alpha)))
                     };
                     frame.show(ui, |ui| {
+                        ui.set_max_width(540.0);
                         ui.horizontal(|ui| {
+                            let dot_col = if self.toast_err {
+                                RED
+                            } else {
+                                theme.readable_accent(GREEN)
+                            }
+                            .gamma_multiply(toast_alpha);
+                            let (dot_r, _) = ui.allocate_exact_size(Vec2::new(8.0, 12.0), Sense::hover());
+                            ui.painter().circle_filled(dot_r.center(), 3.2, dot_col);
                             let msg_col = if self.toast_err {
                                 match theme.mode {
                                     ThemeMode::Dark => Color32::from_rgb(254, 202, 202),
@@ -1895,7 +1967,7 @@ impl StudioApp {
                                 theme.text
                             }
                             .gamma_multiply(toast_alpha);
-                            ui.label(RichText::new(&self.toast).size(10.4).color(msg_col));
+                            ui.add(egui::Label::new(RichText::new(&self.toast).size(10.4).color(msg_col)).wrap());
                             if self.toast_err
                                 && ui
                                     .add(
@@ -2208,6 +2280,8 @@ impl StudioApp {
                         {
                             self.open_popover = if shade_open { None } else { Some(TopPopover::Shade) };
                             if self.open_popover.is_some() {
+                                self.open_ribbon_group = None;
+                                self.context_menu_pos = None;
                                 self.popover_opened_this_frame = true;
                             }
                         }
@@ -2502,27 +2576,37 @@ impl StudioApp {
                         {
                             jump_target = Some(0);
                         }
-                        if flat_svg_btn(
+                        let undo_tip_hist = past_ops
+                            .last()
+                            .map(|op| format!("Step Back / Undo: {} (Ctrl+Z)", op.label))
+                            .unwrap_or_else(|| "Nothing to undo (Ctrl+Z)".to_string());
+                        if flat_svg_btn_enabled(
                             ui,
                             StudioIcon::FlatUndo,
                             21.0,
                             false,
+                            !past_ops.is_empty(),
                             is_dark,
                             theme.accent,
-                            "Step Back / Undo (Ctrl+Z)",
+                            &undo_tip_hist,
                         )
                         .clicked()
                         {
                             self.run_action("undo");
                         }
-                        if flat_svg_btn(
+                        let redo_tip_hist = future_ops
+                            .first()
+                            .map(|op| format!("Step Forward / Redo: {} (Ctrl+Y)", op.label))
+                            .unwrap_or_else(|| "Nothing to redo (Ctrl+Y)".to_string());
+                        if flat_svg_btn_enabled(
                             ui,
                             StudioIcon::FlatRedo,
                             21.0,
                             false,
+                            !future_ops.is_empty(),
                             is_dark,
                             theme.accent,
-                            "Step Forward / Redo (Ctrl+Y)",
+                            &redo_tip_hist,
                         )
                         .clicked()
                         {
@@ -2543,7 +2627,7 @@ impl StudioApp {
                                 RichText::new(format!("{active_feat_limit}/{feat_count}"))
                                     .monospace()
                                     .size(9.4)
-                                    .color(if self.doc.rollback_limit.is_some() { GOLD } else { theme.muted }),
+                                    .color(if self.doc.rollback_limit.is_some() { theme.readable_accent(GOLD) } else { theme.muted }),
                             );
                         } else {
                             if ui

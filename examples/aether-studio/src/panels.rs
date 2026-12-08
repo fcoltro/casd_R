@@ -14,8 +14,8 @@ use crate::ribbon::{APP_BAR_H, HISTORY_BAR_H, TOP_CHROME_H, icon_for_history_op}
 use crate::svg_icons::{StudioIcon, icon_for_body_kind, paint_studio_icon};
 use crate::theme::{
     ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, ThemePreset, VIOLET,
-    accent_button, card_header_band, dialog_footer, hairline, prop_row, rep_colors, rep_pill,
-    section_header, selection_banner, soft_button, toggle_button, unit_drag, unit_slider,
+    accent_button, card_header_band, dialog_footer, hairline, kbd_badge, prop_row, rep_colors,
+    rep_pill, section_header, selection_banner, soft_button, toggle_button, unit_drag, unit_slider,
     unit_slider_fx,
 };
 use crate::widgets::{
@@ -526,7 +526,12 @@ impl StudioApp {
             "undo" => { self.exec_cmd(r#"{"op":"undo"}"#, false); }
             "redo" => { self.exec_cmd(r#"{"op":"redo"}"#, false); }
             "search" => {
+                self.pie_open = false;
+                self.open_popover = None;
+                self.open_ribbon_group = None;
+                self.context_menu_pos = None;
                 self.palette_open = true;
+                self.popover_opened_this_frame = true;
                 self.palette_query.clear();
                 self.palette_sel = 0;
             }
@@ -716,11 +721,12 @@ impl StudioApp {
             return;
         }
 
+        let ol_w = (ctx.content_rect().width() * 0.21).clamp(228.0, 256.0);
         egui::Area::new(egui::Id::unique("aether_outliner"))
             .anchor(Align2::LEFT_TOP, Vec2::new(12.0, top_y))
             .show(ctx, |ui| {
                 theme.panel_frame(8).show(ui, |ui| {
-                    ui.set_width(256.0);
+                    ui.set_width(ol_w);
                     // Crisp SolidCraft-style Browser header band
                     egui::Frame::NONE
                         .fill(theme.panel_header)
@@ -918,13 +924,30 @@ impl StudioApp {
                             });
                         });
 
-                    // Search + Quick Group/Iso/All buttons
+                    // Search + inline Clear + Quick Group/Iso/All buttons
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let has_q = !self.search_query.is_empty();
+                        let search_w = (ol_w - if has_q { 138.0 } else { 116.0 }).max(90.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.search_query)
-                                .desired_width(136.0)
+                                .desired_width(search_w)
                                 .hint_text("Filter bodies..."),
                         );
+                        if has_q
+                            && icon_button(
+                                ui,
+                                &theme,
+                                CadIcon::Close,
+                                18.0,
+                                Some(theme.muted),
+                                false,
+                                "Clear Search Filter",
+                            )
+                            .clicked()
+                        {
+                            self.search_query.clear();
+                        }
                         if ui.small_button("Grp").on_hover_text("Group Selected (Ctrl+G)").clicked() {
                             self.run_action("group");
                         }
@@ -997,10 +1020,18 @@ impl StudioApp {
                         }
                     }
 
+                    let matched_count: usize =
+                        groups.values().map(Vec::len).sum::<usize>() + ungrouped.len();
+                    let filter_active = !q.is_empty() || self.rep_filter != RepFilter::All;
+                    let count_tag = if filter_active {
+                        format!("{matched_count}/{}", self.doc.bodies.len())
+                    } else {
+                        format!("{}", self.doc.bodies.len())
+                    };
                     section_header(
                         ui,
                         "Outliner (Shift-Click Multi)",
-                        Some((&format!("{}", self.doc.bodies.len()), theme.muted)),
+                        Some((&count_tag, if filter_active { theme.accent } else { theme.muted })),
                     );
 
                     let mut pending_cmd: Option<String> = None;
@@ -1010,11 +1041,68 @@ impl StudioApp {
                     let mut pending_rename_commit = false;
                     let mut pending_rename_cancel = false;
                     let mut pending_ctx_pos: Option<egui::Pos2> = None;
+                    let mut quick_create_tool: Option<CreateTool> = None;
+                    let mut quick_open_sketch = false;
+                    let mut quick_load_starter = false;
+                    let mut reset_filters = false;
                     let shift = ui.input(|i| i.modifiers.shift);
 
                     egui::ScrollArea::vertical()
                         .max_height((ctx.content_rect().height() - top_y - HISTORY_BAR_H - 170.0).clamp(160.0, 520.0))
                         .show(ui, |ui| {
+                            if self.doc.bodies.is_empty() {
+                                theme.metric_frame().show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Empty Scene")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(theme.text),
+                                    );
+                                    ui.label(
+                                        RichText::new("Start with a 3D solid, 2D parametric sketch, or starter model.")
+                                            .size(9.8)
+                                            .color(theme.muted),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.columns(2, |c| {
+                                        if soft_button(&mut c[0], "+ Box", ACCENT).clicked() {
+                                            quick_create_tool = Some(CreateTool::Box);
+                                        }
+                                        if soft_button(&mut c[1], "+ Cylinder", TEAL).clicked() {
+                                            quick_create_tool = Some(CreateTool::Cylinder);
+                                        }
+                                    });
+                                    ui.columns(2, |c| {
+                                        if accent_button(&mut c[0], "2D Sketch (K)", theme.accent, theme.accent_ink).clicked() {
+                                            quick_open_sketch = true;
+                                        }
+                                        if c[1].button("Load Starter").clicked() {
+                                            quick_load_starter = true;
+                                        }
+                                    });
+                                });
+                            } else if groups.is_empty() && ungrouped.is_empty() {
+                                theme.metric_frame().show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("No matching bodies")
+                                            .strong()
+                                            .size(10.8)
+                                            .color(theme.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} body(s) hidden by current search/type filter.",
+                                            self.doc.bodies.len()
+                                        ))
+                                        .size(9.6)
+                                        .color(theme.muted),
+                                    );
+                                    ui.add_space(3.0);
+                                    if soft_button(ui, "Reset Filters", theme.accent).clicked() {
+                                        reset_filters = true;
+                                    }
+                                });
+                            }
                             for (gname, member_ids) in &groups {
                                 let collapsed = self.collapsed_groups.contains(gname);
                                 egui::Frame::NONE
@@ -1113,6 +1201,18 @@ impl StudioApp {
                     }
                     if let Some(cmd) = pending_cmd {
                         self.exec_cmd(&cmd, false);
+                    }
+                    if reset_filters {
+                        self.search_query.clear();
+                        self.rep_filter = RepFilter::All;
+                    }
+                    if let Some(tool) = quick_create_tool {
+                        self.open_tool(tool);
+                    } else if quick_open_sketch {
+                        self.open_sketch_context();
+                    } else if quick_load_starter {
+                        self.preset_name = "starter".into();
+                        self.exec_cmd(r#"{"op":"preset","preset":"starter"}"#, true);
                     }
                 });
             });
@@ -1858,20 +1958,99 @@ impl StudioApp {
     // ===================== 6. Auto-Hiding Right Context Inspector =====================
 
     pub fn show_inspector(&mut self, ctx: &egui::Context) {
+        let theme = self.theme();
+        let insp_top = TOP_CHROME_H + 124.0;
+        if self.insp_collapsed {
+            egui::Area::new(egui::Id::unique("aether_insp_reopen"))
+                .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, insp_top))
+                .show(ctx, |ui| {
+                    theme.panel_frame(4).show(ui, |ui| {
+                        if icon_label_button(ui, &theme, CadIcon::ChevronLeft, "Inspector (])", false, None)
+                            .on_hover_text("Expand Right Context Inspector (])")
+                            .clicked()
+                        {
+                            self.insp_collapsed = false;
+                            self.inspector_pinned = true;
+                        }
+                    });
+                });
+            return;
+        }
         if !self.inspector_visible() {
             return;
         }
-        let theme = self.theme();
         let is_modal = self.modal.is_some();
-        let insp_top = TOP_CHROME_H + 124.0;
+        let insp_w = (ctx.content_rect().width() * 0.23).clamp(264.0, 288.0);
+        let ctx_title = if is_modal {
+            "Live Modal"
+        } else if self.measure.active {
+            "3D Caliper"
+        } else if self.create_tool.is_some() {
+            "Create Tool"
+        } else if self.editing_feature_id.is_some() {
+            "Edit Feature"
+        } else if self.eng.workbench != ActiveWorkbench::Modeling {
+            self.eng.workbench.title()
+        } else {
+            "Inspector"
+        };
+        let mut collapse_now = false;
         egui::Area::new(egui::Id::unique("aether_inspector"))
             .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, insp_top))
             .show(ctx, |ui| {
                 let frame = if is_modal { theme.modal_frame(10) } else { theme.panel_frame(10) };
                 frame.show(ui, |ui| {
-                    ui.set_width(284.0);
+                    ui.set_width(insp_w);
+                    // Compact Inspector Utility Strip: Context Title · Pin Toggle · Collapse Button
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(ctx_title.to_uppercase())
+                                .size(9.4)
+                                .strong()
+                                .color(theme.muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                &theme,
+                                CadIcon::ChevronRight,
+                                18.0,
+                                Some(theme.muted),
+                                false,
+                                "Collapse Inspector (])",
+                            )
+                            .clicked()
+                            {
+                                collapse_now = true;
+                            }
+                            let pin_lbl = if self.inspector_pinned { "Pinned" } else { "Auto" };
+                            let pin_btn = egui::Button::new(
+                                RichText::new(pin_lbl)
+                                    .size(9.2)
+                                    .strong()
+                                    .color(if self.inspector_pinned { theme.accent_ink } else { theme.muted }),
+                            )
+                            .fill(if self.inspector_pinned { theme.accent } else { theme.control_fill })
+                            .stroke(Stroke::new(1.0, if self.inspector_pinned { theme.accent } else { theme.divider }))
+                            .corner_radius(CornerRadius::same(4));
+                            if ui
+                                .add(pin_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(if self.inspector_pinned {
+                                    "Inspector Pinned Open — click to switch back to Auto-Hide when idle"
+                                } else {
+                                    "Inspector Auto-Hides when idle — click to Pin open (])"
+                                })
+                                .clicked()
+                            {
+                                self.inspector_pinned = !self.inspector_pinned;
+                            }
+                        });
+                    });
+                    hairline(ui, &theme);
+
                     egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - insp_top - HISTORY_BAR_H - 16.0).max(180.0))
+                        .max_height((ctx.content_rect().height() - insp_top - HISTORY_BAR_H - 46.0).max(160.0))
                         .show(ui, |ui| {
                             if is_modal {
                                 self.show_modal_inspector(ui, &theme);
@@ -1896,6 +2075,10 @@ impl StudioApp {
                         });
                 });
             });
+        if collapse_now {
+            self.inspector_pinned = false;
+            self.insp_collapsed = true;
+        }
     }
 
     /// Renders the live Edit Feature dialog inside the Right Context Inspector, supporting
@@ -3869,7 +4052,7 @@ impl StudioApp {
                             (Continuity::G3, "G3"),
                         ] {
                             let ok = grade.is_some_and(|g| g >= lv);
-                            let col = if ok { GREEN } else { RED };
+                            let col = theme.readable_accent(if ok { GREEN } else { RED });
                             ui.label(
                                 RichText::new(format!("{lbl}{}", if ok { "✓" } else { "✗" }))
                                     .monospace()
@@ -3935,7 +4118,7 @@ impl StudioApp {
         });
     }
 
-    // ===================== 8. Fuzzy Command Search Palette (`F`) =====================
+    // ===================== 8. Fuzzy Command Search Palette (`F` / `Ctrl+K`) =====================
 
     pub fn show_command_palette(&mut self, ctx: &egui::Context) {
         if !self.palette_open {
@@ -3944,6 +4127,7 @@ impl StudioApp {
         let theme = self.theme();
         let mut chosen: Option<&'static str> = None;
         let mut close = false;
+        let mut nav_moved = false;
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             close = true;
@@ -3963,9 +4147,11 @@ impl StudioApp {
         if !matches.is_empty() {
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                 self.palette_sel = (self.palette_sel + 1) % matches.len();
+                nav_moved = true;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
                 self.palette_sel = (self.palette_sel + matches.len() - 1) % matches.len();
+                nav_moved = true;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                 chosen = Some(matches[self.palette_sel.min(matches.len() - 1)].action);
@@ -3973,55 +4159,155 @@ impl StudioApp {
         }
         self.palette_sel = self.palette_sel.min(matches.len().saturating_sub(1));
 
-        egui::Area::new(egui::Id::unique("aether_cmd_palette"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, TOP_CHROME_H + 10.0))
+        // Soft full-screen dimmed backdrop scrim behind the Command Palette
+        let scrim_col = match theme.mode {
+            ThemeMode::Dark => Color32::from_black_alpha(105),
+            ThemeMode::Light => Color32::from_black_alpha(48),
+        };
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("aether_cmd_palette_scrim"),
+        ))
+        .rect_filled(ctx.content_rect(), CornerRadius::ZERO, scrim_col);
+
+        let pal_w = (ctx.content_rect().width() - 40.0).clamp(320.0, 480.0);
+        let area_resp = egui::Area::new(egui::Id::unique("aether_cmd_palette"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, TOP_CHROME_H + 14.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme.modal_frame(10).show(ui, |ui| {
-                    ui.set_width(458.0);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.palette_query)
-                            .desired_width(454.0)
-                            .hint_text("Search 100+ CAD/CAE/CAM commands (sheet metal, fea, cam, hlr, formula, iges, 3mf)..."),
-                    );
-                    resp.request_focus();
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-                        for (i, c) in matches.iter().enumerate() {
-                            let is_sel = i == self.palette_sel;
-                            let row = egui::Frame::NONE
-                                .fill(if is_sel {
-                                    Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 36)
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::new(1.0, if is_sel { theme.accent } else { Color32::TRANSPARENT }))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(8, 5))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(c.cat.to_uppercase()).size(9.0).color(theme.muted));
-                                        ui.label(RichText::new(c.name).strong().size(11.4).color(theme.text));
-                                        if !c.kbd.is_empty() {
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                ui.label(RichText::new(c.kbd).monospace().size(10.0).color(theme.accent));
-                                            });
-                                        }
-                                    });
-                                })
-                                .response
-                                .interact(egui::Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if row.hovered() {
-                                self.palette_sel = i;
+                    ui.set_width(pal_w);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("COMMAND PALETTE").size(9.5).strong().color(theme.muted));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                &theme,
+                                CadIcon::Close,
+                                18.0,
+                                Some(theme.muted),
+                                false,
+                                "Close Command Palette (Esc)",
+                            )
+                            .clicked()
+                            {
+                                close = true;
                             }
-                            if row.clicked() {
-                                chosen = Some(c.action);
-                            }
+                            ui.label(
+                                RichText::new(format!("{} / {}", matches.len(), PALETTE_CMDS.len()))
+                                    .monospace()
+                                    .size(9.4)
+                                    .color(theme.accent),
+                            );
+                        });
+                    });
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        let has_q = !self.palette_query.is_empty();
+                        let input_w = (pal_w - if has_q { 28.0 } else { 4.0 }).max(200.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.palette_query)
+                                .desired_width(input_w)
+                                .hint_text("Search 100+ CAD/CAE/CAM commands (sheet metal, fea, cam, hlr, formula, iges, 3mf)..."),
+                        );
+                        resp.request_focus();
+                        if has_q
+                            && icon_button(
+                                ui,
+                                &theme,
+                                CadIcon::Close,
+                                20.0,
+                                Some(theme.muted),
+                                false,
+                                "Clear Search Query",
+                            )
+                            .clicked()
+                        {
+                            self.palette_query.clear();
+                            self.palette_sel = 0;
                         }
+                    });
+                    ui.add_space(4.0);
+                    if matches.is_empty() {
+                        theme.metric_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("No commands matching \"{}\"", self.palette_query.trim()))
+                                        .size(10.8)
+                                        .color(theme.muted),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if soft_button(ui, "Clear Query", theme.accent).clicked() {
+                                        self.palette_query.clear();
+                                        self.palette_sel = 0;
+                                    }
+                                });
+                            });
+                        });
+                    } else {
+                        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                            for (i, c) in matches.iter().enumerate() {
+                                let is_sel = i == self.palette_sel;
+                                let row = egui::Frame::NONE
+                                    .fill(if is_sel {
+                                        Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 36)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .stroke(Stroke::new(1.0, if is_sel { theme.accent } else { Color32::TRANSPARENT }))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(c.cat.to_uppercase()).size(9.0).color(theme.muted));
+                                            ui.label(RichText::new(c.name).strong().size(11.3).color(theme.text));
+                                            if !c.kbd.is_empty() {
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    kbd_badge(ui, &theme, c.kbd, Some(theme.accent));
+                                                });
+                                            }
+                                        });
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if is_sel && nav_moved {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if row.hovered() {
+                                    self.palette_sel = i;
+                                }
+                                if row.clicked() {
+                                    chosen = Some(c.action);
+                                }
+                            }
+                        });
+                    }
+                    hairline(ui, &theme);
+                    ui.horizontal(|ui| {
+                        kbd_badge(ui, &theme, "↑↓", None);
+                        ui.label(RichText::new("Navigate").size(9.6).color(theme.muted));
+                        ui.add_space(4.0);
+                        kbd_badge(ui, &theme, "↵", None);
+                        ui.label(RichText::new("Run").size(9.6).color(theme.muted));
+                        ui.add_space(4.0);
+                        kbd_badge(ui, &theme, "Esc", None);
+                        ui.label(RichText::new("Close").size(9.6).color(theme.muted));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new("Click outside to dismiss").size(9.4).color(theme.muted));
+                        });
                     });
                 });
             });
+
+        // Click anywhere outside the Command Palette card dismisses it cleanly
+        if !self.popover_opened_this_frame
+            && ctx.input(|i| i.pointer.any_pressed())
+            && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+            && !area_resp.response.rect.contains(pos)
+        {
+            close = true;
+        }
 
         if close {
             self.palette_open = false;

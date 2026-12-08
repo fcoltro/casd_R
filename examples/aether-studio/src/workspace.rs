@@ -14,7 +14,7 @@ use crate::camera::Camera;
 use crate::document::StudioDoc;
 use crate::project_io::{NamedCameraView, decode_project_bytes, encode_project_v4_bytes};
 use crate::ribbon::RibbonTab;
-use crate::theme::{ORANGE, RED, StudioTheme, ThemePreset, accent_button, card_header_band};
+use crate::theme::{ORANGE, RED, StudioTheme, ThemeMode, ThemePreset, accent_button, card_header_band};
 use crate::widgets::NavWidgetMode;
 use crate::workbenches::{ActiveWorkbench, EngineeringState, LengthUnit};
 
@@ -341,12 +341,22 @@ impl StudioApp {
         let mut do_discard = false;
         let mut do_cancel = false;
 
+        let scrim_col = match theme.mode {
+            ThemeMode::Dark => Color32::from_black_alpha(115),
+            ThemeMode::Light => Color32::from_black_alpha(52),
+        };
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("aether_close_tab_scrim"),
+        ))
+        .rect_filled(ctx.content_rect(), CornerRadius::ZERO, scrim_col);
+
         egui::Area::new(egui::Id::unique("aether_close_tab_confirm"))
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme.modal_frame(12).show(ui, |ui| {
-                    ui.set_width(360.0);
+                    ui.set_width(368.0);
                     card_header_band(ui, &theme, "Unsaved Changes", Some(("MODIFIED", ORANGE)));
                     ui.add_space(6.0);
                     ui.label(
@@ -357,6 +367,7 @@ impl StudioApp {
                         .color(theme.text),
                     );
                     ui.add_space(10.0);
+                    let red_ink = theme.readable_accent(RED);
                     ui.columns(3, |c| {
                         if accent_button(&mut c[0], "Save Project…", theme.accent, theme.accent_ink).clicked() {
                             do_save = true;
@@ -364,8 +375,8 @@ impl StudioApp {
                         if accent_button(
                             &mut c[1],
                             "Discard & Close",
-                            Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 36),
-                            RED,
+                            Color32::from_rgba_unmultiplied(red_ink.r(), red_ink.g(), red_ink.b(), 30),
+                            red_ink,
                         )
                         .clicked()
                         {
