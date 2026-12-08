@@ -2311,6 +2311,7 @@ impl StudioApp {
         let mut clicked_body: Option<u64> = None;
         let mut jump_target: Option<usize> = None;
         let mut open_edit_feat: Option<u64> = None;
+        let mut open_edit_sketch_feat: Option<u64> = None;
         let mut toggle_suppress_feat: Option<u64> = None;
         let mut delete_feat: Option<u64> = None;
         let mut set_rollback: Option<Option<usize>> = None;
@@ -2535,22 +2536,30 @@ impl StudioApp {
                                     FeatureStatus::Error(e) => format!("Rebuild Error: {e}"),
                                 };
                                 let fx_line = if has_fx {
-                                    let keys: Vec<String> = feat
+                                    let mut keys: Vec<String> = feat
                                         .bindings
                                         .iter()
                                         .map(|(k, v)| format!("{k}={v}"))
                                         .collect();
+                                    if let Some(snap) = feat.recipe.sketch_snapshot() {
+                                        for (ci, expr) in &snap.dim_exprs {
+                                            keys.push(format!("dim#{ci}={expr}"));
+                                        }
+                                    }
                                     format!("\nfx: {}", keys.join(", "))
                                 } else {
                                     String::new()
                                 };
+                                let has_sketch = feat.recipe.has_editable_sketch();
                                 let tip = format!(
-                                    "#{}: {} — {}\n{}{}\nClick to Edit Feature · Right-click for Suppress / Rollback / Delete",
+                                    "#{}: {} — {}\n{}{}\nClick to Edit Feature · Right-click for {}{}Suppress / Rollback / Delete",
                                     idx + 1,
                                     feat.name,
                                     feat.summary_text(),
                                     status_line,
-                                    fx_line
+                                    fx_line,
+                                    if has_sketch { "Edit 2D Sketch / " } else { "" },
+                                    ""
                                 );
                                 let fid = feat.id;
                                 let resp = tresp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
@@ -2558,6 +2567,14 @@ impl StudioApp {
                                     open_edit_feat = Some(fid);
                                 }
                                 resp.context_menu(|ui| {
+                                    if has_sketch
+                                        && ui
+                                            .button(RichText::new("Edit 2D Sketch").color(GREEN))
+                                            .clicked()
+                                    {
+                                        open_edit_sketch_feat = Some(fid);
+                                        ui.close();
+                                    }
                                     if ui.button("Edit Feature").clicked() {
                                         open_edit_feat = Some(fid);
                                         ui.close();
@@ -2759,7 +2776,9 @@ impl StudioApp {
                 });
             });
 
-        if let Some(fid) = open_edit_feat {
+        if let Some(fid) = open_edit_sketch_feat {
+            self.edit_sketch_feature(fid);
+        } else if let Some(fid) = open_edit_feat {
             self.open_feature_editor(fid);
         }
         if let Some(fid) = toggle_suppress_feat

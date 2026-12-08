@@ -14,7 +14,7 @@ use crate::document::{
     BodyKind, SceneBody, json_bool, json_f64, json_find_val, json_str, json_u64, json_usize,
     json_usize_array, target_ids_from_json,
 };
-use crate::sketch_ui::SketchProfile;
+use crate::sketch_ui::{SketchProfile, SketchSnapshot};
 use crate::workbenches::FormulaSheetState;
 
 /// Per-feature status produced by the deterministic history replay engine.
@@ -167,6 +167,7 @@ pub enum FeatureRecipe {
         depth: f64,
         draft_deg: f64,
         symmetric: bool,
+        sketch: Option<SketchSnapshot>,
     },
     SketchOnFace {
         body_id: u64,
@@ -175,6 +176,7 @@ pub enum FeatureRecipe {
         depth: f64,
         draft_deg: f64,
         boss: bool,
+        sketch: Option<SketchSnapshot>,
     },
     SketchRevolve {
         plane: Axis3,
@@ -182,11 +184,13 @@ pub enum FeatureRecipe {
         axis_origin_2d: DVec2,
         axis_dir_2d: DVec2,
         angle_deg: f64,
+        sketch: Option<SketchSnapshot>,
     },
     SketchCurves {
         plane: Axis3,
         closed_loops: Vec<Vec<DVec2>>,
         open_polylines: Vec<Vec<DVec2>>,
+        sketch: Option<SketchSnapshot>,
     },
     SnapshotBodies {
         bodies: Vec<SceneBody>,
@@ -217,26 +221,75 @@ pub struct ParametricFeature {
 }
 
 impl ParametricFeature {
-    /// Returns true if this feature has one or more live `fx` Formula Sheet bindings attached.
+    /// Returns true if this feature (or its embedded 2D sketch Smart Dimensions) has one or more
+    /// live `fx` Formula Sheet bindings attached.
     pub fn has_fx_bindings(&self) -> bool {
         !self.bindings.is_empty()
+            || self
+                .recipe
+                .sketch_snapshot()
+                .is_some_and(|s| !s.dim_exprs.is_empty())
     }
 
-    /// Evaluates every live `fx` binding against `formulas` and applies resolved values to `self.recipe`.
-    /// Returns an error if any bound expression fails to evaluate.
+    /// Evaluates every live `fx` binding (both feature parameters and 2D sketch Smart Dimensions)
+    /// against `formulas`, re-solving the 2D GCS sketch if formula-driven dimensions exist.
     pub fn apply_formula_bindings(&mut self, formulas: &FormulaSheetState) -> Result<(), String> {
-        if self.bindings.is_empty() {
-            return Ok(());
+        if !self.bindings.is_empty() {
+            let mut resolved = Vec::with_capacity(self.bindings.len());
+            for (param, expr) in &self.bindings {
+                let val = formulas
+                    .eval_expr(expr)
+                    .map_err(|e| format!("fx binding '{param} = {expr}': {e}"))?;
+                resolved.push((param.as_str(), val));
+            }
+            for (param, val) in resolved {
+                self.recipe.set_bound_param(param, val);
+            }
         }
-        let mut resolved = Vec::with_capacity(self.bindings.len());
-        for (param, expr) in &self.bindings {
-            let val = formulas
-                .eval_expr(expr)
-                .map_err(|e| format!("fx binding '{param} = {expr}': {e}"))?;
-            resolved.push((param.as_str(), val));
-        }
-        for (param, val) in resolved {
-            self.recipe.set_bound_param(param, val);
+        // Re-solve any embedded 2D Sketch Smart Dimensions bound to `fx` formulas!
+        match &mut self.recipe {
+            FeatureRecipe::SketchExtrude {
+                profiles,
+                sketch: Some(snap),
+                ..
+            }
+            | FeatureRecipe::SketchOnFace {
+                profiles,
+                sketch: Some(snap),
+                ..
+            } if !snap.dim_exprs.is_empty() => {
+                let new_profs = snap.apply_formulas_and_solve(formulas)?;
+                if new_profs.is_empty() {
+                    return Err("2D sketch produced no closed profile after fx dimension update".into());
+                }
+                *profiles = new_profs;
+            }
+            FeatureRecipe::SketchRevolve {
+                profile,
+                sketch: Some(snap),
+                ..
+            } if !snap.dim_exprs.is_empty() => {
+                let new_profs = snap.apply_formulas_and_solve(formulas)?;
+                if let Some(first) = new_profs.into_iter().next() {
+                    *profile = first.outer;
+                } else {
+                    return Err("2D revolve sketch produced no closed profile after fx update".into());
+                }
+            }
+            FeatureRecipe::SketchCurves {
+                closed_loops,
+                open_polylines,
+                sketch: Some(snap),
+                ..
+            } if !snap.dim_exprs.is_empty() => {
+                let new_profs = snap.apply_formulas_and_solve(formulas)?;
+                *closed_loops = new_profs
+                    .into_iter()
+                    .flat_map(|p| std::iter::once(p.outer).chain(p.holes))
+                    .collect();
+                *open_polylines = snap.open_polylines();
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -820,6 +873,22 @@ impl FeatureRecipe {
             | Self::SketchCurves { .. }
             | Self::SnapshotBodies { .. }
             | Self::ReplaceBodySnapshot { .. } => None,
+        }
+    }
+
+    /// Returns true if this feature carries an editable 2D parametric sketch snapshot.
+    pub fn has_editable_sketch(&self) -> bool {
+        self.sketch_snapshot().is_some()
+    }
+
+    /// Returns the embedded 2D parametric `SketchSnapshot`, if present.
+    pub fn sketch_snapshot(&self) -> Option<&SketchSnapshot> {
+        match self {
+            Self::SketchExtrude { sketch, .. }
+            | Self::SketchOnFace { sketch, .. }
+            | Self::SketchRevolve { sketch, .. }
+            | Self::SketchCurves { sketch, .. } => sketch.as_ref(),
+            _ => None,
         }
     }
 

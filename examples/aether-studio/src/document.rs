@@ -709,6 +709,7 @@ impl StudioDoc {
                     depth,
                     draft_deg,
                     symmetric,
+                    ..
                 } => self
                     .extrude_sketch_profiles(*plane, profiles, *depth, *draft_deg, *symmetric)
                     .map(|_| ()),
@@ -719,6 +720,7 @@ impl StudioDoc {
                     depth,
                     draft_deg,
                     boss,
+                    ..
                 } => self
                     .sketch_profiles_on_face(*body_id, *face_index, profiles, *depth, *draft_deg, *boss)
                     .map(|_| ()),
@@ -728,6 +730,7 @@ impl StudioDoc {
                     axis_origin_2d,
                     axis_dir_2d,
                     angle_deg,
+                    ..
                 } => self
                     .revolve_sketch_profile(*plane, profile, *axis_origin_2d, *axis_dir_2d, *angle_deg)
                     .map(|_| ()),
@@ -735,6 +738,7 @@ impl StudioDoc {
                     plane,
                     closed_loops,
                     open_polylines,
+                    ..
                 } => self
                     .commit_sketch_curves(*plane, closed_loops, open_polylines)
                     .map(|_| ()),
@@ -802,6 +806,41 @@ impl StudioDoc {
     ) -> (usize, usize) {
         self.rollback_limit = limit.filter(|&l| l < self.features.len());
         self.rebuild_features(formulas)
+    }
+
+    /// Attaches a full re-editable `SketchSnapshot` to the most recently recorded sketch feature.
+    pub fn attach_sketch_snapshot_to_last_feature(
+        &mut self,
+        snap: crate::sketch_ui::SketchSnapshot,
+    ) {
+        if let Some(last) = self.features.last_mut() {
+            match &mut last.recipe {
+                FeatureRecipe::SketchExtrude { sketch, .. }
+                | FeatureRecipe::SketchOnFace { sketch, .. }
+                | FeatureRecipe::SketchRevolve { sketch, .. }
+                | FeatureRecipe::SketchCurves { sketch, .. } => {
+                    *sketch = Some(snap);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Updates an existing parametric sketch feature in place (with undo) and replays the
+    /// entire downstream feature tree cleanly.
+    pub fn update_sketch_feature(
+        &mut self,
+        feat_id: u64,
+        new_recipe: FeatureRecipe,
+        formulas: &FormulaSheetState,
+    ) -> Result<(usize, usize), String> {
+        let Some(idx) = self.features.iter().position(|f| f.id == feat_id) else {
+            return Err("Edited sketch feature no longer exists in Feature Tree".into());
+        };
+        let fname = self.features[idx].name.clone();
+        self.push_feature_edit_undo("sketch_extrude", format!("Edit Sketch: {fname}"));
+        self.features[idx].recipe = new_recipe;
+        Ok(self.rebuild_features(formulas))
     }
 
     fn stamp_last_op(&mut self, op: &str, label: impl Into<String>) {
@@ -7755,6 +7794,7 @@ impl StudioDoc {
                 depth: d,
                 draft_deg: draft_deg.clamp(0.0, 20.0),
                 symmetric,
+                sketch: None,
             },
         );
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -7919,6 +7959,7 @@ impl StudioDoc {
                 depth: d,
                 draft_deg: draft_deg.clamp(0.0, 20.0),
                 boss,
+                sketch: None,
             },
         );
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -8003,6 +8044,7 @@ impl StudioDoc {
                 axis_origin_2d,
                 axis_dir_2d,
                 angle_deg: angle_deg.clamp(15.0, 360.0),
+                sketch: None,
             },
         );
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -8064,6 +8106,7 @@ impl StudioDoc {
                 plane,
                 closed_loops: closed_loops.to_vec(),
                 open_polylines: open_polylines.to_vec(),
+                sketch: None,
             },
         );
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;

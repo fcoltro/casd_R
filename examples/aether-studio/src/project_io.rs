@@ -20,6 +20,9 @@ use kernel_sdk::{
     decode_brep_solid_binary, decode_trimmed_solid_binary, encode_brep_solid_binary,
     encode_trimmed_solid_binary,
 };
+use kernel_sketch::{
+    Arc2, Circle2, Circle2Id, Constraint2D, Line2, Line2Id, Point2, Point2Id, Sketch2D,
+};
 use kernel_subd::SubdControlNet;
 
 use crate::camera::Camera;
@@ -28,12 +31,13 @@ use crate::document::{
     build_display_cache,
 };
 use crate::features::{FeatureRecipe, FeatureStatus, ParametricFeature};
-use crate::sketch_ui::SketchProfile;
+use crate::sketch_ui::{SketchProfile, SketchSnapshot};
 use crate::workbenches::FormulaRow;
 
 const MAGIC: &[u8; 8] = b"AETHPROJ";
 const VERSION_V1: u32 = 1;
 const VERSION_V2: u32 = 2;
+const VERSION_V3: u32 = 3;
 
 const TAG_BREP: u8 = 1;
 const TAG_CURVED_TRIMMED: u8 = 2;
@@ -123,7 +127,7 @@ pub fn encode_project_bytes(
 ) -> Result<Vec<u8>, String> {
     let mut w = BinWriter::new();
     w.bytes(MAGIC);
-    w.u32(VERSION_V2);
+    w.u32(VERSION_V3);
 
     // 1. Active Camera
     w.f64(cam.yaw);
@@ -209,7 +213,7 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         return Err("Not a valid Aether Studio project (.aetherproj) file".into());
     }
     let ver = r.u32()?;
-    if ver != VERSION_V1 && ver != VERSION_V2 {
+    if ver != VERSION_V1 && ver != VERSION_V2 && ver != VERSION_V3 {
         return Err(format!("Unsupported .aetherproj version {ver}"));
     }
 
@@ -269,7 +273,7 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         let feat_cnt = r.u32()? as usize;
         let mut feats = Vec::with_capacity(feat_cnt.min(1024));
         for _ in 0..feat_cnt {
-            feats.push(read_parametric_feature(&mut r)?);
+            feats.push(read_parametric_feature(&mut r, ver)?);
         }
         (seed_bodies, seed_next_id, feats, rollback_limit)
     } else {
@@ -774,6 +778,7 @@ fn write_parametric_feature(w: &mut BinWriter, feat: &ParametricFeature) -> Resu
             depth,
             draft_deg,
             symmetric,
+            sketch,
         } => {
             w.u8(FT_SKETCH_EXTRUDE);
             write_axis3(w, *plane);
@@ -781,6 +786,7 @@ fn write_parametric_feature(w: &mut BinWriter, feat: &ParametricFeature) -> Resu
             w.f64(*depth);
             w.f64(*draft_deg);
             w.bool(*symmetric);
+            write_opt_sketch_snapshot(w, sketch.as_ref());
         }
         FeatureRecipe::SketchOnFace {
             body_id,
@@ -789,6 +795,7 @@ fn write_parametric_feature(w: &mut BinWriter, feat: &ParametricFeature) -> Resu
             depth,
             draft_deg,
             boss,
+            sketch,
         } => {
             w.u8(FT_SKETCH_ON_FACE);
             w.u64(*body_id);
@@ -797,6 +804,7 @@ fn write_parametric_feature(w: &mut BinWriter, feat: &ParametricFeature) -> Resu
             w.f64(*depth);
             w.f64(*draft_deg);
             w.bool(*boss);
+            write_opt_sketch_snapshot(w, sketch.as_ref());
         }
         FeatureRecipe::SketchRevolve {
             plane,
@@ -804,6 +812,7 @@ fn write_parametric_feature(w: &mut BinWriter, feat: &ParametricFeature) -> Resu
             axis_origin_2d,
             axis_dir_2d,
             angle_deg,
+            sketch,
         } => {
             w.u8(FT_SKETCH_REVOLVE);
             write_axis3(w, *plane);
@@ -811,11 +820,13 @@ fn write_parametric_feature(w: &mut BinWriter, feat: &ParametricFeature) -> Resu
             w.vec2(*axis_origin_2d);
             w.vec2(*axis_dir_2d);
             w.f64(*angle_deg);
+            write_opt_sketch_snapshot(w, sketch.as_ref());
         }
         FeatureRecipe::SketchCurves {
             plane,
             closed_loops,
             open_polylines,
+            sketch,
         } => {
             w.u8(FT_SKETCH_CURVES);
             write_axis3(w, *plane);
@@ -827,6 +838,7 @@ fn write_parametric_feature(w: &mut BinWriter, feat: &ParametricFeature) -> Resu
             for pl in open_polylines {
                 write_vec2_slice(w, pl);
             }
+            write_opt_sketch_snapshot(w, sketch.as_ref());
         }
         FeatureRecipe::SnapshotBodies { bodies } => {
             w.u8(FT_SNAPSHOT_BODIES);
@@ -854,7 +866,7 @@ fn write_parametric_feature(w: &mut BinWriter, feat: &ParametricFeature) -> Resu
     Ok(())
 }
 
-fn read_parametric_feature(r: &mut BinReader<'_>) -> Result<ParametricFeature, String> {
+fn read_parametric_feature(r: &mut BinReader<'_>, ver: u32) -> Result<ParametricFeature, String> {
     let id = r.u64()?;
     let name = r.str()?;
     let op = r.str()?;
@@ -995,6 +1007,11 @@ fn read_parametric_feature(r: &mut BinReader<'_>) -> Result<ParametricFeature, S
             depth: r.f64()?,
             draft_deg: r.f64()?,
             symmetric: r.bool()?,
+            sketch: if ver >= VERSION_V3 {
+                read_opt_sketch_snapshot(r)?
+            } else {
+                None
+            },
         },
         FT_SKETCH_ON_FACE => FeatureRecipe::SketchOnFace {
             body_id: r.u64()?,
@@ -1003,6 +1020,11 @@ fn read_parametric_feature(r: &mut BinReader<'_>) -> Result<ParametricFeature, S
             depth: r.f64()?,
             draft_deg: r.f64()?,
             boss: r.bool()?,
+            sketch: if ver >= VERSION_V3 {
+                read_opt_sketch_snapshot(r)?
+            } else {
+                None
+            },
         },
         FT_SKETCH_REVOLVE => FeatureRecipe::SketchRevolve {
             plane: read_axis3(r)?,
@@ -1010,6 +1032,11 @@ fn read_parametric_feature(r: &mut BinReader<'_>) -> Result<ParametricFeature, S
             axis_origin_2d: r.vec2()?,
             axis_dir_2d: r.vec2()?,
             angle_deg: r.f64()?,
+            sketch: if ver >= VERSION_V3 {
+                read_opt_sketch_snapshot(r)?
+            } else {
+                None
+            },
         },
         FT_SKETCH_CURVES => {
             let plane = read_axis3(r)?;
@@ -1023,10 +1050,16 @@ fn read_parametric_feature(r: &mut BinReader<'_>) -> Result<ParametricFeature, S
             for _ in 0..op_n {
                 open_polylines.push(read_vec2_vec(r)?);
             }
+            let sketch = if ver >= VERSION_V3 {
+                read_opt_sketch_snapshot(r)?
+            } else {
+                None
+            };
             FeatureRecipe::SketchCurves {
                 plane,
                 closed_loops,
                 open_polylines,
+                sketch,
             }
         }
         FT_SNAPSHOT_BODIES => {
@@ -1125,6 +1158,260 @@ fn read_sketch_profiles(r: &mut BinReader<'_>) -> Result<Vec<SketchProfile>, Str
         out.push(SketchProfile { outer, holes });
     }
     Ok(out)
+}
+
+fn write_opt_sketch_snapshot(w: &mut BinWriter, snap: Option<&SketchSnapshot>) {
+    let Some(s) = snap else {
+        w.bool(false);
+        return;
+    };
+    w.bool(true);
+    let sk = &s.sketch;
+    w.u32(sk.points.len() as u32);
+    for p in &sk.points {
+        w.vec2(p.pos);
+        w.bool(p.fixed);
+    }
+    w.u32(sk.lines.len() as u32);
+    for l in &sk.lines {
+        w.u32(l.start.0 as u32);
+        w.u32(l.end.0 as u32);
+        w.bool(l.construction);
+    }
+    w.u32(sk.circles.len() as u32);
+    for c in &sk.circles {
+        w.u32(c.center.0 as u32);
+        w.f64(c.radius);
+        w.bool(c.radius_fixed);
+        w.bool(c.construction);
+    }
+    w.u32(sk.arcs.len() as u32);
+    for a in &sk.arcs {
+        w.u32(a.center.0 as u32);
+        w.u32(a.start.0 as u32);
+        w.u32(a.end.0 as u32);
+        w.bool(a.ccw);
+    }
+    w.u32(sk.constraints.len() as u32);
+    for &c in &sk.constraints {
+        match c {
+            Constraint2D::FixPoint { pt, target } => {
+                w.u8(1);
+                w.u32(pt.0 as u32);
+                w.vec2(target);
+            }
+            Constraint2D::Coincident { a, b } => {
+                w.u8(2);
+                w.u32(a.0 as u32);
+                w.u32(b.0 as u32);
+            }
+            Constraint2D::Horizontal { line } => {
+                w.u8(3);
+                w.u32(line.0 as u32);
+            }
+            Constraint2D::Vertical { line } => {
+                w.u8(4);
+                w.u32(line.0 as u32);
+            }
+            Constraint2D::Distance { a, b, dist } => {
+                w.u8(5);
+                w.u32(a.0 as u32);
+                w.u32(b.0 as u32);
+                w.f64(dist);
+            }
+            Constraint2D::HorizontalDistance { a, b, dx } => {
+                w.u8(6);
+                w.u32(a.0 as u32);
+                w.u32(b.0 as u32);
+                w.f64(dx);
+            }
+            Constraint2D::VerticalDistance { a, b, dy } => {
+                w.u8(7);
+                w.u32(a.0 as u32);
+                w.u32(b.0 as u32);
+                w.f64(dy);
+            }
+            Constraint2D::Parallel { l1, l2 } => {
+                w.u8(8);
+                w.u32(l1.0 as u32);
+                w.u32(l2.0 as u32);
+            }
+            Constraint2D::Perpendicular { l1, l2 } => {
+                w.u8(9);
+                w.u32(l1.0 as u32);
+                w.u32(l2.0 as u32);
+            }
+            Constraint2D::Angle { l1, l2, radians } => {
+                w.u8(10);
+                w.u32(l1.0 as u32);
+                w.u32(l2.0 as u32);
+                w.f64(radians);
+            }
+            Constraint2D::EqualLength { l1, l2 } => {
+                w.u8(11);
+                w.u32(l1.0 as u32);
+                w.u32(l2.0 as u32);
+            }
+            Constraint2D::Radius { circle, radius } => {
+                w.u8(12);
+                w.u32(circle.0 as u32);
+                w.f64(radius);
+            }
+            Constraint2D::TangentLineCircle { line, circle } => {
+                w.u8(13);
+                w.u32(line.0 as u32);
+                w.u32(circle.0 as u32);
+            }
+            Constraint2D::PointOnCircle { pt, circle } => {
+                w.u8(14);
+                w.u32(pt.0 as u32);
+                w.u32(circle.0 as u32);
+            }
+            Constraint2D::Symmetric { a, b, axis } => {
+                w.u8(15);
+                w.u32(a.0 as u32);
+                w.u32(b.0 as u32);
+                w.u32(axis.0 as u32);
+            }
+        }
+    }
+    w.u32(s.dim_exprs.len() as u32);
+    for (&ci, expr) in &s.dim_exprs {
+        w.u32(ci as u32);
+        w.str(expr);
+    }
+    w.usize_slice(&s.projected_lines);
+    w.usize_slice(&s.projected_circles);
+}
+
+fn read_opt_sketch_snapshot(r: &mut BinReader<'_>) -> Result<Option<SketchSnapshot>, String> {
+    if !r.bool()? {
+        return Ok(None);
+    }
+    let mut sk = Sketch2D::new();
+    let pn = r.u32()? as usize;
+    sk.points.reserve(pn.min(4096));
+    for _ in 0..pn {
+        sk.points.push(Point2 {
+            pos: r.vec2()?,
+            fixed: r.bool()?,
+        });
+    }
+    let ln = r.u32()? as usize;
+    sk.lines.reserve(ln.min(4096));
+    for _ in 0..ln {
+        sk.lines.push(Line2 {
+            start: Point2Id(r.u32()? as usize),
+            end: Point2Id(r.u32()? as usize),
+            construction: r.bool()?,
+        });
+    }
+    let cn = r.u32()? as usize;
+    sk.circles.reserve(cn.min(1024));
+    for _ in 0..cn {
+        sk.circles.push(Circle2 {
+            center: Point2Id(r.u32()? as usize),
+            radius: r.f64()?,
+            radius_fixed: r.bool()?,
+            construction: r.bool()?,
+        });
+    }
+    let an = r.u32()? as usize;
+    sk.arcs.reserve(an.min(1024));
+    for _ in 0..an {
+        sk.arcs.push(Arc2 {
+            center: Point2Id(r.u32()? as usize),
+            start: Point2Id(r.u32()? as usize),
+            end: Point2Id(r.u32()? as usize),
+            ccw: r.bool()?,
+        });
+    }
+    let kn = r.u32()? as usize;
+    sk.constraints.reserve(kn.min(4096));
+    for _ in 0..kn {
+        let c = match r.u8()? {
+            1 => Constraint2D::FixPoint {
+                pt: Point2Id(r.u32()? as usize),
+                target: r.vec2()?,
+            },
+            2 => Constraint2D::Coincident {
+                a: Point2Id(r.u32()? as usize),
+                b: Point2Id(r.u32()? as usize),
+            },
+            3 => Constraint2D::Horizontal {
+                line: Line2Id(r.u32()? as usize),
+            },
+            4 => Constraint2D::Vertical {
+                line: Line2Id(r.u32()? as usize),
+            },
+            5 => Constraint2D::Distance {
+                a: Point2Id(r.u32()? as usize),
+                b: Point2Id(r.u32()? as usize),
+                dist: r.f64()?,
+            },
+            6 => Constraint2D::HorizontalDistance {
+                a: Point2Id(r.u32()? as usize),
+                b: Point2Id(r.u32()? as usize),
+                dx: r.f64()?,
+            },
+            7 => Constraint2D::VerticalDistance {
+                a: Point2Id(r.u32()? as usize),
+                b: Point2Id(r.u32()? as usize),
+                dy: r.f64()?,
+            },
+            8 => Constraint2D::Parallel {
+                l1: Line2Id(r.u32()? as usize),
+                l2: Line2Id(r.u32()? as usize),
+            },
+            9 => Constraint2D::Perpendicular {
+                l1: Line2Id(r.u32()? as usize),
+                l2: Line2Id(r.u32()? as usize),
+            },
+            10 => Constraint2D::Angle {
+                l1: Line2Id(r.u32()? as usize),
+                l2: Line2Id(r.u32()? as usize),
+                radians: r.f64()?,
+            },
+            11 => Constraint2D::EqualLength {
+                l1: Line2Id(r.u32()? as usize),
+                l2: Line2Id(r.u32()? as usize),
+            },
+            12 => Constraint2D::Radius {
+                circle: Circle2Id(r.u32()? as usize),
+                radius: r.f64()?,
+            },
+            13 => Constraint2D::TangentLineCircle {
+                line: Line2Id(r.u32()? as usize),
+                circle: Circle2Id(r.u32()? as usize),
+            },
+            14 => Constraint2D::PointOnCircle {
+                pt: Point2Id(r.u32()? as usize),
+                circle: Circle2Id(r.u32()? as usize),
+            },
+            15 => Constraint2D::Symmetric {
+                a: Point2Id(r.u32()? as usize),
+                b: Point2Id(r.u32()? as usize),
+                axis: Line2Id(r.u32()? as usize),
+            },
+            other => return Err(format!("Unknown sketch constraint tag {other} in .aetherproj")),
+        };
+        sk.constraints.push(c);
+    }
+    let dn = r.u32()? as usize;
+    let mut dim_exprs = BTreeMap::new();
+    for _ in 0..dn {
+        let ci = r.u32()? as usize;
+        let expr = r.str()?;
+        dim_exprs.insert(ci, expr);
+    }
+    let projected_lines = r.usize_vec()?;
+    let projected_circles = r.usize_vec()?;
+    Ok(Some(SketchSnapshot {
+        sketch: sk,
+        dim_exprs,
+        projected_lines,
+        projected_circles,
+    }))
 }
 
 fn write_mesh(w: &mut BinWriter, pos: &[DVec3], nrm: &[DVec3], tris: &[[u32; 3]]) {

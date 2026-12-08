@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Shape, Stroke, Vec2};
@@ -9,8 +9,10 @@ use kernel_sketch::{
     SolveReport, SolverConfig, offset_polygon_2d,
 };
 
-use crate::camera::{Camera, Mat4, project_to_screen};
-use crate::document::solve_gcs_preview;
+use crate::camera::{
+    Camera, Mat4, pick_curve_body, pick_edge, pick_surface, project_to_screen,
+};
+use crate::document::{BodyKind, StudioDoc, solve_gcs_preview};
 use crate::ribbon::{APP_BAR_H, HISTORY_BAR_H, RIBBON_H, TOP_CHROME_H, flat_svg_btn, ribbon_group_divider, ribbon_tool_btn};
 use crate::svg_icons::{IconAccent, StudioIcon, paint_studio_icon};
 use crate::theme::{
@@ -52,6 +54,9 @@ pub enum SketchTool {
     Fillet,
     Trim,
     Offset,
+    Project,
+    LinearPattern,
+    CircularPattern,
     Dimension,
 }
 
@@ -69,6 +74,9 @@ impl SketchTool {
             Self::Fillet => "Fillet",
             Self::Trim => "Trim",
             Self::Offset => "Offset",
+            Self::Project => "Project 3D",
+            Self::LinearPattern => "Lin Pattern",
+            Self::CircularPattern => "Circ Pattern",
             Self::Dimension => "Dim",
         }
     }
@@ -86,7 +94,10 @@ impl SketchTool {
             Self::Fillet => "Click any corner vertex shared by 2 lines to insert a tangent fillet arc",
             Self::Trim => "Click any line, circle, or arc segment to trim at intersections or delete",
             Self::Offset => "Click near a closed loop (or Apply in Palette) to create an offset profile",
-            Self::Dimension => "Click a line, circle, 2 points, or 2 lines to place an editable GCS dimension",
+            Self::Project => "Click any 3D solid edge, curve, or planar face to project locked reference geometry (U)",
+            Self::LinearPattern => "Adjust Cols × Rows & Step in Sketch Palette, then click Apply Linear Pattern (Enter)",
+            Self::CircularPattern => "Adjust Count, Angle & Center in Sketch Palette, then click Apply Circular Pattern (Enter)",
+            Self::Dimension => "Click a line, circle, 2 points, or 2 lines to place an editable GCS or =fx dimension",
         }
     }
 }
@@ -107,6 +118,69 @@ pub struct SnapMatch {
 pub struct SketchProfile {
     pub outer: Vec<DVec2>,
     pub holes: Vec<Vec<DVec2>>,
+}
+
+/// Complete, serializable 2D parametric sketch snapshot stored inside `FeatureRecipe::Sketch*`
+/// so finished sketches remain re-editable in the Feature Tree and auto-solve when `fx`
+/// Formula Sheet variables change.
+#[derive(Debug, Clone)]
+pub struct SketchSnapshot {
+    pub sketch: Sketch2D,
+    /// Constraint index -> symbolic `fx` Formula Sheet expression (e.g., `0 => "base_w / 10"`).
+    pub dim_exprs: BTreeMap<usize, String>,
+    /// Line indices created by Project 3D Geometry (`U`).
+    pub projected_lines: Vec<usize>,
+    /// Circle indices created by Project 3D Geometry (`U`).
+    pub projected_circles: Vec<usize>,
+}
+
+impl SketchSnapshot {
+    /// Evaluates every live `fx` Smart Dimension expression against `formulas`, updates
+    /// the underlying `Constraint2D` values, re-solves with Levenberg–Marquardt GCS, and
+    /// returns freshly extracted closed 2D profiles (with inner holes).
+    pub fn apply_formulas_and_solve(
+        &mut self,
+        formulas: &FormulaSheetState,
+    ) -> Result<Vec<SketchProfile>, String> {
+        for (&ci, expr) in &self.dim_exprs {
+            if ci >= self.sketch.constraints.len() {
+                continue;
+            }
+            let val = formulas
+                .eval_expr(expr)
+                .map_err(|e| format!("Sketch fx dim #{ci} ('{expr}'): {e}"))?;
+            apply_constraint_numeric_value(&mut self.sketch.constraints[ci], val)?;
+        }
+        if !self.sketch.constraints.is_empty() || !self.sketch.arcs.is_empty() {
+            let cfg = SolverConfig {
+                max_iterations: 100,
+                residual_tol: 1e-10,
+                step_tol: 1e-12,
+                initial_lambda: 1e-3,
+            };
+            let rep = self.sketch.solve(cfg);
+            if !rep.converged && rep.max_residual > 1e-3 {
+                return Err(format!(
+                    "2D Sketch GCS did not converge after fx update (residual {:.2e})",
+                    rep.max_residual
+                ));
+            }
+        }
+        Ok(extract_sketch_profiles(&self.sketch))
+    }
+
+    /// Extracts open polylines from the stored 2D sketch.
+    pub fn open_polylines(&self) -> Vec<Vec<DVec2>> {
+        extract_open_polylines(&self.sketch)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SketchUndoEntry {
+    sketch: Sketch2D,
+    dim_exprs: BTreeMap<usize, String>,
+    projected_lines: HashSet<usize>,
+    projected_circles: HashSet<usize>,
 }
 
 /// Selection state inside the active 2D sketch.
@@ -164,6 +238,8 @@ pub enum SketchSubmitAction {
         depth: f64,
         draft_deg: f64,
         symmetric: bool,
+        sketch: SketchSnapshot,
+        editing_feature_id: Option<u64>,
     },
     SketchOnFace {
         body_id: u64,
@@ -172,6 +248,8 @@ pub enum SketchSubmitAction {
         depth: f64,
         draft_deg: f64,
         boss: bool,
+        sketch: SketchSnapshot,
+        editing_feature_id: Option<u64>,
     },
     RevolveProfile {
         plane: Axis3,
@@ -179,11 +257,15 @@ pub enum SketchSubmitAction {
         axis_origin_2d: DVec2,
         axis_dir_2d: DVec2,
         angle_deg: f64,
+        sketch: SketchSnapshot,
+        editing_feature_id: Option<u64>,
     },
     CommitCurves {
         plane: Axis3,
         closed_loops: Vec<Vec<DVec2>>,
         open_polylines: Vec<Vec<DVec2>>,
+        sketch: SketchSnapshot,
+        editing_feature_id: Option<u64>,
     },
 }
 
@@ -198,11 +280,19 @@ pub struct SketchModalState {
     pub saved_cam: Option<Camera>,
     pub request_look_at: bool,
     pub face_boss: bool,
+    /// When `Some(fid)`, finishing this sketch updates that existing `ParametricFeature` in place!
+    pub editing_feature_id: Option<u64>,
 
     // Real parametric 2D sketch backed by `kernel_sketch::Sketch2D`
     pub sketch: Sketch2D,
-    pub undo_stack: Vec<Sketch2D>,
-    pub redo_stack: Vec<Sketch2D>,
+    /// Symbolic `fx` Formula Sheet expression bindings per constraint index (`ci -> expr`).
+    pub dim_exprs: BTreeMap<usize, String>,
+    /// Line indices projected from 3D solid edges/faces (rendered in violet).
+    pub projected_lines: HashSet<usize>,
+    /// Circle indices projected from 3D geometry (rendered in violet).
+    pub projected_circles: HashSet<usize>,
+    undo_stack: Vec<SketchUndoEntry>,
+    redo_stack: Vec<SketchUndoEntry>,
     pub solve_report: SolveReport,
     pub profiles: Vec<SketchProfile>,
     pub status_msg: String,
@@ -210,6 +300,8 @@ pub struct SketchModalState {
     // Active tool & interactive drawing state
     pub tool: SketchTool,
     pub construction_mode: bool,
+    pub project_as_construction: bool,
+    pub hover_project_segs: Vec<(DVec2, DVec2)>,
     pub tool_pts: Vec<DVec2>,
     pub tool_pt_ids: Vec<Option<Point2Id>>,
     pub chain_start_pid: Option<Point2Id>,
@@ -224,10 +316,18 @@ pub struct SketchModalState {
     pub editing_dim_text: String,
     pub focus_dim_input: bool,
 
-    // Tool parameters
+    // Tool & 2D Pattern parameters
     pub poly_sides: usize,
     pub fillet_r: f64,
     pub offset_dist: f64,
+    pub pat_nx: usize,
+    pub pat_ny: usize,
+    pub pat_dx: f64,
+    pub pat_dy: f64,
+    pub pat_circ_count: usize,
+    pub pat_circ_deg: f64,
+    pub pat_circ_cx: f64,
+    pub pat_circ_cy: f64,
 
     // Display & Sketch Palette toggles
     pub show_grid: bool,
@@ -271,7 +371,11 @@ impl Default for SketchModalState {
             saved_cam: None,
             request_look_at: false,
             face_boss: false,
+            editing_feature_id: None,
             sketch: Self::fresh_sketch(),
+            dim_exprs: BTreeMap::new(),
+            projected_lines: HashSet::new(),
+            projected_circles: HashSet::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             solve_report: SolveReport {
@@ -283,9 +387,11 @@ impl Default for SketchModalState {
                 estimated_dof_remaining: 0,
             },
             profiles: Vec::new(),
-            status_msg: "Ready — pick a tool (L Line, R Rect, C Circle, A Arc) and draw on the viewport".into(),
+            status_msg: "Ready — pick a tool (L Line, R Rect, C Circle, U Project 3D) and draw on the viewport".into(),
             tool: SketchTool::Line,
             construction_mode: false,
+            project_as_construction: false,
+            hover_project_segs: Vec::new(),
             tool_pts: Vec::new(),
             tool_pt_ids: Vec::new(),
             chain_start_pid: None,
@@ -300,6 +406,14 @@ impl Default for SketchModalState {
             poly_sides: 6,
             fillet_r: 0.35,
             offset_dist: 0.40,
+            pat_nx: 3,
+            pat_ny: 1,
+            pat_dx: 1.5,
+            pat_dy: 1.5,
+            pat_circ_count: 6,
+            pat_circ_deg: 360.0,
+            pat_circ_cx: 0.0,
+            pat_circ_cy: 0.0,
             show_grid: true,
             grid_snap: true,
             grid_step: 0.25,
@@ -347,6 +461,7 @@ impl SketchModalState {
 
     pub fn open_world(&mut self, current_cam: &Camera, cplane: Option<Axis3>) {
         self.saved_cam = Some(current_cam.clone());
+        self.editing_feature_id = None;
         self.target_face = None;
         if let Some(cp) = cplane {
             self.plane = cp;
@@ -376,6 +491,7 @@ impl SketchModalState {
         ref_poly: Vec<[f64; 2]>,
     ) {
         self.saved_cam = Some(current_cam.clone());
+        self.editing_feature_id = None;
         let n = face_normal.normalize();
         let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
         let u_ax = ref_v.cross(n).normalize();
@@ -401,8 +517,75 @@ impl SketchModalState {
         self.open = true;
     }
 
+    /// Captures a complete, serializable `SketchSnapshot` of the active 2D sketch.
+    pub fn to_snapshot(&self) -> SketchSnapshot {
+        let mut projected_lines: Vec<usize> = self.projected_lines.iter().copied().collect();
+        projected_lines.sort_unstable();
+        let mut projected_circles: Vec<usize> = self.projected_circles.iter().copied().collect();
+        projected_circles.sort_unstable();
+        SketchSnapshot {
+            sketch: self.sketch.clone(),
+            dim_exprs: self.dim_exprs.clone(),
+            projected_lines,
+            projected_circles,
+        }
+    }
+
+    /// Re-opens an existing parametric sketch feature directly in the on-viewport 2D Sketcher
+    /// so its geometry, constraints, projected references, and `fx` Smart Dimensions can be edited.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_edit_feature(
+        &mut self,
+        current_cam: &Camera,
+        feat_id: u64,
+        feat_name: &str,
+        plane: Axis3,
+        target_face: Option<SketchTargetFace>,
+        snap: &SketchSnapshot,
+        depth: f64,
+        draft_deg: f64,
+        symmetric: bool,
+        face_boss: bool,
+        revolve_deg: f64,
+    ) {
+        self.saved_cam = Some(current_cam.clone());
+        self.editing_feature_id = Some(feat_id);
+        self.plane = plane;
+        self.plane_preset = if target_face.is_some() {
+            SketchPlanePreset::Face
+        } else {
+            SketchPlanePreset::CPlane
+        };
+        self.plane_label = format!("Edit: {feat_name}");
+        self.target_face = target_face;
+        self.reset_session();
+        self.sketch = snap.sketch.clone();
+        if self.sketch.points.is_empty() {
+            self.sketch.add_fixed_point(0.0, 0.0);
+        }
+        self.dim_exprs = snap.dim_exprs.clone();
+        self.projected_lines = snap.projected_lines.iter().copied().collect();
+        self.projected_circles = snap.projected_circles.iter().copied().collect();
+        self.depth = depth;
+        self.draft_deg = draft_deg;
+        self.symmetric = symmetric;
+        self.face_boss = face_boss;
+        self.revolve_deg = revolve_deg;
+        self.tool = SketchTool::Select;
+        self.recompute();
+        self.status_msg = format!(
+            "Editing Sketch Feature '{feat_name}' — tweak geometry, constraints or =fx dimensions, then click Update Sketch"
+        );
+        self.request_look_at = true;
+        self.open = true;
+    }
+
     fn reset_session(&mut self) {
         self.sketch = Self::fresh_sketch();
+        self.dim_exprs.clear();
+        self.projected_lines.clear();
+        self.projected_circles.clear();
+        self.hover_project_segs.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.tool = SketchTool::Line;
@@ -466,7 +649,12 @@ impl SketchModalState {
     }
 
     pub fn push_undo(&mut self) {
-        self.undo_stack.push(self.sketch.clone());
+        self.undo_stack.push(SketchUndoEntry {
+            sketch: self.sketch.clone(),
+            dim_exprs: self.dim_exprs.clone(),
+            projected_lines: self.projected_lines.clone(),
+            projected_circles: self.projected_circles.clone(),
+        });
         if self.undo_stack.len() > 80 {
             self.undo_stack.remove(0);
         }
@@ -475,8 +663,16 @@ impl SketchModalState {
 
     pub fn undo(&mut self) {
         if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(self.sketch.clone());
-            self.sketch = prev;
+            self.redo_stack.push(SketchUndoEntry {
+                sketch: self.sketch.clone(),
+                dim_exprs: self.dim_exprs.clone(),
+                projected_lines: self.projected_lines.clone(),
+                projected_circles: self.projected_circles.clone(),
+            });
+            self.sketch = prev.sketch;
+            self.dim_exprs = prev.dim_exprs;
+            self.projected_lines = prev.projected_lines;
+            self.projected_circles = prev.projected_circles;
             self.cancel_active_tool();
             self.selection.clear();
             self.recompute();
@@ -486,8 +682,16 @@ impl SketchModalState {
 
     pub fn redo(&mut self) {
         if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.sketch.clone());
-            self.sketch = next;
+            self.undo_stack.push(SketchUndoEntry {
+                sketch: self.sketch.clone(),
+                dim_exprs: self.dim_exprs.clone(),
+                projected_lines: self.projected_lines.clone(),
+                projected_circles: self.projected_circles.clone(),
+            });
+            self.sketch = next.sketch;
+            self.dim_exprs = next.dim_exprs;
+            self.projected_lines = next.projected_lines;
+            self.projected_circles = next.projected_circles;
             self.cancel_active_tool();
             self.selection.clear();
             self.recompute();
@@ -498,6 +702,9 @@ impl SketchModalState {
     pub fn clear_sketch(&mut self) {
         self.push_undo();
         self.sketch = Self::fresh_sketch();
+        self.dim_exprs.clear();
+        self.projected_lines.clear();
+        self.projected_circles.clear();
         self.cancel_active_tool();
         self.selection.clear();
         self.editing_constraint = None;
@@ -509,6 +716,13 @@ impl SketchModalState {
     #[inline]
     pub fn to_world(&self, p: DVec2) -> DVec3 {
         self.plane.origin + self.plane.x_axis * p.x + self.plane.y_axis * p.y
+    }
+
+    /// Orthogonally projects a 3D world coordinate onto `self.plane`, returning local 2D `(x, y)`.
+    #[inline]
+    pub fn project_world_pt(&self, p: DVec3) -> DVec2 {
+        let rel = p - self.plane.origin;
+        DVec2::new(rel.dot(self.plane.x_axis), rel.dot(self.plane.y_axis))
     }
 
     /// Intersects a 3D world ray `(origin, dir)` with `self.plane`, returning local 2D `(x, y)`.
@@ -1468,6 +1682,361 @@ impl SketchModalState {
         true
     }
 
+    /// Collects the entity indices `(lines, circles, arcs)` to replicate for 2D patterns
+    /// (current selection if non-empty, otherwise all non-origin sketch entities).
+    fn pattern_source_indices(&self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let has_sel = !self.selection.lines.is_empty()
+            || !self.selection.circles.is_empty()
+            || !self.selection.arcs.is_empty();
+        if has_sel {
+            (
+                self.selection.lines.clone(),
+                self.selection.circles.clone(),
+                self.selection.arcs.clone(),
+            )
+        } else {
+            (
+                (0..self.sketch.lines.len()).collect(),
+                (0..self.sketch.circles.len()).collect(),
+                (0..self.sketch.arcs.len()).collect(),
+            )
+        }
+    }
+
+    /// Replicates selected (or all) 2D sketch entities into an `nx × ny` rectangular grid pattern
+    /// with spacing `(dx, dy)`. Returns total entities added.
+    pub fn apply_linear_pattern(&mut self) -> usize {
+        let nx = self.pat_nx.clamp(1, 12);
+        let ny = self.pat_ny.clamp(1, 12);
+        if nx * ny <= 1 {
+            self.status_msg = "Set Cols or Rows ≥ 2 for Linear Pattern".into();
+            return 0;
+        }
+        let (line_idxs, circ_idxs, arc_idxs) = self.pattern_source_indices();
+        if line_idxs.is_empty() && circ_idxs.is_empty() && arc_idxs.is_empty() {
+            self.status_msg = "Draw or select sketch entities before creating a 2D pattern".into();
+            return 0;
+        }
+        let src_lines: Vec<(DVec2, DVec2, bool)> = line_idxs
+            .iter()
+            .filter_map(|&li| self.sketch.lines.get(li))
+            .map(|l| {
+                (
+                    self.sketch.points[l.start.0].pos,
+                    self.sketch.points[l.end.0].pos,
+                    l.construction,
+                )
+            })
+            .collect();
+        let src_circs: Vec<(DVec2, f64, bool)> = circ_idxs
+            .iter()
+            .filter_map(|&ci| self.sketch.circles.get(ci))
+            .map(|c| (self.sketch.points[c.center.0].pos, c.radius, c.construction))
+            .collect();
+        let src_arcs: Vec<(DVec2, DVec2, DVec2, bool)> = arc_idxs
+            .iter()
+            .filter_map(|&ai| self.sketch.arcs.get(ai))
+            .map(|a| {
+                (
+                    self.sketch.points[a.center.0].pos,
+                    self.sketch.points[a.start.0].pos,
+                    self.sketch.points[a.end.0].pos,
+                    a.ccw,
+                )
+            })
+            .collect();
+
+        self.push_undo();
+        let mut added = 0usize;
+        for ix in 0..nx {
+            for iy in 0..ny {
+                if ix == 0 && iy == 0 {
+                    continue;
+                }
+                let shift = DVec2::new((ix as f64) * self.pat_dx, (iy as f64) * self.pat_dy);
+                for &(pa, pb, constr) in &src_lines {
+                    let u = self.get_or_add_point(pa + shift, None);
+                    let v = self.get_or_add_point(pb + shift, None);
+                    if constr {
+                        self.sketch.add_construction_line(u, v);
+                    } else {
+                        self.sketch.add_line(u, v);
+                    }
+                    added += 1;
+                }
+                for &(pc, r, constr) in &src_circs {
+                    let u = self.get_or_add_point(pc + shift, None);
+                    let cid = self.sketch.add_circle(u, r);
+                    self.sketch.circles[cid.0].construction = constr;
+                    added += 1;
+                }
+                for &(pc, ps, pe, ccw) in &src_arcs {
+                    let u = self.get_or_add_point(pc + shift, None);
+                    let s = self.get_or_add_point(ps + shift, None);
+                    let e = self.get_or_add_point(pe + shift, None);
+                    self.sketch.add_arc(u, s, e, ccw);
+                    added += 1;
+                }
+            }
+        }
+        self.recompute();
+        self.status_msg = format!(
+            "2D Linear Pattern ({nx}×{ny}, step {:.2},{:.2}): added {added} entity(s)",
+            self.pat_dx, self.pat_dy
+        );
+        added
+    }
+
+    /// Replicates selected (or all) 2D sketch entities circularly around `(pat_circ_cx, pat_circ_cy)`
+    /// across `pat_circ_deg` degrees (`pat_circ_count` total instances). Returns total entities added.
+    pub fn apply_circular_pattern(&mut self) -> usize {
+        let count = self.pat_circ_count.clamp(2, 36);
+        let total_deg = self.pat_circ_deg.clamp(15.0, 360.0);
+        let center = DVec2::new(self.pat_circ_cx, self.pat_circ_cy);
+        let (line_idxs, circ_idxs, arc_idxs) = self.pattern_source_indices();
+        if line_idxs.is_empty() && circ_idxs.is_empty() && arc_idxs.is_empty() {
+            self.status_msg = "Draw or select sketch entities before creating a circular pattern".into();
+            return 0;
+        }
+        let src_lines: Vec<(DVec2, DVec2, bool)> = line_idxs
+            .iter()
+            .filter_map(|&li| self.sketch.lines.get(li))
+            .map(|l| {
+                (
+                    self.sketch.points[l.start.0].pos,
+                    self.sketch.points[l.end.0].pos,
+                    l.construction,
+                )
+            })
+            .collect();
+        let src_circs: Vec<(DVec2, f64, bool)> = circ_idxs
+            .iter()
+            .filter_map(|&ci| self.sketch.circles.get(ci))
+            .map(|c| (self.sketch.points[c.center.0].pos, c.radius, c.construction))
+            .collect();
+        let src_arcs: Vec<(DVec2, DVec2, DVec2, bool)> = arc_idxs
+            .iter()
+            .filter_map(|&ai| self.sketch.arcs.get(ai))
+            .map(|a| {
+                (
+                    self.sketch.points[a.center.0].pos,
+                    self.sketch.points[a.start.0].pos,
+                    self.sketch.points[a.end.0].pos,
+                    a.ccw,
+                )
+            })
+            .collect();
+
+        let step_deg = if (total_deg - 360.0).abs() < 1e-4 {
+            360.0 / (count as f64)
+        } else {
+            total_deg / ((count - 1) as f64)
+        };
+        let rot = |p: DVec2, ang: f64| -> DVec2 {
+            let d = p - center;
+            let (s, c) = ang.sin_cos();
+            center + DVec2::new(d.x * c - d.y * s, d.x * s + d.y * c)
+        };
+
+        self.push_undo();
+        let mut added = 0usize;
+        for k in 1..count {
+            let ang = (step_deg * (k as f64)).to_radians();
+            for &(pa, pb, constr) in &src_lines {
+                let u = self.get_or_add_point(rot(pa, ang), None);
+                let v = self.get_or_add_point(rot(pb, ang), None);
+                if constr {
+                    self.sketch.add_construction_line(u, v);
+                } else {
+                    self.sketch.add_line(u, v);
+                }
+                added += 1;
+            }
+            for &(pc, r, constr) in &src_circs {
+                let u = self.get_or_add_point(rot(pc, ang), None);
+                let cid = self.sketch.add_circle(u, r);
+                self.sketch.circles[cid.0].construction = constr;
+                added += 1;
+            }
+            for &(pc, ps, pe, ccw) in &src_arcs {
+                let u = self.get_or_add_point(rot(pc, ang), None);
+                let s = self.get_or_add_point(rot(ps, ang), None);
+                let e = self.get_or_add_point(rot(pe, ang), None);
+                self.sketch.add_arc(u, s, e, ccw);
+                added += 1;
+            }
+        }
+        self.recompute();
+        self.status_msg = format!(
+            "2D Circular Pattern ({count}× over {total_deg:.0}°): added {added} entity(s)"
+        );
+        added
+    }
+
+    // ===================== Project 3D Geometry Onto Active Sketch Plane =====================
+
+    /// Projects a single 3D segment onto `self.plane` as a fixed/locked sketch line without pushing undo.
+    fn project_3d_segment_raw(&mut self, a3: DVec3, b3: DVec3) -> bool {
+        let a2 = self.project_world_pt(a3);
+        let b2 = self.project_world_pt(b3);
+        if (b2 - a2).length() < 1e-4 {
+            return false;
+        }
+        for l in &self.sketch.lines {
+            let pa = self.sketch.points[l.start.0].pos;
+            let pb = self.sketch.points[l.end.0].pos;
+            let same_fwd = (pa - a2).length() < 1e-3 && (pb - b2).length() < 1e-3;
+            let same_rev = (pa - b2).length() < 1e-3 && (pb - a2).length() < 1e-3;
+            if same_fwd || same_rev {
+                return false;
+            }
+        }
+        let u = self.get_or_add_point(a2, None);
+        let v = self.get_or_add_point(b2, None);
+        if u == v {
+            return false;
+        }
+        self.sketch.points[u.0].fixed = true;
+        self.sketch.points[v.0].fixed = true;
+        let lid = if self.project_as_construction {
+            self.sketch.add_construction_line(u, v)
+        } else {
+            self.sketch.add_line(u, v)
+        };
+        self.projected_lines.insert(lid.0);
+        true
+    }
+
+    /// Projects a single 3D sharp edge `(body_id, edge_index)` onto the active 2D sketch plane.
+    pub fn project_3d_edge_from_doc(
+        &mut self,
+        doc: &StudioDoc,
+        body_id: u64,
+        edge_index: usize,
+    ) -> usize {
+        let Some(body) = doc.bodies.iter().find(|b| b.id == body_id) else {
+            return 0;
+        };
+        let Some(em) = body
+            .cache
+            .edges_meta
+            .iter()
+            .find(|e| e.edge_index == edge_index)
+        else {
+            return 0;
+        };
+        let (a3, b3) = (em.start, em.end);
+        self.push_undo();
+        if self.project_3d_segment_raw(a3, b3) {
+            self.recompute();
+            self.status_msg = format!(
+                "Projected 3D Edge #{edge_index} from '{}' onto sketch plane",
+                body.name
+            );
+            1
+        } else {
+            self.undo_stack.pop();
+            self.status_msg = "Edge already projected or perpendicular to sketch plane".into();
+            0
+        }
+    }
+
+    /// Projects every boundary edge of a 3D planar face `(body_id, face_index)` onto the sketch plane.
+    pub fn project_3d_face_from_doc(
+        &mut self,
+        doc: &StudioDoc,
+        body_id: u64,
+        face_index: usize,
+    ) -> usize {
+        let segs = collect_3d_face_segments(doc, body_id, face_index);
+        if segs.is_empty() {
+            self.status_msg = "Selected 3D face has no projectable boundary edges".into();
+            return 0;
+        }
+        let bname = doc
+            .bodies
+            .iter()
+            .find(|b| b.id == body_id)
+            .map(|b| b.name.as_str())
+            .unwrap_or("Body");
+        self.push_undo();
+        let mut added = 0usize;
+        for (a3, b3) in segs {
+            if self.project_3d_segment_raw(a3, b3) {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.recompute();
+            self.status_msg = format!(
+                "Projected {added} boundary edge(s) from Face #{face_index} of '{bname}'"
+            );
+        } else {
+            self.undo_stack.pop();
+            self.status_msg = "Face edges are already projected onto this sketch".into();
+        }
+        added
+    }
+
+    /// Projects a 3D NURBS curve body onto the active 2D sketch plane.
+    pub fn project_3d_curve_from_doc(&mut self, doc: &StudioDoc, body_id: u64) -> usize {
+        let Some(body) = doc.bodies.iter().find(|b| b.id == body_id) else {
+            return 0;
+        };
+        if !matches!(body.kind, BodyKind::Curve3D { .. }) || body.cache.edge_lines.is_empty() {
+            return 0;
+        }
+        let segs: Vec<(DVec3, DVec3)> = body.cache.edge_lines.iter().map(|&[a, b]| (a, b)).collect();
+        self.push_undo();
+        let mut added = 0usize;
+        for (a3, b3) in segs {
+            if self.project_3d_segment_raw(a3, b3) {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.recompute();
+            self.status_msg = format!(
+                "Projected 3D Curve '{}' ({added} segment(s)) onto sketch plane",
+                body.name
+            );
+        } else {
+            self.undo_stack.pop();
+        }
+        added
+    }
+
+    /// Projects the host 3D face's outer boundary loop directly into locked reference geometry
+    /// when sketching on a planar B-Rep face.
+    pub fn project_host_face_loop(&mut self) -> usize {
+        let Some(tf) = self.target_face.clone() else {
+            return 0;
+        };
+        if tf.ref_poly.len() < 3 {
+            return 0;
+        }
+        self.push_undo();
+        let mut added = 0usize;
+        let n = tf.ref_poly.len();
+        for i in 0..n {
+            let a = DVec2::new(tf.ref_poly[i][0], tf.ref_poly[i][1]);
+            let b = DVec2::new(tf.ref_poly[(i + 1) % n][0], tf.ref_poly[(i + 1) % n][1]);
+            let a3 = self.to_world(a);
+            let b3 = self.to_world(b);
+            if self.project_3d_segment_raw(a3, b3) {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.recompute();
+            self.status_msg = format!("Projected {added} host face boundary edge(s) into sketch");
+        } else {
+            self.undo_stack.pop();
+            self.status_msg = "Host face boundary edges are already projected".into();
+        }
+        added
+    }
+
     /// Finds the first construction line to serve as mirror/revolve centerline.
     pub fn find_centerline_axis(&self) -> Option<(DVec2, DVec2)> {
         for &li in &self.selection.lines {
@@ -1652,7 +2221,7 @@ impl SketchModalState {
             return;
         }
         self.push_undo();
-        delete_entities(
+        let (line_map, circ_map, con_map) = delete_entities(
             &mut self.sketch,
             &self.selection.points,
             &self.selection.lines,
@@ -1660,10 +2229,42 @@ impl SketchModalState {
             &self.selection.arcs,
             self.selection.constraint,
         );
+        self.remap_aux_indices(&line_map, &circ_map, &con_map);
         self.selection.clear();
         self.editing_constraint = None;
         self.recompute();
         self.status_msg = "Deleted selected sketch entities".into();
+    }
+
+    fn remap_aux_indices(
+        &mut self,
+        line_map: &[Option<Line2Id>],
+        circ_map: &[Option<Circle2Id>],
+        con_map: &[Option<usize>],
+    ) {
+        let mut new_exprs = BTreeMap::new();
+        for (old_ci, expr) in std::mem::take(&mut self.dim_exprs) {
+            if let Some(Some(new_ci)) = con_map.get(old_ci) {
+                new_exprs.insert(*new_ci, expr);
+            }
+        }
+        self.dim_exprs = new_exprs;
+
+        let mut new_pl = HashSet::new();
+        for old_li in std::mem::take(&mut self.projected_lines) {
+            if let Some(Some(new_li)) = line_map.get(old_li) {
+                new_pl.insert(new_li.0);
+            }
+        }
+        self.projected_lines = new_pl;
+
+        let mut new_pc = HashSet::new();
+        for old_ci in std::mem::take(&mut self.projected_circles) {
+            if let Some(Some(new_ci)) = circ_map.get(old_ci) {
+                new_pc.insert(new_ci.0);
+            }
+        }
+        self.projected_circles = new_pc;
     }
 
     fn place_dimension_from_click(&mut self, screen_pos: Pos2, vp: &Mat4, rect: Rect) {
@@ -1741,32 +2342,64 @@ impl SketchModalState {
     fn open_dim_editor(&mut self, ci: usize) {
         if let Some(val) = constraint_numeric_display(&self.sketch.constraints[ci]) {
             self.editing_constraint = Some(ci);
-            self.editing_dim_text = format!("{val:.3}");
+            self.editing_dim_text = if let Some(expr) = self.dim_exprs.get(&ci) {
+                format!("={expr}")
+            } else {
+                format!("{val:.3}")
+            };
             self.focus_dim_input = true;
             self.selection.constraint = Some(ci);
         }
     }
 
-    fn commit_dim_edit(&mut self) {
-        let Some(ci) = self.editing_constraint.take() else {
+    pub fn commit_dim_edit(&mut self, formulas: &FormulaSheetState) {
+        let Some(ci) = self.editing_constraint else {
             return;
         };
-        if let Ok(v) = self.editing_dim_text.trim().parse::<f64>()
-            && v.is_finite()
-            && ci < self.sketch.constraints.len()
-        {
-            self.push_undo();
-            match &mut self.sketch.constraints[ci] {
-                Constraint2D::Distance { dist, .. } if v > 1e-4 => *dist = v,
-                Constraint2D::HorizontalDistance { dx, .. } => *dx = v,
-                Constraint2D::VerticalDistance { dy, .. } => *dy = v,
-                Constraint2D::Radius { radius, .. } if v > 1e-4 => *radius = v,
-                Constraint2D::Angle { radians, .. } => *radians = v.to_radians(),
-                _ => {}
-            }
-            self.recompute();
-            self.status_msg = format!("Solved sketch with updated dimension = {v:.3}");
+        if ci >= self.sketch.constraints.len() {
+            self.editing_constraint = None;
+            return;
         }
+        let raw = self.editing_dim_text.trim().to_string();
+        if raw.is_empty() {
+            self.editing_constraint = None;
+            return;
+        }
+        let is_formula = raw.starts_with('=') || raw.parse::<f64>().is_err();
+        let (val, bound_expr) = if is_formula {
+            let cleaned = raw.trim_start_matches('=').trim().to_string();
+            match formulas.eval_expr(&cleaned) {
+                Ok(v) => (v, Some(cleaned)),
+                Err(e) => {
+                    self.status_msg = format!("Invalid fx dimension '{raw}': {e}");
+                    return;
+                }
+            }
+        } else {
+            match raw.parse::<f64>() {
+                Ok(v) if v.is_finite() => (v, None),
+                _ => {
+                    self.status_msg = format!("Invalid numeric dimension '{raw}'");
+                    return;
+                }
+            }
+        };
+
+        self.push_undo();
+        if let Err(e) = apply_constraint_numeric_value(&mut self.sketch.constraints[ci], val) {
+            self.undo_stack.pop();
+            self.status_msg = e;
+            return;
+        }
+        if let Some(expr) = bound_expr {
+            self.dim_exprs.insert(ci, expr.clone());
+            self.status_msg = format!("Bound Smart Dimension = {expr} → {val:.3}");
+        } else {
+            self.dim_exprs.remove(&ci);
+            self.status_msg = format!("Solved sketch with updated dimension = {val:.3}");
+        }
+        self.editing_constraint = None;
+        self.recompute();
     }
 
     // ===================== Direct Numeric Typed Input While Drawing =====================
@@ -1897,7 +2530,11 @@ impl SketchModalState {
                     }
                 }
                 egui::Key::Enter => {
-                    if !self.commit_typed_input() {
+                    if self.tool == SketchTool::LinearPattern {
+                        self.apply_linear_pattern();
+                    } else if self.tool == SketchTool::CircularPattern {
+                        self.apply_circular_pattern();
+                    } else if !self.commit_typed_input() {
                         self.cancel_active_tool();
                     }
                 }
@@ -1917,6 +2554,7 @@ impl SketchModalState {
                 egui::Key::F => self.set_tool(SketchTool::Fillet),
                 egui::Key::T => self.set_tool(SketchTool::Trim),
                 egui::Key::O => self.set_tool(SketchTool::Offset),
+                egui::Key::U => self.set_tool(SketchTool::Project),
                 egui::Key::M => {
                     self.apply_mirror_entities();
                 }
@@ -1930,10 +2568,11 @@ impl SketchModalState {
         true
     }
 
-    /// Handles pointer hover, clicking, and live GCS dragging directly on the 3D viewport!
+    /// Handles pointer hover, clicking, 3D edge/face projection, and live GCS dragging directly on the 3D viewport!
     pub fn handle_viewport_interaction(
         &mut self,
         ctx: &egui::Context,
+        doc: &StudioDoc,
         cam: &Camera,
         vp: &Mat4,
         rect: Rect,
@@ -1954,6 +2593,35 @@ impl SketchModalState {
             (Some(r2), Some(sp)) => Some(self.snap_cursor(r2, sp, vp, rect, mods.alt)),
             _ => None,
         };
+
+        // Live 3D edge/curve/face projection hover preview when Project (`U`) tool is active
+        self.hover_project_segs.clear();
+        if self.tool == SketchTool::Project
+            && let Some(sp) = ptr_pos
+        {
+            if let Some((bid, ei)) = pick_edge(doc, cam, vp, rect, sp) {
+                if let Some(b) = doc.bodies.iter().find(|x| x.id == bid)
+                    && let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == ei)
+                {
+                    self.hover_project_segs
+                        .push((self.project_world_pt(em.start), self.project_world_pt(em.end)));
+                }
+            } else if let Some(bid) = pick_curve_body(doc, vp, rect, sp) {
+                if let Some(b) = doc.bodies.iter().find(|x| x.id == bid) {
+                    for &[a3, b3] in &b.cache.edge_lines {
+                        self.hover_project_segs
+                            .push((self.project_world_pt(a3), self.project_world_pt(b3)));
+                    }
+                }
+            } else if let Some((bid, fi)) = pick_surface(doc, cam, rect, sp)
+                && fi >= 0
+            {
+                for (a3, b3) in collect_3d_face_segments(doc, bid, fi as usize) {
+                    self.hover_project_segs
+                        .push((self.project_world_pt(a3), self.project_world_pt(b3)));
+                }
+            }
+        }
 
         // Right-click finishes active polyline chain or returns to Select tool
         if resp.clicked_by(egui::PointerButton::Secondary) {
@@ -2165,6 +2833,20 @@ impl SketchModalState {
                 SketchTool::Offset => {
                     self.apply_offset_profile(Some(snap.pos));
                 }
+                SketchTool::Project => {
+                    if let Some((bid, ei)) = pick_edge(doc, cam, vp, rect, sp) {
+                        self.project_3d_edge_from_doc(doc, bid, ei);
+                    } else if let Some(bid) = pick_curve_body(doc, vp, rect, sp) {
+                        self.project_3d_curve_from_doc(doc, bid);
+                    } else if let Some((bid, fi)) = pick_surface(doc, cam, rect, sp)
+                        && fi >= 0
+                    {
+                        self.project_3d_face_from_doc(doc, bid, fi as usize);
+                    } else {
+                        self.status_msg = "Click directly on a 3D solid edge, curve, or planar face to project".into();
+                    }
+                }
+                SketchTool::LinearPattern | SketchTool::CircularPattern => {}
                 SketchTool::Dimension => {
                     self.place_dimension_from_click(sp, vp, rect);
                 }
@@ -2302,8 +2984,12 @@ impl SketchModalState {
                 continue;
             };
             let is_sel = self.selection.lines.contains(&i);
+            let is_proj = self.projected_lines.contains(&i);
+            let proj_col = Color32::from_rgb(192, 132, 252);
             let col = if is_sel {
                 sel_col
+            } else if is_proj {
+                proj_col
             } else if line.construction {
                 constr_col
             } else {
@@ -2324,8 +3010,12 @@ impl SketchModalState {
             }
             let cen = self.sketch.points[circ.center.0].pos;
             let is_sel = self.selection.circles.contains(&i);
+            let is_proj = self.projected_circles.contains(&i);
+            let proj_col = Color32::from_rgb(192, 132, 252);
             let col = if is_sel {
                 sel_col
+            } else if is_proj {
+                proj_col
             } else if circ.construction {
                 constr_col
             } else {
@@ -2415,15 +3105,144 @@ impl SketchModalState {
             if self.show_dims
                 && let Some(p2) = constraint_dim_anchor(&self.sketch, con)
                 && let Some(sp) = proj(p2)
-                && let Some(lbl) = constraint_dim_label(con)
+                && let Some(base_lbl) = constraint_dim_label(con)
             {
+                let fx_expr = self.dim_exprs.get(&ci);
+                let lbl = if let Some(expr) = fx_expr {
+                    format!("fx {base_lbl} (={expr})")
+                } else {
+                    base_lbl
+                };
                 let active = self.editing_constraint == Some(ci) || self.selection.constraint == Some(ci);
-                let pill_r = Rect::from_center_size(sp, Vec2::new(lbl.len() as f32 * 6.8 + 14.0, 18.0));
+                let pill_r = Rect::from_center_size(sp, Vec2::new(lbl.len() as f32 * 6.5 + 14.0, 18.0));
                 let bg = if active { GOLD } else { Color32::from_rgba_unmultiplied(15, 23, 42, 225) };
-                let fg = if active { Color32::from_rgb(15, 23, 42) } else { Color32::WHITE };
+                let fg = if active {
+                    Color32::from_rgb(15, 23, 42)
+                } else if fx_expr.is_some() {
+                    TEAL
+                } else {
+                    Color32::WHITE
+                };
+                let border = if fx_expr.is_some() { TEAL } else { ACCENT };
                 painter.rect_filled(pill_r, CornerRadius::same(4), bg);
-                painter.rect_stroke(pill_r, CornerRadius::same(4), Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
-                painter.text(pill_r.center(), Align2::CENTER_CENTER, lbl, egui::FontId::monospace(10.5), fg);
+                painter.rect_stroke(pill_r, CornerRadius::same(4), Stroke::new(1.0, border), egui::StrokeKind::Inside);
+                painter.text(pill_r.center(), Align2::CENTER_CENTER, lbl, egui::FontId::monospace(10.0), fg);
+            }
+        }
+
+        // 8b. Live Project 3D hover preview (vivid violet) & 2D Pattern ghost preview (gold dashed)
+        if !self.hover_project_segs.is_empty() {
+            let proj_hi = Stroke::new(2.8, Color32::from_rgb(216, 180, 254));
+            for &(a2, b2) in &self.hover_project_segs {
+                if let (Some(sa), Some(sb)) = (proj(a2), proj(b2)) {
+                    draw_dashed_segment(painter, sa, sb, 7.0, 3.0, proj_hi);
+                }
+            }
+        }
+        if matches!(self.tool, SketchTool::LinearPattern | SketchTool::CircularPattern) {
+            let ghost_stroke = Stroke::new(1.4, Color32::from_rgba_unmultiplied(GOLD.r(), GOLD.g(), GOLD.b(), 185));
+            let (line_idxs, circ_idxs, arc_idxs) = self.pattern_source_indices();
+            if self.tool == SketchTool::LinearPattern {
+                let nx = self.pat_nx.clamp(1, 12);
+                let ny = self.pat_ny.clamp(1, 12);
+                for ix in 0..nx {
+                    for iy in 0..ny {
+                        if ix == 0 && iy == 0 {
+                            continue;
+                        }
+                        let sh = DVec2::new((ix as f64) * self.pat_dx, (iy as f64) * self.pat_dy);
+                        for &li in &line_idxs {
+                            if let Some(l) = self.sketch.lines.get(li)
+                                && let (Some(sa), Some(sb)) = (
+                                    proj(self.sketch.points[l.start.0].pos + sh),
+                                    proj(self.sketch.points[l.end.0].pos + sh),
+                                )
+                            {
+                                draw_dashed_segment(painter, sa, sb, 5.0, 4.0, ghost_stroke);
+                            }
+                        }
+                        for &ci in &circ_idxs {
+                            if let Some(c) = self.sketch.circles.get(ci) {
+                                let cen = self.sketch.points[c.center.0].pos + sh;
+                                let pts: Vec<Pos2> = (0..24)
+                                    .filter_map(|k| {
+                                        let a = TAU * (k as f64) / 24.0;
+                                        proj(cen + DVec2::new(c.radius * a.cos(), c.radius * a.sin()))
+                                    })
+                                    .collect();
+                                if pts.len() == 24 {
+                                    painter.add(Shape::closed_line(pts, ghost_stroke));
+                                }
+                            }
+                        }
+                        for &ai in &arc_idxs {
+                            if let Some(arc) = self.sketch.arcs.get(ai) {
+                                let pts: Vec<Pos2> = sample_arc_2d(&self.sketch, arc, 16)
+                                    .into_iter()
+                                    .filter_map(|p| proj(p + sh))
+                                    .collect();
+                                if pts.len() >= 2 {
+                                    painter.add(Shape::line(pts, ghost_stroke));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let count = self.pat_circ_count.clamp(2, 36);
+                let total_deg = self.pat_circ_deg.clamp(15.0, 360.0);
+                let center = DVec2::new(self.pat_circ_cx, self.pat_circ_cy);
+                if let Some(sc) = proj(center) {
+                    painter.circle_stroke(sc, 6.0, Stroke::new(1.6, VIOLET));
+                }
+                let step_deg = if (total_deg - 360.0).abs() < 1e-4 {
+                    360.0 / (count as f64)
+                } else {
+                    total_deg / ((count - 1) as f64)
+                };
+                let rot = |p: DVec2, ang: f64| -> DVec2 {
+                    let d = p - center;
+                    let (s, c) = ang.sin_cos();
+                    center + DVec2::new(d.x * c - d.y * s, d.x * s + d.y * c)
+                };
+                for k in 1..count {
+                    let ang = (step_deg * (k as f64)).to_radians();
+                    for &li in &line_idxs {
+                        if let Some(l) = self.sketch.lines.get(li)
+                            && let (Some(sa), Some(sb)) = (
+                                proj(rot(self.sketch.points[l.start.0].pos, ang)),
+                                proj(rot(self.sketch.points[l.end.0].pos, ang)),
+                            )
+                        {
+                            draw_dashed_segment(painter, sa, sb, 5.0, 4.0, ghost_stroke);
+                        }
+                    }
+                    for &ci in &circ_idxs {
+                        if let Some(c) = self.sketch.circles.get(ci) {
+                            let cen = rot(self.sketch.points[c.center.0].pos, ang);
+                            let pts: Vec<Pos2> = (0..24)
+                                .filter_map(|m| {
+                                    let a = TAU * (m as f64) / 24.0;
+                                    proj(cen + DVec2::new(c.radius * a.cos(), c.radius * a.sin()))
+                                })
+                                .collect();
+                            if pts.len() == 24 {
+                                painter.add(Shape::closed_line(pts, ghost_stroke));
+                            }
+                        }
+                    }
+                    for &ai in &arc_idxs {
+                        if let Some(arc) = self.sketch.arcs.get(ai) {
+                            let pts: Vec<Pos2> = sample_arc_2d(&self.sketch, arc, 16)
+                                .into_iter()
+                                .filter_map(|p| proj(rot(p, ang)))
+                                .collect();
+                            if pts.len() >= 2 {
+                                painter.add(Shape::line(pts, ghost_stroke));
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2777,7 +3596,16 @@ pub fn show_sketch_hud(
                                             if ribbon_tool_btn(ui, theme, StudioIcon::Mirror, Some(IconAccent::Teal), "Mirror", false, "Mirror Across Centerline / Y Axis (M)").clicked() {
                                                 st.apply_mirror_entities();
                                             }
-                                            if ribbon_tool_btn(ui, theme, StudioIcon::MeasureDist, Some(IconAccent::Gold), "Dim", st.tool == SketchTool::Dimension, "Smart Driving Dimension (D)").clicked() {
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::DrawingHlr, Some(IconAccent::Violet), "Project", st.tool == SketchTool::Project, "Project 3D Edge, Curve or Face onto Sketch (U)").clicked() {
+                                                st.set_tool(SketchTool::Project);
+                                            }
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::Array, Some(IconAccent::Blue), "Lin Pat", st.tool == SketchTool::LinearPattern, "2D Rectangular / Linear Sketch Pattern").clicked() {
+                                                st.set_tool(SketchTool::LinearPattern);
+                                            }
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::Rotate, Some(IconAccent::Blue), "Circ Pat", st.tool == SketchTool::CircularPattern, "2D Circular Sketch Pattern").clicked() {
+                                                st.set_tool(SketchTool::CircularPattern);
+                                            }
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::MeasureDist, Some(IconAccent::Gold), "Dim", st.tool == SketchTool::Dimension, "Smart Driving / =fx Dimension (D)").clicked() {
                                                 st.set_tool(SketchTool::Dimension);
                                             }
                                             if ribbon_tool_btn(ui, theme, StudioIcon::CurvatureComb, Some(IconAccent::Orange), "Constr", st.construction_mode, "Toggle Construction / Centerline Geometry (X)").clicked() {
@@ -2832,9 +3660,14 @@ pub fn show_sketch_hud(
                                         let row = ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
                                             let can_finish = !st.profiles.is_empty() || st.has_geometry();
+                                            let finish_cta = if st.editing_feature_id.is_some() {
+                                                "✓ Update Sketch"
+                                            } else {
+                                                "✓ Finish Sketch"
+                                            };
                                             ui.add_enabled_ui(can_finish, |ui| {
                                                 let btn = egui::Button::new(
-                                                    egui::RichText::new("✓ Finish Sketch")
+                                                    egui::RichText::new(finish_cta)
                                                         .strong()
                                                         .size(10.6)
                                                         .color(StudioTheme::contrast_ink(GREEN)),
@@ -2965,6 +3798,46 @@ pub fn show_sketch_hud(
                                     st.apply_offset_profile(None);
                                 }
                             }
+                            SketchTool::Project => {
+                                section_header(ui, "Project 3D Geometry (U)", None);
+                                ui.label(
+                                    egui::RichText::new("Click any 3D solid edge, curve, or planar face in the viewport to project locked reference edges.")
+                                        .size(9.6)
+                                        .color(theme.muted),
+                                );
+                                ui.checkbox(&mut st.project_as_construction, "Project as Construction");
+                                if st.target_face.is_some()
+                                    && soft_button(ui, "Project Host Face Loop", VIOLET).clicked()
+                                {
+                                    st.project_host_face_loop();
+                                }
+                            }
+                            SketchTool::LinearPattern => {
+                                section_header(ui, "2D Linear Pattern", None);
+                                prop_row(ui, theme, "Cols (Nx)", |ui| ui.add(egui::Slider::new(&mut st.pat_nx, 1..=12)));
+                                prop_row(ui, theme, "Rows (Ny)", |ui| ui.add(egui::Slider::new(&mut st.pat_ny, 1..=12)));
+                                prop_row(ui, theme, "Step X", |ui| unit_slider_fx(ui, &mut st.pat_dx, -10.0..=10.0, unit, formulas, "sk_pat_dx"));
+                                prop_row(ui, theme, "Step Y", |ui| unit_slider_fx(ui, &mut st.pat_dy, -10.0..=10.0, unit, formulas, "sk_pat_dy"));
+                                if accent_button(ui, "Apply Linear Pattern (Enter)", theme.accent, StudioTheme::contrast_ink(theme.accent)).clicked() {
+                                    st.apply_linear_pattern();
+                                }
+                            }
+                            SketchTool::CircularPattern => {
+                                section_header(ui, "2D Circular Pattern", None);
+                                prop_row(ui, theme, "Count", |ui| ui.add(egui::Slider::new(&mut st.pat_circ_count, 2..=36)));
+                                prop_row(ui, theme, "Total Angle", |ui| ui.add(egui::Slider::new(&mut st.pat_circ_deg, 15.0..=360.0).suffix("°")));
+                                prop_row(ui, theme, "Center X", |ui| unit_slider_fx(ui, &mut st.pat_circ_cx, -15.0..=15.0, unit, formulas, "sk_pat_cx"));
+                                prop_row(ui, theme, "Center Y", |ui| unit_slider_fx(ui, &mut st.pat_circ_cy, -15.0..=15.0, unit, formulas, "sk_pat_cy"));
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Center = Origin (0,0)").clicked() {
+                                        st.pat_circ_cx = 0.0;
+                                        st.pat_circ_cy = 0.0;
+                                    }
+                                });
+                                if accent_button(ui, "Apply Circular Pattern (Enter)", theme.accent, StudioTheme::contrast_ink(theme.accent)).clicked() {
+                                    st.apply_circular_pattern();
+                                }
+                            }
                             _ => {}
                         }
 
@@ -3052,7 +3925,9 @@ pub fn show_sketch_hud(
                         }
 
                         let has_profiles = !st.profiles.is_empty();
-                        let finish_lbl = if st.target_face.is_some() {
+                        let finish_lbl = if st.editing_feature_id.is_some() {
+                            "Update Sketch & Rebuild Feature"
+                        } else if st.target_face.is_some() {
                             if st.face_boss { "Finish & Extrude Boss (+)" } else { "Finish & Cut Pocket (−)" }
                         } else {
                             "Finish & Extrude 3D Solid"
@@ -3076,6 +3951,8 @@ pub fn show_sketch_hud(
                                         axis_origin_2d: ax_o,
                                         axis_dir_2d: ax_d,
                                         angle_deg: st.revolve_deg,
+                                        sketch: st.to_snapshot(),
+                                        editing_feature_id: st.editing_feature_id,
                                     });
                                 }
                             });
@@ -3096,6 +3973,8 @@ pub fn show_sketch_hud(
                                         plane: st.plane,
                                         closed_loops,
                                         open_polylines,
+                                        sketch: st.to_snapshot(),
+                                        editing_feature_id: st.editing_feature_id,
                                     });
                                 }
                             });
@@ -3112,6 +3991,8 @@ pub fn show_sketch_hud(
         });
 
     if finish_clicked && action.is_none() {
+        let snap = st.to_snapshot();
+        let edit_fid = st.editing_feature_id;
         if !st.profiles.is_empty() {
             action = if let Some(tf) = &st.target_face {
                 Some(SketchSubmitAction::SketchOnFace {
@@ -3121,6 +4002,8 @@ pub fn show_sketch_hud(
                     depth: st.depth,
                     draft_deg: st.draft_deg,
                     boss: st.face_boss,
+                    sketch: snap,
+                    editing_feature_id: edit_fid,
                 })
             } else {
                 Some(SketchSubmitAction::ExtrudeProfiles {
@@ -3129,6 +4012,8 @@ pub fn show_sketch_hud(
                     depth: st.depth,
                     draft_deg: st.draft_deg,
                     symmetric: st.symmetric,
+                    sketch: snap,
+                    editing_feature_id: edit_fid,
                 })
             };
         } else if st.has_geometry() {
@@ -3137,11 +4022,13 @@ pub fn show_sketch_hud(
                 plane: st.plane,
                 closed_loops: Vec::new(),
                 open_polylines,
+                sketch: snap,
+                editing_feature_id: edit_fid,
             });
         }
     }
 
-    // 3. Inline Smart Dimension Value Editor Modal (crisp floating box below Sketch Ribbon)
+    // 3. Inline Smart Dimension & Live `=fx` Formula Editor Modal (crisp floating box below Sketch Ribbon)
     if let Some(ci) = st.editing_constraint {
         let mut commit = false;
         let mut cancel = false;
@@ -3150,33 +4037,73 @@ pub fn show_sketch_hud(
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 theme.modal_frame(8).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Edit Dimension:").strong().color(GOLD));
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut st.editing_dim_text)
-                                .desired_width(82.0),
-                        );
-                        if st.focus_dim_input {
-                            resp.request_focus();
-                            st.focus_dim_input = false;
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Smart Dimension / fx:").strong().color(GOLD));
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut st.editing_dim_text)
+                                    .desired_width(148.0)
+                                    .hint_text("12.5 or =base_w / 10"),
+                            );
+                            if st.focus_dim_input {
+                                resp.request_focus();
+                                st.focus_dim_input = false;
+                            }
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) || ui.button("Apply").clicked() {
+                                commit = true;
+                            }
+                            if ui.button("×").clicked() {
+                                cancel = true;
+                            }
+                            if ui.small_button(egui::RichText::new("Remove").color(RED)).clicked() {
+                                st.push_undo();
+                                let (lm, cm, conm) = delete_entities(&mut st.sketch, &[], &[], &[], &[], Some(ci));
+                                st.remap_aux_indices(&lm, &cm, &conm);
+                                st.recompute();
+                                cancel = true;
+                            }
+                        });
+                        // Live fx evaluation preview + quick one-click variable chips
+                        let txt_trim = st.editing_dim_text.trim();
+                        if txt_trim.starts_with('=') || txt_trim.parse::<f64>().is_err() {
+                            match formulas.eval_expr(txt_trim) {
+                                Ok(v) => {
+                                    ui.label(
+                                        egui::RichText::new(format!("fx → {:.3} {}", v * unit.factor(), unit.suffix()))
+                                            .monospace()
+                                            .size(9.6)
+                                            .color(TEAL),
+                                    );
+                                }
+                                Err(e) if !txt_trim.is_empty() => {
+                                    ui.label(egui::RichText::new(format!("⚠ {e}")).size(9.4).color(RED));
+                                }
+                                _ => {}
+                            }
                         }
-                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) || ui.button("Apply").clicked() {
-                            commit = true;
-                        }
-                        if ui.button("×").clicked() {
-                            cancel = true;
-                        }
-                        if ui.small_button(egui::RichText::new("Remove").color(RED)).clicked() {
-                            st.push_undo();
-                            delete_entities(&mut st.sketch, &[], &[], &[], &[], Some(ci));
-                            st.recompute();
-                            cancel = true;
+                        if !formulas.rows.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.label(egui::RichText::new("fx:").monospace().size(9.2).color(TEAL));
+                                for row in formulas.rows.iter().take(6) {
+                                    let nm = row.name.trim();
+                                    if !nm.is_empty()
+                                        && ui
+                                            .small_button(egui::RichText::new(format!("={nm}")).monospace().size(9.2).color(TEAL))
+                                            .on_hover_text(format!("Bind dimension to {nm} ({})", row.expr))
+                                            .clicked()
+                                    {
+                                        st.editing_dim_text = format!("={nm}");
+                                        commit = true;
+                                    }
+                                }
+                            });
                         }
                     });
                 });
             });
         if commit {
-            st.commit_dim_edit();
+            st.commit_dim_edit(formulas);
         } else if cancel {
             st.editing_constraint = None;
         }
@@ -3655,7 +4582,68 @@ fn constraint_numeric_display(c: &Constraint2D) -> Option<f64> {
     }
 }
 
-/// Safely deletes entities/constraints from `Sketch2D` and remaps all dense indices cleanly.
+fn apply_constraint_numeric_value(c: &mut Constraint2D, v: f64) -> Result<(), String> {
+    if !v.is_finite() {
+        return Err("Dimension must be finite".into());
+    }
+    match c {
+        Constraint2D::Distance { dist, .. } => {
+            if v <= 1e-4 {
+                return Err("Distance must be > 0".into());
+            }
+            *dist = v;
+        }
+        Constraint2D::HorizontalDistance { dx, .. } => *dx = v,
+        Constraint2D::VerticalDistance { dy, .. } => *dy = v,
+        Constraint2D::Radius { radius, .. } => {
+            if v <= 1e-4 {
+                return Err("Radius must be > 0".into());
+            }
+            *radius = v;
+        }
+        Constraint2D::Angle { radians, .. } => *radians = v.to_radians(),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Collects 3D boundary edge segments belonging to `(body_id, face_index)` for 3D-to-2D projection.
+fn collect_3d_face_segments(doc: &StudioDoc, body_id: u64, face_index: usize) -> Vec<(DVec3, DVec3)> {
+    let Some(body) = doc.bodies.iter().find(|b| b.id == body_id) else {
+        return Vec::new();
+    };
+    if let Some(fm) = body
+        .cache
+        .faces_meta
+        .iter()
+        .find(|f| f.face_index == face_index)
+    {
+        if !fm.boundary_segments.is_empty() {
+            return fm
+                .boundary_segments
+                .iter()
+                .map(|&[a, b]| (a, b))
+                .collect();
+        }
+        if fm.poly_2d.len() >= 3 {
+            let n = fm.normal.normalize();
+            let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+            let u = ref_v.cross(n).normalize();
+            let v = n.cross(u).normalize();
+            let to3 = |p: [f64; 2]| fm.centroid + u * p[0] + v * p[1];
+            let k = fm.poly_2d.len();
+            return (0..k)
+                .map(|i| (to3(fm.poly_2d[i]), to3(fm.poly_2d[(i + 1) % k])))
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+type DeleteRemap = (Vec<Option<Line2Id>>, Vec<Option<Circle2Id>>, Vec<Option<usize>>);
+
+/// Safely deletes entities/constraints from `Sketch2D` and remaps all dense indices cleanly,
+/// returning `(line_map, circle_map, constraint_map)` so auxiliary metadata stays synchronized.
 fn delete_entities(
     sk: &mut Sketch2D,
     del_pts: &[usize],
@@ -3663,7 +4651,7 @@ fn delete_entities(
     del_circs: &[usize],
     del_arcs: &[usize],
     del_con: Option<usize>,
-) {
+) -> DeleteRemap {
     let pt_del: HashSet<usize> = del_pts.iter().copied().filter(|&p| p > 0).collect();
     let mut line_del: HashSet<usize> = del_lines.iter().copied().collect();
     let mut circ_del: HashSet<usize> = del_circs.iter().copied().collect();
@@ -3741,6 +4729,7 @@ fn delete_entities(
         }
     }
 
+    let mut con_map: Vec<Option<usize>> = vec![None; sk.constraints.len()];
     let mut new_cons = Vec::new();
     for (ci, &c) in sk.constraints.iter().enumerate() {
         if del_con == Some(ci) {
@@ -3815,6 +4804,7 @@ fn delete_entities(
             }
         };
         if let Some(mc) = mapped {
+            con_map[ci] = Some(new_cons.len());
             new_cons.push(mc);
         }
     }
@@ -3825,6 +4815,7 @@ fn delete_entities(
     sk.arcs = new_arcs;
     sk.constraints = new_cons;
     let _ = PI;
+    (line_map, circ_map, con_map)
 }
 
 fn parse_points_2d(json: &str) -> Option<Vec<DVec2>> {

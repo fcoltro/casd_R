@@ -2267,7 +2267,7 @@ impl StudioApp {
                 self.cam.orbit(d.x, d.y);
             }
             self.sketch
-                .handle_viewport_interaction(ctx, &self.cam, &self.last_vp, rect, resp);
+                .handle_viewport_interaction(ctx, &self.doc, &self.cam, &self.last_vp, rect, resp);
             return;
         }
 
@@ -3006,17 +3006,237 @@ impl StudioApp {
         }
     }
 
-    fn apply_sketch_submit(&mut self, act: SketchSubmitAction) {
-        let res = match act {
+    /// Re-opens an existing Sketch feature from the Parametric Feature Tree directly in the
+    /// on-viewport 2D Sketcher so geometry, constraints, projected references, and `=fx` Smart
+    /// Dimensions can be edited and regenerated downstream.
+    pub fn edit_sketch_feature(&mut self, feat_id: u64) -> bool {
+        let Some(feat) = self.doc.features.iter().find(|f| f.id == feat_id).cloned() else {
+            return false;
+        };
+        let Some(snap) = feat.recipe.sketch_snapshot().cloned() else {
+            self.set_toast("This feature has no embedded editable 2D sketch snapshot", true);
+            return false;
+        };
+        self.open_popover = None;
+        self.create_tool = None;
+        self.modal = None;
+        self.editing_feature_id = None;
+
+        match feat.recipe {
+            crate::features::FeatureRecipe::SketchExtrude {
+                plane,
+                depth,
+                draft_deg,
+                symmetric,
+                ..
+            } => {
+                self.sketch.open_edit_feature(
+                    &self.cam,
+                    feat.id,
+                    &feat.name,
+                    plane,
+                    None,
+                    &snap,
+                    depth,
+                    draft_deg,
+                    symmetric,
+                    false,
+                    360.0,
+                );
+                true
+            }
+            crate::features::FeatureRecipe::SketchOnFace {
+                body_id,
+                face_index,
+                depth,
+                draft_deg,
+                boss,
+                ..
+            } => {
+                let (plane, ref_poly) = self
+                    .doc
+                    .bodies
+                    .iter()
+                    .find(|b| b.id == body_id)
+                    .and_then(|b| b.cache.faces_meta.iter().find(|f| f.face_index == face_index))
+                    .map(|fm| {
+                        let n = fm.normal.normalize();
+                        let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+                        let u = ref_v.cross(n).normalize();
+                        let v = n.cross(u).normalize();
+                        (
+                            Axis3 {
+                                origin: fm.centroid,
+                                x_axis: u,
+                                y_axis: v,
+                                z_axis: n,
+                            },
+                            fm.poly_2d.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| (Axis3::world(DVec3::ZERO), Vec::new()));
+                let tf = crate::sketch_ui::SketchTargetFace {
+                    body_id,
+                    face_index,
+                    ref_poly,
+                };
+                self.sketch.open_edit_feature(
+                    &self.cam,
+                    feat.id,
+                    &feat.name,
+                    plane,
+                    Some(tf),
+                    &snap,
+                    depth,
+                    draft_deg,
+                    false,
+                    boss,
+                    360.0,
+                );
+                true
+            }
+            crate::features::FeatureRecipe::SketchRevolve {
+                plane, angle_deg, ..
+            } => {
+                self.sketch.open_edit_feature(
+                    &self.cam,
+                    feat.id,
+                    &feat.name,
+                    plane,
+                    None,
+                    &snap,
+                    1.8,
+                    0.0,
+                    false,
+                    false,
+                    angle_deg,
+                );
+                true
+            }
+            crate::features::FeatureRecipe::SketchCurves { plane, .. } => {
+                self.sketch.open_edit_feature(
+                    &self.cam,
+                    feat.id,
+                    &feat.name,
+                    plane,
+                    None,
+                    &snap,
+                    1.8,
+                    0.0,
+                    false,
+                    false,
+                    360.0,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn apply_sketch_submit(&mut self, act: SketchSubmitAction) {
+        let edit_fid = match &act {
+            SketchSubmitAction::ExtrudeProfiles { editing_feature_id, .. }
+            | SketchSubmitAction::SketchOnFace { editing_feature_id, .. }
+            | SketchSubmitAction::RevolveProfile { editing_feature_id, .. }
+            | SketchSubmitAction::CommitCurves { editing_feature_id, .. } => *editing_feature_id,
+        };
+
+        if let Some(fid) = edit_fid {
+            let new_recipe = match act {
+                SketchSubmitAction::ExtrudeProfiles {
+                    plane,
+                    profiles,
+                    depth,
+                    draft_deg,
+                    symmetric,
+                    sketch,
+                    ..
+                } => crate::features::FeatureRecipe::SketchExtrude {
+                    plane,
+                    profiles,
+                    depth,
+                    draft_deg,
+                    symmetric,
+                    sketch: Some(sketch),
+                },
+                SketchSubmitAction::SketchOnFace {
+                    body_id,
+                    face_index,
+                    profiles,
+                    depth,
+                    draft_deg,
+                    boss,
+                    sketch,
+                    ..
+                } => crate::features::FeatureRecipe::SketchOnFace {
+                    body_id,
+                    face_index,
+                    profiles,
+                    depth,
+                    draft_deg,
+                    boss,
+                    sketch: Some(sketch),
+                },
+                SketchSubmitAction::RevolveProfile {
+                    plane,
+                    profile,
+                    axis_origin_2d,
+                    axis_dir_2d,
+                    angle_deg,
+                    sketch,
+                    ..
+                } => crate::features::FeatureRecipe::SketchRevolve {
+                    plane,
+                    profile,
+                    axis_origin_2d,
+                    axis_dir_2d,
+                    angle_deg,
+                    sketch: Some(sketch),
+                },
+                SketchSubmitAction::CommitCurves {
+                    plane,
+                    closed_loops,
+                    open_polylines,
+                    sketch,
+                    ..
+                } => crate::features::FeatureRecipe::SketchCurves {
+                    plane,
+                    closed_loops,
+                    open_polylines,
+                    sketch: Some(sketch),
+                },
+            };
+            self.sketch.editing_feature_id = None;
+            match self.doc.update_sketch_feature(fid, new_recipe, &self.eng.formulas) {
+                Ok((_, err)) => {
+                    self.sync_doc_changed();
+                    if let Some(prev) = self.sketch.saved_cam.take() {
+                        self.cam = prev;
+                    } else {
+                        self.cam.ortho = false;
+                        self.cam.snap_view("iso");
+                    }
+                    self.set_toast(self.doc.last_message.clone(), err > 0);
+                }
+                Err(e) => self.set_toast(e, true),
+            }
+            return;
+        }
+
+        let (res, snap) = match act {
             SketchSubmitAction::ExtrudeProfiles {
                 plane,
                 profiles,
                 depth,
                 draft_deg,
                 symmetric,
-            } => self
-                .doc
-                .extrude_sketch_profiles(plane, &profiles, depth, draft_deg, symmetric),
+                sketch,
+                ..
+            } => (
+                self.doc
+                    .extrude_sketch_profiles(plane, &profiles, depth, draft_deg, symmetric),
+                sketch,
+            ),
             SketchSubmitAction::SketchOnFace {
                 body_id,
                 face_index,
@@ -3024,6 +3244,8 @@ impl StudioApp {
                 depth,
                 draft_deg,
                 boss,
+                sketch,
+                ..
             } => {
                 let r = self
                     .doc
@@ -3031,7 +3253,7 @@ impl StudioApp {
                 if r.is_ok() {
                     self.picked_face = None;
                 }
-                r
+                (r, sketch)
             }
             SketchSubmitAction::RevolveProfile {
                 plane,
@@ -3039,20 +3261,29 @@ impl StudioApp {
                 axis_origin_2d,
                 axis_dir_2d,
                 angle_deg,
-            } => self
-                .doc
-                .revolve_sketch_profile(plane, &profile, axis_origin_2d, axis_dir_2d, angle_deg),
+                sketch,
+                ..
+            } => (
+                self.doc
+                    .revolve_sketch_profile(plane, &profile, axis_origin_2d, axis_dir_2d, angle_deg),
+                sketch,
+            ),
             SketchSubmitAction::CommitCurves {
                 plane,
                 closed_loops,
                 open_polylines,
-            } => self
-                .doc
-                .commit_sketch_curves(plane, &closed_loops, &open_polylines),
+                sketch,
+                ..
+            } => (
+                self.doc
+                    .commit_sketch_curves(plane, &closed_loops, &open_polylines),
+                sketch,
+            ),
         };
         match res {
             Ok(msg) => {
-                self.doc_rev += 1;
+                self.doc.attach_sketch_snapshot_to_last_feature(snap);
+                self.sync_doc_changed();
                 if let Some(last) = self.doc.bodies.last()
                     && self.picked_face.is_none()
                 {
@@ -3362,12 +3593,15 @@ mod tests {
         // 3. Commit Plate + Hole into 3D -> watertight genus-1 solid (χ = 0) with exact holed volume!
         let profiles = app.sketch.profiles.clone();
         let plane = app.sketch.plane;
+        let snap = app.sketch.to_snapshot();
         app.apply_sketch_submit(SketchSubmitAction::ExtrudeProfiles {
             plane,
             profiles,
             depth: 2.0,
             draft_deg: 0.0,
             symmetric: false,
+            sketch: snap,
+            editing_feature_id: None,
         });
         assert!(!app.toast_err, "plate+hole extrude failed: {}", app.toast);
         let plate_body = app.doc.bodies.last().expect("extruded plate with hole");
@@ -3393,12 +3627,15 @@ mod tests {
         }
         app.sketch.recompute();
         let rev_prof = app.sketch.profiles[0].outer.clone();
+        let rev_snap = app.sketch.to_snapshot();
         app.apply_sketch_submit(SketchSubmitAction::RevolveProfile {
             plane: Axis3::world(DVec3::ZERO),
             profile: rev_prof,
             axis_origin_2d: kernel_math::DVec2::ZERO,
             axis_dir_2d: kernel_math::DVec2::new(0.0, 1.0),
             angle_deg: 360.0,
+            sketch: rev_snap,
+            editing_feature_id: None,
         });
         assert!(!app.toast_err, "sketch revolve failed: {}", app.toast);
         let rev_body = app.doc.bodies.last().expect("revolved sketch solid");
@@ -4316,6 +4553,216 @@ mod tests {
             reopened.show_engineering_windows(&c);
         });
         assert!(!out.shapes.is_empty(), "Parametric Feature Tree UI must emit shapes cleanly");
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn advanced_2d_sketcher_project_3d_reeditable_sketches_2d_patterns_and_fx_smart_dims() {
+        use crate::project_io::encode_project_bytes;
+        use crate::sketch_ui::{SketchSubmitAction, SketchTool};
+        use kernel_sketch::Constraint2D;
+
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+
+        // 1. Project 3D Edge & Full 3D Face onto Active 2D Sketch Plane
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":3.0,"h":2.0,"x":0,"y":0,"z":0}"#, false));
+        let box_id = app.doc.bodies[0].id;
+        app.sketch.open_world(&app.cam, None);
+        app.sketch.set_tool(SketchTool::Project);
+        let added_edge = app.sketch.project_3d_edge_from_doc(&app.doc, box_id, 0);
+        assert_eq!(added_edge, 1, "Project 3D Edge must add 1 locked reference line");
+        assert_eq!(app.sketch.projected_lines.len(), 1);
+        assert!(app.sketch.sketch.points[1].fixed && app.sketch.sketch.points[2].fixed);
+
+        app.sketch.clear_sketch();
+        // Find top planar face (normal +Z) and project its full 4-edge boundary loop
+        let top_fi = app.doc.bodies[0]
+            .cache
+            .faces_meta
+            .iter()
+            .find(|f| f.normal.z > 0.9)
+            .expect("top face")
+            .face_index;
+        let added_face = app.sketch.project_3d_face_from_doc(&app.doc, box_id, top_fi);
+        assert_eq!(added_face, 4, "Projecting top face of box must add all 4 boundary edges");
+        assert_eq!(app.sketch.profiles.len(), 1, "4 projected face edges must form a closed 2D profile");
+        assert_eq!(app.sketch.projected_lines.len(), 4);
+
+        // 2. 2D Circular Pattern (6-hole bolt flange) & 2D Linear Pattern (2×2 grid)
+        app.sketch.clear_sketch();
+        let c_orig = kernel_sketch::Point2Id(0);
+        app.sketch.sketch.add_circle(c_orig, 2.2);
+        let bolt_p = app.sketch.sketch.add_point(1.3, 0.0);
+        let bolt_c = app.sketch.sketch.add_circle(bolt_p, 0.22);
+        app.sketch.selection.clear();
+        app.sketch.selection.circles.push(bolt_c.0);
+        app.sketch.pat_circ_count = 6;
+        app.sketch.pat_circ_deg = 360.0;
+        app.sketch.pat_circ_cx = 0.0;
+        app.sketch.pat_circ_cy = 0.0;
+        let added_circ = app.sketch.apply_circular_pattern();
+        assert_eq!(added_circ, 5, "6× circular pattern of 1 bolt circle must add 5 new circles");
+        assert_eq!(app.sketch.profiles.len(), 1, "outer flange with 6 bolt holes is 1 multi-hole profile");
+        assert_eq!(
+            app.sketch.profiles[0].holes.len(),
+            6,
+            "circular pattern must generate 6 nested inner bolt holes"
+        );
+
+        app.sketch.clear_sketch();
+        app.sketch.load_preset_shape("rect");
+        app.sketch.selection.clear();
+        app.sketch.pat_nx = 2;
+        app.sketch.pat_ny = 2;
+        app.sketch.pat_dx = 5.0;
+        app.sketch.pat_dy = 4.0;
+        let added_lin = app.sketch.apply_linear_pattern();
+        assert!(added_lin >= 12, "2×2 linear pattern of 4-line rect must add 12 lines");
+        assert_eq!(app.sketch.profiles.len(), 4, "2×2 linear pattern must yield 4 closed profiles");
+
+        // 3. Live `=fx` Smart Dimension inside 2D GCS Sketch -> Extrude -> Downstream Fillet -> Auto-Regenerate!
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        app.sketch.open_world(&app.cam, None);
+        let p0 = app.sketch.sketch.add_fixed_point(0.0, 0.0);
+        let p1 = app.sketch.sketch.add_point(3.0, 0.0);
+        let p2 = app.sketch.sketch.add_point(3.0, 2.0);
+        let p3 = app.sketch.sketch.add_point(0.0, 2.0);
+        let l0 = app.sketch.sketch.add_line(p0, p1);
+        let l1 = app.sketch.sketch.add_line(p1, p2);
+        let l2 = app.sketch.sketch.add_line(p2, p3);
+        let l3 = app.sketch.sketch.add_line(p3, p0);
+        app.sketch.sketch.constrain(Constraint2D::Horizontal { line: l0 });
+        app.sketch.sketch.constrain(Constraint2D::Vertical { line: l1 });
+        app.sketch.sketch.constrain(Constraint2D::Horizontal { line: l2 });
+        app.sketch.sketch.constrain(Constraint2D::Vertical { line: l3 });
+        app.sketch.sketch.constrain(Constraint2D::Distance { a: p0, b: p1, dist: 3.0 });
+        let width_ci = app.sketch.sketch.constraints.len() - 1;
+        app.sketch.sketch.constrain(Constraint2D::Distance { a: p0, b: p3, dist: 2.0 });
+        app.sketch.recompute();
+
+        // Bind Smart Dimension `width_ci` to `=base_w / 10` (base_w = 40 -> 4.0!)
+        app.sketch.editing_constraint = Some(width_ci);
+        app.sketch.editing_dim_text = "=base_w / 10".into();
+        app.sketch.commit_dim_edit(&app.eng.formulas);
+        assert_eq!(
+            app.sketch.dim_exprs.get(&width_ci).map(String::as_str),
+            Some("base_w / 10")
+        );
+        assert!(
+            (app.sketch.sketch.points[p1.0].pos.x - 4.0).abs() < 1e-4,
+            "Smart dim '=base_w / 10' must solve rect width to 4.0"
+        );
+
+        let snap = app.sketch.to_snapshot();
+        app.apply_sketch_submit(SketchSubmitAction::ExtrudeProfiles {
+            plane: app.sketch.plane,
+            profiles: app.sketch.profiles.clone(),
+            depth: 2.0,
+            draft_deg: 0.0,
+            symmetric: false,
+            sketch: snap,
+            editing_feature_id: None,
+        });
+        assert!(!app.toast_err, "extrude failed: {}", app.toast);
+        assert_eq!(app.doc.features.len(), 1);
+        let sk_feat_id = app.doc.features[0].id;
+        assert!(app.doc.features[0].recipe.has_editable_sketch());
+        assert!(app.doc.features[0].has_fx_bindings());
+
+        let solid_id = app.doc.bodies[0].id;
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"fillet_edges","id":{solid_id},"edges":[0],"radius":0.22,"segments":8}}"#),
+            false
+        ));
+        assert_eq!(app.doc.features.len(), 2);
+
+        let x_span = |a: &StudioApp| -> f64 {
+            let b = &a.doc.bodies[0];
+            b.cache.aabb_max.x - b.cache.aabb_min.x
+        };
+        assert!((x_span(&app) - 4.0).abs() < 1e-3);
+
+        // Update `base_w` in Formula Sheet from 40 -> 60 -> 2D GCS sketch re-solves, re-extrudes, AND re-fillets!
+        for row in &mut app.eng.formulas.rows {
+            if row.name.trim() == "base_w" {
+                row.expr = "60".into();
+            }
+        }
+        app.eng.formulas.recompute();
+        let (ok_fx, err_fx) = app.rebuild_parametric_features();
+        assert_eq!((ok_fx, err_fx), (2, 0));
+        assert!(
+            (x_span(&app) - 6.0).abs() < 1e-3,
+            "Formula Sheet change base_w=60 must re-solve 2D GCS sketch + downstream Fillet to width 6.0, got {}",
+            x_span(&app)
+        );
+
+        // 4. Re-Open Sketch Feature for Editing -> Change Smart Dim to 5.0 -> Update In-Place + Replay Downstream Fillet!
+        assert!(app.edit_sketch_feature(sk_feat_id));
+        assert!(app.sketch.open);
+        assert_eq!(app.sketch.editing_feature_id, Some(sk_feat_id));
+        assert_eq!(
+            app.sketch.dim_exprs.get(&width_ci).map(String::as_str),
+            Some("base_w / 10")
+        );
+        app.sketch.editing_constraint = Some(width_ci);
+        app.sketch.editing_dim_text = "5.0".into();
+        app.sketch.commit_dim_edit(&app.eng.formulas);
+        assert!(!app.sketch.dim_exprs.contains_key(&width_ci));
+        let edited_snap = app.sketch.to_snapshot();
+        app.apply_sketch_submit(SketchSubmitAction::ExtrudeProfiles {
+            plane: app.sketch.plane,
+            profiles: app.sketch.profiles.clone(),
+            depth: app.sketch.depth,
+            draft_deg: app.sketch.draft_deg,
+            symmetric: app.sketch.symmetric,
+            sketch: edited_snap,
+            editing_feature_id: Some(sk_feat_id),
+        });
+        assert_eq!(app.doc.features.len(), 2, "Editing sketch in-place must NOT duplicate feature");
+        assert!(
+            (x_span(&app) - 5.0).abs() < 1e-3,
+            "In-place sketch edit to 5.0 must regenerate extruded+filleted solid to width 5.0, got {}",
+            x_span(&app)
+        );
+
+        // 5. .aetherproj v3 Round-Trip Preserves Full Editable SketchSnapshot & Smart Dimension Constraints
+        let bytes = encode_project_bytes(
+            &app.doc,
+            &app.cam,
+            &app.named_views,
+            &app.eng.formulas.rows,
+        )
+        .expect("encode v3 .aetherproj");
+        let mut reopened = StudioApp::new_headless();
+        reopened
+            .load_project_bytes("EditableSketchPart", &bytes)
+            .expect("load v3 .aetherproj");
+        assert_eq!(reopened.doc.features.len(), 2);
+        assert!(reopened.doc.features[0].recipe.has_editable_sketch());
+        assert!(reopened.edit_sketch_feature(reopened.doc.features[0].id));
+        assert!(reopened.sketch.open && reopened.sketch.sketch.lines.len() == 4);
+
+        // 6. Headless egui pass across Project, LinearPattern, CircularPattern, and `=fx` Smart Dim editor
+        reopened.sketch.set_tool(SketchTool::CircularPattern);
+        reopened.sketch.editing_constraint = Some(width_ci);
+        reopened.sketch.editing_dim_text = "=base_w / 10".into();
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+        let theme = reopened.theme();
+        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let input = egui::RawInput {
+            screen_rect: Some(vp_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            reopened.sketch.paint_viewport_overlay(ui.painter(), &reopened.last_vp, vp_rect, &theme);
+            let _ = show_sketch_hud(&c, &mut reopened.sketch, None, &theme, reopened.eng.unit, &reopened.eng.formulas);
+        });
+        assert!(!out.shapes.is_empty(), "Advanced 2D Sketcher HUD & previews must emit shapes cleanly");
         out.textures_delta.clear();
     }
 }

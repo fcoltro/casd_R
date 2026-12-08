@@ -1153,6 +1153,7 @@ impl StudioApp {
 
         let mut do_rebuild = false;
         let mut open_edit: Option<u64> = None;
+        let mut open_edit_sketch: Option<u64> = None;
         let mut toggle_sup: Option<u64> = None;
         let mut del_feat: Option<u64> = None;
         let mut set_rollback: Option<Option<usize>> = None;
@@ -1304,7 +1305,9 @@ impl StudioApp {
                                         feat.recipe.title(),
                                         feat.summary_text()
                                     ));
-                                if lbl_r.clicked() {
+                                if lbl_r.double_clicked() && feat.recipe.has_editable_sketch() {
+                                    open_edit_sketch = Some(feat.id);
+                                } else if lbl_r.clicked() {
                                     open_edit = Some(feat.id);
                                 }
 
@@ -1363,6 +1366,20 @@ impl StudioApp {
                                         {
                                             toggle_sup = Some(feat.id);
                                         }
+                                        if feat.recipe.has_editable_sketch()
+                                            && icon_button(
+                                                ui,
+                                                theme,
+                                                CadIcon::Sketch,
+                                                17.0,
+                                                Some(GREEN),
+                                                false,
+                                                "Edit 2D Sketch Geometry, Constraints & fx Dimensions",
+                                            )
+                                            .clicked()
+                                        {
+                                            open_edit_sketch = Some(feat.id);
+                                        }
                                     },
                                 );
                             });
@@ -1389,7 +1406,9 @@ impl StudioApp {
         if do_rebuild {
             self.rebuild_parametric_features();
         }
-        if let Some(fid) = open_edit {
+        if let Some(fid) = open_edit_sketch {
+            self.edit_sketch_feature(fid);
+        } else if let Some(fid) = open_edit {
             self.open_feature_editor(fid);
         }
         if let Some(fid) = toggle_sup
@@ -1792,6 +1811,7 @@ impl StudioApp {
 
         let mut dirty_meta = false;
         let mut commit_rebuild = false;
+        let mut do_edit_sketch = false;
         let mut do_toggle_sup = false;
         let mut do_rollback_here = false;
         let mut do_delete = false;
@@ -1803,6 +1823,13 @@ impl StudioApp {
                 dirty_meta = true;
             }
         });
+
+        if draft.recipe.has_editable_sketch() {
+            ui.add_space(3.0);
+            if soft_button(ui, "✎ Edit 2D Sketch (Geometry / Constraints / fx)", GREEN).clicked() {
+                do_edit_sketch = true;
+            }
+        }
 
         hairline(ui, theme);
         section_header(ui, "Parameters & Live fx Bindings", None);
@@ -2158,7 +2185,11 @@ impl StudioApp {
             }
         }
 
-        if !draft.bindings.is_empty() {
+        let sketch_fx_count = draft
+            .recipe
+            .sketch_snapshot()
+            .map_or(0, |s| s.dim_exprs.len());
+        if !draft.bindings.is_empty() || sketch_fx_count > 0 {
             hairline(ui, theme);
             ui.label(
                 RichText::new("ACTIVE fx FORMULA LINKS")
@@ -2177,6 +2208,20 @@ impl StudioApp {
                         .size(9.4)
                         .color(TEAL),
                 );
+            }
+            if let Some(snap) = draft.recipe.sketch_snapshot() {
+                for (&ci, ex) in &snap.dim_exprs {
+                    let eval_str = match formulas.eval_expr(ex) {
+                        Ok(v) => format!("→ {:.3}", v),
+                        Err(e) => format!("⚠ {e}"),
+                    };
+                    ui.label(
+                        RichText::new(format!("  sketch.dim#{ci} = {ex}  {eval_str}"))
+                            .monospace()
+                            .size(9.4)
+                            .color(TEAL),
+                    );
+                }
             }
         }
 
@@ -2208,6 +2253,10 @@ impl StudioApp {
             self.doc.features[feat_idx].name = draft.name;
         }
 
+        if do_edit_sketch {
+            self.edit_sketch_feature(feat_id);
+            return;
+        }
         if do_toggle_sup
             && let Some((_, err)) = self.doc.toggle_suppress_feature(feat_id, &self.eng.formulas)
         {
