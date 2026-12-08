@@ -712,6 +712,12 @@ impl SheetMetalState {
         });
     }
 
+    pub fn sync_next_node_id(&mut self) {
+        let max_f = self.flange_tree.iter().map(|n| n.id).max().unwrap_or(0);
+        let max_c = self.cutout_tree.iter().map(|n| n.id).max().unwrap_or(0);
+        self.next_node_id = max_f.max(max_c) + 1;
+    }
+
     pub fn build_part(&self) -> Result<SheetMetalPart, String> {
         let k = self.effective_k_factor();
         let params = SheetMetalParams {
@@ -1828,6 +1834,10 @@ impl AssemblyState {
         msg
     }
 
+    pub fn sync_next_mate_id(&mut self) {
+        self.next_mate_id = self.scene_mates.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+    }
+
     pub fn export_step(&self) -> Result<(String, String), String> {
         let Some(asm) = &self.assembly else {
             return Err("Solve or load an Assembly first".into());
@@ -2132,9 +2142,10 @@ impl DrawingState {
         } else {
             "—".into()
         };
+        let same_part = self.part_title == body.name || self.views.is_empty();
         self.annotations.title_block.part_name = body.name.clone();
         if self.annotations.title_block.part_number == "AE-1001"
-            || self.annotations.title_block.part_number.starts_with("AE-")
+            || (!same_part && self.annotations.title_block.part_number.starts_with("AE-"))
         {
             self.annotations.title_block.part_number = format!("AE-{:04}", 1000 + body.id);
         }
@@ -2146,8 +2157,10 @@ impl DrawingState {
         self.annotations.radial_dims =
             compute_auto_radial_dims(&center_marks, unit.factor(), unit.suffix());
         self.annotations.center_marks = center_marks;
-        self.annotations.user_dims.clear();
-        self.annotations.gdt_callouts.clear();
+        if !same_part {
+            self.annotations.user_dims.clear();
+            self.annotations.gdt_callouts.clear();
+        }
         self.dim_pick_first = None;
         self.last_unit_factor = unit.factor();
         self.last_unit_suffix = unit.suffix().to_string();
@@ -2783,6 +2796,10 @@ impl CamState {
             summary: "Pending".into(),
         });
         id
+    }
+
+    pub fn sync_next_op_id(&mut self) {
+        self.next_op_id = self.operations.iter().map(|o| o.id).max().unwrap_or(0) + 1;
     }
 
     pub fn add_default_setup_ops(&mut self) {

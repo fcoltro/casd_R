@@ -475,16 +475,27 @@ impl StudioDoc {
         self.last_message = format!("Opened project ({} bodies)", self.bodies.len());
     }
 
-    /// Replaces the scene and restores a `.aetherproj` v2 parametric feature tree + base seed snapshot.
+    /// Replaces the scene and restores a `.aetherproj` v2–v4 parametric feature tree + exact body IDs.
     pub fn load_project_with_features(
         &mut self,
         items: Vec<ProjectBodyRecord>,
+        body_ids: Option<&[u64]>,
         seed_bodies: Vec<SceneBody>,
         seed_next_id: u64,
         features: Vec<ParametricFeature>,
         rollback_limit: Option<usize>,
     ) {
         self.load_project_bodies(items);
+        if let Some(ids) = body_ids
+            && ids.len() == self.bodies.len()
+        {
+            let mut max_id = 0u64;
+            for (b, &id) in self.bodies.iter_mut().zip(ids.iter()) {
+                b.id = id;
+                max_id = max_id.max(id);
+            }
+            self.next_id = max_id + 1;
+        }
         if !features.is_empty() || !seed_bodies.is_empty() {
             self.feature_seed_bodies = seed_bodies;
             self.feature_seed_next_id = seed_next_id.max(1);

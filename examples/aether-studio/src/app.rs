@@ -5334,4 +5334,224 @@ mod tests {
             out.textures_delta.clear();
         }
     }
+
+    #[test]
+    fn aetherproj_v4_full_multi_workbench_persistence_roundtrip_and_body_id_preservation() {
+        use crate::project_io::{decode_project_bytes, encode_project_v4_bytes};
+        use crate::workbenches::{
+            ActiveWorkbench, BOM_MATERIALS, CamOpKind, FeaBcPickMode, FeaContourField,
+            LengthUnit, SceneMateKind, SheetCutoutKind, WcsOriginPreset,
+        };
+        use kernel_cam::PostProcessor;
+        use kernel_hlr::{GdtSymbol, SheetStandard};
+        use kernel_math::DVec2;
+
+        // 1. Build multi-body scene with non-sequential Body IDs [id1, id3] by deleting middle Body id2
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":1.0,"x":0,"y":0,"z":0}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":1.0,"d":1.0,"h":1.0,"x":8.0,"y":0,"z":0}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":2.0,"d":2.0,"h":1.0,"x":4.0,"y":2.0,"z":3.5}"#, false));
+        let id1 = app.doc.bodies[0].id;
+        let id2 = app.doc.bodies[1].id;
+        let id3 = app.doc.bodies[2].id;
+        assert!(app.exec_cmd(&format!(r#"{{"op":"delete","id":{id2}}}"#), false));
+        let orig_ids: Vec<u64> = app.doc.bodies.iter().map(|b| b.id).collect();
+        assert_eq!(orig_ids, vec![id1, id3], "Surviving bodies must have non-sequential IDs [{id1}, {id3}]");
+        let body3 = app.doc.bodies.iter().find(|b| b.id == id3).unwrap().clone();
+
+        // 2. Configure Assembly: Ground id1 + Coincident & Driven Concentric mates (id1 <-> id3) + Explode + BOM
+        app.eng.assembly.toggle_ground(id1);
+        app.eng.assembly.draft_mate_kind = SceneMateKind::Coincident;
+        app.eng.assembly.draft_mate_axis = 2;
+        app.eng.assembly.draft_mate_offset = 0.0;
+        app.eng.assembly.add_scene_mate(id1, id3).unwrap();
+        app.eng.assembly.draft_mate_kind = SceneMateKind::Concentric;
+        app.eng.assembly.draft_mate_axis = 2;
+        app.eng.assembly.draft_mate_driven = true;
+        app.eng.assembly.drive_angle_deg = 30.0;
+        app.eng.assembly.add_scene_mate(id1, id3).unwrap();
+        app.eng.assembly.explode_factor = 0.45;
+        app.eng.assembly.explode_scale = 2.0;
+        app.eng.assembly.show_explode_trails = false;
+        app.eng.assembly.bom_material_idx = 2;
+        let asm_msg = app.eng.assembly.solve_scene_assembly(&app.doc);
+        assert!(asm_msg.contains("converged"), "asm_msg={asm_msg}");
+        let orig_cap_tf = app.eng.assembly.scene_poses[&id3];
+
+        // 3. Configure Drawing: Title Block (ANSI B, AE-V4, Rev D) + User Dim + GD&T + Section A-A + Detail B
+        let (mat, dens) = BOM_MATERIALS[1];
+        app.eng
+            .drawing
+            .generate_for_body_annotated(&body3, LengthUnit::Mm, mat, dens)
+            .expect("initial drawing");
+        app.eng.drawing.show_hidden = false;
+        app.eng.drawing.annotations.title_block.standard = SheetStandard::AnsiB;
+        app.eng.drawing.annotations.title_block.part_number = "AE-V4".into();
+        app.eng.drawing.annotations.title_block.rev = "D".into();
+        app.eng.drawing.annotations.title_block.drawn_by = "QA_LEAD".into();
+        app.eng
+            .drawing
+            .add_user_dim(0, DVec2::new(-1.0, 0.0), DVec2::new(1.0, 0.0), LengthUnit::Mm)
+            .expect("user dim");
+        app.eng.drawing.draft_gdt_symbol = GdtSymbol::Position;
+        app.eng.drawing.draft_gdt_tol = "0.025".into();
+        app.eng.drawing.draft_gdt_datum_a = "A".into();
+        app.eng.drawing.draft_gdt_datum_b = "B".into();
+        app.eng.drawing.add_gdt_callout().expect("GD&T FCF");
+        app.eng.drawing.section_enabled = true;
+        app.eng.drawing.section_axis = 0;
+        app.eng.drawing.section_pos_frac = 0.4;
+        app.eng.drawing.section_hatch_spacing = 0.12;
+        app.eng.drawing.detail_enabled = true;
+        app.eng.drawing.detail_scale = 3.0;
+        app.eng.drawing.detail_radius_frac = 0.35;
+
+        // 4. Configure Multi-Op CAM: 4 ops + Stock + WCS G56 + Haas NGC post-processor
+        app.eng.cam.stock_pad_xy = 0.6;
+        app.eng.cam.stock_pad_z_top = 0.25;
+        app.eng.cam.wcs_preset = WcsOriginPreset::StockTopCenter;
+        app.eng.cam.wcs_code_idx = 2; // G56
+        app.eng.cam.post_processor = PostProcessor::HaasNgc;
+        app.eng.cam.use_coolant = false;
+        app.eng.cam.add_default_setup_ops();
+        app.eng.cam.add_operation(CamOpKind::PeckDrill);
+        assert_eq!(app.eng.cam.operations.len(), 4);
+
+        // 5. Configure Structural/Thermal FEA: Face-Picked BCs bound to non-sequential Body #3
+        let f_neg_x = body3.cache.faces_meta.iter().find(|f| f.normal.x < -0.9).unwrap().face_index;
+        let f_pos_z = body3.cache.faces_meta.iter().find(|f| f.normal.z > 0.9).unwrap().face_index;
+        let f_pos_x = body3.cache.faces_meta.iter().find(|f| f.normal.x > 0.9).unwrap().face_index;
+        app.eng.fea.material_idx = 2;
+        app.eng.fea.use_tet10 = true;
+        app.eng.fea.coupled_thermo_mech = true;
+        app.eng.fea.contour_field = FeaContourField::SafetyFactor;
+        app.eng.fea.traction_mpa = 25.0;
+        app.eng.fea.simp_vol_frac = 0.35;
+        app.eng.fea.topopt_taubin_iters = 4;
+        app.eng.fea.assign_face_bc_from_body(&body3, f_neg_x, FeaBcPickMode::FixedSupport).unwrap();
+        app.eng.fea.assign_face_bc_from_body(&body3, f_pos_z, FeaBcPickMode::PressureLoad).unwrap();
+        app.eng.fea.assign_face_bc_from_body(&body3, f_neg_x, FeaBcPickMode::ThermalCold).unwrap();
+        app.eng.fea.assign_face_bc_from_body(&body3, f_pos_x, FeaBcPickMode::ThermalHot).unwrap();
+
+        // 6. Configure Sheet Metal: Non-default Gauge Preset #2 + Z-Jog Bracket Flange/Cutout Tree + Multi-Qty Nesting
+        app.eng.sheet_metal.apply_gauge_preset(2);
+        let orig_sm_thick = app.eng.sheet_metal.thickness;
+        app.eng.sheet_metal.load_preset_z_jog_bracket();
+        app.eng.sheet_metal.add_cutout_node(SheetCutoutKind::RectWindow);
+        app.eng.sheet_metal.nest_qty = 5;
+        app.eng.sheet_metal.kerf_mm = 0.35;
+        app.eng.sheet_metal.sheet_w = 500.0;
+        app.eng.sheet_metal.nest_use_current_part = true;
+        let orig_flanges = app.eng.sheet_metal.flange_tree.len();
+        let orig_cutouts = app.eng.sheet_metal.cutout_tree.len();
+
+        // 7. Set Active Workbench & Units, then Encode `.aetherproj` v4 + Verify CRC Tamper Rejection
+        app.set_workbench(ActiveWorkbench::Cam);
+        app.eng.unit = LengthUnit::Inch;
+        let bytes = encode_project_v4_bytes(
+            &app.doc,
+            &app.cam,
+            &app.named_views,
+            &app.eng.formulas.rows,
+            Some(&app.eng),
+        )
+        .expect("encode .aetherproj v4");
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 4, "Must emit VERSION_V4");
+
+        let mut tampered = bytes.clone();
+        let idx = tampered.len() - 12;
+        tampered[idx] ^= 0x5A;
+        assert!(decode_project_bytes(&tampered).is_err(), "CRC-32 must reject tampered v4 workbench payload");
+
+        // 8. Reload into a brand-new StudioApp and Verify 100% Full Engineering Workspace Restoration
+        let mut reloaded = StudioApp::new_headless();
+        let load_msg = reloaded
+            .load_project_bytes("V4Workspace", &bytes)
+            .expect("decode .aetherproj v4");
+        assert!(load_msg.contains("v4 project") && load_msg.contains("all workbenches"), "load_msg={load_msg}");
+
+        // Exact non-sequential Body IDs [id1, id3] preserved!
+        let new_ids: Vec<u64> = reloaded.doc.bodies.iter().map(|b| b.id).collect();
+        assert_eq!(new_ids, vec![id1, id3], "v4 reload must preserve exact non-sequential Body IDs");
+        assert_eq!(reloaded.eng.workbench, ActiveWorkbench::Cam);
+        assert_eq!(reloaded.ribbon_tab, RibbonTab::Cam);
+        assert_eq!(reloaded.eng.unit, LengthUnit::Inch);
+
+        // Assembly auto re-solved with exact poses & grounded ID id1!
+        assert!(reloaded.eng.assembly.is_grounded(id1));
+        assert_eq!(reloaded.eng.assembly.scene_mates.len(), 2);
+        assert!((reloaded.eng.assembly.drive_angle_deg - 30.0).abs() < 1e-9);
+        assert!((reloaded.eng.assembly.explode_factor - 0.45).abs() < 1e-9);
+        assert!(!reloaded.eng.assembly.show_explode_trails);
+        assert_eq!(reloaded.eng.assembly.bom_material_idx, 2);
+        let reloaded_tf = reloaded.eng.assembly.scene_poses[&id3];
+        let p_orig = orig_cap_tf.transform_point(DVec3::new(4.0, 2.0, 3.5));
+        let p_new = reloaded_tf.transform_point(DVec3::new(4.0, 2.0, 3.5));
+        assert!((p_orig - p_new).length() < 1e-4, "Reloaded SE(3) assembly pose must match saved pose");
+
+        // Drawing metadata, custom dims, GD&T FCF, Section A-A & Detail B preserved (and survive HLR regeneration!)
+        assert!(!reloaded.eng.drawing.show_hidden);
+        assert_eq!(reloaded.eng.drawing.annotations.title_block.standard, SheetStandard::AnsiB);
+        assert_eq!(reloaded.eng.drawing.annotations.title_block.part_number, "AE-V4");
+        assert_eq!(reloaded.eng.drawing.annotations.title_block.rev, "D");
+        assert_eq!(reloaded.eng.drawing.annotations.title_block.drawn_by, "QA_LEAD");
+        assert_eq!(reloaded.eng.drawing.annotations.user_dims.len(), 1);
+        assert_eq!(reloaded.eng.drawing.annotations.gdt_callouts.len(), 1);
+        assert_eq!(reloaded.eng.drawing.annotations.gdt_callouts[0].symbol, GdtSymbol::Position);
+        assert!(reloaded.eng.drawing.section_enabled && reloaded.eng.drawing.section_axis == 0);
+        assert!((reloaded.eng.drawing.section_pos_frac - 0.4).abs() < 1e-9);
+        assert!(reloaded.eng.drawing.detail_enabled && (reloaded.eng.drawing.detail_scale - 3.0).abs() < 1e-9);
+        let r_body3 = reloaded.doc.bodies.iter().find(|b| b.id == id3).unwrap().clone();
+        reloaded
+            .eng
+            .drawing
+            .generate_for_body_annotated(&r_body3, LengthUnit::Mm, mat, dens)
+            .expect("regenerate HLR on reloaded body id3");
+        assert_eq!(reloaded.eng.drawing.annotations.title_block.part_number, "AE-V4");
+        assert_eq!(reloaded.eng.drawing.annotations.user_dims.len(), 1);
+        assert_eq!(reloaded.eng.drawing.annotations.gdt_callouts.len(), 1);
+        assert!(reloaded.eng.drawing.annotations.section_view.is_some());
+        assert!(reloaded.eng.drawing.annotations.detail_view.is_some());
+
+        // CAM 4-op Setup + Stock + WCS G56 + Haas NGC preserved & regenerates cleanly
+        assert_eq!(reloaded.eng.cam.operations.len(), 4);
+        assert_eq!(reloaded.eng.cam.wcs_code_idx, 2);
+        assert_eq!(reloaded.eng.cam.post_processor, PostProcessor::HaasNgc);
+        assert!(!reloaded.eng.cam.use_coolant);
+        assert!((reloaded.eng.cam.stock_pad_xy - 0.6).abs() < 1e-9);
+        let cam_msg = reloaded.eng.cam.generate_setup_for_body(&r_body3).expect("reloaded CAM setup");
+        assert!(cam_msg.contains("4 ops") && cam_msg.contains("G56") && cam_msg.contains("HAAS"), "cam_msg={cam_msg}");
+        assert_eq!(reloaded.eng.cam.total_setup_gouges, 0);
+
+        // FEA Face-Picked BCs still bound to exact Body id3 and solve immediately!
+        assert_eq!(reloaded.eng.fea.material_idx, 2);
+        assert!(reloaded.eng.fea.use_tet10 && reloaded.eng.fea.coupled_thermo_mech);
+        assert_eq!(reloaded.eng.fea.contour_field, FeaContourField::SafetyFactor);
+        assert_eq!(reloaded.eng.fea.fixed_faces.len(), 1);
+        assert_eq!(reloaded.eng.fea.fixed_faces[0].body_id, id3);
+        assert_eq!(reloaded.eng.fea.load_faces.len(), 1);
+        assert_eq!(reloaded.eng.fea.load_faces[0].body_id, id3);
+        assert_eq!(reloaded.eng.fea.thermal_faces.len(), 2);
+        // Switch back to fast Tet4 after verifying use_tet10=true persisted, so debug solve finishes quickly
+        reloaded.eng.fea.use_tet10 = false;
+        let fea_msg = reloaded.eng.fea.run_static_and_modal(&r_body3).expect("reloaded face-BC FEA solve");
+        assert!(fea_msg.contains("face-BCs"), "Reloaded FEA must solve using persisted face-BCs: {fea_msg}");
+
+        // Sheet Metal Gauge + Z-Jog Flange/Cutout Tree + Nesting Params preserved & unfold cleanly
+        assert_eq!(reloaded.eng.sheet_metal.gauge_idx, 2);
+        assert!((reloaded.eng.sheet_metal.thickness - orig_sm_thick).abs() < 1e-6);
+        assert!(reloaded.eng.sheet_metal.use_flange_tree);
+        assert_eq!(reloaded.eng.sheet_metal.flange_tree.len(), orig_flanges);
+        assert_eq!(reloaded.eng.sheet_metal.cutout_tree.len(), orig_cutouts);
+        assert_eq!(reloaded.eng.sheet_metal.nest_qty, 5);
+        assert!((reloaded.eng.sheet_metal.kerf_mm - 0.35).abs() < 1e-9);
+        let sm_msg = reloaded.eng.sheet_metal.unfold_now().expect("reloaded unfold");
+        assert!(sm_msg.contains("Unfolded"));
+
+        // Creating a new body after v4 reload gets ID > id3 (no ID collision!)
+        assert!(reloaded.exec_cmd(r#"{"op":"create_box","w":1.0,"d":1.0,"h":1.0,"x":0,"y":0,"z":5}"#, false));
+        let newest_id = reloaded.doc.bodies.last().unwrap().id;
+        assert!(newest_id > id3, "next_id must stay above max restored ID ({id3}), got {newest_id}");
+    }
 }

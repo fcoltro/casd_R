@@ -12,11 +12,11 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Frame, Margin, RichText,
 use crate::app::{ConstructionPlane, SelectMode, StudioApp};
 use crate::camera::Camera;
 use crate::document::StudioDoc;
-use crate::project_io::{NamedCameraView, decode_project_bytes, encode_project_bytes};
+use crate::project_io::{NamedCameraView, decode_project_bytes, encode_project_v4_bytes};
 use crate::ribbon::RibbonTab;
 use crate::theme::{ORANGE, RED, StudioTheme, ThemePreset, accent_button, card_header_band};
 use crate::widgets::NavWidgetMode;
-use crate::workbenches::{EngineeringState, LengthUnit};
+use crate::workbenches::{ActiveWorkbench, EngineeringState, LengthUnit};
 
 /// Suspended state of an inactive CAD document tab in Aether Studio.
 #[derive(Debug)]
@@ -437,11 +437,12 @@ impl StudioApp {
         if let Some(path_str) = self.active_file_path.clone()
             && path_str.to_ascii_lowercase().ends_with(".aetherproj")
         {
-            match encode_project_bytes(
+            match encode_project_v4_bytes(
                 &self.doc,
                 &self.cam,
                 &self.named_views,
                 &self.eng.formulas.rows,
+                Some(&self.eng),
             ) {
                 Ok(bytes) => match std::fs::write(&path_str, &bytes) {
                     Ok(()) => {
@@ -468,11 +469,12 @@ impl StudioApp {
     /// Saves the complete multi-body workspace, formulas, camera & named views to `.aetherproj`.
     pub fn save_project_dialog(&mut self) {
         self.open_popover = None;
-        let bytes = match encode_project_bytes(
+        let bytes = match encode_project_v4_bytes(
             &self.doc,
             &self.cam,
             &self.named_views,
             &self.eng.formulas.rows,
+            Some(&self.eng),
         ) {
             Ok(b) => b,
             Err(e) => {
@@ -528,8 +530,10 @@ impl StudioApp {
         let n_bodies = proj.bodies.len();
         let n_views = proj.named_views.len();
         let n_feats = proj.features.len();
+        let has_v4_wb = proj.workbenches.is_some();
         self.doc.load_project_with_features(
             proj.bodies,
+            proj.body_ids.as_deref(),
             proj.feature_seed_bodies,
             proj.feature_seed_next_id,
             proj.features,
@@ -541,12 +545,25 @@ impl StudioApp {
             self.eng.formulas.rows = proj.formulas;
             self.eng.formulas.recompute();
         }
+        if let Some(wb) = proj.workbenches {
+            wb.apply_to(&mut self.eng, &self.doc);
+            if wb.workbench != ActiveWorkbench::Modeling {
+                self.ribbon_tab = RibbonTab::from_workbench(wb.workbench);
+                self.insp_collapsed = false;
+            } else {
+                self.ribbon_tab = RibbonTab::Model;
+            }
+        }
         self.active_tab_title = title.to_string();
         self.editing_feature_id = None;
         self.clear_selection();
         self.measure.clear_all();
         self.sync_doc_changed();
-        if n_feats > 0 {
+        if has_v4_wb {
+            Ok(format!(
+                "Opened v4 project '{title}' ({n_bodies} bodies, {n_feats} features, {n_views} views, all workbenches)"
+            ))
+        } else if n_feats > 0 {
             Ok(format!(
                 "Opened project '{title}' ({n_bodies} bodies, {n_feats} features, {n_views} views)"
             ))

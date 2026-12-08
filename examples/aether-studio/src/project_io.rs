@@ -14,12 +14,15 @@
 
 use std::collections::BTreeMap;
 
+use kernel_cam::PostProcessor;
 use kernel_geom::{Axis3, BezierSurface, NurbsCurve, NurbsSurface};
+use kernel_hlr::{GdtCallout2D, GdtSymbol, LinearDim2D, SheetStandard, TitleBlock};
 use kernel_math::{DVec2, DVec3};
 use kernel_sdk::{
     decode_brep_solid_binary, decode_trimmed_solid_binary, encode_brep_solid_binary,
     encode_trimmed_solid_binary,
 };
+use kernel_sheetmetal::{BendDirection, FlangeEdge};
 use kernel_sketch::{
     Arc2, Circle2, Circle2Id, Constraint2D, Line2, Line2Id, Point2, Point2Id, Sketch2D,
 };
@@ -32,12 +35,18 @@ use crate::document::{
 };
 use crate::features::{FeatureRecipe, FeatureStatus, ParametricFeature};
 use crate::sketch_ui::{SketchProfile, SketchSnapshot};
-use crate::workbenches::FormulaRow;
+use crate::workbenches::{
+    ActiveWorkbench, CamOpKind, CamOperation, CamSubMode, EngineeringState, FeaContourField,
+    FeaFixedFaceBc, FeaLoadFaceBc, FeaLoadKind, FeaSubMode, FeaThermalFaceBc, FormulaRow,
+    LengthUnit, SceneMate, SceneMateKind, SheetCutoutKind, SheetCutoutNode, SheetFlangeNode,
+    SheetOpKind, WcsOriginPreset,
+};
 
 const MAGIC: &[u8; 8] = b"AETHPROJ";
 const VERSION_V1: u32 = 1;
 const VERSION_V2: u32 = 2;
 const VERSION_V3: u32 = 3;
+const VERSION_V4: u32 = 4;
 
 const TAG_BREP: u8 = 1;
 const TAG_CURVED_TRIMMED: u8 = 2;
@@ -104,30 +113,358 @@ impl NamedCameraView {
     }
 }
 
-/// Complete decoded `.aetherproj` engineering workspace payload.
+/// Saved multi-workbench engineering configuration payload introduced in `.aetherproj` v4.
+#[derive(Debug, Clone)]
+pub struct SavedWorkbenches {
+    pub workbench: ActiveWorkbench,
+    pub unit: LengthUnit,
+    // Assembly
+    pub asm_grounded_ids: Vec<u64>,
+    pub asm_scene_mates: Vec<SceneMate>,
+    pub asm_explode_factor: f64,
+    pub asm_explode_scale: f64,
+    pub asm_show_explode_trails: bool,
+    pub asm_drive_angle_deg: f64,
+    pub asm_bom_material_idx: usize,
+    // Drawing
+    pub draw_part_title: String,
+    pub draw_show_hidden: bool,
+    pub draw_title_block: TitleBlock,
+    pub draw_show_border: bool,
+    pub draw_show_auto_dims: bool,
+    pub draw_show_center_marks: bool,
+    pub draw_show_radial_dims: bool,
+    pub draw_show_gdt_callouts: bool,
+    pub draw_user_dims: Vec<LinearDim2D>,
+    pub draw_gdt_callouts: Vec<GdtCallout2D>,
+    pub draw_section_enabled: bool,
+    pub draw_section_axis: usize,
+    pub draw_section_pos_frac: f64,
+    pub draw_section_hatch_spacing: f64,
+    pub draw_detail_enabled: bool,
+    pub draw_detail_view_idx: usize,
+    pub draw_detail_u_frac: f64,
+    pub draw_detail_v_frac: f64,
+    pub draw_detail_radius_frac: f64,
+    pub draw_detail_scale: f64,
+    // CAM
+    pub cam_mode: CamSubMode,
+    pub cam_setup_view_open: bool,
+    pub cam_stock_pad_xy: f64,
+    pub cam_stock_pad_z_top: f64,
+    pub cam_stock_pad_z_bot: f64,
+    pub cam_show_stock_box: bool,
+    pub cam_wcs_preset: WcsOriginPreset,
+    pub cam_wcs_code_idx: usize,
+    pub cam_show_wcs_triad: bool,
+    pub cam_active_tool_idx: usize,
+    pub cam_post_processor: PostProcessor,
+    pub cam_use_coolant: bool,
+    pub cam_tool_radius: f64,
+    pub cam_stepdown: f64,
+    pub cam_stepover: f64,
+    pub cam_safe_z: f64,
+    pub cam_tilt_deg: f64,
+    pub cam_layer_height: f64,
+    pub cam_infill_gyroid: bool,
+    pub cam_infill_density: f64,
+    pub cam_operations: Vec<CamOperation>,
+    // FEA
+    pub fea_mode: FeaSubMode,
+    pub fea_contour_field: FeaContourField,
+    pub fea_material_idx: usize,
+    pub fea_use_tet10: bool,
+    pub fea_traction_mpa: f64,
+    pub fea_temp_cold_k: f64,
+    pub fea_temp_hot_k: f64,
+    pub fea_coupled_thermo_mech: bool,
+    pub fea_deform_scale: f64,
+    pub fea_simp_vol_frac: f64,
+    pub fea_simp_iters: usize,
+    pub fea_topopt_use_body_domain: bool,
+    pub fea_topopt_iso_threshold: f64,
+    pub fea_topopt_taubin_iters: usize,
+    pub fea_show_bc_glyphs: bool,
+    pub fea_fixed_faces: Vec<FeaFixedFaceBc>,
+    pub fea_load_faces: Vec<FeaLoadFaceBc>,
+    pub fea_thermal_faces: Vec<FeaThermalFaceBc>,
+    // Sheet Metal
+    pub sm_gauge_idx: usize,
+    pub sm_base_width: f64,
+    pub sm_base_length: f64,
+    pub sm_thickness: f64,
+    pub sm_bend_radius: f64,
+    pub sm_auto_din_k: bool,
+    pub sm_k_factor: f64,
+    pub sm_right_flange_len: f64,
+    pub sm_left_flange_len: f64,
+    pub sm_add_top_hem: bool,
+    pub sm_hole_radius: f64,
+    pub sm_use_flange_tree: bool,
+    pub sm_flange_tree: Vec<SheetFlangeNode>,
+    pub sm_cutout_tree: Vec<SheetCutoutNode>,
+    pub sm_sheet_w: f64,
+    pub sm_sheet_h: f64,
+    pub sm_kerf_mm: f64,
+    pub sm_nest_qty: usize,
+    pub sm_nest_use_current_part: bool,
+}
+
+impl SavedWorkbenches {
+    pub fn capture(eng: &EngineeringState) -> Self {
+        let mut grounded: Vec<u64> = eng.assembly.grounded_ids.iter().copied().collect();
+        grounded.sort_unstable();
+        Self {
+            workbench: eng.workbench,
+            unit: eng.unit,
+            asm_grounded_ids: grounded,
+            asm_scene_mates: eng.assembly.scene_mates.clone(),
+            asm_explode_factor: eng.assembly.explode_factor,
+            asm_explode_scale: eng.assembly.explode_scale,
+            asm_show_explode_trails: eng.assembly.show_explode_trails,
+            asm_drive_angle_deg: eng.assembly.drive_angle_deg,
+            asm_bom_material_idx: eng.assembly.bom_material_idx,
+            draw_part_title: eng.drawing.part_title.clone(),
+            draw_show_hidden: eng.drawing.show_hidden,
+            draw_title_block: eng.drawing.annotations.title_block.clone(),
+            draw_show_border: eng.drawing.annotations.show_border,
+            draw_show_auto_dims: eng.drawing.annotations.show_auto_dims,
+            draw_show_center_marks: eng.drawing.annotations.show_center_marks,
+            draw_show_radial_dims: eng.drawing.annotations.show_radial_dims,
+            draw_show_gdt_callouts: eng.drawing.annotations.show_gdt_callouts,
+            draw_user_dims: eng.drawing.annotations.user_dims.clone(),
+            draw_gdt_callouts: eng.drawing.annotations.gdt_callouts.clone(),
+            draw_section_enabled: eng.drawing.section_enabled,
+            draw_section_axis: eng.drawing.section_axis,
+            draw_section_pos_frac: eng.drawing.section_pos_frac,
+            draw_section_hatch_spacing: eng.drawing.section_hatch_spacing,
+            draw_detail_enabled: eng.drawing.detail_enabled,
+            draw_detail_view_idx: eng.drawing.detail_view_idx,
+            draw_detail_u_frac: eng.drawing.detail_u_frac,
+            draw_detail_v_frac: eng.drawing.detail_v_frac,
+            draw_detail_radius_frac: eng.drawing.detail_radius_frac,
+            draw_detail_scale: eng.drawing.detail_scale,
+            cam_mode: eng.cam.mode,
+            cam_setup_view_open: eng.cam.setup_view_open,
+            cam_stock_pad_xy: eng.cam.stock_pad_xy,
+            cam_stock_pad_z_top: eng.cam.stock_pad_z_top,
+            cam_stock_pad_z_bot: eng.cam.stock_pad_z_bot,
+            cam_show_stock_box: eng.cam.show_stock_box,
+            cam_wcs_preset: eng.cam.wcs_preset,
+            cam_wcs_code_idx: eng.cam.wcs_code_idx,
+            cam_show_wcs_triad: eng.cam.show_wcs_triad,
+            cam_active_tool_idx: eng.cam.active_tool_idx,
+            cam_post_processor: eng.cam.post_processor,
+            cam_use_coolant: eng.cam.use_coolant,
+            cam_tool_radius: eng.cam.tool_radius,
+            cam_stepdown: eng.cam.stepdown,
+            cam_stepover: eng.cam.stepover,
+            cam_safe_z: eng.cam.safe_z,
+            cam_tilt_deg: eng.cam.tilt_deg,
+            cam_layer_height: eng.cam.layer_height,
+            cam_infill_gyroid: eng.cam.infill_gyroid,
+            cam_infill_density: eng.cam.infill_density,
+            cam_operations: eng.cam.operations.clone(),
+            fea_mode: eng.fea.mode,
+            fea_contour_field: eng.fea.contour_field,
+            fea_material_idx: eng.fea.material_idx,
+            fea_use_tet10: eng.fea.use_tet10,
+            fea_traction_mpa: eng.fea.traction_mpa,
+            fea_temp_cold_k: eng.fea.temp_cold_k,
+            fea_temp_hot_k: eng.fea.temp_hot_k,
+            fea_coupled_thermo_mech: eng.fea.coupled_thermo_mech,
+            fea_deform_scale: eng.fea.deform_scale,
+            fea_simp_vol_frac: eng.fea.simp_vol_frac,
+            fea_simp_iters: eng.fea.simp_iters,
+            fea_topopt_use_body_domain: eng.fea.topopt_use_body_domain,
+            fea_topopt_iso_threshold: eng.fea.topopt_iso_threshold,
+            fea_topopt_taubin_iters: eng.fea.topopt_taubin_iters,
+            fea_show_bc_glyphs: eng.fea.show_bc_glyphs,
+            fea_fixed_faces: eng.fea.fixed_faces.clone(),
+            fea_load_faces: eng.fea.load_faces.clone(),
+            fea_thermal_faces: eng.fea.thermal_faces.clone(),
+            sm_gauge_idx: eng.sheet_metal.gauge_idx,
+            sm_base_width: eng.sheet_metal.base_width,
+            sm_base_length: eng.sheet_metal.base_length,
+            sm_thickness: eng.sheet_metal.thickness,
+            sm_bend_radius: eng.sheet_metal.bend_radius,
+            sm_auto_din_k: eng.sheet_metal.auto_din_k,
+            sm_k_factor: eng.sheet_metal.k_factor,
+            sm_right_flange_len: eng.sheet_metal.right_flange_len,
+            sm_left_flange_len: eng.sheet_metal.left_flange_len,
+            sm_add_top_hem: eng.sheet_metal.add_top_hem,
+            sm_hole_radius: eng.sheet_metal.hole_radius,
+            sm_use_flange_tree: eng.sheet_metal.use_flange_tree,
+            sm_flange_tree: eng.sheet_metal.flange_tree.clone(),
+            sm_cutout_tree: eng.sheet_metal.cutout_tree.clone(),
+            sm_sheet_w: eng.sheet_metal.sheet_w,
+            sm_sheet_h: eng.sheet_metal.sheet_h,
+            sm_kerf_mm: eng.sheet_metal.kerf_mm,
+            sm_nest_qty: eng.sheet_metal.nest_qty,
+            sm_nest_use_current_part: eng.sheet_metal.nest_use_current_part,
+        }
+    }
+
+    pub fn apply_to(&self, eng: &mut EngineeringState, doc: &StudioDoc) {
+        eng.workbench = self.workbench;
+        eng.unit = self.unit;
+
+        // Assembly
+        eng.assembly.grounded_ids = self.asm_grounded_ids.iter().copied().collect();
+        eng.assembly.scene_mates = self.asm_scene_mates.clone();
+        eng.assembly.sync_next_mate_id();
+        eng.assembly.explode_factor = self.asm_explode_factor;
+        eng.assembly.explode_scale = self.asm_explode_scale;
+        eng.assembly.show_explode_trails = self.asm_show_explode_trails;
+        eng.assembly.drive_angle_deg = self.asm_drive_angle_deg;
+        eng.assembly.bom_material_idx = self.asm_bom_material_idx;
+        eng.assembly.scene_poses.clear();
+        eng.assembly.scene_collisions.clear();
+        if !eng.assembly.scene_mates.is_empty() {
+            let _ = eng.assembly.solve_scene_assembly(doc);
+        } else {
+            let _ = eng.assembly.compute_bom(doc);
+        }
+
+        // Drawing
+        eng.drawing.part_title = self.draw_part_title.clone();
+        eng.drawing.show_hidden = self.draw_show_hidden;
+        eng.drawing.annotations.title_block = self.draw_title_block.clone();
+        eng.drawing.annotations.show_border = self.draw_show_border;
+        eng.drawing.annotations.show_auto_dims = self.draw_show_auto_dims;
+        eng.drawing.annotations.show_center_marks = self.draw_show_center_marks;
+        eng.drawing.annotations.show_radial_dims = self.draw_show_radial_dims;
+        eng.drawing.annotations.show_gdt_callouts = self.draw_show_gdt_callouts;
+        eng.drawing.annotations.user_dims = self.draw_user_dims.clone();
+        eng.drawing.annotations.gdt_callouts = self.draw_gdt_callouts.clone();
+        eng.drawing.section_enabled = self.draw_section_enabled;
+        eng.drawing.section_axis = self.draw_section_axis;
+        eng.drawing.section_pos_frac = self.draw_section_pos_frac;
+        eng.drawing.section_hatch_spacing = self.draw_section_hatch_spacing;
+        eng.drawing.detail_enabled = self.draw_detail_enabled;
+        eng.drawing.detail_view_idx = self.draw_detail_view_idx;
+        eng.drawing.detail_u_frac = self.draw_detail_u_frac;
+        eng.drawing.detail_v_frac = self.draw_detail_v_frac;
+        eng.drawing.detail_radius_frac = self.draw_detail_radius_frac;
+        eng.drawing.detail_scale = self.draw_detail_scale;
+        eng.drawing.views.clear();
+        eng.drawing.preview_open = false;
+
+        // CAM
+        eng.cam.mode = self.cam_mode;
+        eng.cam.setup_view_open = self.cam_setup_view_open;
+        eng.cam.stock_pad_xy = self.cam_stock_pad_xy;
+        eng.cam.stock_pad_z_top = self.cam_stock_pad_z_top;
+        eng.cam.stock_pad_z_bot = self.cam_stock_pad_z_bot;
+        eng.cam.show_stock_box = self.cam_show_stock_box;
+        eng.cam.wcs_preset = self.cam_wcs_preset;
+        eng.cam.wcs_code_idx = self.cam_wcs_code_idx;
+        eng.cam.show_wcs_triad = self.cam_show_wcs_triad;
+        eng.cam.active_tool_idx = self.cam_active_tool_idx;
+        eng.cam.post_processor = self.cam_post_processor;
+        eng.cam.use_coolant = self.cam_use_coolant;
+        eng.cam.tool_radius = self.cam_tool_radius;
+        eng.cam.stepdown = self.cam_stepdown;
+        eng.cam.stepover = self.cam_stepover;
+        eng.cam.safe_z = self.cam_safe_z;
+        eng.cam.tilt_deg = self.cam_tilt_deg;
+        eng.cam.layer_height = self.cam_layer_height;
+        eng.cam.infill_gyroid = self.cam_infill_gyroid;
+        eng.cam.infill_density = self.cam_infill_density;
+        eng.cam.operations = self.cam_operations.clone();
+        eng.cam.sync_next_op_id();
+        eng.cam.toolpath = None;
+        eng.cam.indexed = None;
+        eng.cam.additive_plan = None;
+
+        // FEA
+        eng.fea.mode = self.fea_mode;
+        eng.fea.contour_field = self.fea_contour_field;
+        eng.fea.material_idx = self.fea_material_idx;
+        eng.fea.use_tet10 = self.fea_use_tet10;
+        eng.fea.traction_mpa = self.fea_traction_mpa;
+        eng.fea.temp_cold_k = self.fea_temp_cold_k;
+        eng.fea.temp_hot_k = self.fea_temp_hot_k;
+        eng.fea.coupled_thermo_mech = self.fea_coupled_thermo_mech;
+        eng.fea.deform_scale = self.fea_deform_scale;
+        eng.fea.simp_vol_frac = self.fea_simp_vol_frac;
+        eng.fea.simp_iters = self.fea_simp_iters;
+        eng.fea.topopt_use_body_domain = self.fea_topopt_use_body_domain;
+        eng.fea.topopt_iso_threshold = self.fea_topopt_iso_threshold;
+        eng.fea.topopt_taubin_iters = self.fea_topopt_taubin_iters;
+        eng.fea.show_bc_glyphs = self.fea_show_bc_glyphs;
+        eng.fea.fixed_faces = self.fea_fixed_faces.clone();
+        eng.fea.load_faces = self.fea_load_faces.clone();
+        eng.fea.thermal_faces = self.fea_thermal_faces.clone();
+        eng.fea.tet_mesh = None;
+        eng.fea.static_res = None;
+        eng.fea.modal_results.clear();
+        eng.fea.modal_freqs_hz.clear();
+        eng.fea.thermal_res = None;
+
+        // Sheet Metal
+        eng.sheet_metal.gauge_idx = self.sm_gauge_idx;
+        eng.sheet_metal.base_width = self.sm_base_width;
+        eng.sheet_metal.base_length = self.sm_base_length;
+        eng.sheet_metal.thickness = self.sm_thickness;
+        eng.sheet_metal.bend_radius = self.sm_bend_radius;
+        eng.sheet_metal.auto_din_k = self.sm_auto_din_k;
+        eng.sheet_metal.k_factor = self.sm_k_factor;
+        eng.sheet_metal.right_flange_len = self.sm_right_flange_len;
+        eng.sheet_metal.left_flange_len = self.sm_left_flange_len;
+        eng.sheet_metal.add_top_hem = self.sm_add_top_hem;
+        eng.sheet_metal.hole_radius = self.sm_hole_radius;
+        eng.sheet_metal.use_flange_tree = self.sm_use_flange_tree;
+        eng.sheet_metal.flange_tree = self.sm_flange_tree.clone();
+        eng.sheet_metal.cutout_tree = self.sm_cutout_tree.clone();
+        eng.sheet_metal.sync_next_node_id();
+        eng.sheet_metal.sheet_w = self.sm_sheet_w;
+        eng.sheet_metal.sheet_h = self.sm_sheet_h;
+        eng.sheet_metal.kerf_mm = self.sm_kerf_mm;
+        eng.sheet_metal.nest_qty = self.sm_nest_qty;
+        eng.sheet_metal.nest_use_current_part = self.sm_nest_use_current_part;
+    }
+}
+
+/// Complete decoded `.aetherproj` engineering workspace payload (v1–v4 compatible).
 #[derive(Debug)]
 pub struct LoadedProject {
     pub cam: Camera,
     pub named_views: Vec<NamedCameraView>,
     pub formulas: Vec<FormulaRow>,
     pub bodies: Vec<ProjectBodyRecord>,
+    pub body_ids: Option<Vec<u64>>,
     pub feature_seed_bodies: Vec<SceneBody>,
     pub feature_seed_next_id: u64,
     pub features: Vec<ParametricFeature>,
     pub rollback_limit: Option<usize>,
+    pub workbenches: Option<SavedWorkbenches>,
 }
 
-/// Encodes the full multi-body workspace, formulas, camera, named views, and parametric
-/// feature tree into CRC-32 verified `.aetherproj` v2 bytes.
+/// Encodes workspace geometry, formulas, camera, named views, and parametric feature tree
+/// into `.aetherproj` v3 bytes (backward-compatible helper).
+#[cfg(test)]
 pub fn encode_project_bytes(
     doc: &StudioDoc,
     cam: &Camera,
     named_views: &[NamedCameraView],
     formulas: &[FormulaRow],
 ) -> Result<Vec<u8>, String> {
+    encode_project_v4_bytes(doc, cam, named_views, formulas, None)
+}
+
+/// Encodes the complete multi-workbench Aether Studio workspace (`.aetherproj` v4 when
+/// `eng` is `Some`, or v3 when `None`) into CRC-32 verified binary bytes.
+pub fn encode_project_v4_bytes(
+    doc: &StudioDoc,
+    cam: &Camera,
+    named_views: &[NamedCameraView],
+    formulas: &[FormulaRow],
+    eng: Option<&EngineeringState>,
+) -> Result<Vec<u8>, String> {
     let mut w = BinWriter::new();
     w.bytes(MAGIC);
-    w.u32(VERSION_V3);
+    w.u32(if eng.is_some() { VERSION_V4 } else { VERSION_V3 });
 
     // 1. Active Camera
     w.f64(cam.yaw);
@@ -167,7 +504,7 @@ pub fn encode_project_bytes(
         write_body_kind(&mut w, &b.kind, Some(&b.cache), &b.name)?;
     }
 
-    // 5. (v2) Base Seed Snapshot & Parametric Feature Tree
+    // 5. (v2/v3) Base Seed Snapshot & Parametric Feature Tree
     w.u64(doc.feature_seed_next_id);
     if let Some(lim) = doc.rollback_limit {
         w.bool(true);
@@ -184,13 +521,21 @@ pub fn encode_project_bytes(
         write_parametric_feature(&mut w, feat)?;
     }
 
+    // 6. (v4) Exact Body IDs + Full Multi-Workbench Engineering State
+    if let Some(eng_state) = eng {
+        let ids: Vec<u64> = doc.bodies.iter().map(|b| b.id).collect();
+        w.u64_slice(&ids);
+        let saved = SavedWorkbenches::capture(eng_state);
+        write_saved_workbenches(&mut w, &saved);
+    }
+
     // Append trailing IEEE CRC-32 checksum over entire payload
     let crc = crc32_ieee(&w.buf);
     w.u32(crc);
     Ok(w.buf)
 }
 
-/// Decodes and CRC-verifies a `.aetherproj` v1 or v2 binary archive.
+/// Decodes and CRC-verifies a `.aetherproj` v1, v2, v3, or v4 binary archive.
 pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     if bytes.len() < 16 {
         return Err("Invalid .aetherproj file (too short)".into());
@@ -213,7 +558,7 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         return Err("Not a valid Aether Studio project (.aetherproj) file".into());
     }
     let ver = r.u32()?;
-    if ver != VERSION_V1 && ver != VERSION_V2 && ver != VERSION_V3 {
+    if ver != VERSION_V1 && ver != VERSION_V2 && ver != VERSION_V3 && ver != VERSION_V4 {
         return Err(format!("Unsupported .aetherproj version {ver}"));
     }
 
@@ -280,15 +625,761 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         (Vec::new(), 1, Vec::new(), None)
     };
 
+    let (body_ids, workbenches) = if ver >= VERSION_V4 {
+        let ids = r.u64_vec()?;
+        let wb = read_saved_workbenches(&mut r)?;
+        (Some(ids), Some(wb))
+    } else {
+        (None, None)
+    };
+
     Ok(LoadedProject {
         cam,
         named_views,
         formulas,
         bodies,
+        body_ids,
         feature_seed_bodies,
         feature_seed_next_id,
         features,
         rollback_limit,
+        workbenches,
+    })
+}
+
+fn write_seg_list(w: &mut BinWriter, segs: &[[DVec3; 2]]) {
+    w.u32(segs.len() as u32);
+    for &[a, b] in segs {
+        w.vec3(a);
+        w.vec3(b);
+    }
+}
+
+fn read_seg_list(r: &mut BinReader<'_>) -> Result<Vec<[DVec3; 2]>, String> {
+    let n = r.u32()? as usize;
+    let mut out = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        out.push([r.vec3()?, r.vec3()?]);
+    }
+    Ok(out)
+}
+
+fn write_saved_workbenches(w: &mut BinWriter, s: &SavedWorkbenches) {
+    // Workspace meta
+    w.u8(match s.workbench {
+        ActiveWorkbench::Modeling => 0,
+        ActiveWorkbench::SheetMetal => 1,
+        ActiveWorkbench::Assembly => 2,
+        ActiveWorkbench::Drawing => 3,
+        ActiveWorkbench::Cam => 4,
+        ActiveWorkbench::Fea => 5,
+        ActiveWorkbench::Inspect => 6,
+    });
+    w.u8(match s.unit {
+        LengthUnit::Mm => 0,
+        LengthUnit::Cm => 1,
+        LengthUnit::M => 2,
+        LengthUnit::Inch => 3,
+    });
+
+    // 1. Assembly
+    w.u64_slice(&s.asm_grounded_ids);
+    w.u32(s.asm_scene_mates.len() as u32);
+    for m in &s.asm_scene_mates {
+        w.u64(m.id);
+        w.u8(match m.kind {
+            SceneMateKind::Coincident => 0,
+            SceneMateKind::Concentric => 1,
+            SceneMateKind::Offset => 2,
+            SceneMateKind::RigidLock => 3,
+        });
+        w.u64(m.body_a);
+        w.u64(m.body_b);
+        w.u8(m.axis as u8);
+        w.f64(m.offset);
+        w.bool(m.driven);
+    }
+    w.f64(s.asm_explode_factor);
+    w.f64(s.asm_explode_scale);
+    w.bool(s.asm_show_explode_trails);
+    w.f64(s.asm_drive_angle_deg);
+    w.u32(s.asm_bom_material_idx as u32);
+
+    // 2. Drawing
+    w.str(&s.draw_part_title);
+    w.bool(s.draw_show_hidden);
+    let tb = &s.draw_title_block;
+    w.u8(match tb.standard {
+        SheetStandard::IsoA3 => 0,
+        SheetStandard::AnsiB => 1,
+    });
+    w.str(&tb.part_name);
+    w.str(&tb.part_number);
+    w.str(&tb.material);
+    w.str(&tb.mass_label);
+    w.str(&tb.scale_label);
+    w.str(&tb.units_label);
+    w.str(&tb.rev);
+    w.str(&tb.drawn_by);
+    w.bool(s.draw_show_border);
+    w.bool(s.draw_show_auto_dims);
+    w.bool(s.draw_show_center_marks);
+    w.bool(s.draw_show_radial_dims);
+    w.bool(s.draw_show_gdt_callouts);
+    w.u32(s.draw_user_dims.len() as u32);
+    for d in &s.draw_user_dims {
+        w.u32(d.view_idx as u32);
+        w.vec2(d.p1);
+        w.vec2(d.p2);
+        w.f64(d.offset);
+        w.str(&d.label);
+        w.bool(d.is_auto);
+    }
+    w.u32(s.draw_gdt_callouts.len() as u32);
+    for g in &s.draw_gdt_callouts {
+        w.u32(g.view_idx as u32);
+        w.vec2(g.anchor);
+        w.vec2(g.leader_elbow);
+        w.u8(match g.symbol {
+            GdtSymbol::Flatness => 0,
+            GdtSymbol::Perpendicularity => 1,
+            GdtSymbol::Parallelism => 2,
+            GdtSymbol::Concentricity => 3,
+            GdtSymbol::Position => 4,
+            GdtSymbol::Cylindricity => 5,
+            GdtSymbol::SurfaceRoughness => 6,
+        });
+        w.str(&g.tolerance);
+        w.str(&g.datum_a);
+        w.str(&g.datum_b);
+    }
+    w.bool(s.draw_section_enabled);
+    w.u8(s.draw_section_axis as u8);
+    w.f64(s.draw_section_pos_frac);
+    w.f64(s.draw_section_hatch_spacing);
+    w.bool(s.draw_detail_enabled);
+    w.u8(s.draw_detail_view_idx as u8);
+    w.f64(s.draw_detail_u_frac);
+    w.f64(s.draw_detail_v_frac);
+    w.f64(s.draw_detail_radius_frac);
+    w.f64(s.draw_detail_scale);
+
+    // 3. CAM
+    w.u8(match s.cam_mode {
+        CamSubMode::Pocket25D => 0,
+        CamSubMode::Surface3Axis => 1,
+        CamSubMode::Waterline => 2,
+        CamSubMode::Indexed5Axis => 3,
+        CamSubMode::Additive3DPrint => 4,
+    });
+    w.bool(s.cam_setup_view_open);
+    w.f64(s.cam_stock_pad_xy);
+    w.f64(s.cam_stock_pad_z_top);
+    w.f64(s.cam_stock_pad_z_bot);
+    w.bool(s.cam_show_stock_box);
+    w.u8(match s.cam_wcs_preset {
+        WcsOriginPreset::StockTopCenter => 0,
+        WcsOriginPreset::StockTopMinXy => 1,
+        WcsOriginPreset::PartOrigin => 2,
+    });
+    w.u8(s.cam_wcs_code_idx as u8);
+    w.bool(s.cam_show_wcs_triad);
+    w.u32(s.cam_active_tool_idx as u32);
+    w.u8(match s.cam_post_processor {
+        PostProcessor::FanucIso => 0,
+        PostProcessor::HaasNgc => 1,
+        PostProcessor::Grbl => 2,
+        PostProcessor::LinuxCnc => 3,
+    });
+    w.bool(s.cam_use_coolant);
+    w.f64(s.cam_tool_radius);
+    w.f64(s.cam_stepdown);
+    w.f64(s.cam_stepover);
+    w.f64(s.cam_safe_z);
+    w.f64(s.cam_tilt_deg);
+    w.f64(s.cam_layer_height);
+    w.bool(s.cam_infill_gyroid);
+    w.f64(s.cam_infill_density);
+    w.u32(s.cam_operations.len() as u32);
+    for op in &s.cam_operations {
+        w.u64(op.id);
+        w.str(&op.name);
+        w.u8(match op.kind {
+            CamOpKind::FaceMill => 0,
+            CamOpKind::Pocket25D => 1,
+            CamOpKind::Contour25D => 2,
+            CamOpKind::PeckDrill => 3,
+            CamOpKind::Surface3Axis => 4,
+            CamOpKind::Waterline => 5,
+            CamOpKind::Indexed5Axis => 6,
+        });
+        w.bool(op.enabled);
+        w.u32(op.tool_idx as u32);
+        w.f64(op.stepover);
+        w.f64(op.stepdown);
+        w.f64(op.tilt_deg);
+    }
+
+    // 4. FEA
+    w.u8(match s.fea_mode {
+        FeaSubMode::StaticModal => 0,
+        FeaSubMode::Thermal => 1,
+        FeaSubMode::TopOpt => 2,
+    });
+    w.u8(match s.fea_contour_field {
+        FeaContourField::VonMises => 0,
+        FeaContourField::Displacement => 1,
+        FeaContourField::SafetyFactor => 2,
+        FeaContourField::ModalMode => 3,
+        FeaContourField::Thermal => 4,
+    });
+    w.u32(s.fea_material_idx as u32);
+    w.bool(s.fea_use_tet10);
+    w.f64(s.fea_traction_mpa);
+    w.f64(s.fea_temp_cold_k);
+    w.f64(s.fea_temp_hot_k);
+    w.bool(s.fea_coupled_thermo_mech);
+    w.f64(s.fea_deform_scale);
+    w.f64(s.fea_simp_vol_frac);
+    w.u32(s.fea_simp_iters as u32);
+    w.bool(s.fea_topopt_use_body_domain);
+    w.f64(s.fea_topopt_iso_threshold);
+    w.u32(s.fea_topopt_taubin_iters as u32);
+    w.bool(s.fea_show_bc_glyphs);
+
+    w.u32(s.fea_fixed_faces.len() as u32);
+    for f in &s.fea_fixed_faces {
+        w.u64(f.body_id);
+        w.u32(f.face_index as u32);
+        w.vec3(f.centroid);
+        w.vec3(f.normal);
+        write_seg_list(w, &f.boundary_segments);
+        w.str(&f.label);
+    }
+    w.u32(s.fea_load_faces.len() as u32);
+    for l in &s.fea_load_faces {
+        w.u64(l.body_id);
+        w.u32(l.face_index as u32);
+        w.vec3(l.centroid);
+        w.vec3(l.normal);
+        write_seg_list(w, &l.boundary_segments);
+        match l.kind {
+            FeaLoadKind::PressureNormal { mpa } => {
+                w.u8(0);
+                w.f64(mpa);
+            }
+            FeaLoadKind::ForceVector { traction_mpa } => {
+                w.u8(1);
+                w.vec3(traction_mpa);
+            }
+        }
+        w.str(&l.label);
+    }
+    w.u32(s.fea_thermal_faces.len() as u32);
+    for t in &s.fea_thermal_faces {
+        w.u64(t.body_id);
+        w.u32(t.face_index as u32);
+        w.vec3(t.centroid);
+        w.vec3(t.normal);
+        write_seg_list(w, &t.boundary_segments);
+        w.f64(t.temp_k);
+        w.str(&t.label);
+    }
+
+    // 5. Sheet Metal
+    w.u32(s.sm_gauge_idx as u32);
+    w.f64(s.sm_base_width);
+    w.f64(s.sm_base_length);
+    w.f64(s.sm_thickness);
+    w.f64(s.sm_bend_radius);
+    w.bool(s.sm_auto_din_k);
+    w.f64(s.sm_k_factor);
+    w.f64(s.sm_right_flange_len);
+    w.f64(s.sm_left_flange_len);
+    w.bool(s.sm_add_top_hem);
+    w.f64(s.sm_hole_radius);
+    w.bool(s.sm_use_flange_tree);
+    w.u32(s.sm_flange_tree.len() as u32);
+    for n in &s.sm_flange_tree {
+        w.u64(n.id);
+        w.str(&n.name);
+        w.u8(match n.kind {
+            SheetOpKind::EdgeFlange => 0,
+            SheetOpKind::Hem180 => 1,
+            SheetOpKind::ZJog => 2,
+        });
+        w.bool(n.enabled);
+        w.u32(n.parent_idx as u32);
+        w.u8(match n.edge {
+            FlangeEdge::PosX => 0,
+            FlangeEdge::NegX => 1,
+            FlangeEdge::PosY => 2,
+            FlangeEdge::NegY => 3,
+        });
+        w.u8(match n.direction {
+            BendDirection::Up => 0,
+            BendDirection::Down => 1,
+        });
+        w.f64(n.angle_deg);
+        w.f64(n.leg_len);
+        w.f64(n.jog_return_len);
+        w.bool(n.partial_span);
+        w.f64(n.span_margin);
+    }
+    w.u32(s.sm_cutout_tree.len() as u32);
+    for c in &s.sm_cutout_tree {
+        w.u64(c.id);
+        w.str(&c.name);
+        w.bool(c.enabled);
+        w.u8(match c.kind {
+            SheetCutoutKind::Circle => 0,
+            SheetCutoutKind::RectWindow => 1,
+            SheetCutoutKind::ObroundSlot => 2,
+        });
+        w.f64(c.u_frac);
+        w.f64(c.v_frac);
+        w.f64(c.param_a);
+        w.f64(c.param_b);
+    }
+    w.f64(s.sm_sheet_w);
+    w.f64(s.sm_sheet_h);
+    w.f64(s.sm_kerf_mm);
+    w.u32(s.sm_nest_qty as u32);
+    w.bool(s.sm_nest_use_current_part);
+}
+
+fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, String> {
+    let workbench = match r.u8()? {
+        1 => ActiveWorkbench::SheetMetal,
+        2 => ActiveWorkbench::Assembly,
+        3 => ActiveWorkbench::Drawing,
+        4 => ActiveWorkbench::Cam,
+        5 => ActiveWorkbench::Fea,
+        6 => ActiveWorkbench::Inspect,
+        _ => ActiveWorkbench::Modeling,
+    };
+    let unit = match r.u8()? {
+        1 => LengthUnit::Cm,
+        2 => LengthUnit::M,
+        3 => LengthUnit::Inch,
+        _ => LengthUnit::Mm,
+    };
+
+    // 1. Assembly
+    let asm_grounded_ids = r.u64_vec()?;
+    let nm = r.u32()? as usize;
+    let mut asm_scene_mates = Vec::with_capacity(nm.min(256));
+    for _ in 0..nm {
+        let id = r.u64()?;
+        let kind = match r.u8()? {
+            1 => SceneMateKind::Concentric,
+            2 => SceneMateKind::Offset,
+            3 => SceneMateKind::RigidLock,
+            _ => SceneMateKind::Coincident,
+        };
+        let body_a = r.u64()?;
+        let body_b = r.u64()?;
+        let axis = r.u8()? as usize;
+        let offset = r.f64()?;
+        let driven = r.bool()?;
+        asm_scene_mates.push(SceneMate { id, kind, body_a, body_b, axis, offset, driven });
+    }
+    let asm_explode_factor = r.f64()?;
+    let asm_explode_scale = r.f64()?;
+    let asm_show_explode_trails = r.bool()?;
+    let asm_drive_angle_deg = r.f64()?;
+    let asm_bom_material_idx = r.u32()? as usize;
+
+    // 2. Drawing
+    let draw_part_title = r.str()?;
+    let draw_show_hidden = r.bool()?;
+    let draw_title_block = TitleBlock {
+        standard: if r.u8()? == 1 { SheetStandard::AnsiB } else { SheetStandard::IsoA3 },
+        part_name: r.str()?,
+        part_number: r.str()?,
+        material: r.str()?,
+        mass_label: r.str()?,
+        scale_label: r.str()?,
+        units_label: r.str()?,
+        rev: r.str()?,
+        drawn_by: r.str()?,
+    };
+    let draw_show_border = r.bool()?;
+    let draw_show_auto_dims = r.bool()?;
+    let draw_show_center_marks = r.bool()?;
+    let draw_show_radial_dims = r.bool()?;
+    let draw_show_gdt_callouts = r.bool()?;
+    let nd = r.u32()? as usize;
+    let mut draw_user_dims = Vec::with_capacity(nd.min(256));
+    for _ in 0..nd {
+        draw_user_dims.push(LinearDim2D {
+            view_idx: r.u32()? as usize,
+            p1: r.vec2()?,
+            p2: r.vec2()?,
+            offset: r.f64()?,
+            label: r.str()?,
+            is_auto: r.bool()?,
+        });
+    }
+    let ng = r.u32()? as usize;
+    let mut draw_gdt_callouts = Vec::with_capacity(ng.min(256));
+    for _ in 0..ng {
+        let view_idx = r.u32()? as usize;
+        let anchor = r.vec2()?;
+        let leader_elbow = r.vec2()?;
+        let symbol = match r.u8()? {
+            0 => GdtSymbol::Flatness,
+            1 => GdtSymbol::Perpendicularity,
+            2 => GdtSymbol::Parallelism,
+            3 => GdtSymbol::Concentricity,
+            5 => GdtSymbol::Cylindricity,
+            6 => GdtSymbol::SurfaceRoughness,
+            _ => GdtSymbol::Position,
+        };
+        let tolerance = r.str()?;
+        let datum_a = r.str()?;
+        let datum_b = r.str()?;
+        draw_gdt_callouts.push(GdtCallout2D {
+            view_idx,
+            anchor,
+            leader_elbow,
+            symbol,
+            tolerance,
+            datum_a,
+            datum_b,
+        });
+    }
+    let draw_section_enabled = r.bool()?;
+    let draw_section_axis = r.u8()? as usize;
+    let draw_section_pos_frac = r.f64()?;
+    let draw_section_hatch_spacing = r.f64()?;
+    let draw_detail_enabled = r.bool()?;
+    let draw_detail_view_idx = r.u8()? as usize;
+    let draw_detail_u_frac = r.f64()?;
+    let draw_detail_v_frac = r.f64()?;
+    let draw_detail_radius_frac = r.f64()?;
+    let draw_detail_scale = r.f64()?;
+
+    // 3. CAM
+    let cam_mode = match r.u8()? {
+        0 => CamSubMode::Pocket25D,
+        2 => CamSubMode::Waterline,
+        3 => CamSubMode::Indexed5Axis,
+        4 => CamSubMode::Additive3DPrint,
+        _ => CamSubMode::Surface3Axis,
+    };
+    let cam_setup_view_open = r.bool()?;
+    let cam_stock_pad_xy = r.f64()?;
+    let cam_stock_pad_z_top = r.f64()?;
+    let cam_stock_pad_z_bot = r.f64()?;
+    let cam_show_stock_box = r.bool()?;
+    let cam_wcs_preset = match r.u8()? {
+        1 => WcsOriginPreset::StockTopMinXy,
+        2 => WcsOriginPreset::PartOrigin,
+        _ => WcsOriginPreset::StockTopCenter,
+    };
+    let cam_wcs_code_idx = r.u8()? as usize;
+    let cam_show_wcs_triad = r.bool()?;
+    let cam_active_tool_idx = r.u32()? as usize;
+    let cam_post_processor = match r.u8()? {
+        1 => PostProcessor::HaasNgc,
+        2 => PostProcessor::Grbl,
+        3 => PostProcessor::LinuxCnc,
+        _ => PostProcessor::FanucIso,
+    };
+    let cam_use_coolant = r.bool()?;
+    let cam_tool_radius = r.f64()?;
+    let cam_stepdown = r.f64()?;
+    let cam_stepover = r.f64()?;
+    let cam_safe_z = r.f64()?;
+    let cam_tilt_deg = r.f64()?;
+    let cam_layer_height = r.f64()?;
+    let cam_infill_gyroid = r.bool()?;
+    let cam_infill_density = r.f64()?;
+    let nops = r.u32()? as usize;
+    let mut cam_operations = Vec::with_capacity(nops.min(128));
+    for _ in 0..nops {
+        let id = r.u64()?;
+        let name = r.str()?;
+        let kind = match r.u8()? {
+            0 => CamOpKind::FaceMill,
+            1 => CamOpKind::Pocket25D,
+            2 => CamOpKind::Contour25D,
+            3 => CamOpKind::PeckDrill,
+            5 => CamOpKind::Waterline,
+            6 => CamOpKind::Indexed5Axis,
+            _ => CamOpKind::Surface3Axis,
+        };
+        let enabled = r.bool()?;
+        let tool_idx = r.u32()? as usize;
+        let stepover = r.f64()?;
+        let stepdown = r.f64()?;
+        let tilt_deg = r.f64()?;
+        cam_operations.push(CamOperation {
+            id,
+            name,
+            kind,
+            enabled,
+            tool_idx,
+            stepover,
+            stepdown,
+            tilt_deg,
+            toolpath: None,
+            indexed: None,
+            gouge: None,
+            summary: "Pending".into(),
+        });
+    }
+
+    // 4. FEA
+    let fea_mode = match r.u8()? {
+        1 => FeaSubMode::Thermal,
+        2 => FeaSubMode::TopOpt,
+        _ => FeaSubMode::StaticModal,
+    };
+    let fea_contour_field = match r.u8()? {
+        1 => FeaContourField::Displacement,
+        2 => FeaContourField::SafetyFactor,
+        3 => FeaContourField::ModalMode,
+        4 => FeaContourField::Thermal,
+        _ => FeaContourField::VonMises,
+    };
+    let fea_material_idx = r.u32()? as usize;
+    let fea_use_tet10 = r.bool()?;
+    let fea_traction_mpa = r.f64()?;
+    let fea_temp_cold_k = r.f64()?;
+    let fea_temp_hot_k = r.f64()?;
+    let fea_coupled_thermo_mech = r.bool()?;
+    let fea_deform_scale = r.f64()?;
+    let fea_simp_vol_frac = r.f64()?;
+    let fea_simp_iters = r.u32()? as usize;
+    let fea_topopt_use_body_domain = r.bool()?;
+    let fea_topopt_iso_threshold = r.f64()?;
+    let fea_topopt_taubin_iters = r.u32()? as usize;
+    let fea_show_bc_glyphs = r.bool()?;
+
+    let nf = r.u32()? as usize;
+    let mut fea_fixed_faces = Vec::with_capacity(nf.min(256));
+    for _ in 0..nf {
+        fea_fixed_faces.push(FeaFixedFaceBc {
+            body_id: r.u64()?,
+            face_index: r.u32()? as usize,
+            centroid: r.vec3()?,
+            normal: r.vec3()?,
+            boundary_segments: read_seg_list(r)?,
+            label: r.str()?,
+        });
+    }
+    let nl = r.u32()? as usize;
+    let mut fea_load_faces = Vec::with_capacity(nl.min(256));
+    for _ in 0..nl {
+        let body_id = r.u64()?;
+        let face_index = r.u32()? as usize;
+        let centroid = r.vec3()?;
+        let normal = r.vec3()?;
+        let boundary_segments = read_seg_list(r)?;
+        let kind = if r.u8()? == 1 {
+            FeaLoadKind::ForceVector { traction_mpa: r.vec3()? }
+        } else {
+            FeaLoadKind::PressureNormal { mpa: r.f64()? }
+        };
+        let label = r.str()?;
+        fea_load_faces.push(FeaLoadFaceBc {
+            body_id,
+            face_index,
+            centroid,
+            normal,
+            boundary_segments,
+            kind,
+            label,
+        });
+    }
+    let nt = r.u32()? as usize;
+    let mut fea_thermal_faces = Vec::with_capacity(nt.min(256));
+    for _ in 0..nt {
+        fea_thermal_faces.push(FeaThermalFaceBc {
+            body_id: r.u64()?,
+            face_index: r.u32()? as usize,
+            centroid: r.vec3()?,
+            normal: r.vec3()?,
+            boundary_segments: read_seg_list(r)?,
+            temp_k: r.f64()?,
+            label: r.str()?,
+        });
+    }
+
+    // 5. Sheet Metal
+    let sm_gauge_idx = r.u32()? as usize;
+    let sm_base_width = r.f64()?;
+    let sm_base_length = r.f64()?;
+    let sm_thickness = r.f64()?;
+    let sm_bend_radius = r.f64()?;
+    let sm_auto_din_k = r.bool()?;
+    let sm_k_factor = r.f64()?;
+    let sm_right_flange_len = r.f64()?;
+    let sm_left_flange_len = r.f64()?;
+    let sm_add_top_hem = r.bool()?;
+    let sm_hole_radius = r.f64()?;
+    let sm_use_flange_tree = r.bool()?;
+    let nfl = r.u32()? as usize;
+    let mut sm_flange_tree = Vec::with_capacity(nfl.min(128));
+    for _ in 0..nfl {
+        let id = r.u64()?;
+        let name = r.str()?;
+        let kind = match r.u8()? {
+            1 => SheetOpKind::Hem180,
+            2 => SheetOpKind::ZJog,
+            _ => SheetOpKind::EdgeFlange,
+        };
+        let enabled = r.bool()?;
+        let parent_idx = r.u32()? as usize;
+        let edge = match r.u8()? {
+            1 => FlangeEdge::NegX,
+            2 => FlangeEdge::PosY,
+            3 => FlangeEdge::NegY,
+            _ => FlangeEdge::PosX,
+        };
+        let direction = if r.u8()? == 1 { BendDirection::Down } else { BendDirection::Up };
+        let angle_deg = r.f64()?;
+        let leg_len = r.f64()?;
+        let jog_return_len = r.f64()?;
+        let partial_span = r.bool()?;
+        let span_margin = r.f64()?;
+        sm_flange_tree.push(SheetFlangeNode {
+            id,
+            name,
+            kind,
+            enabled,
+            parent_idx,
+            edge,
+            direction,
+            angle_deg,
+            leg_len,
+            jog_return_len,
+            partial_span,
+            span_margin,
+        });
+    }
+    let ncu = r.u32()? as usize;
+    let mut sm_cutout_tree = Vec::with_capacity(ncu.min(128));
+    for _ in 0..ncu {
+        let id = r.u64()?;
+        let name = r.str()?;
+        let enabled = r.bool()?;
+        let kind = match r.u8()? {
+            1 => SheetCutoutKind::RectWindow,
+            2 => SheetCutoutKind::ObroundSlot,
+            _ => SheetCutoutKind::Circle,
+        };
+        let u_frac = r.f64()?;
+        let v_frac = r.f64()?;
+        let param_a = r.f64()?;
+        let param_b = r.f64()?;
+        sm_cutout_tree.push(SheetCutoutNode {
+            id,
+            name,
+            enabled,
+            kind,
+            u_frac,
+            v_frac,
+            param_a,
+            param_b,
+        });
+    }
+    let sm_sheet_w = r.f64()?;
+    let sm_sheet_h = r.f64()?;
+    let sm_kerf_mm = r.f64()?;
+    let sm_nest_qty = r.u32()? as usize;
+    let sm_nest_use_current_part = r.bool()?;
+
+    Ok(SavedWorkbenches {
+        workbench,
+        unit,
+        asm_grounded_ids,
+        asm_scene_mates,
+        asm_explode_factor,
+        asm_explode_scale,
+        asm_show_explode_trails,
+        asm_drive_angle_deg,
+        asm_bom_material_idx,
+        draw_part_title,
+        draw_show_hidden,
+        draw_title_block,
+        draw_show_border,
+        draw_show_auto_dims,
+        draw_show_center_marks,
+        draw_show_radial_dims,
+        draw_show_gdt_callouts,
+        draw_user_dims,
+        draw_gdt_callouts,
+        draw_section_enabled,
+        draw_section_axis,
+        draw_section_pos_frac,
+        draw_section_hatch_spacing,
+        draw_detail_enabled,
+        draw_detail_view_idx,
+        draw_detail_u_frac,
+        draw_detail_v_frac,
+        draw_detail_radius_frac,
+        draw_detail_scale,
+        cam_mode,
+        cam_setup_view_open,
+        cam_stock_pad_xy,
+        cam_stock_pad_z_top,
+        cam_stock_pad_z_bot,
+        cam_show_stock_box,
+        cam_wcs_preset,
+        cam_wcs_code_idx,
+        cam_show_wcs_triad,
+        cam_active_tool_idx,
+        cam_post_processor,
+        cam_use_coolant,
+        cam_tool_radius,
+        cam_stepdown,
+        cam_stepover,
+        cam_safe_z,
+        cam_tilt_deg,
+        cam_layer_height,
+        cam_infill_gyroid,
+        cam_infill_density,
+        cam_operations,
+        fea_mode,
+        fea_contour_field,
+        fea_material_idx,
+        fea_use_tet10,
+        fea_traction_mpa,
+        fea_temp_cold_k,
+        fea_temp_hot_k,
+        fea_coupled_thermo_mech,
+        fea_deform_scale,
+        fea_simp_vol_frac,
+        fea_simp_iters,
+        fea_topopt_use_body_domain,
+        fea_topopt_iso_threshold,
+        fea_topopt_taubin_iters,
+        fea_show_bc_glyphs,
+        fea_fixed_faces,
+        fea_load_faces,
+        fea_thermal_faces,
+        sm_gauge_idx,
+        sm_base_width,
+        sm_base_length,
+        sm_thickness,
+        sm_bend_radius,
+        sm_auto_din_k,
+        sm_k_factor,
+        sm_right_flange_len,
+        sm_left_flange_len,
+        sm_add_top_hem,
+        sm_hole_radius,
+        sm_use_flange_tree,
+        sm_flange_tree,
+        sm_cutout_tree,
+        sm_sheet_w,
+        sm_sheet_h,
+        sm_kerf_mm,
+        sm_nest_qty,
+        sm_nest_use_current_part,
     })
 }
 
