@@ -173,13 +173,15 @@ pub(crate) fn icon_for_history_op(op: &str) -> StudioIcon {
         "square_patch" => StudioIcon::CoonsSquare,
         "xnurbs_patch" | "update_multisided" => StudioIcon::Xnurbs,
         "create_g2_fillet" | "create_setback_blend" => StudioIcon::G2Fillet,
-        "create_class_a" | "align_class_a" => StudioIcon::ClassA,
+        "create_class_a" => StudioIcon::ClassA,
+        "align_class_a" | "match_surface" => StudioIcon::SurfaceMatch,
+        "fair_surface" => StudioIcon::SurfaceFair,
         "create_subd" | "subd_update" => StudioIcon::Subd,
         "thicken" => StudioIcon::Thicken,
         "create_sdf" => StudioIcon::SdfMesh,
         "sheet_metal" => StudioIcon::SheetMetal,
         "polygon_mesh" => StudioIcon::Remesh,
-        "import_step" => StudioIcon::FlatFile,
+        "import_step" => StudioIcon::ExportFile,
         _ => StudioIcon::Box,
     }
 }
@@ -294,7 +296,7 @@ pub(crate) fn ribbon_tool_btn(
 
     let ico_rect = Rect::from_center_size(
         Pos2::new(rect.center().x, rect.top() + 15.5),
-        Vec2::splat(25.0),
+        Vec2::splat(26.0),
     );
     paint_studio_icon(ui, ico_rect, icon, accent, is_dark, Color32::WHITE);
 
@@ -1218,10 +1220,10 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::ClassA, Some(IconAccent::Orange), "Class-A", self.create_tool == Some(CreateTool::ClassA), "Class-A G3 Fender Surface Pair").clicked() {
                                                         pending_tool = Some(CreateTool::ClassA);
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CoonsSquare, Some(IconAccent::Teal), "Match", false, "Match Selected Class-A / NURBS Surface Seam (G0–G3)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceMatch, Some(IconAccent::Teal), "Match", false, "Match Selected Class-A / NURBS Surface Seam (G0–G3)").clicked() {
                                                         pending_action = Some("class_a_match");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Spline, Some(IconAccent::Green), "Fair", false, "Variational Thin-Plate Energy Fairing (Locks G2 Boundaries)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceFair, Some(IconAccent::Green), "Fair", false, "Variational Thin-Plate Energy Fairing (Locks G2 Boundaries)").clicked() {
                                                         pending_action = Some("class_a_fair");
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Subd, Some(IconAccent::Gold), "SubD", self.create_tool == Some(CreateTool::Subd), "Catmull-Clark SubD -> Exact NURBS").clicked() {
@@ -1236,19 +1238,19 @@ impl StudioApp {
                                                 });
                                                 ribbon_group_divider(ui, &theme);
                                                 ribbon_group(ui, &theme, Some("Analyze"), "Analyze", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Green), "Continuity", !self.eng.class_a.seam_reports.is_empty(), "Analyze Live G0/G1/G2/G3 Boundary Seam Continuity").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ContinuityCheck, Some(IconAccent::Green), "Continuity", !self.eng.class_a.seam_reports.is_empty(), "Analyze Live G0/G1/G2/G3 Boundary Seam Continuity").clicked() {
                                                         pending_action = Some("class_a_analyze");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatDisplay, Some(IconAccent::Violet), "Zebra", self.shader_mode == 1, "Toggle Rotatable GPU Zebra Reflection Stripes").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ZebraStripes, Some(IconAccent::Violet), "Zebra", self.shader_mode == 1, "Toggle Rotatable GPU Zebra Reflection Stripes").clicked() {
                                                         self.shader_mode = if self.shader_mode == 1 { 0 } else { 1 };
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::DrawingHlr, Some(IconAccent::Blue), "Isophotes", self.shader_mode == 12, "Toggle Real-Time GPU Class-A Isophote Contour Lines").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Isophotes, Some(IconAccent::Blue), "Isophotes", self.shader_mode == 12, "Toggle Real-Time GPU Class-A Isophote Contour Lines").clicked() {
                                                         pending_action = Some("sh_12");
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::CurvatureComb, Some(IconAccent::Teal), "Combs", self.show_combs, "Toggle Auto-Scale 3D Curvature Combs").clicked() {
                                                         pending_action = Some("toggle_combs");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatWireframe, Some(IconAccent::Gold), "Iso-Grid", self.eng.class_a.show_iso_grid, "Toggle Parametric U/V Surface Iso-Curve Grid").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::IsoGrid, Some(IconAccent::Gold), "Iso-Grid", self.eng.class_a.show_iso_grid, "Toggle Parametric U/V Surface Iso-Curve Grid").clicked() {
                                                         pending_action = Some("toggle_iso_grid");
                                                     }
                                                 });
@@ -1264,7 +1266,7 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Nesting2D, Some(IconAccent::Blue), "2D Nest", false, "Run True-Shape Concave Sheet Nesting").clicked() {
                                                         pending_wb_op = Some("sm_nest");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FormulaFx, Some(IconAccent::Teal), "Export DXF", false, "Export 2D Flat Pattern / Nested Layout DXF").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ExportFile, Some(IconAccent::Teal), "Export DXF", false, "Export 2D Flat Pattern / Nested Layout DXF").clicked() {
                                                         pending_wb_op = Some("sm_dxf");
                                                     }
                                                 });
@@ -1274,23 +1276,33 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Assembly, Some(IconAccent::Gold), "Solve Mates", false, "Solve Real Scene SE(3) Multi-Body Mates").clicked() {
                                                         pending_wb_op = Some("asm_solve");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Rotate, Some(IconAccent::Green), if self.eng.assembly.anim_playing { "Pause" } else { "Play Motion" }, self.eng.assembly.anim_playing, "Toggle Live 60 FPS Kinematic Motion Playback (with Joint Limits & BVH Collision-Stop)").clicked() {
+                                                    let play_ico = if self.eng.assembly.anim_playing {
+                                                        StudioIcon::PauseMotion
+                                                    } else {
+                                                        StudioIcon::PlayMotion
+                                                    };
+                                                    let play_acc = if self.eng.assembly.anim_playing {
+                                                        Some(IconAccent::Gold)
+                                                    } else {
+                                                        Some(IconAccent::Green)
+                                                    };
+                                                    if ribbon_tool_btn(ui, &theme, play_ico, play_acc, if self.eng.assembly.anim_playing { "Pause" } else { "Play Motion" }, self.eng.assembly.anim_playing, "Toggle Live 60 FPS Kinematic Motion Playback (with Joint Limits & BVH Collision-Stop)").clicked() {
                                                         pending_wb_op = Some("asm_play");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::BooleanCut, Some(IconAccent::Red), "BVH Check", false, "Run All-Pairs BVH Interference & Minimum Clearance Check").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::InterferenceCheck, Some(IconAccent::Red), "BVH Check", false, "Run All-Pairs BVH Interference & Minimum Clearance Check").clicked() {
                                                         pending_wb_op = Some("asm_bvh");
                                                     }
                                                     let exp_on = self.eng.assembly.explode_factor > 0.01;
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Move, Some(IconAccent::Orange), "Explode", exp_on, "Toggle Live 60 FPS Exploded View (0% ↔ 70%)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ExplodeView, Some(IconAccent::Orange), "Explode", exp_on, "Toggle Live 60 FPS Exploded View (0% ↔ 70%)").clicked() {
                                                         pending_wb_op = Some("asm_explode");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::DrawingHlr, Some(IconAccent::Teal), "BOM Table", self.eng.assembly.bom_open, "Open Bill of Materials (BOM) Mass & Volume Table").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::BomTable, Some(IconAccent::Teal), "BOM Table", self.eng.assembly.bom_open, "Open Bill of Materials (BOM) Mass & Volume Table").clicked() {
                                                         pending_wb_op = Some("asm_bom");
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::ToleranceGdt, Some(IconAccent::Gold), "GD&T Stack", false, "Run 10,000-Sample Monte-Carlo Tolerance Stack-Up").clicked() {
                                                         pending_wb_op = Some("asm_tol");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatSave, Some(IconAccent::Blue), "Export STEP", false, "Export Multi-Body STEP AP242 Assembly").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ExportFile, Some(IconAccent::Blue), "Export STEP", false, "Export Multi-Body STEP AP242 Assembly").clicked() {
                                                         pending_wb_op = Some("asm_step");
                                                     }
                                                 });
@@ -1308,10 +1320,10 @@ impl StudioApp {
                                                             self.eng.drawing.preview_open = true;
                                                         }
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatSave, Some(IconAccent::Violet), "Export SVG", false, "Export Annotated ISO/ANSI Multi-View Blueprint (.svg)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ExportFile, Some(IconAccent::Violet), "Export SVG", false, "Export Annotated ISO/ANSI Multi-View Blueprint (.svg)").clicked() {
                                                         pending_wb_op = Some("draw_svg");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::UnfoldFlat, Some(IconAccent::Teal), "Export DXF", false, "Export 5-Layer Production Engineering Sheet (.dxf)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ExportFile, Some(IconAccent::Teal), "Export DXF", false, "Export 5-Layer Production Engineering Sheet (.dxf)").clicked() {
                                                         pending_wb_op = Some("draw_dxf");
                                                     }
                                                 });
@@ -1323,12 +1335,12 @@ impl StudioApp {
                                                         self.eng.cam.mode = CamSubMode::Surface3Axis;
                                                         pending_wb_op = Some("cam_setup");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamMill, Some(IconAccent::Orange), "2.5D Pocket", !self.eng.cam.setup_view_open && self.eng.cam.mode == CamSubMode::Pocket25D, "Generate 2.5D Pocket Clearing Toolpath").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamPocket, Some(IconAccent::Orange), "2.5D Pocket", !self.eng.cam.setup_view_open && self.eng.cam.mode == CamSubMode::Pocket25D, "Generate 2.5D Pocket Clearing Toolpath").clicked() {
                                                         self.eng.cam.setup_view_open = false;
                                                         self.eng.cam.mode = CamSubMode::Pocket25D;
                                                         pending_wb_op = Some("cam_gen");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamMill, Some(IconAccent::Gold), "3+2 5-Axis", !self.eng.cam.setup_view_open && self.eng.cam.mode == CamSubMode::Indexed5Axis, "Generate Indexed 3+2 5-Axis Toolpath").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamFiveAxis, Some(IconAccent::Gold), "3+2 5-Axis", !self.eng.cam.setup_view_open && self.eng.cam.mode == CamSubMode::Indexed5Axis, "Generate Indexed 3+2 5-Axis Toolpath").clicked() {
                                                         self.eng.cam.setup_view_open = false;
                                                         self.eng.cam.mode = CamSubMode::Indexed5Axis;
                                                         pending_wb_op = Some("cam_gen");
@@ -1337,7 +1349,7 @@ impl StudioApp {
                                                         self.eng.cam.mode = CamSubMode::Additive3DPrint;
                                                         pending_wb_op = Some("cam_gen");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatSave, Some(IconAccent::Blue), "Post G-Code", false, "Export Post-Processed Multi-Op ISO G-Code (.nc / .gcode)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ExportFile, Some(IconAccent::Blue), "Post G-Code", false, "Export Post-Processed Multi-Op ISO G-Code (.nc / .gcode)").clicked() {
                                                         pending_wb_op = Some("cam_gcode");
                                                     }
                                                 });
@@ -1345,7 +1357,7 @@ impl StudioApp {
                                             RibbonTab::Fea => {
                                                 ribbon_group(ui, &theme, None, "Finite Element & Generative", &mut open_group, &mut open_x, |ui| {
                                                     let fix_on = self.eng.fea.bc_pick_mode == crate::workbenches::FeaBcPickMode::FixedSupport;
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::PushPull, Some(IconAccent::Green), "Pick Fixed", fix_on, "Click 3D faces to assign Fixed Support clamps").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FeaFixed, Some(IconAccent::Green), "Pick Fixed", fix_on, "Click 3D faces to assign Fixed Support clamps").clicked() {
                                                         self.eng.fea.bc_pick_mode = if fix_on {
                                                             crate::workbenches::FeaBcPickMode::None
                                                         } else {
@@ -1356,7 +1368,7 @@ impl StudioApp {
                                                         self.eng.fea.bc_pick_mode,
                                                         crate::workbenches::FeaBcPickMode::PressureLoad | crate::workbenches::FeaBcPickMode::ForceLoad
                                                     );
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Draft, Some(IconAccent::Orange), "Pick Load", load_on, "Click 3D faces to apply Surface Pressure or Force Traction").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FeaLoad, Some(IconAccent::Orange), "Pick Load", load_on, "Click 3D faces to apply Surface Pressure or Force Traction").clicked() {
                                                         self.eng.fea.bc_pick_mode = if load_on {
                                                             crate::workbenches::FeaBcPickMode::None
                                                         } else {
@@ -1367,7 +1379,7 @@ impl StudioApp {
                                                         self.eng.fea.mode = FeaSubMode::StaticModal;
                                                         pending_wb_op = Some("fea_static");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FeaMesh, Some(IconAccent::Orange), "Thermal", self.eng.fea.mode == FeaSubMode::Thermal, "Solve Steady-State 3D Fourier Heat & Coupled Thermo-Mechanical").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FeaThermal, Some(IconAccent::Orange), "Thermal", self.eng.fea.mode == FeaSubMode::Thermal, "Solve Steady-State 3D Fourier Heat & Coupled Thermo-Mechanical").clicked() {
                                                         self.eng.fea.mode = FeaSubMode::Thermal;
                                                         pending_wb_op = Some("fea_thermal");
                                                     }
@@ -1375,7 +1387,7 @@ impl StudioApp {
                                                         self.eng.fea.mode = FeaSubMode::TopOpt;
                                                         pending_wb_op = Some("fea_simp");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SdfMesh, Some(IconAccent::Green), "To B-Rep", false, "Export Taubin-Smoothed SIMP TopOpt as Editable B-Rep Solid").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MeshToBrep, Some(IconAccent::Green), "To B-Rep", false, "Export Taubin-Smoothed SIMP TopOpt as Editable B-Rep Solid").clicked() {
                                                         pending_wb_op = Some("fea_insert_brep");
                                                     }
                                                 });
@@ -1391,13 +1403,13 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::MoldSplit, Some(IconAccent::Orange), "Mold & Feat", false, "Recognize Holes/Fillets & Draft/Moldability").clicked() {
                                                         pending_wb_op = Some("insp_mold");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatDisplay, Some(IconAccent::Green), "Draft Map", self.shader_mode == 11, "Toggle Real-Time GPU Mold Draft Angle Map (+Z Pull)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::DraftMap, Some(IconAccent::Green), "Draft Map", self.shader_mode == 11, "Toggle Real-Time GPU Mold Draft Angle Map (+Z Pull)").clicked() {
                                                         pending_action = Some("sh_11");
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Remesh, Some(IconAccent::Blue), "Remesh", false, "Run Botsch–Kobbelt Isotropic Remeshing").clicked() {
                                                         pending_wb_op = Some("insp_remesh");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CurvatureComb, Some(IconAccent::Violet), "Rep Colors", self.shader_mode == 6, "Toggle Geometry Rep Type Colors (T)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::RepColors, Some(IconAccent::Violet), "Rep Colors", self.shader_mode == 6, "Toggle Geometry Rep Type Colors (T)").clicked() {
                                                         pending_action = Some("toggle_rep");
                                                     }
                                                 });
@@ -1639,19 +1651,19 @@ impl StudioApp {
                             }
                         }
                         "Analyze" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::MeasureDist, "Class-A Seam Continuity Check (G0–G3)", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::ContinuityCheck, "Class-A Seam Continuity Check (G0–G3)", "") {
                                 *pending_action = Some("class_a_analyze");
                             }
                             if dropdown_cmd_row(ui, theme, StudioIcon::CurvatureComb, "Toggle 3D Curvature Combs", "") {
                                 *pending_action = Some("toggle_combs");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::FlatWireframe, "Toggle Parametric U/V Iso-Grid", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::IsoGrid, "Toggle Parametric U/V Iso-Grid", "") {
                                 *pending_action = Some("toggle_iso_grid");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Zebra Reflection Stripes", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::ZebraStripes, "Zebra Reflection Stripes", "") {
                                 *pending_action = Some("sh_1");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::DrawingHlr, "Isophote Reflection Contours", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Isophotes, "Isophote Reflection Contours", "") {
                                 *pending_action = Some("sh_12");
                             }
                             if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Gaussian Curvature K", "") {
@@ -1663,8 +1675,11 @@ impl StudioApp {
                             if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Max Principal Curvature κ", "") {
                                 *pending_action = Some("sh_10");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::MoldSplit, "Mold Draft Angle (+Z Pull)", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::DraftMap, "Mold Draft Angle (+Z Pull)", "") {
                                 *pending_action = Some("sh_11");
+                            }
+                            if dropdown_cmd_row(ui, theme, StudioIcon::RepColors, "Geometry Rep Colors (T)", "T") {
+                                *pending_action = Some("toggle_rep");
                             }
                             if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Reset Studio Shading", "") {
                                 *pending_action = Some("sh_0");

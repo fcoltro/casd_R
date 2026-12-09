@@ -3911,17 +3911,33 @@ mod tests {
     fn solidcraft_shell_65_hidpi_icons_fonts_four_themes_ribbon_tabs_and_auto_inspector() {
         use crate::svg_icons::{StudioIcon, rasterize_icon};
 
-        // 1. Verify all 65 original tiny-skia CAD & monochrome icons rasterize cleanly in Dark & Light
+        // 1. Verify all 94 original tiny-skia CAD & monochrome icons rasterize cleanly in Dark & Light
+        assert_eq!(StudioIcon::ALL.len(), 94);
         for icon in StudioIcon::ALL {
             for dark in [false, true] {
-                let img = rasterize_icon(icon, icon.default_accent(), dark, 48);
-                assert_eq!(img.resolution(), [48, 48]);
+                let img = rasterize_icon(icon, icon.default_accent(), dark, 64);
+                assert_eq!(img.resolution(), [64, 64]);
                 let non_empty = img.pixels().iter().filter(|p| p.a() > 20).count();
                 assert!(
-                    non_empty >= 32,
+                    non_empty >= 48,
                     "StudioIcon::{icon:?} (dark={dark}) rendered too few opaque pixels ({non_empty})"
                 );
             }
+        }
+        // Verify previously-shared & newly dedicated CAD icons render distinct artwork
+        for (a, b) in [
+            (StudioIcon::AetherMark, StudioIcon::WorkspaceDesign),
+            (StudioIcon::ClassA, StudioIcon::CoonsSquare),
+            (StudioIcon::CamMill, StudioIcon::CamPocket),
+            (StudioIcon::CamMill, StudioIcon::CamFiveAxis),
+            (StudioIcon::FeaMesh, StudioIcon::FeaThermal),
+            (StudioIcon::ZebraStripes, StudioIcon::Isophotes),
+            (StudioIcon::SketchRect, StudioIcon::Box),
+            (StudioIcon::SketchArc, StudioIcon::Spline),
+        ] {
+            let ia = rasterize_icon(a, a.default_accent(), true, 64);
+            let ib = rasterize_icon(b, b.default_accent(), true, 64);
+            assert_ne!(ia.pixels(), ib.pixels(), "Icons {a:?} and {b:?} must render distinct artwork");
         }
 
         // 2. Auto-hiding Right Inspector stays hidden when idle in Modeling, pops open on selection/tool/workbench

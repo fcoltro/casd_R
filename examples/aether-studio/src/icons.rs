@@ -268,17 +268,20 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Col
             ));
         }
         CadIcon::Folder => {
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    pt(0.14, 0.24),
-                    pt(0.42, 0.24),
-                    pt(0.50, 0.34),
-                    pt(0.86, 0.34),
-                    pt(0.86, 0.80),
-                    pt(0.14, 0.80),
-                ],
-                st,
+            let pts = vec![
+                pt(0.14, 0.24),
+                pt(0.42, 0.24),
+                pt(0.50, 0.34),
+                pt(0.86, 0.34),
+                pt(0.86, 0.80),
+                pt(0.14, 0.80),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                vec![pt(0.14, 0.36), pt(0.86, 0.36), pt(0.86, 0.80), pt(0.14, 0.80)],
+                color.gamma_multiply(0.18),
+                Stroke::NONE,
             ));
+            painter.add(egui::Shape::closed_line(pts, st));
         }
         CadIcon::Pie => {
             let rad = side * 0.34;
@@ -299,10 +302,12 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Col
             ));
         }
         CadIcon::Sketch => {
-            painter.line_segment([pt(0.22, 0.78), pt(0.72, 0.28)], st);
-            painter.line_segment([pt(0.64, 0.20), pt(0.80, 0.36)], st);
-            painter.add(egui::Shape::line(
-                vec![pt(0.18, 0.82), pt(0.24, 0.66), pt(0.34, 0.76), pt(0.18, 0.82)],
+            // Crisp technical drafting pencil with filled nib
+            painter.line_segment([pt(0.24, 0.76), pt(0.72, 0.28)], st);
+            painter.line_segment([pt(0.62, 0.18), pt(0.82, 0.38)], st);
+            painter.add(egui::Shape::convex_polygon(
+                vec![pt(0.16, 0.84), pt(0.23, 0.65), pt(0.35, 0.77)],
+                color.gamma_multiply(0.35),
                 st,
             ));
         }
@@ -372,10 +377,15 @@ pub fn icon_button(
             .rect(rect, CornerRadius::same(5), bg, border, egui::StrokeKind::Inside);
         let fg = if active {
             theme.accent_ink
+        } else if let Some(t) = tint {
+            theme.readable_accent(t)
+        } else if hovered {
+            theme.text
         } else {
-            tint.unwrap_or(if hovered { theme.text } else { theme.muted })
+            theme.muted
         };
-        paint_icon(ui.painter(), rect.shrink(size * 0.20), icon, fg, 1.45);
+        let stroke_w = (size * 0.082).clamp(1.25, 1.75);
+        paint_icon(ui.painter(), rect.shrink(size * 0.20), icon, fg, stroke_w);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip)
@@ -473,13 +483,13 @@ pub fn icon_label_button(
         let icon_col = if active {
             theme.accent_ink
         } else if let Some(a) = accent {
-            a
+            theme.readable_accent(a)
         } else if hovered {
             theme.text
         } else {
             theme.muted
         };
-        paint_icon(ui.painter(), icon_rect, icon, icon_col, 1.4);
+        paint_icon(ui.painter(), icon_rect, icon, icon_col, 1.45);
         let text_pos = Pos2::new(
             icon_rect.right() + gap,
             rect.center().y - galley.size().y * 0.5,

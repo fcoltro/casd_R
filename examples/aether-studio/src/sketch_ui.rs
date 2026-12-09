@@ -3557,13 +3557,13 @@ pub fn show_sketch_hud(
                                         let row = ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 2.0;
                                             let create_tools: [(SketchTool, StudioIcon, Option<IconAccent>, &str, &str); 7] = [
-                                                (SketchTool::Select,     StudioIcon::Move,        Some(IconAccent::Blue),  "Select",  "Select / Drag Entities (V)"),
-                                                (SketchTool::Line,       StudioIcon::LinePoly,    Some(IconAccent::Green), "Line",    "2-Point Line Chain (L)"),
-                                                (SketchTool::RectCorner, StudioIcon::Box,         Some(IconAccent::Green), "Rect",    "2-Point / Center Rectangle (R)"),
-                                                (SketchTool::Circle,     StudioIcon::Circle,      Some(IconAccent::Green), "Circle",  "Center-Radius Circle (C)"),
-                                                (SketchTool::Arc3Pt,     StudioIcon::Spline,      Some(IconAccent::Teal),  "Arc",     "3-Point Circular Arc (A)"),
-                                                (SketchTool::Slot,       StudioIcon::Slot,        Some(IconAccent::Teal),  "Slot",    "Center-to-Center Slot (S)"),
-                                                (SketchTool::Polygon,    StudioIcon::CoonsSquare, Some(IconAccent::Teal),  "Polygon", "Regular N-Sided Polygon (P)"),
+                                                (SketchTool::Select,     StudioIcon::SelectCursor,  Some(IconAccent::Blue),  "Select",  "Select / Drag Entities (V)"),
+                                                (SketchTool::Line,       StudioIcon::LinePoly,      Some(IconAccent::Green), "Line",    "2-Point Line Chain (L)"),
+                                                (SketchTool::RectCorner, StudioIcon::SketchRect,    Some(IconAccent::Green), "Rect",    "2-Point / Center Rectangle (R)"),
+                                                (SketchTool::Circle,     StudioIcon::Circle,        Some(IconAccent::Green), "Circle",  "Center-Radius Circle (C)"),
+                                                (SketchTool::Arc3Pt,     StudioIcon::SketchArc,     Some(IconAccent::Teal),  "Arc",     "3-Point Circular Arc (A)"),
+                                                (SketchTool::Slot,       StudioIcon::Slot,          Some(IconAccent::Teal),  "Slot",    "Center-to-Center Slot (S)"),
+                                                (SketchTool::Polygon,    StudioIcon::SketchPolygon, Some(IconAccent::Teal),  "Polygon", "Regular N-Sided Polygon (P)"),
                                             ];
                                             for (t, ico, acc, lbl, tip) in create_tools {
                                                 let active = st.tool == t
@@ -3587,28 +3587,28 @@ pub fn show_sketch_hud(
                                             if ribbon_tool_btn(ui, theme, StudioIcon::Fillet, Some(IconAccent::Gold), "Fillet", st.tool == SketchTool::Fillet, "2D Corner Fillet (F)").clicked() {
                                                 st.set_tool(SketchTool::Fillet);
                                             }
-                                            if ribbon_tool_btn(ui, theme, StudioIcon::PlaneCut, Some(IconAccent::Orange), "Trim", st.tool == SketchTool::Trim, "Trim Segment (T)").clicked() {
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::SketchTrim, Some(IconAccent::Orange), "Trim", st.tool == SketchTool::Trim, "Trim Segment (T)").clicked() {
                                                 st.set_tool(SketchTool::Trim);
                                             }
-                                            if ribbon_tool_btn(ui, theme, StudioIcon::Shell, Some(IconAccent::Teal), "Offset", st.tool == SketchTool::Offset, "Offset Closed Profile (O)").clicked() {
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::SketchOffset, Some(IconAccent::Teal), "Offset", st.tool == SketchTool::Offset, "Offset Closed Profile (O)").clicked() {
                                                 st.set_tool(SketchTool::Offset);
                                             }
                                             if ribbon_tool_btn(ui, theme, StudioIcon::Mirror, Some(IconAccent::Teal), "Mirror", false, "Mirror Across Centerline / Y Axis (M)").clicked() {
                                                 st.apply_mirror_entities();
                                             }
-                                            if ribbon_tool_btn(ui, theme, StudioIcon::DrawingHlr, Some(IconAccent::Violet), "Project", st.tool == SketchTool::Project, "Project 3D Edge, Curve or Face onto Sketch (U)").clicked() {
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::SketchProject, Some(IconAccent::Violet), "Project", st.tool == SketchTool::Project, "Project 3D Edge, Curve or Face onto Sketch (U)").clicked() {
                                                 st.set_tool(SketchTool::Project);
                                             }
                                             if ribbon_tool_btn(ui, theme, StudioIcon::Array, Some(IconAccent::Blue), "Lin Pat", st.tool == SketchTool::LinearPattern, "2D Rectangular / Linear Sketch Pattern").clicked() {
                                                 st.set_tool(SketchTool::LinearPattern);
                                             }
-                                            if ribbon_tool_btn(ui, theme, StudioIcon::Rotate, Some(IconAccent::Blue), "Circ Pat", st.tool == SketchTool::CircularPattern, "2D Circular Sketch Pattern").clicked() {
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::CircularPattern, Some(IconAccent::Blue), "Circ Pat", st.tool == SketchTool::CircularPattern, "2D Circular Sketch Pattern").clicked() {
                                                 st.set_tool(SketchTool::CircularPattern);
                                             }
                                             if ribbon_tool_btn(ui, theme, StudioIcon::MeasureDist, Some(IconAccent::Gold), "Dim", st.tool == SketchTool::Dimension, "Smart Driving / =fx Dimension (D)").clicked() {
                                                 st.set_tool(SketchTool::Dimension);
                                             }
-                                            if ribbon_tool_btn(ui, theme, StudioIcon::CurvatureComb, Some(IconAccent::Orange), "Constr", st.construction_mode, "Toggle Construction / Centerline Geometry (X)").clicked() {
+                                            if ribbon_tool_btn(ui, theme, StudioIcon::ConstructionLine, Some(IconAccent::Orange), "Constr", st.construction_mode, "Toggle Construction / Centerline Geometry (X)").clicked() {
                                                 st.apply_constraint_kind("constr");
                                             }
                                         });
