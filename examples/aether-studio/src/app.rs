@@ -3422,6 +3422,12 @@ impl StudioApp {
 impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        static FOCUS_ONCE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(true);
+        if FOCUS_ONCE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         self.popover_opened_this_frame = false;
         self.context_menu_opened_this_frame = false;
         self.clear_expired_toast();

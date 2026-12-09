@@ -1,3 +1,5 @@
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+
 mod app;
 mod camera;
 mod document;
@@ -24,7 +26,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Aether Studio — Pure-Rust CAD / CAE / CAM")
             .with_inner_size([1480.0, 920.0])
-            .with_min_inner_size([1024.0, 640.0]),
+            .with_min_inner_size([1024.0, 640.0])
+            .with_active(true),
         ..eframe::NativeOptions::default()
     };
 
