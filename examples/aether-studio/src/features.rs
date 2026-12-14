@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use kernel_brep::{PersistentEdgeRef, PersistentFaceRef};
 use kernel_geom::Axis3;
 use kernel_math::DVec2;
 
@@ -207,6 +208,60 @@ pub enum FeatureRecipe {
     },
 }
 
+/// Compact Persistent Topological Naming (TNP) resolution telemetry captured on each rebuild.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TnpResolutionSummary {
+    pub total_refs: usize,
+    pub exact_tag: usize,
+    pub dag_descendant: usize,
+    pub semantic_geo: usize,
+    pub unresolved: usize,
+    pub rebound_count: usize,
+    pub detail: String,
+}
+
+impl TnpResolutionSummary {
+    pub fn captured(faces: usize, edges: usize) -> Self {
+        let total = faces + edges;
+        let detail = if total == 0 {
+            String::new()
+        } else {
+            format!("Tracked {total} ref(s) via ProvenanceDag")
+        };
+        Self {
+            total_refs: total,
+            exact_tag: total,
+            dag_descendant: 0,
+            semantic_geo: 0,
+            unresolved: 0,
+            rebound_count: 0,
+            detail,
+        }
+    }
+
+    pub fn has_rebound(&self) -> bool {
+        self.rebound_count > 0 || self.dag_descendant > 0 || self.semantic_geo > 0
+    }
+
+    pub fn has_unresolved(&self) -> bool {
+        self.unresolved > 0
+    }
+
+    /// Returns `(short_tag, is_rebound, is_warning)` for Feature Tree badges.
+    pub fn badge(&self) -> Option<(&'static str, bool, bool)> {
+        if self.total_refs == 0 {
+            return None;
+        }
+        if self.unresolved > 0 {
+            Some(("TNP ⚠", false, true))
+        } else if self.has_rebound() {
+            Some(("TNP ↻", true, false))
+        } else {
+            Some(("TNP ✓", false, false))
+        }
+    }
+}
+
 /// Single editable node in the document's parametric history tree.
 #[derive(Debug, Clone)]
 pub struct ParametricFeature {
@@ -217,6 +272,12 @@ pub struct ParametricFeature {
     pub recipe: FeatureRecipe,
     /// Symbolic `fx` expression bindings keyed by parameter name (`"w"`, `"radius"`, `"thickness"`, etc.).
     pub bindings: BTreeMap<String, String>,
+    /// Scale-invariant persistent topological face references (`ProvenanceDag` + geometric fallback).
+    pub face_refs: Vec<PersistentFaceRef>,
+    /// Scale-invariant persistent topological edge references (`{face_a, face_b}` pair + geometry).
+    pub edge_refs: Vec<PersistentEdgeRef>,
+    /// Live TNP resolution diagnostic summary from the most recent parametric rebuild.
+    pub tnp_summary: TnpResolutionSummary,
     pub status: FeatureStatus,
 }
 

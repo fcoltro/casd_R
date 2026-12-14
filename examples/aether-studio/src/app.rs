@@ -528,6 +528,106 @@ impl StudioApp {
         (ok, err)
     }
 
+    /// Activates a named Design Configuration from the Part Family Table, applying its `fx`
+    /// formula overrides & feature suppression matrix, rebuilding via Persistent Topological
+    /// Naming (`ProvenanceDag`), updating Title Block part number, and refreshing the 3D scene.
+    pub fn activate_configuration(&mut self, cfg_id: u64) {
+        match self
+            .eng
+            .configs
+            .apply_to_workspace(cfg_id, &mut self.doc, &mut self.eng.formulas)
+        {
+            Ok((_, err)) => {
+                let pn = self.eng.configs.active_part_number().to_string();
+                if !pn.is_empty() {
+                    self.eng.drawing.annotations.title_block.part_number = pn;
+                }
+                self.sync_doc_changed();
+                self.set_toast(self.eng.configs.last_status.clone(), err > 0);
+            }
+            Err(e) => self.set_toast(e, true),
+        }
+    }
+
+    /// Evaluates every configuration in the Part Family Table so mass, volume, and build health
+    /// can be compared side-by-side, restoring the active variant afterward.
+    pub fn evaluate_all_configurations(&mut self) {
+        match self
+            .eng
+            .configs
+            .evaluate_all(&mut self.doc, &mut self.eng.formulas)
+        {
+            Ok(msg) => {
+                self.sync_doc_changed();
+                self.set_toast(msg, false);
+            }
+            Err(e) => self.set_toast(e, true),
+        }
+    }
+
+    /// Exports the Design Configurations / Part Family Table to a spreadsheet CSV file.
+    pub fn export_design_table_csv_dialog(&mut self) {
+        let csv = self
+            .eng
+            .configs
+            .export_csv(&self.eng.formulas, &self.doc.features);
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name("aether_design_table.csv")
+            .add_filter("Design Table CSV (.csv)", &["csv"])
+            .save_file()
+        {
+            match std::fs::write(&path, csv) {
+                Ok(()) => self.set_toast(format!("Exported Design Table CSV to {}", path.display()), false),
+                Err(e) => self.set_toast(format!("Failed exporting Design Table CSV: {e}"), true),
+            }
+        }
+    }
+
+    /// Imports Part Family configurations from a spreadsheet CSV file and refreshes the active variant.
+    pub fn import_design_table_csv_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Design Table CSV (.csv)", &["csv"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => match self.eng.configs.import_csv(&text) {
+                    Ok(n) => {
+                        self.set_toast(
+                            format!("Imported {n} configuration(s) from {}", path.display()),
+                            false,
+                        );
+                    }
+                    Err(e) => self.set_toast(e, true),
+                },
+                Err(e) => self.set_toast(format!("Failed reading CSV: {e}"), true),
+            }
+        }
+    }
+
+    /// Batch exports every variant in the Design Table as STEP AP242 or Binary STL into a chosen folder.
+    pub fn batch_export_configs_dialog(&mut self, fmt: crate::configs::BatchExportFormat) {
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title(format!("Select Folder for Batch {} Export", fmt.label()))
+            .pick_folder()
+        {
+            match self.eng.configs.batch_export_to_dir(
+                &dir,
+                fmt,
+                &mut self.doc,
+                &mut self.eng.formulas,
+            ) {
+                Ok((n, _)) => {
+                    self.sync_doc_changed();
+                    self.set_toast(
+                        format!("Batch exported {n} {} file(s) to {}", fmt.label(), dir.display()),
+                        n == 0,
+                    );
+                }
+                Err(e) => self.set_toast(e, true),
+            }
+        }
+    }
+
     /// Opens the Right Context Inspector in Edit Feature mode for the specified feature ID.
     pub fn open_feature_editor(&mut self, feat_id: u64) {
         self.cancel_modal(true);
@@ -4633,6 +4733,9 @@ mod tests {
                 segments: 8,
             },
             bindings: std::collections::BTreeMap::new(),
+            face_refs: Vec::new(),
+            edge_refs: Vec::new(),
+            tnp_summary: crate::features::TnpResolutionSummary::default(),
             status: FeatureStatus::Ok,
         });
         let (ok_err, err_cnt) = app.rebuild_parametric_features();
@@ -6149,6 +6252,209 @@ mod tests {
                 app.show_outliner(&c);
             });
             assert!(!out.shapes.is_empty(), "Narrow RibbonTab::{tab:?} + empty Outliner must emit shapes");
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn milestone13_persistent_tnp_survives_topology_shifts_and_multi_variant_design_configurations_table() {
+        use crate::configs::{BatchExportFormat, ConfigurationTableState};
+        use crate::features::FeatureRecipe;
+        use crate::project_io::encode_project_v4_bytes;
+
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
+
+        // 1. Build a parametric Box driven by fx Formula Sheet variables (base_w=40, base_d=25, wall_t=2.0)
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":6.0,"d":4.0,"h":3.0,"x":0,"y":0,"z":0}"#, false));
+        let box_id = app.doc.bodies.last().unwrap().id;
+        app.doc.features[0].bindings.insert("w".into(), "base_w * 0.15".into());
+        app.doc.features[0].bindings.insert("d".into(), "base_d * 0.16".into());
+        app.doc.features[0].bindings.insert("h".into(), "wall_t * 1.5".into());
+
+        // Find the top +X edge (z=3, x=3) and top +Z face on the Box
+        let (top_edge_idx, top_face_idx) = match &app.doc.bodies[0].kind {
+            BodyKind::SolidBRep { brep, solid } => {
+                let edges = brep.extract_edges(*solid);
+                let ei = edges
+                    .iter()
+                    .position(|e| {
+                        let m = (e.start + e.end) * 0.5;
+                        m.z > 2.5 && m.x > 2.5
+                    })
+                    .expect("top +X edge");
+                let fi = brep
+                    .solids
+                    .get(*solid)
+                    .unwrap()
+                    .faces
+                    .iter()
+                    .position(|&fid| brep.faces.get(fid).unwrap().normal.z > 0.9)
+                    .expect("top +Z face");
+                (ei, fi)
+            }
+            _ => panic!("expected SolidBRep"),
+        };
+
+        // Apply Fillet on top +X edge & Shell opening the top +Z face -> auto-captures PersistentEdgeRef & PersistentFaceRef!
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"fillet_edges","id":{box_id},"edges":[{top_edge_idx}],"radius":0.35,"segments":8}}"#),
+            false
+        ));
+        assert_eq!(app.doc.features[1].edge_refs.len(), 1, "Fillet must capture PersistentEdgeRef");
+
+        // Re-locate top +Z face index after fillet
+        let top_face_after_fillet = match &app.doc.bodies[0].kind {
+            BodyKind::SolidBRep { brep, solid } => brep
+                .solids
+                .get(*solid)
+                .unwrap()
+                .faces
+                .iter()
+                .position(|&fid| brep.faces.get(fid).unwrap().normal.z > 0.9)
+                .expect("top +Z face after fillet"),
+            _ => panic!("expected SolidBRep"),
+        };
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"shell","id":{box_id},"face_indices":[{top_face_after_fillet}],"thickness":0.25}}"#),
+            false
+        ));
+        assert_eq!(app.doc.features[2].face_refs.len(), 1, "Shell must capture PersistentFaceRef");
+        assert_eq!(app.doc.features[2].face_refs[0].semantic_label, "max_z");
+
+        // 2. Deliberately shift/corrupt raw fallback indices to prove Persistent TNP ignores stale array indices!
+        let wrong_edge = if top_edge_idx == 0 { 1 } else { 0 };
+        let wrong_face = if top_face_after_fillet == 0 { 1 } else { 0 };
+        if let FeatureRecipe::FilletEdges { edges, .. } = &mut app.doc.features[1].recipe {
+            *edges = vec![wrong_edge];
+        }
+        if let FeatureRecipe::Shell { face_indices, .. } = &mut app.doc.features[2].recipe {
+            *face_indices = vec![wrong_face];
+        }
+        app.doc.features[1].edge_refs[0].fallback_index = wrong_edge;
+        app.doc.features[2].face_refs[0].fallback_index = wrong_face;
+        // Also invalidate origin tags to prove scale-invariant Semantic+Geometric resolution works across fresh upstream regens
+        app.doc.features[1].edge_refs[0].face_a.origin_tag = kernel_brep::PersistentTag(888_001);
+        app.doc.features[1].edge_refs[0].face_b.origin_tag = kernel_brep::PersistentTag(888_002);
+        app.doc.features[2].face_refs[0].origin_tag = kernel_brep::PersistentTag(888_003);
+        let _ = top_face_idx;
+
+        let (ok, err) = app.rebuild_parametric_features();
+        assert_eq!((ok, err), (3, 0), "Persistent TNP must cleanly resolve shifted indices with zero errors");
+        assert!(app.doc.features[1].tnp_summary.has_rebound(), "Fillet TNP must report rebind");
+        assert!(app.doc.features[2].tnp_summary.has_rebound(), "Shell TNP must report rebind");
+        assert_eq!(app.doc.features[1].tnp_summary.unresolved, 0);
+        assert_eq!(app.doc.features[2].tnp_summary.unresolved, 0);
+
+        // 3. Multi-Variant Design Configurations / Part Family Table (Compact / Default / Heavy-Duty + Suppression)
+        let gen_msg = app
+            .eng
+            .configs
+            .generate_three_size_family(&app.doc, &app.eng.formulas);
+        assert!(gen_msg.contains("Generated"), "msg={gen_msg}");
+        assert_eq!(app.eng.configs.configs.len(), 3);
+
+        // Suppress Shell feature #3 in Compact variant so Compact stays solid while Heavy-Duty stays hollowed!
+        let shell_feat_id = app.doc.features[2].id;
+        let compact_id = app.eng.configs.configs.iter().find(|c| c.name == "Compact").unwrap().id;
+        let default_id = app.eng.configs.configs.iter().find(|c| c.name == "Default").unwrap().id;
+        let heavy_id = app.eng.configs.configs.iter().find(|c| c.name == "Heavy-Duty").unwrap().id;
+        app.eng
+            .configs
+            .configs
+            .iter_mut()
+            .find(|c| c.id == compact_id)
+            .unwrap()
+            .suppressed_features
+            .insert(shell_feat_id, true);
+
+        app.evaluate_all_configurations();
+        let c_compact = app.eng.configs.configs.iter().find(|c| c.id == compact_id).unwrap();
+        let c_default = app.eng.configs.configs.iter().find(|c| c.id == default_id).unwrap();
+        let c_heavy = app.eng.configs.configs.iter().find(|c| c.id == heavy_id).unwrap();
+        assert_eq!(c_compact.cached_errors, 0);
+        assert_eq!(c_default.cached_errors, 0);
+        assert_eq!(c_heavy.cached_errors, 0);
+        assert!(
+            c_heavy.cached_mass_g.unwrap() > c_default.cached_mass_g.unwrap(),
+            "Heavy-Duty ({:?}g) must outweigh Default ({:?}g)",
+            c_heavy.cached_mass_g,
+            c_default.cached_mass_g
+        );
+
+        // Switching to Heavy-Duty updates Title Block Part Number and rebuilds cleanly
+        app.activate_configuration(heavy_id);
+        assert_eq!(app.eng.configs.active_id, heavy_id);
+        assert_eq!(app.eng.drawing.annotations.title_block.part_number, "AETH-100-HD");
+
+        // 4. Design Table CSV Export & Roundtrip Import
+        let csv = app.eng.configs.export_csv(&app.eng.formulas, &app.doc.features);
+        assert!(csv.contains("$base_w") && csv.contains("Heavy-Duty") && csv.contains("AETH-100-SM"));
+        let mut fresh_cfg = ConfigurationTableState::default();
+        fresh_cfg.capture_baseline_formulas(&app.eng.formulas);
+        let imported = fresh_cfg.import_csv(&csv).expect("CSV import");
+        assert_eq!(imported, 3);
+        let imp_compact = fresh_cfg.configs.iter().find(|c| c.name == "Compact").unwrap();
+        assert_eq!(imp_compact.suppressed_features.get(&shell_feat_id), Some(&true));
+
+        // 5. Batch Export All Configurations (STEP AP242 & Binary STL)
+        let batch_dir = std::env::temp_dir().join("aether_m13_batch_configs_test");
+        let _ = std::fs::remove_dir_all(&batch_dir);
+        let (n_step, step_files) = app
+            .eng
+            .configs
+            .batch_export_to_dir(&batch_dir, BatchExportFormat::StepAp242, &mut app.doc, &mut app.eng.formulas)
+            .expect("batch STEP export");
+        assert_eq!(n_step, 3, "Expected 3 STEP files: {step_files:?}");
+        let (n_stl, stl_files) = app
+            .eng
+            .configs
+            .batch_export_to_dir(&batch_dir, BatchExportFormat::BinaryStl, &mut app.doc, &mut app.eng.formulas)
+            .expect("batch STL export");
+        assert_eq!(n_stl, 3, "Expected 3 STL files: {stl_files:?}");
+        assert_eq!(app.eng.configs.active_id, heavy_id, "Batch export must restore active config");
+        let _ = std::fs::remove_dir_all(&batch_dir);
+
+        // 6. .aetherproj v4 Roundtrip Preserves Feature TNP Refs + Design Configurations Table
+        let bytes = encode_project_v4_bytes(
+            &app.doc,
+            &app.cam,
+            &app.named_views,
+            &app.eng.formulas.rows,
+            Some(&app.eng),
+        )
+        .expect("encode v4 with TNP & Configs");
+        let mut reloaded = StudioApp::new_headless();
+        reloaded
+            .load_project_bytes("TnpConfigs", &bytes)
+            .expect("decode v4 with TNP & Configs");
+        assert_eq!(reloaded.eng.configs.configs.len(), 3);
+        assert_eq!(reloaded.eng.configs.active_id, heavy_id);
+        assert_eq!(reloaded.doc.features[1].edge_refs.len(), 1);
+        assert_eq!(reloaded.doc.features[2].face_refs.len(), 1);
+        assert_eq!(reloaded.doc.features[2].face_refs[0].semantic_label, "max_z");
+
+        // 7. Headless egui pass across Design Table window, Browser Features Config switcher & TNP badges, Feature Editor TNP card
+        app.ol_tab = OutlinerTab::Features;
+        app.editing_feature_id = Some(app.doc.features[1].id);
+        app.eng.configs.open = true;
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        for preset in [ThemePreset::DarkSlate, ThemePreset::DaylightStudio] {
+            app.set_theme_preset(preset);
+            apply_studio_preset(&ctx, preset);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let c = ui.ctx().clone();
+                app.show_solidcraft_ribbon(&c);
+                app.show_outliner(&c);
+                app.show_inspector(&c);
+                app.show_engineering_windows(&c);
+            });
+            assert!(!out.shapes.is_empty(), "Milestone 13 UI pass ({preset:?}) must emit shapes cleanly");
             out.textures_delta.clear();
         }
     }

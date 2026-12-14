@@ -5211,6 +5211,7 @@ pub struct EngineeringState {
     pub shortcuts_open: bool,
     pub about_open: bool,
     pub formulas: FormulaSheetState,
+    pub configs: crate::configs::ConfigurationTableState,
     pub sheet_metal: SheetMetalState,
     pub assembly: AssemblyState,
     pub drawing: DrawingState,

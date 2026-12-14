@@ -1190,10 +1190,16 @@ impl StudioApp {
                                                 });
                                                 ribbon_group_divider(ui, &theme);
 
-                                                // Group 5: Measure & Inspect
-                                                ribbon_group(ui, &theme, None, "Inspect", &mut open_group, &mut open_x, |ui| {
+                                                // Group 5: Measure, Formulas & Part Family Configs
+                                                ribbon_group(ui, &theme, None, "Parametric", &mut open_group, &mut open_x, |ui| {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Gold), "Measure", self.measure.active, "3D Point-to-Point Caliper Measure (M)").clicked() {
                                                         pending_action = Some("measure");
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FormulaFx, Some(IconAccent::Teal), "fx Sheet", self.eng.formulas.open, "Open fx Symbolic Formula & Parameter Sheet").clicked() {
+                                                        pending_action = Some("toggle_formulas");
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::BomTable, Some(IconAccent::Blue), "Configs", self.eng.configs.open, "Open Multi-Variant Design Configurations / Part Family Table").clicked() {
+                                                        pending_action = Some("toggle_configs");
                                                     }
                                                 });
                                             }

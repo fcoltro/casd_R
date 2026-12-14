@@ -5,14 +5,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use crate::features::{
-    FeatureRecipe, FeatureStatus, ParametricFeature, is_recordable_feature_op,
+    FeatureRecipe, FeatureStatus, ParametricFeature, TnpResolutionSummary,
+    is_recordable_feature_op,
 };
 use crate::workbenches::FormulaSheetState;
 
 use kernel_brep::{
-    BRep, BooleanOp, FeatureId, SolidId, SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid,
-    boolean_op, create_trimmed_box, create_trimmed_cylinder, create_trimmed_cylinder_with_frame,
-    create_trimmed_sphere, curved_boolean_op, mesh_signed_volume, tessellate_trimmed_solid,
+    BRep, BooleanOp, FeatureId, PersistentEdgeRef, PersistentFaceRef, ResolutionMethod, SolidId,
+    SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid, boolean_op, create_trimmed_box,
+    create_trimmed_cylinder, create_trimmed_cylinder_with_frame, create_trimmed_sphere,
+    curved_boolean_op, mesh_signed_volume, tessellate_trimmed_solid,
 };
 use kernel_class_a::{
     Continuity, FairingLockMask, SurfaceAlignOptions, align_bezier_surface,
@@ -599,6 +601,17 @@ impl StudioDoc {
         name: impl Into<String>,
         recipe: FeatureRecipe,
     ) {
+        self.record_parametric_feature_with_refs(op, name, recipe, Vec::new(), Vec::new());
+    }
+
+    fn record_parametric_feature_with_refs(
+        &mut self,
+        op: &str,
+        name: impl Into<String>,
+        recipe: FeatureRecipe,
+        face_refs: Vec<PersistentFaceRef>,
+        edge_refs: Vec<PersistentEdgeRef>,
+    ) {
         if self.replaying {
             return;
         }
@@ -607,6 +620,7 @@ impl StudioDoc {
         }
         let id = self.next_param_feat_id;
         self.next_param_feat_id += 1;
+        let tnp_summary = TnpResolutionSummary::captured(face_refs.len(), edge_refs.len());
         self.features.push(ParametricFeature {
             id,
             name: name.into(),
@@ -614,8 +628,350 @@ impl StudioDoc {
             suppressed: false,
             recipe,
             bindings: BTreeMap::new(),
+            face_refs,
+            edge_refs,
+            tnp_summary,
             status: FeatureStatus::Ok,
         });
+    }
+
+    /// Captures scale-invariant `PersistentFaceRef` / `PersistentEdgeRef` descriptors for any
+    /// face- or edge-referencing `FeatureRecipe` BEFORE the command mutates its target body.
+    pub fn capture_recipe_tnp_refs(
+        &self,
+        recipe: &FeatureRecipe,
+    ) -> (Vec<PersistentFaceRef>, Vec<PersistentEdgeRef>) {
+        let find_brep = |bid: u64| -> Option<(&BRep, SolidId)> {
+            self.bodies.iter().find(|b| b.id == bid).and_then(|b| match &b.kind {
+                BodyKind::SolidBRep { brep, solid } => Some((brep, *solid)),
+                _ => None,
+            })
+        };
+        match recipe {
+            FeatureRecipe::FilletEdges { body_id, edges, .. }
+            | FeatureRecipe::ChamferEdges { body_id, edges, .. } => {
+                let mut er = Vec::new();
+                if let Some((brep, solid)) = find_brep(*body_id) {
+                    for &ei in edges {
+                        if let Some(r) = brep.capture_edge_ref(solid, ei) {
+                            er.push(r);
+                        }
+                    }
+                }
+                (Vec::new(), er)
+            }
+            FeatureRecipe::PushPull {
+                body_id,
+                face_index,
+                ..
+            }
+            | FeatureRecipe::DraftFace {
+                body_id,
+                face_index,
+                ..
+            }
+            | FeatureRecipe::SketchOnFace {
+                body_id,
+                face_index,
+                ..
+            } => {
+                let mut fr = Vec::new();
+                if let Some((brep, solid)) = find_brep(*body_id)
+                    && let Some(r) = brep.capture_face_ref(solid, *face_index)
+                {
+                    fr.push(r);
+                }
+                (fr, Vec::new())
+            }
+            FeatureRecipe::Shell {
+                body_id,
+                face_indices,
+                ..
+            } => {
+                let mut fr = Vec::new();
+                if let Some((brep, solid)) = find_brep(*body_id) {
+                    for &fi in face_indices {
+                        if let Some(r) = brep.capture_face_ref(solid, fi) {
+                            fr.push(r);
+                        }
+                    }
+                }
+                (fr, Vec::new())
+            }
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// Resolves persistent face/edge references onto the current rebuilt solid right before
+    /// replaying a downstream parametric feature, returning updated `TnpResolutionSummary` or an
+    /// actionable error if a required topological entity vanished.
+    fn resolve_recipe_with_tnp(
+        &self,
+        recipe: &mut FeatureRecipe,
+        face_refs: &[PersistentFaceRef],
+        edge_refs: &[PersistentEdgeRef],
+    ) -> Result<TnpResolutionSummary, (String, TnpResolutionSummary)> {
+        if face_refs.is_empty() && edge_refs.is_empty() {
+            return Ok(TnpResolutionSummary::default());
+        }
+        let find_brep = |bid: u64| -> Option<(&BRep, SolidId)> {
+            self.bodies.iter().find(|b| b.id == bid).and_then(|b| match &b.kind {
+                BodyKind::SolidBRep { brep, solid } => Some((brep, *solid)),
+                _ => None,
+            })
+        };
+
+        let mut summary = TnpResolutionSummary {
+            total_refs: face_refs.len() + edge_refs.len(),
+            ..Default::default()
+        };
+        let mut notes: Vec<String> = Vec::new();
+
+        match recipe {
+            FeatureRecipe::FilletEdges { body_id, edges, .. }
+            | FeatureRecipe::ChamferEdges { body_id, edges, .. }
+                if !edge_refs.is_empty() =>
+            {
+                let Some((brep, solid)) = find_brep(*body_id) else {
+                    summary.unresolved = edge_refs.len();
+                    summary.detail = format!("Target body #{body_id} missing or non-BRep");
+                    return Err((summary.detail.clone(), summary));
+                };
+                let mut resolved_edges: Vec<usize> = Vec::new();
+                for er in edge_refs {
+                    let res = brep.resolve_edge_ref(solid, er);
+                    match res.method {
+                        ResolutionMethod::ExactTag => summary.exact_tag += 1,
+                        ResolutionMethod::ProvenanceDescendant => summary.dag_descendant += 1,
+                        ResolutionMethod::SemanticGeometric => summary.semantic_geo += 1,
+                        ResolutionMethod::FallbackIndex => {}
+                        ResolutionMethod::Unresolved => {
+                            summary.unresolved += 1;
+                            notes.push(format!(
+                                "E#{} ({}/{}) lost",
+                                er.fallback_index,
+                                er.face_a.semantic_label,
+                                er.face_b.semantic_label
+                            ));
+                            continue;
+                        }
+                    }
+                    let indices: Vec<usize> = if !res.matched_indices.is_empty() {
+                        res.matched_indices
+                    } else if let Some(ei) = res.edge_index {
+                        vec![ei]
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(&first_ei) = indices.first()
+                        && (first_ei != er.fallback_index || indices.len() > 1)
+                    {
+                        summary.rebound_count += 1;
+                        notes.push(format!(
+                            "E#{}→{:?} ({})",
+                            er.fallback_index,
+                            indices,
+                            res.method.label()
+                        ));
+                    }
+                    for ei in indices {
+                        if !resolved_edges.contains(&ei) {
+                            resolved_edges.push(ei);
+                        }
+                    }
+                }
+                resolved_edges.sort_unstable();
+                if resolved_edges.is_empty() {
+                    summary.detail = format!(
+                        "TNP: {} edge ref(s) unresolved on body #{body_id} ({})",
+                        summary.unresolved,
+                        notes.join(", ")
+                    );
+                    return Err((summary.detail.clone(), summary));
+                }
+                *edges = resolved_edges;
+            }
+            FeatureRecipe::PushPull {
+                body_id,
+                face_index,
+                ..
+            }
+            | FeatureRecipe::DraftFace {
+                body_id,
+                face_index,
+                ..
+            }
+            | FeatureRecipe::SketchOnFace {
+                body_id,
+                face_index,
+                ..
+            } if !face_refs.is_empty() => {
+                let Some((brep, solid)) = find_brep(*body_id) else {
+                    summary.unresolved = face_refs.len();
+                    summary.detail = format!("Target body #{body_id} missing or non-BRep");
+                    return Err((summary.detail.clone(), summary));
+                };
+                let fr = &face_refs[0];
+                let res = brep.resolve_face_ref(solid, fr);
+                match res.method {
+                    ResolutionMethod::ExactTag => summary.exact_tag += 1,
+                    ResolutionMethod::ProvenanceDescendant => summary.dag_descendant += 1,
+                    ResolutionMethod::SemanticGeometric => summary.semantic_geo += 1,
+                    ResolutionMethod::FallbackIndex => {}
+                    ResolutionMethod::Unresolved => {
+                        summary.unresolved += 1;
+                        summary.detail = format!(
+                            "TNP: face '{}' (F#{}, n=[{:.2},{:.2},{:.2}]) lost on body #{body_id}",
+                            fr.semantic_label,
+                            fr.fallback_index,
+                            fr.normal.x,
+                            fr.normal.y,
+                            fr.normal.z
+                        );
+                        return Err((summary.detail.clone(), summary));
+                    }
+                }
+                if let Some(new_idx) = res.face_index {
+                    if new_idx != fr.fallback_index {
+                        summary.rebound_count += 1;
+                        notes.push(format!(
+                            "F#{}→F#{} ({})",
+                            fr.fallback_index,
+                            new_idx,
+                            res.method.label()
+                        ));
+                    }
+                    *face_index = new_idx;
+                }
+            }
+            FeatureRecipe::Shell {
+                body_id,
+                face_indices,
+                ..
+            } if !face_refs.is_empty() => {
+                let Some((brep, solid)) = find_brep(*body_id) else {
+                    summary.unresolved = face_refs.len();
+                    summary.detail = format!("Target body #{body_id} missing or non-BRep");
+                    return Err((summary.detail.clone(), summary));
+                };
+                let mut resolved_faces: Vec<usize> = Vec::new();
+                for fr in face_refs {
+                    let res = brep.resolve_face_ref(solid, fr);
+                    match res.method {
+                        ResolutionMethod::ExactTag => summary.exact_tag += 1,
+                        ResolutionMethod::ProvenanceDescendant => summary.dag_descendant += 1,
+                        ResolutionMethod::SemanticGeometric => summary.semantic_geo += 1,
+                        ResolutionMethod::FallbackIndex => {}
+                        ResolutionMethod::Unresolved => {
+                            summary.unresolved += 1;
+                            notes.push(format!("F#{} ({}) lost", fr.fallback_index, fr.semantic_label));
+                            continue;
+                        }
+                    }
+                    let idxs = if !res.split_indices.is_empty() {
+                        res.split_indices
+                    } else if let Some(fi) = res.face_index {
+                        vec![fi]
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(&first_fi) = idxs.first()
+                        && (first_fi != fr.fallback_index || idxs.len() > 1)
+                    {
+                        summary.rebound_count += 1;
+                        notes.push(format!(
+                            "F#{}→{:?} ({})",
+                            fr.fallback_index,
+                            idxs,
+                            res.method.label()
+                        ));
+                    }
+                    for fi in idxs {
+                        if !resolved_faces.contains(&fi) {
+                            resolved_faces.push(fi);
+                        }
+                    }
+                }
+                resolved_faces.sort_unstable();
+                if resolved_faces.is_empty() {
+                    summary.detail = format!(
+                        "TNP: {} open shell face ref(s) unresolved on body #{body_id}",
+                        summary.unresolved
+                    );
+                    return Err((summary.detail.clone(), summary));
+                }
+                *face_indices = resolved_faces;
+            }
+            _ => {}
+        }
+
+        summary.detail = if !notes.is_empty() {
+            format!("TNP rebound: {}", notes.join("; "))
+        } else if summary.dag_descendant > 0 {
+            format!("TNP DAG Split ({}/{})", summary.dag_descendant, summary.total_refs)
+        } else if summary.semantic_geo > 0 {
+            format!("TNP Semantic+Geo ({}/{})", summary.semantic_geo, summary.total_refs)
+        } else {
+            format!("TNP Exact DAG ({}/{})", summary.exact_tag, summary.total_refs)
+        };
+        Ok(summary)
+    }
+
+    /// Re-captures persistent face/edge references for an existing feature from newly picked
+    /// face/edge indices on the target body, then regenerates downstream features.
+    pub fn rebind_feature_tnp_refs(
+        &mut self,
+        feat_id: u64,
+        new_body_id: Option<u64>,
+        face_indices: &[usize],
+        edge_indices: &[usize],
+        formulas: &FormulaSheetState,
+    ) -> Result<(usize, usize), String> {
+        let Some(pos) = self.features.iter().position(|f| f.id == feat_id) else {
+            return Err(format!("Feature #{feat_id} not found"));
+        };
+        let mut updated_recipe = self.features[pos].recipe.clone();
+        match &mut updated_recipe {
+            FeatureRecipe::FilletEdges { body_id, edges, .. }
+            | FeatureRecipe::ChamferEdges { body_id, edges, .. } => {
+                if edge_indices.is_empty() {
+                    return Err("Select one or more edges on the target body to rebind".into());
+                }
+                if let Some(bid) = new_body_id {
+                    *body_id = bid;
+                }
+                *edges = edge_indices.to_vec();
+            }
+            FeatureRecipe::PushPull { body_id, face_index, .. }
+            | FeatureRecipe::DraftFace { body_id, face_index, .. }
+            | FeatureRecipe::SketchOnFace { body_id, face_index, .. } => {
+                let Some(&fi) = face_indices.first() else {
+                    return Err("Select a face on the target body to rebind".into());
+                };
+                if let Some(bid) = new_body_id {
+                    *body_id = bid;
+                }
+                *face_index = fi;
+            }
+            FeatureRecipe::Shell { body_id, face_indices: fi_list, .. } => {
+                if face_indices.is_empty() {
+                    return Err("Select an open face on the target body to rebind Shell".into());
+                }
+                if let Some(bid) = new_body_id {
+                    *body_id = bid;
+                }
+                *fi_list = face_indices.to_vec();
+            }
+            _ => {
+                return Err("Selected feature does not reference topological faces or edges".into());
+            }
+        }
+        let (f_refs, e_refs) = self.capture_recipe_tnp_refs(&updated_recipe);
+        self.push_feature_edit_undo("tnp_rebind", format!("Rebind TNP '{}'", self.features[pos].name));
+        self.features[pos].recipe = updated_recipe;
+        self.features[pos].face_refs = f_refs;
+        self.features[pos].edge_refs = e_refs;
+        Ok(self.rebuild_features(formulas))
     }
 
     /// Deterministically replays all active parametric features from the base seed snapshot,
@@ -655,7 +1011,20 @@ impl StudioDoc {
                 continue;
             }
 
-            let recipe = self.features[idx].recipe.clone();
+            let mut recipe = self.features[idx].recipe.clone();
+            let face_refs = self.features[idx].face_refs.clone();
+            let edge_refs = self.features[idx].edge_refs.clone();
+            let tnp_summary = match self.resolve_recipe_with_tnp(&mut recipe, &face_refs, &edge_refs) {
+                Ok(sum) => sum,
+                Err((err_msg, sum)) => {
+                    self.features[idx].tnp_summary = sum;
+                    self.features[idx].status = FeatureStatus::Error(err_msg);
+                    err_count += 1;
+                    continue;
+                }
+            };
+            self.features[idx].tnp_summary = tnp_summary;
+
             let saved_bodies = self.bodies.clone();
             let saved_next_id = self.next_id;
             let saved_next_feat = self.next_feature;
@@ -1225,16 +1594,25 @@ impl StudioDoc {
     }
 
     /// Executes a JSON direct-modeling command from the Aether Studio frontend and records
-    /// it into the live Parametric Feature Tree.
+    /// it into the live Parametric Feature Tree with captured Persistent Topological Naming refs.
     pub fn execute_command(&mut self, json: &str) -> Result<String, String> {
         let op = json_str(json, "op", "");
+        let pre_capture = if !self.replaying
+            && !matches!(op.as_str(), "undo" | "redo" | "preset")
+            && is_recordable_feature_op(&op)
+        {
+            let recipe = FeatureRecipe::from_command_json(&op, json);
+            let (fr, er) = self.capture_recipe_tnp_refs(&recipe);
+            Some((recipe, fr, er))
+        } else {
+            None
+        };
         let msg = self.execute_command_inner(json)?;
         if !self.replaying && !matches!(op.as_str(), "undo" | "redo" | "preset") {
             let short_lbl: String = msg.chars().take(46).collect();
             self.stamp_last_op(&op, short_lbl.clone());
-            if is_recordable_feature_op(&op) {
-                let recipe = FeatureRecipe::from_command_json(&op, json);
-                self.record_parametric_feature(&op, short_lbl, recipe);
+            if let Some((recipe, fr, er)) = pre_capture {
+                self.record_parametric_feature_with_refs(&op, short_lbl, recipe, fr, er);
             }
         }
         Ok(msg)
@@ -8098,6 +8476,7 @@ impl StudioDoc {
             .faces
             .clone();
         let f_idx = face_index.min(faces.len().saturating_sub(1));
+        let pre_face_ref = brep_new.capture_face_ref(cur_solid, f_idx);
         let fid = faces[f_idx];
         let face = brep_new.faces.get(fid).ok_or("Face missing")?.clone();
         let n = face.normal.normalize();
@@ -8217,7 +8596,7 @@ impl StudioDoc {
         let f_op = if boss { "sketch_extrude" } else { "boolean" };
         let f_lbl = if boss { format!("Boss +{d:.1}") } else { format!("Pocket −{d:.1}") };
         self.stamp_last_op(f_op, f_lbl.clone());
-        self.record_parametric_feature(
+        self.record_parametric_feature_with_refs(
             f_op,
             f_lbl,
             FeatureRecipe::SketchOnFace {
@@ -8229,6 +8608,8 @@ impl StudioDoc {
                 boss,
                 sketch: None,
             },
+            pre_face_ref.into_iter().collect(),
+            Vec::new(),
         );
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();

@@ -144,6 +144,10 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Workbench", name: "Switch Workbench: FEA, Thermal & SIMP TopOpt", kbd: "Alt+6", action: "wb_fea" },
     PaletteCmd { cat: "Workbench", name: "Switch Workbench: Inspect, Mold, Defeature & Mesh", kbd: "Alt+7", action: "wb_inspect" },
     PaletteCmd { cat: "Params", name: "Open fx Symbolic Formula & Parameter Sheet", kbd: "", action: "toggle_formulas" },
+    PaletteCmd { cat: "Params", name: "Open Design Configurations / Part Family Table", kbd: "", action: "toggle_configs" },
+    PaletteCmd { cat: "Params", name: "Generate 3-Size Part Family (Compact / Default / Heavy-Duty)", kbd: "", action: "gen_3size_family" },
+    PaletteCmd { cat: "Params", name: "Evaluate All Design Configurations (Mass & Build Health)", kbd: "", action: "eval_all_configs" },
+    PaletteCmd { cat: "Params", name: "Export Part Family Design Table (.csv)", kbd: "", action: "export_configs_csv" },
     PaletteCmd { cat: "Help", name: "Show Keyboard Shortcuts Cheat-Sheet", kbd: "F1", action: "show_shortcuts" },
     PaletteCmd { cat: "Edit", name: "Undo", kbd: "^Z", action: "undo" },
     PaletteCmd { cat: "Edit", name: "Redo", kbd: "^Y", action: "redo" },
@@ -522,6 +526,17 @@ impl StudioApp {
             "wb_fea" => self.set_workbench(ActiveWorkbench::Fea),
             "wb_inspect" => self.set_workbench(ActiveWorkbench::Inspect),
             "toggle_formulas" => self.eng.formulas.open = !self.eng.formulas.open,
+            "toggle_configs" => self.eng.configs.open = !self.eng.configs.open,
+            "gen_3size_family" => {
+                let msg = self
+                    .eng
+                    .configs
+                    .generate_three_size_family(&self.doc, &self.eng.formulas);
+                self.eng.configs.open = true;
+                self.set_toast(msg, false);
+            }
+            "eval_all_configs" => self.evaluate_all_configurations(),
+            "export_configs_csv" => self.export_design_table_csv_dialog(),
             "show_shortcuts" => self.eng.shortcuts_open = !self.eng.shortcuts_open,
             "undo" => { self.exec_cmd(r#"{"op":"undo"}"#, false); }
             "redo" => { self.exec_cmd(r#"{"op":"redo"}"#, false); }
@@ -1372,6 +1387,49 @@ impl StudioApp {
             });
         });
 
+        // Compact Active Configuration Switcher inside Browser Features Tab
+        let mut switch_cfg_id: Option<u64> = None;
+        let cfg_count = self.eng.configs.configs.len();
+        let active_cfg_name = self.eng.configs.active_name().to_string();
+        let active_cfg_id = self.eng.configs.active_id;
+        theme.metric_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Config:")
+                        .size(9.8)
+                        .strong()
+                        .color(theme.muted),
+                );
+                egui::ComboBox::from_id_salt("aether_browser_cfg_combo")
+                    .selected_text(
+                        RichText::new(&active_cfg_name)
+                            .size(10.0)
+                            .strong()
+                            .color(theme.readable_accent(ACCENT)),
+                    )
+                    .width(106.0)
+                    .show_ui(ui, |ui| {
+                        for cfg in &self.eng.configs.configs {
+                            if ui
+                                .selectable_label(cfg.id == active_cfg_id, &cfg.name)
+                                .clicked()
+                                && cfg.id != active_cfg_id
+                            {
+                                switch_cfg_id = Some(cfg.id);
+                            }
+                        }
+                    });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if soft_button(ui, &format!("Table ({cfg_count})"), TEAL)
+                        .on_hover_text("Open Multi-Variant Design Configurations / Part Family Table")
+                        .clicked()
+                    {
+                        self.eng.configs.open = true;
+                    }
+                });
+            });
+        });
+
         // Base Seed Scene node (rollback step 0)
         theme.metric_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1510,9 +1568,31 @@ impl StudioApp {
                                             .monospace()
                                             .strong()
                                             .size(9.0)
-                                            .color(TEAL),
+                                            .color(theme.readable_accent(TEAL)),
                                     )
                                     .on_hover_text("Driven by live fx Formula Sheet binding(s)");
+                                }
+                                if let Some((tnp_txt, is_rebound, is_warn)) = feat.tnp_summary.badge() {
+                                    let tnp_col = theme.readable_accent(if is_warn {
+                                        RED
+                                    } else if is_rebound {
+                                        TEAL
+                                    } else {
+                                        GREEN
+                                    });
+                                    let tip = if feat.tnp_summary.detail.is_empty() {
+                                        "Persistent Topological Naming (ProvenanceDag) tracked"
+                                    } else {
+                                        feat.tnp_summary.detail.as_str()
+                                    };
+                                    ui.label(
+                                        RichText::new(tnp_txt)
+                                            .monospace()
+                                            .strong()
+                                            .size(8.6)
+                                            .color(tnp_col),
+                                    )
+                                    .on_hover_text(tip);
                                 }
 
                                 ui.with_layout(
@@ -1596,7 +1676,9 @@ impl StudioApp {
             });
         }
 
-        if do_rebuild {
+        if let Some(cid) = switch_cfg_id {
+            self.activate_configuration(cid);
+        } else if do_rebuild {
             self.rebuild_parametric_features();
         }
         if let Some(fid) = open_edit_sketch {
@@ -2536,6 +2618,99 @@ impl StudioApp {
             }
         }
 
+        // Persistent Topological Naming (ProvenanceDag) Diagnostics & Rebind Card
+        let has_tnp = !draft.face_refs.is_empty() || !draft.edge_refs.is_empty();
+        let is_topo_recipe = matches!(
+            draft.recipe,
+            FeatureRecipe::FilletEdges { .. }
+                | FeatureRecipe::ChamferEdges { .. }
+                | FeatureRecipe::PushPull { .. }
+                | FeatureRecipe::Shell { .. }
+                | FeatureRecipe::DraftFace { .. }
+                | FeatureRecipe::SketchOnFace { .. }
+        );
+        let mut do_rebind_tnp = false;
+        if has_tnp || is_topo_recipe {
+            hairline(ui, theme);
+            let tnp_badge_col = if draft.tnp_summary.has_unresolved() {
+                RED
+            } else if draft.tnp_summary.has_rebound() {
+                TEAL
+            } else {
+                GREEN
+            };
+            let tnp_badge_lbl = if !has_tnp {
+                "LEGACY INDEX"
+            } else if draft.tnp_summary.has_unresolved() {
+                "UNRESOLVED"
+            } else if draft.tnp_summary.has_rebound() {
+                "REBOUND ↻"
+            } else {
+                "EXACT DAG ✓"
+            };
+            section_header(ui, "Topological Naming (TNP)", Some((tnp_badge_lbl, tnp_badge_col)));
+            theme.metric_frame().show(ui, |ui| {
+                if !draft.tnp_summary.detail.is_empty() {
+                    ui.label(
+                        RichText::new(&draft.tnp_summary.detail)
+                            .monospace()
+                            .size(9.2)
+                            .color(theme.readable_accent(tnp_badge_col)),
+                    );
+                }
+                for fr in draft.face_refs.iter().take(4) {
+                    let lbl = if fr.semantic_label.is_empty() {
+                        "face"
+                    } else {
+                        fr.semantic_label.as_str()
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "  Face tag#{} '{lbl}' n=({:+.2},{:+.2},{:+.2}) F#{}",
+                            fr.origin_tag.0, fr.normal.x, fr.normal.y, fr.normal.z, fr.fallback_index
+                        ))
+                        .monospace()
+                        .size(8.9)
+                        .color(theme.muted),
+                    );
+                }
+                for er in draft.edge_refs.iter().take(4) {
+                    let la = if er.face_a.semantic_label.is_empty() { "?" } else { er.face_a.semantic_label.as_str() };
+                    let lb = if er.face_b.semantic_label.is_empty() { "?" } else { er.face_b.semantic_label.as_str() };
+                    ui.label(
+                        RichText::new(format!(
+                            "  Edge {{{la}∩{lb}}} {} E#{}",
+                            if er.is_convex { "convex" } else { "concave" },
+                            er.fallback_index
+                        ))
+                        .monospace()
+                        .size(8.9)
+                        .color(theme.muted),
+                    );
+                }
+                if draft.edge_refs.len() > 4 {
+                    ui.label(
+                        RichText::new(format!("  … +{} more persistent edge ref(s)", draft.edge_refs.len() - 4))
+                            .size(8.9)
+                            .color(theme.muted),
+                    );
+                }
+                let can_rebind = self.picked_face.is_some()
+                    || self.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty());
+                if ui
+                    .add_enabled(
+                        can_rebind,
+                        egui::Button::new(RichText::new("Rebind Refs from 3D Selection").size(9.8))
+                            .corner_radius(CornerRadius::same(5)),
+                    )
+                    .on_hover_text("Pick face(s) or edge(s) in the 3D viewport, then click to re-capture ProvenanceDag refs")
+                    .clicked()
+                {
+                    do_rebind_tnp = true;
+                }
+            });
+        }
+
         hairline(ui, theme);
         ui.columns(3, |c| {
             let sup_lbl = if draft.suppressed { "Unsuppress" } else { "Suppress" };
@@ -2564,6 +2739,29 @@ impl StudioApp {
             self.doc.features[feat_idx].name = draft.name;
         }
 
+        if do_rebind_tnp {
+            let (new_bid, f_idxs, e_idxs) = if let Some(pe) = &self.picked_edges {
+                (Some(pe.body_id), Vec::new(), pe.edge_indices.clone())
+            } else if let Some(pf) = &self.picked_face {
+                (Some(pf.body_id), vec![pf.face_index], Vec::new())
+            } else {
+                (None, Vec::new(), Vec::new())
+            };
+            match self.doc.rebind_feature_tnp_refs(
+                feat_id,
+                new_bid,
+                &f_idxs,
+                &e_idxs,
+                &self.eng.formulas,
+            ) {
+                Ok((_, err)) => {
+                    self.sync_doc_changed();
+                    self.set_toast(self.doc.last_message.clone(), err > 0);
+                }
+                Err(e) => self.set_toast(e, true),
+            }
+            return;
+        }
         if do_edit_sketch {
             self.edit_sketch_feature(feat_id);
             return;

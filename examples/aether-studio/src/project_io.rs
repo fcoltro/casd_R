@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use kernel_brep::{PersistentEdgeRef, PersistentFaceRef, PersistentTag};
 use kernel_cam::PostProcessor;
 use kernel_class_a::Continuity;
 use kernel_geom::{Axis3, BezierSurface, NurbsCurve, NurbsSurface};
@@ -30,6 +31,7 @@ use kernel_sketch::{
 use kernel_subd::SubdControlNet;
 
 use crate::camera::Camera;
+use crate::configs::{ConfigurationTableState, PartConfiguration};
 use crate::document::{
     BodyKind, DisplayCache, ProjectBodyRecord, SceneBody, SdfBodySpec, StudioDoc,
     build_display_cache,
@@ -233,6 +235,11 @@ pub struct SavedWorkbenches {
     pub ca_match_fair_interior: bool,
     pub ca_match_lock_opposite: bool,
     pub ca_fair_lock_rows: usize,
+    // Design Configurations / Part Families Table (Milestone 13)
+    pub cfg_active_id: u64,
+    pub cfg_density_g_cm3: f64,
+    pub cfg_base_formulas: BTreeMap<String, String>,
+    pub cfg_variants: Vec<PartConfiguration>,
 }
 
 impl SavedWorkbenches {
@@ -350,6 +357,10 @@ impl SavedWorkbenches {
             ca_match_fair_interior: eng.class_a.match_fair_interior,
             ca_match_lock_opposite: eng.class_a.match_lock_opposite,
             ca_fair_lock_rows: eng.class_a.fair_lock_rows,
+            cfg_active_id: eng.configs.active_id,
+            cfg_density_g_cm3: eng.configs.density_g_cm3,
+            cfg_base_formulas: eng.configs.base_formulas.clone(),
+            cfg_variants: eng.configs.configs.clone(),
         }
     }
 
@@ -500,6 +511,15 @@ impl SavedWorkbenches {
         eng.class_a.match_lock_opposite = self.ca_match_lock_opposite;
         eng.class_a.fair_lock_rows = self.ca_fair_lock_rows;
         eng.class_a.seam_reports.clear();
+
+        // Design Configurations / Part Families Table
+        if !self.cfg_variants.is_empty() {
+            eng.configs.configs = self.cfg_variants.clone();
+            eng.configs.active_id = self.cfg_active_id;
+            eng.configs.density_g_cm3 = self.cfg_density_g_cm3;
+            eng.configs.base_formulas = self.cfg_base_formulas.clone();
+            eng.configs.sync_next_id();
+        }
     }
 }
 
@@ -598,12 +618,14 @@ pub fn encode_project_v4_bytes(
         write_parametric_feature(&mut w, feat)?;
     }
 
-    // 6. (v4) Exact Body IDs + Full Multi-Workbench Engineering State
+    // 6. (v4) Exact Body IDs + Full Multi-Workbench Engineering State + Optional Trailing TNP Refs
     if let Some(eng_state) = eng {
         let ids: Vec<u64> = doc.bodies.iter().map(|b| b.id).collect();
         w.u64_slice(&ids);
         let saved = SavedWorkbenches::capture(eng_state);
         write_saved_workbenches(&mut w, &saved);
+        // Trailing Milestone 13 Feature TNP Persistent Face/Edge References
+        write_feature_tnp_table(&mut w, &doc.features);
     }
 
     // Append trailing IEEE CRC-32 checksum over entire payload
@@ -680,7 +702,7 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         bodies.push((name, visible, locked, group, color, kind));
     }
 
-    let (feature_seed_bodies, feature_seed_next_id, features, rollback_limit) = if ver >= VERSION_V2 {
+    let (feature_seed_bodies, feature_seed_next_id, mut features, rollback_limit) = if ver >= VERSION_V2 {
         let seed_next_id = r.u64()?;
         let rollback_limit = if r.bool()? {
             Some(r.u32()? as usize)
@@ -705,6 +727,9 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     let (body_ids, workbenches) = if ver >= VERSION_V4 {
         let ids = r.u64_vec()?;
         let wb = read_saved_workbenches(&mut r)?;
+        if r.pos < r.buf.len() {
+            read_feature_tnp_table(&mut r, &mut features)?;
+        }
         (Some(ids), Some(wb))
     } else {
         (None, None)
@@ -1076,6 +1101,135 @@ fn write_saved_workbenches(w: &mut BinWriter, s: &SavedWorkbenches) {
         w.f64(m.limit_max);
         w.bool(m.flip_align);
     }
+
+    // 8. Design Configurations / Part Families Table (Milestone 13)
+    w.u64(s.cfg_active_id);
+    w.f64(s.cfg_density_g_cm3);
+    w.u32(s.cfg_base_formulas.len() as u32);
+    for (k, v) in &s.cfg_base_formulas {
+        w.str(k);
+        w.str(v);
+    }
+    w.u32(s.cfg_variants.len() as u32);
+    for cfg in &s.cfg_variants {
+        w.u64(cfg.id);
+        w.str(&cfg.name);
+        w.str(&cfg.part_number);
+        w.str(&cfg.description);
+        w.u32(cfg.formula_overrides.len() as u32);
+        for (k, v) in &cfg.formula_overrides {
+            w.str(k);
+            w.str(v);
+        }
+        w.u32(cfg.suppressed_features.len() as u32);
+        for (&fid, &sup) in &cfg.suppressed_features {
+            w.u64(fid);
+            w.bool(sup);
+        }
+        w.bool(cfg.cached_volume.is_some());
+        if let Some(v) = cfg.cached_volume {
+            w.f64(v);
+        }
+        w.bool(cfg.cached_mass_g.is_some());
+        if let Some(m) = cfg.cached_mass_g {
+            w.f64(m);
+        }
+        w.u32(cfg.cached_bodies as u32);
+        w.u32(cfg.cached_errors as u32);
+    }
+}
+
+fn write_persistent_face_ref(w: &mut BinWriter, fr: &PersistentFaceRef) {
+    w.u64(fr.origin_tag.0);
+    w.str(&fr.semantic_label);
+    w.u64(fr.feature_id);
+    w.vec3(fr.normal);
+    w.vec3(fr.rel_centroid);
+    w.vec3(fr.abs_centroid);
+    w.u32(fr.fallback_index as u32);
+}
+
+fn read_persistent_face_ref(r: &mut BinReader<'_>) -> Result<PersistentFaceRef, String> {
+    Ok(PersistentFaceRef {
+        origin_tag: PersistentTag(r.u64()?),
+        semantic_label: r.str()?,
+        feature_id: r.u64()?,
+        normal: r.vec3()?,
+        rel_centroid: r.vec3()?,
+        abs_centroid: r.vec3()?,
+        fallback_index: r.u32()? as usize,
+    })
+}
+
+fn write_feature_tnp_table(w: &mut BinWriter, features: &[ParametricFeature]) {
+    w.u32(0x544E_5031); // Magic "TNP1"
+    w.u32(features.len() as u32);
+    for f in features {
+        w.u64(f.id);
+        w.u32(f.face_refs.len() as u32);
+        for fr in &f.face_refs {
+            write_persistent_face_ref(w, fr);
+        }
+        w.u32(f.edge_refs.len() as u32);
+        for er in &f.edge_refs {
+            write_persistent_face_ref(w, &er.face_a);
+            write_persistent_face_ref(w, &er.face_b);
+            w.vec3(er.rel_midpoint);
+            w.vec3(er.abs_midpoint);
+            w.vec3(er.direction);
+            w.bool(er.is_convex);
+            w.u32(er.fallback_index as u32);
+        }
+    }
+}
+
+fn read_feature_tnp_table(
+    r: &mut BinReader<'_>,
+    features: &mut [ParametricFeature],
+) -> Result<(), String> {
+    if r.pos + 4 > r.buf.len() {
+        return Ok(());
+    }
+    let magic = r.u32()?;
+    if magic != 0x544E_5031 {
+        return Ok(());
+    }
+    let count = r.u32()? as usize;
+    for _ in 0..count {
+        let fid = r.u64()?;
+        let n_faces = r.u32()? as usize;
+        let mut frefs = Vec::with_capacity(n_faces.min(128));
+        for _ in 0..n_faces {
+            frefs.push(read_persistent_face_ref(r)?);
+        }
+        let n_edges = r.u32()? as usize;
+        let mut erefs = Vec::with_capacity(n_edges.min(256));
+        for _ in 0..n_edges {
+            let face_a = read_persistent_face_ref(r)?;
+            let face_b = read_persistent_face_ref(r)?;
+            let rel_midpoint = r.vec3()?;
+            let abs_midpoint = r.vec3()?;
+            let direction = r.vec3()?;
+            let is_convex = r.bool()?;
+            let fallback_index = r.u32()? as usize;
+            erefs.push(PersistentEdgeRef {
+                face_a,
+                face_b,
+                rel_midpoint,
+                abs_midpoint,
+                direction,
+                is_convex,
+                fallback_index,
+            });
+        }
+        if let Some(feat) = features.iter_mut().find(|f| f.id == fid) {
+            feat.tnp_summary =
+                crate::features::TnpResolutionSummary::captured(frefs.len(), erefs.len());
+            feat.face_refs = frefs;
+            feat.edge_refs = erefs;
+        }
+    }
+    Ok(())
 }
 
 fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, String> {
@@ -1551,6 +1705,69 @@ fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, Str
         (true, true, 45.0, true, -90.0, 90.0)
     };
 
+    // 8. Optional trailing Design Configurations / Part Families Table (Milestone 13)
+    let def_cfg = ConfigurationTableState::default();
+    let (cfg_active_id, cfg_density_g_cm3, cfg_base_formulas, cfg_variants) =
+        if r.pos + 4 <= r.buf.len()
+            && r.buf[r.pos..r.pos + 4] != 0x544E_5031u32.to_le_bytes()
+        {
+            let aid = r.u64()?;
+            let dens = r.f64()?;
+            let n_base = r.u32()? as usize;
+            let mut base_f = BTreeMap::new();
+            for _ in 0..n_base.min(512) {
+                let k = r.str()?;
+                let v = r.str()?;
+                base_f.insert(k, v);
+            }
+            let n_cfg = r.u32()? as usize;
+            let mut variants = Vec::with_capacity(n_cfg.min(128));
+            for _ in 0..n_cfg.min(128) {
+                let id = r.u64()?;
+                let name = r.str()?;
+                let part_number = r.str()?;
+                let description = r.str()?;
+                let n_ov = r.u32()? as usize;
+                let mut formula_overrides = BTreeMap::new();
+                for _ in 0..n_ov.min(512) {
+                    let k = r.str()?;
+                    let v = r.str()?;
+                    formula_overrides.insert(k, v);
+                }
+                let n_sup = r.u32()? as usize;
+                let mut suppressed_features = BTreeMap::new();
+                for _ in 0..n_sup.min(1024) {
+                    let fid = r.u64()?;
+                    let sup = r.bool()?;
+                    suppressed_features.insert(fid, sup);
+                }
+                let cached_volume = if r.bool()? { Some(r.f64()?) } else { None };
+                let cached_mass_g = if r.bool()? { Some(r.f64()?) } else { None };
+                let cached_bodies = r.u32()? as usize;
+                let cached_errors = r.u32()? as usize;
+                variants.push(PartConfiguration {
+                    id,
+                    name,
+                    part_number,
+                    description,
+                    formula_overrides,
+                    suppressed_features,
+                    cached_volume,
+                    cached_mass_g,
+                    cached_bodies,
+                    cached_errors,
+                });
+            }
+            (aid, dens, base_f, variants)
+        } else {
+            (
+                def_cfg.active_id,
+                def_cfg.density_g_cm3,
+                def_cfg.base_formulas,
+                def_cfg.configs,
+            )
+        };
+
     Ok(SavedWorkbenches {
         workbench,
         unit,
@@ -1662,6 +1879,10 @@ fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, Str
         ca_match_fair_interior,
         ca_match_lock_opposite,
         ca_fair_lock_rows,
+        cfg_active_id,
+        cfg_density_g_cm3,
+        cfg_base_formulas,
+        cfg_variants,
     })
 }
 
@@ -2471,6 +2692,9 @@ fn read_parametric_feature(r: &mut BinReader<'_>, ver: u32) -> Result<Parametric
         suppressed,
         recipe,
         bindings,
+        face_refs: Vec::new(),
+        edge_refs: Vec::new(),
+        tnp_summary: crate::features::TnpResolutionSummary::default(),
         status,
     })
 }

@@ -2,6 +2,7 @@
 
 mod app;
 mod camera;
+mod configs;
 mod document;
 mod features;
 mod icons;

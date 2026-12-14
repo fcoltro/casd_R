@@ -34,7 +34,10 @@ pub use curved_ops::{offset_surface_geom, shell_trimmed_solid};
 pub use direct_edit::{delete_faces_and_heal, imprint_and_offset_face, imprint_polygon_on_face};
 pub use features::{add_rib_feature, apply_draft_to_faces};
 pub use mold::{MoldAnalysisReport, MoldFaceClass, analyze_moldability, split_mold_core_cavity};
-pub use provenance::{PersistentTag, ProvenanceDag, ProvenanceOp, ProvenanceRecord};
+pub use provenance::{
+    EdgeResolution, FaceResolution, PersistentEdgeRef, PersistentFaceRef, PersistentTag,
+    ProvenanceDag, ProvenanceOp, ProvenanceRecord, ResolutionMethod,
+};
 pub use recognition::{
     FeatureRecognitionReport, RecognizedFeature, defeature_brep_solid, defeature_trimmed_holes,
     recognize_brep_features, recognize_trimmed_features,
