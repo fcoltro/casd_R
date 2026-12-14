@@ -8,13 +8,15 @@ use kernel_geom::{Axis3, ParametricCurve};
 use kernel_math::DVec3;
 
 use crate::camera::{
-    Camera, GizmoHandle, MAT4_IDENTITY, Mat4, build_arrow_segments, mat4_rotate_pivot,
-    mat4_scale_pivot, mat4_translate, pick_curve_body, pick_cv, pick_edge, pick_gizmo,
-    pick_surface, project_to_screen,
+    Camera, GizmoHandle, GizmoKind, GizmoMode, MAT4_IDENTITY, Mat4, build_arc_wedge_segments,
+    build_arrow_segments, build_diamond_segments, build_plane_quad_segments, build_ring_segments,
+    build_scale_handle_segments, mat4_rotate_pivot, mat4_scale_pivot, mat4_translate,
+    pick_curve_body, pick_cv, pick_edge, pick_gizmo, pick_surface, project_to_screen,
 };
 use crate::document::{BodyKind, StudioDoc};
 use crate::measure::{
-    MeasureToolState, paint_live_viewport_hud, select_bodies_in_marquee, snap_measure_point,
+    MeasurePoint, MeasureToolState, SnapSettings, paint_live_viewport_hud,
+    select_bodies_in_marquee, snap_3d_object_point, snap_measure_point,
 };
 use crate::project_io::NamedCameraView;
 use crate::ribbon::RibbonTab;
@@ -67,6 +69,7 @@ pub enum RepFilter {
 pub enum TopPopover {
     Shade,
     File,
+    Snap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,7 +185,10 @@ pub struct GizmoDrag {
     pub handle: GizmoHandle,
     pub start_pos: Pos2,
     pub screen_axis: Vec2,
+    pub start_angle_rad: f64,
     pub value: f64,
+    pub delta_vec: DVec3,
+    pub snap_hit: Option<MeasurePoint>,
 }
 
 /// Persistent parameter values for creation & operation tool forms in the Inspector.
@@ -384,8 +390,12 @@ pub struct StudioApp {
 
     // Interactive Tools
     pub modal: Option<ModalOp>,
+    pub gizmo_mode: GizmoMode,
     pub gizmo_drag: Option<GizmoDrag>,
     pub hovered_gizmo_axis: Option<&'static str>,
+    pub snap: SnapSettings,
+    pub active_snap_pt: Option<MeasurePoint>,
+    pub place_on_canvas: bool,
     pub fail_flash: Option<FailFlash>,
     pub toast: String,
     pub toast_err: bool,
@@ -496,8 +506,12 @@ impl StudioApp {
             section_sign: 1.0,
             cplane: None,
             modal: None,
+            gizmo_mode: GizmoMode::Universal,
             gizmo_drag: None,
             hovered_gizmo_axis: None,
+            snap: SnapSettings::default(),
+            active_snap_pt: None,
+            place_on_canvas: false,
             fail_flash: None,
             toast: msg,
             toast_err: false,
@@ -1266,12 +1280,14 @@ impl StudioApp {
     }
 
     pub fn cancel_modal(&mut self, silent: bool) {
+        self.active_snap_pt = None;
         if self.modal.take().is_some() && !silent {
             self.set_toast("Cancelled", false);
         }
     }
 
     pub fn confirm_modal(&mut self) {
+        self.active_snap_pt = None;
         let Some(m) = self.modal.take() else {
             return;
         };
@@ -1645,12 +1661,14 @@ impl StudioApp {
             return Vec::new();
         }
         let len = (self.cam.dist * 0.14).max(1.15);
+
+        // 1. Face picked -> Direct Push/Pull Normal Arrow
         if let Some(pf) = &self.picked_face
             && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
             && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
         {
             return vec![GizmoHandle {
-                is_push_pull: true,
+                kind: GizmoKind::PushPullFace,
                 body_id: b.id,
                 face_index: fm.face_index,
                 axis_name: "Normal",
@@ -1660,7 +1678,49 @@ impl StudioApp {
                 color: [1.0, 0.58, 0.14, 1.0],
             }];
         }
-        if matches!(self.select_mode, SelectMode::Body | SelectMode::All)
+
+        // 2. Sharp Edge(s) picked -> Direct Fillet (+R) / Chamfer (-d) Outward Handle
+        if let Some(pe) = &self.picked_edges
+            && !pe.edge_indices.is_empty()
+            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pe.body_id)
+            && b.visible
+            && !b.locked
+            && let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == pe.edge_indices[0])
+        {
+            let mid = (em.start + em.end) * 0.5;
+            let body_c = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
+            let edge_raw = em.end - em.start;
+            let edge_dir = if edge_raw.length_squared() > 1e-12 {
+                edge_raw.normalize()
+            } else {
+                DVec3::X
+            };
+            let radial_raw = mid - body_c;
+            let ortho = radial_raw - edge_dir * radial_raw.dot(edge_dir);
+            let out_dir = if ortho.length_squared() > 1e-6 {
+                ortho.normalize()
+            } else {
+                let fallback = if edge_dir.z.abs() < 0.85 { DVec3::Z } else { DVec3::X };
+                edge_dir.cross(fallback).normalize()
+            };
+            let hlen = (len * 0.72).max(0.75);
+            return vec![GizmoHandle {
+                kind: GizmoKind::EdgeBevel {
+                    edge_indices: pe.edge_indices.clone(),
+                },
+                body_id: b.id,
+                face_index: pe.edge_indices[0],
+                axis_name: "Bevel",
+                origin: mid,
+                axis: out_dir,
+                tip: mid + out_dir * hlen,
+                color: [1.0, 0.82, 0.20, 1.0],
+            }];
+        }
+
+        // 3. Single Body Selected -> Multi-Mode 3D Transform Gizmo (Universal / Move / Rotate / Scale)
+        if self.gizmo_mode != GizmoMode::Off
+            && matches!(self.select_mode, SelectMode::Body | SelectMode::All)
             && self.selected_ids.len() == 1
             && self.picked_edges.is_none()
             && let Some(b) = self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0])
@@ -1668,48 +1728,142 @@ impl StudioApp {
             && !b.locked
         {
             let c = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
-            return vec![
-                GizmoHandle {
-                    is_push_pull: false,
+            let mut out = Vec::with_capacity(9);
+            let col_x = [0.96, 0.28, 0.32, 1.0];
+            let col_y = [0.22, 0.88, 0.48, 1.0];
+            let col_z = [0.26, 0.62, 1.00, 1.0];
+
+            if matches!(self.gizmo_mode, GizmoMode::Universal | GizmoMode::Translate) {
+                // XYZ linear arrows
+                for (name, axis, color) in [
+                    ("X", DVec3::X, col_x),
+                    ("Y", DVec3::Y, col_y),
+                    ("Z", DVec3::Z, col_z),
+                ] {
+                    out.push(GizmoHandle {
+                        kind: GizmoKind::TranslateAxis,
+                        body_id: b.id,
+                        face_index: 0,
+                        axis_name: name,
+                        origin: c,
+                        axis,
+                        tip: c + axis * len,
+                        color,
+                    });
+                }
+                // XY / YZ / XZ planar 2D move squares
+                let p_off = len * 0.26;
+                let p_sz = len * 0.24;
+                for (name, normal, u, v, color) in [
+                    ("XY", DVec3::Z, DVec3::X, DVec3::Y, [0.28, 0.68, 1.00, 0.90]),
+                    ("YZ", DVec3::X, DVec3::Y, DVec3::Z, [0.98, 0.36, 0.40, 0.90]),
+                    ("XZ", DVec3::Y, DVec3::X, DVec3::Z, [0.24, 0.90, 0.54, 0.90]),
+                ] {
+                    out.push(GizmoHandle {
+                        kind: GizmoKind::TranslatePlane {
+                            axis_u: u,
+                            axis_v: v,
+                            offset: p_off,
+                            size: p_sz,
+                        },
+                        body_id: b.id,
+                        face_index: 0,
+                        axis_name: name,
+                        origin: c,
+                        axis: normal,
+                        tip: c + (u + v) * (p_off + p_sz * 0.5),
+                        color,
+                    });
+                }
+            }
+
+            if matches!(self.gizmo_mode, GizmoMode::Universal | GizmoMode::Rotate) {
+                let r = if self.gizmo_mode == GizmoMode::Rotate {
+                    len * 0.92
+                } else {
+                    len * 0.80
+                };
+                for (name, axis, u, v, color) in [
+                    ("Rot X", DVec3::X, DVec3::Y, DVec3::Z, [0.96, 0.32, 0.36, 0.82]),
+                    ("Rot Y", DVec3::Y, DVec3::Z, DVec3::X, [0.24, 0.88, 0.50, 0.82]),
+                    ("Rot Z", DVec3::Z, DVec3::X, DVec3::Y, [0.28, 0.64, 1.00, 0.82]),
+                ] {
+                    out.push(GizmoHandle {
+                        kind: GizmoKind::RotateRing {
+                            axis_u: u,
+                            axis_v: v,
+                            radius: r,
+                        },
+                        body_id: b.id,
+                        face_index: 0,
+                        axis_name: name,
+                        origin: c,
+                        axis,
+                        tip: c + u * r,
+                        color,
+                    });
+                }
+            }
+
+            if self.gizmo_mode == GizmoMode::Scale {
+                for (name, axis, color) in [
+                    ("Scale X", DVec3::X, col_x),
+                    ("Scale Y", DVec3::Y, col_y),
+                    ("Scale Z", DVec3::Z, col_z),
+                ] {
+                    out.push(GizmoHandle {
+                        kind: GizmoKind::ScaleAxis,
+                        body_id: b.id,
+                        face_index: 0,
+                        axis_name: name,
+                        origin: c,
+                        axis,
+                        tip: c + axis * len,
+                        color,
+                    });
+                }
+                out.push(GizmoHandle {
+                    kind: GizmoKind::ScaleUniform { radius: len * 0.16 },
                     body_id: b.id,
                     face_index: 0,
-                    axis_name: "X",
-                    origin: c,
-                    axis: DVec3::X,
-                    tip: c + DVec3::X * len,
-                    color: [0.96, 0.28, 0.32, 1.0],
-                },
-                GizmoHandle {
-                    is_push_pull: false,
-                    body_id: b.id,
-                    face_index: 0,
-                    axis_name: "Y",
-                    origin: c,
-                    axis: DVec3::Y,
-                    tip: c + DVec3::Y * len,
-                    color: [0.22, 0.88, 0.48, 1.0],
-                },
-                GizmoHandle {
-                    is_push_pull: false,
-                    body_id: b.id,
-                    face_index: 0,
-                    axis_name: "Z",
+                    axis_name: "Scale XYZ",
                     origin: c,
                     axis: DVec3::Z,
-                    tip: c + DVec3::Z * len,
-                    color: [0.26, 0.62, 1.00, 1.0],
-                },
-            ];
+                    tip: c,
+                    color: [1.0, 0.86, 0.28, 1.0],
+                });
+            }
+            return out;
         }
         Vec::new()
     }
 
     fn body_model_matrix(&self, id: u64) -> Mat4 {
         if let Some(gd) = &self.gizmo_drag
-            && !gd.handle.is_push_pull
             && gd.handle.body_id == id
         {
-            return mat4_translate(gd.handle.axis * gd.value);
+            match &gd.handle.kind {
+                GizmoKind::TranslateAxis | GizmoKind::TranslatePlane { .. } => {
+                    return mat4_translate(gd.delta_vec);
+                }
+                GizmoKind::RotateRing { .. } => {
+                    return mat4_rotate_pivot(gd.handle.origin, gd.handle.axis, gd.value.to_radians());
+                }
+                GizmoKind::ScaleAxis => {
+                    let s = gd.value.clamp(0.1, 10.0);
+                    let f = DVec3::new(
+                        if gd.handle.axis.x.abs() > 0.5 { s } else { 1.0 },
+                        if gd.handle.axis.y.abs() > 0.5 { s } else { 1.0 },
+                        if gd.handle.axis.z.abs() > 0.5 { s } else { 1.0 },
+                    );
+                    return mat4_scale_pivot(gd.handle.origin, f);
+                }
+                GizmoKind::ScaleUniform { .. } => {
+                    let s = gd.value.clamp(0.1, 10.0);
+                    return mat4_scale_pivot(gd.handle.origin, DVec3::splat(s));
+                }
+                GizmoKind::PushPullFace | GizmoKind::EdgeBevel { .. } => {}
+            }
         }
         if let Some(m) = &self.modal {
             match &m.kind {
@@ -1881,7 +2035,7 @@ impl StudioApp {
                     depth_test: false,
                 });
                 let ghost = if let Some(gd) = &self.gizmo_drag
-                    && gd.handle.is_push_pull
+                    && gd.handle.is_push_pull()
                     && gd.handle.body_id == b.id
                 {
                     Some(gd.handle.axis * gd.value)
@@ -2018,27 +2172,87 @@ impl StudioApp {
             });
         }
 
-        // Interactive 3D Transform / Face Push-Pull Gizmos
+        // Interactive 3D Transform / Face Push-Pull / Edge Bevel Gizmos
         for h in self.active_gizmo_handles() {
             let shift = if let Some(gd) = &self.gizmo_drag
                 && gd.handle.body_id == h.body_id
             {
-                mat4_translate(gd.handle.axis * gd.value)
+                match &gd.handle.kind {
+                    GizmoKind::TranslateAxis | GizmoKind::TranslatePlane { .. } => {
+                        mat4_translate(gd.delta_vec)
+                    }
+                    GizmoKind::PushPullFace => mat4_translate(gd.handle.axis * gd.value),
+                    _ => MAT4_IDENTITY,
+                }
             } else {
                 MAT4_IDENTITY
             };
-            let is_hot = self
+            let is_active = self
                 .gizmo_drag
                 .as_ref()
-                .is_some_and(|gd| gd.handle.axis_name == h.axis_name)
+                .is_some_and(|gd| gd.handle.axis_name == h.axis_name);
+            let is_hot = is_active
                 || (self.gizmo_drag.is_none() && self.hovered_gizmo_axis == Some(h.axis_name));
+            let col = if is_hot { [1.0, 0.96, 0.55, 1.0] } else { h.color };
+            let segs = match &h.kind {
+                GizmoKind::TranslateAxis | GizmoKind::PushPullFace | GizmoKind::EdgeBevel { .. } => {
+                    build_arrow_segments(h.origin, h.tip, h.axis)
+                }
+                GizmoKind::TranslatePlane { axis_u, axis_v, offset, size } => {
+                    build_plane_quad_segments(h.origin, *axis_u, *axis_v, *offset, *size)
+                }
+                GizmoKind::RotateRing { axis_u, axis_v, radius } => {
+                    build_ring_segments(h.origin, *axis_u, *axis_v, *radius, 40)
+                }
+                GizmoKind::ScaleAxis => build_scale_handle_segments(h.origin, h.tip, h.axis),
+                GizmoKind::ScaleUniform { radius } => build_diamond_segments(h.origin, *radius),
+            };
+            let width = match &h.kind {
+                GizmoKind::RotateRing { .. } => if is_hot { 2.8 } else { 1.75 },
+                GizmoKind::TranslatePlane { .. } => if is_hot { 2.6 } else { 1.85 },
+                _ => if is_hot { 3.2 } else { 2.4 },
+            };
             dyn_lines.push(DynamicLineBatch {
-                segments: build_arrow_segments(h.origin, h.tip, h.axis),
+                segments: segs,
                 model: shift,
-                color: if is_hot { [1.0, 0.96, 0.55, 1.0] } else { h.color },
-                width_px: if is_hot { 3.2 } else { 2.4 },
+                color: col,
+                width_px: width,
                 depth_test: false,
             });
+            // Live rotation sweep pie-wedge or displacement vector line during active drag
+            if is_active
+                && let Some(gd) = &self.gizmo_drag
+            {
+                match &h.kind {
+                    GizmoKind::RotateRing { axis_u, axis_v, radius } if gd.value.abs() > 0.2 => {
+                        dyn_lines.push(DynamicLineBatch {
+                            segments: build_arc_wedge_segments(
+                                h.origin,
+                                *axis_u,
+                                *axis_v,
+                                *radius,
+                                gd.value,
+                            ),
+                            model: MAT4_IDENTITY,
+                            color: [1.0, 0.90, 0.30, 0.95],
+                            width_px: 2.6,
+                            depth_test: false,
+                        });
+                    }
+                    GizmoKind::TranslateAxis | GizmoKind::TranslatePlane { .. }
+                        if gd.delta_vec.length() > 1e-4 =>
+                    {
+                        dyn_lines.push(DynamicLineBatch {
+                            segments: vec![[h.origin, h.origin + gd.delta_vec]],
+                            model: MAT4_IDENTITY,
+                            color: [0.22, 0.94, 0.98, 0.95],
+                            width_px: 2.2,
+                            depth_test: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
         }
 
         // Live 3D Engineering Workbench Overlays (CAM playback + spindle marker, 3D Print layers + nozzle,
@@ -2493,6 +2707,73 @@ impl StudioApp {
             return;
         }
 
+        // Active Click-to-Place Mode for Box / Cylinder / Sphere (with live 3D Object Snap!)
+        if self.place_on_canvas
+            && matches!(
+                self.create_tool,
+                Some(CreateTool::Box | CreateTool::Cylinder | CreateTool::Sphere)
+            )
+        {
+            if resp.dragged() {
+                let d = resp.drag_delta();
+                if resp.dragged_by(egui::PointerButton::Secondary)
+                    || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt)
+                    || (resp.dragged_by(egui::PointerButton::Middle) && mods.shift)
+                {
+                    self.cam.pan(d.x, d.y);
+                } else {
+                    self.cam.orbit(d.x, d.y);
+                }
+                return;
+            }
+            if resp.hovered()
+                && let Some(pos) = ptr_pos
+            {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                let snapped = snap_3d_object_point(
+                    &self.doc,
+                    &self.cam,
+                    &self.last_vp,
+                    rect,
+                    pos,
+                    &self.snap,
+                    None,
+                )
+                .or_else(|| {
+                    let (ro, rd) = self.cam.ray(rect, pos);
+                    if rd.z.abs() > 1e-6 {
+                        let t = -ro.z / rd.z;
+                        if t > 0.0 && t < 1e4 {
+                            let p = ro + rd * t;
+                            return Some(MeasurePoint {
+                                pos: DVec3::new(p.x, p.y, 0.0),
+                                kind: crate::measure::MeasureSnapKind::Grid,
+                                body_id: None,
+                            });
+                        }
+                    }
+                    None
+                });
+                self.active_snap_pt = snapped;
+                if let Some(pt) = snapped {
+                    self.params.pos_x = pt.pos.x;
+                    self.params.pos_y = pt.pos.y;
+                    self.params.pos_z = pt.pos.z;
+                }
+                if resp.clicked_by(egui::PointerButton::Primary) {
+                    self.apply_quick_create_tool();
+                    if !mods.shift {
+                        self.place_on_canvas = false;
+                        self.active_snap_pt = None;
+                    }
+                } else if resp.clicked_by(egui::PointerButton::Secondary) {
+                    self.place_on_canvas = false;
+                    self.active_snap_pt = None;
+                }
+            }
+            return;
+        }
+
         // Window (L->R) / Crossing (R->L) Marquee Box Selection (`V` mode or `Ctrl+LMB Drag`)
         if (self.box_select_mode || mods.ctrl)
             && resp.drag_started_by(egui::PointerButton::Primary)
@@ -2530,73 +2811,298 @@ impl StudioApp {
             return;
         }
 
-        // Gizmo Drag Start / Update / Commit
+        // Multi-Mode 3D Gizmo Drag Start / Update / Commit
         if resp.drag_started_by(egui::PointerButton::Primary)
             && !mods.alt
             && let Some(pos) = ptr_pos
         {
             let handles = self.active_gizmo_handles();
             if let Some(gh) = pick_gizmo(&handles, &self.last_vp, rect, pos)
-                && let (Some((p0, _)), Some((p1, _))) = (
-                    project_to_screen(gh.origin, &self.last_vp, rect),
-                    project_to_screen(gh.origin + gh.axis, &self.last_vp, rect),
-                )
+                && let Some((p0, _)) = project_to_screen(gh.origin, &self.last_vp, rect)
             {
-                let v = p1 - p0;
-                let l2 = v.length_sq().max(1.0);
+                let screen_axis =
+                    if let Some((p1, _)) = project_to_screen(gh.origin + gh.axis, &self.last_vp, rect)
+                    {
+                        let v = p1 - p0;
+                        let l2 = v.length_sq().max(1.0);
+                        v / l2
+                    } else {
+                        Vec2::new(0.01, 0.0)
+                    };
+                let start_angle_rad = f64::from((pos.y - p0.y).atan2(pos.x - p0.x));
+                let init_val = match gh.kind {
+                    GizmoKind::ScaleAxis | GizmoKind::ScaleUniform { .. } => 1.0,
+                    _ => 0.0,
+                };
                 self.gizmo_drag = Some(GizmoDrag {
                     handle: gh,
                     start_pos: pos,
-                    screen_axis: v / l2,
-                    value: 0.0,
+                    screen_axis,
+                    start_angle_rad,
+                    value: init_val,
+                    delta_vec: DVec3::ZERO,
+                    snap_hit: None,
                 });
             }
         }
-        if let Some(gd) = &mut self.gizmo_drag {
+        if self.gizmo_drag.is_some() {
+            let mut live_msg: Option<String> = None;
+            let mut live_snap: Option<MeasurePoint> = None;
             if let Some(pos) = ptr_pos {
-                let d = pos - gd.start_pos;
-                let raw = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
-                let snap = if mods.shift { 0.02 } else { 0.1 };
-                gd.value = (raw / snap).round() * snap;
                 let u_scale = self.eng.unit.factor();
                 let u_lbl = self.eng.unit.suffix();
-                let msg = if gd.handle.is_push_pull {
-                    format!(
-                        "Drag Push/Pull Face #{}: {:+.2} {u_lbl}",
-                        gd.handle.face_index,
-                        gd.value * u_scale
+                // Resolve optional 3D object snap against OTHER bodies before mutating gizmo_drag
+                let exclude_id = self.gizmo_drag.as_ref().map(|g| g.handle.body_id);
+                let obj_snap = if self.snap.enabled
+                    && matches!(
+                        self.gizmo_drag.as_ref().map(|g| &g.handle.kind),
+                        Some(GizmoKind::TranslateAxis | GizmoKind::TranslatePlane { .. })
+                    ) {
+                    snap_3d_object_point(
+                        &self.doc,
+                        &self.cam,
+                        &self.last_vp,
+                        rect,
+                        pos,
+                        &self.snap,
+                        exclude_id,
                     )
+                    .filter(|s| {
+                        matches!(
+                            s.kind,
+                            crate::measure::MeasureSnapKind::Vertex
+                                | crate::measure::MeasureSnapKind::EdgeMidpoint
+                                | crate::measure::MeasureSnapKind::FaceCenter
+                        )
+                    })
                 } else {
-                    format!(
-                        "Drag Move {}: {:+.2} {u_lbl}",
-                        gd.handle.axis_name,
-                        gd.value * u_scale
-                    )
+                    None
                 };
+
+                let cam_basis = self.cam.basis();
+                let (ro, rd) = self.cam.ray(rect, pos);
+                let (ro0, rd0) = if let Some(gd) = &self.gizmo_drag {
+                    self.cam.ray(rect, gd.start_pos)
+                } else {
+                    (ro, rd)
+                };
+                let origin_screen = self
+                    .gizmo_drag
+                    .as_ref()
+                    .and_then(|gd| project_to_screen(gd.handle.origin, &self.last_vp, rect))
+                    .map(|(p, _)| p);
+
+                if let Some(gd) = &mut self.gizmo_drag {
+                    let d = pos - gd.start_pos;
+                    gd.snap_hit = None;
+                    match &gd.handle.kind {
+                        GizmoKind::TranslateAxis => {
+                            if let Some(sp) = obj_snap {
+                                gd.value = (sp.pos - gd.handle.origin).dot(gd.handle.axis);
+                                gd.delta_vec = gd.handle.axis * gd.value;
+                                gd.snap_hit = Some(sp);
+                                live_snap = Some(sp);
+                            } else {
+                                let raw = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
+                                gd.value = self.snap.quantize_linear(raw, mods.shift);
+                                gd.delta_vec = gd.handle.axis * gd.value;
+                            }
+                            live_msg = Some(format!(
+                                "Drag Move {}: {:+.2} {u_lbl}",
+                                gd.handle.axis_name,
+                                gd.value * u_scale
+                            ));
+                        }
+                        GizmoKind::TranslatePlane { axis_u, axis_v, .. } => {
+                            let n = gd.handle.axis;
+                            if let Some(sp) = obj_snap {
+                                let rel = sp.pos - gd.handle.origin;
+                                let du = rel.dot(*axis_u);
+                                let dv = rel.dot(*axis_v);
+                                gd.delta_vec = *axis_u * du + *axis_v * dv;
+                                gd.value = gd.delta_vec.length();
+                                gd.snap_hit = Some(sp);
+                                live_snap = Some(sp);
+                            } else {
+                                let denom = rd.dot(n);
+                                let denom0 = rd0.dot(n);
+                                if denom.abs() > 1e-5 && denom0.abs() > 1e-5 {
+                                    let t = (gd.handle.origin - ro).dot(n) / denom;
+                                    let t0 = (gd.handle.origin - ro0).dot(n) / denom0;
+                                    if t > 0.0 && t0 > 0.0 && t < 1e4 && t0 < 1e4 {
+                                        let diff = (ro + rd * t) - (ro0 + rd0 * t0);
+                                        let du = self.snap.quantize_linear(diff.dot(*axis_u), mods.shift);
+                                        let dv = self.snap.quantize_linear(diff.dot(*axis_v), mods.shift);
+                                        gd.delta_vec = *axis_u * du + *axis_v * dv;
+                                        gd.value = gd.delta_vec.length();
+                                    }
+                                }
+                            }
+                            live_msg = Some(format!(
+                                "Drag Plane {}: ({:+.2}, {:+.2}, {:+.2}) {u_lbl}",
+                                gd.handle.axis_name,
+                                gd.delta_vec.x * u_scale,
+                                gd.delta_vec.y * u_scale,
+                                gd.delta_vec.z * u_scale
+                            ));
+                        }
+                        GizmoKind::RotateRing { .. } => {
+                            let raw_deg = if let Some(pc) = origin_screen {
+                                let cur_ang = f64::from((pos.y - pc.y).atan2(pos.x - pc.x));
+                                let mut delta_rad = cur_ang - gd.start_angle_rad;
+                                while delta_rad > std::f64::consts::PI {
+                                    delta_rad -= std::f64::consts::TAU;
+                                }
+                                while delta_rad < -std::f64::consts::PI {
+                                    delta_rad += std::f64::consts::TAU;
+                                }
+                                let sign = if cam_basis.fwd.dot(gd.handle.axis) >= 0.0 {
+                                    1.0
+                                } else {
+                                    -1.0
+                                };
+                                (delta_rad * sign).to_degrees()
+                            } else {
+                                f64::from(d.x) * 0.65
+                            };
+                            gd.value = self.snap.quantize_angle(raw_deg, mods.shift).clamp(-360.0, 360.0);
+                            live_msg = Some(format!("Drag Rotate {}: {:+.1}°", gd.handle.axis_name, gd.value));
+                        }
+                        GizmoKind::ScaleAxis => {
+                            let raw = 1.0 + f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y) * 0.45;
+                            gd.value = self.snap.quantize_scale(raw, mods.shift);
+                            live_msg = Some(format!("Drag Scale {}: {:.2}×", gd.handle.axis_name, gd.value));
+                        }
+                        GizmoKind::ScaleUniform { .. } => {
+                            let raw = 1.0 + f64::from(d.x - d.y) * 0.006;
+                            gd.value = self.snap.quantize_scale(raw, mods.shift);
+                            live_msg = Some(format!("Drag Uniform Scale: {:.2}×", gd.value));
+                        }
+                        GizmoKind::PushPullFace => {
+                            let raw = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
+                            gd.value = self.snap.quantize_linear(raw, mods.shift);
+                            live_msg = Some(format!(
+                                "Drag Push/Pull Face #{}: {:+.2} {u_lbl}",
+                                gd.handle.face_index,
+                                gd.value * u_scale
+                            ));
+                        }
+                        GizmoKind::EdgeBevel { .. } => {
+                            let raw = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y) * 0.45;
+                            let step = if mods.shift { 0.01 } else { 0.02 };
+                            gd.value = ((raw / step).round() * step).clamp(-1.2, 1.2);
+                            let tag = if gd.value >= 0.0 { "Fillet R" } else { "Chamfer d" };
+                            live_msg = Some(format!(
+                                "Drag Edge {tag}: {:.2} {u_lbl}",
+                                gd.value.abs() * u_scale
+                            ));
+                        }
+                    }
+                }
+            }
+            self.active_snap_pt = live_snap;
+            if let Some(msg) = live_msg {
                 self.set_toast(msg, false);
             }
             if resp.drag_stopped() {
+                self.active_snap_pt = None;
                 let gd = self.gizmo_drag.take().unwrap();
-                if gd.value.abs() >= 0.01 {
-                    if gd.handle.is_push_pull {
-                        if self.exec_cmd(
-                            &format!(
-                                r#"{{"op":"push_pull","id":{},"face_index":{},"distance":{:.4}}}"#,
-                                gd.handle.body_id, gd.handle.face_index, gd.value
-                            ),
-                            false,
-                        ) {
+                match &gd.handle.kind {
+                    GizmoKind::TranslateAxis | GizmoKind::TranslatePlane { .. } => {
+                        if gd.delta_vec.length() >= 0.005 {
+                            self.exec_cmd(
+                                &format!(
+                                    r#"{{"op":"translate","ids":[{}],"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
+                                    gd.handle.body_id, gd.delta_vec.x, gd.delta_vec.y, gd.delta_vec.z
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    GizmoKind::RotateRing { .. } => {
+                        if gd.value.abs() >= 0.1 {
+                            let ax = if gd.handle.axis.x.abs() > 0.5 {
+                                "x"
+                            } else if gd.handle.axis.y.abs() > 0.5 {
+                                "y"
+                            } else {
+                                "z"
+                            };
+                            self.exec_cmd(
+                                &format!(
+                                    r#"{{"op":"rotate","ids":[{}],"axis":"{ax}","deg":{:.3}}}"#,
+                                    gd.handle.body_id, gd.value
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    GizmoKind::ScaleAxis => {
+                        if (gd.value - 1.0).abs() >= 0.005 {
+                            let sx = if gd.handle.axis.x.abs() > 0.5 { gd.value } else { 1.0 };
+                            let sy = if gd.handle.axis.y.abs() > 0.5 { gd.value } else { 1.0 };
+                            let sz = if gd.handle.axis.z.abs() > 0.5 { gd.value } else { 1.0 };
+                            self.exec_cmd(
+                                &format!(
+                                    r#"{{"op":"scale","ids":[{}],"sx":{sx:.4},"sy":{sy:.4},"sz":{sz:.4}}}"#,
+                                    gd.handle.body_id
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    GizmoKind::ScaleUniform { .. } => {
+                        if (gd.value - 1.0).abs() >= 0.005 {
+                            let s = gd.value;
+                            self.exec_cmd(
+                                &format!(
+                                    r#"{{"op":"scale","ids":[{}],"sx":{s:.4},"sy":{s:.4},"sz":{s:.4}}}"#,
+                                    gd.handle.body_id
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    GizmoKind::PushPullFace => {
+                        if gd.value.abs() >= 0.01
+                            && self.exec_cmd(
+                                &format!(
+                                    r#"{{"op":"push_pull","id":{},"face_index":{},"distance":{:.4}}}"#,
+                                    gd.handle.body_id, gd.handle.face_index, gd.value
+                                ),
+                                false,
+                            )
+                        {
                             self.picked_face = None;
                         }
-                    } else {
-                        let d = gd.handle.axis * gd.value;
-                        self.exec_cmd(
-                            &format!(
-                                r#"{{"op":"translate","ids":[{}],"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
-                                gd.handle.body_id, d.x, d.y, d.z
-                            ),
-                            false,
-                        );
+                    }
+                    GizmoKind::EdgeBevel { edge_indices } => {
+                        let mag = gd.value.abs();
+                        if mag >= 0.02 {
+                            let ok = if gd.value >= 0.0 {
+                                self.exec_cmd(
+                                    &format!(
+                                        r#"{{"op":"fillet_edges","id":{},"edges":{},"radius":{mag:.4},"segments":{}}}"#,
+                                        gd.handle.body_id,
+                                        Self::usize_json(edge_indices),
+                                        self.params.quick_fillet_segs
+                                    ),
+                                    false,
+                                )
+                            } else {
+                                self.exec_cmd(
+                                    &format!(
+                                        r#"{{"op":"chamfer_edges","id":{},"edges":{},"distance":{mag:.4}}}"#,
+                                        gd.handle.body_id,
+                                        Self::usize_json(edge_indices)
+                                    ),
+                                    false,
+                                )
+                            };
+                            if ok {
+                                self.picked_edges = None;
+                            }
+                        }
                     }
                 }
             }
@@ -2649,7 +3155,16 @@ impl StudioApp {
             self.context_menu_opened_this_frame = true;
         }
 
-        // Primary Click Selection (`1` CV, `2` Edge, `3` Face, `4` Body, `5` Smart All)
+        // Primary Double-Click Smart Direct-Modeling Shortcuts (Face -> Push/Pull, Edge -> Bevel, Body -> Fit)
+        if resp.double_clicked_by(egui::PointerButton::Primary)
+            && !mods.alt
+            && let Some(pos) = ptr_pos
+        {
+            self.handle_viewport_double_click(rect, pos);
+            return;
+        }
+
+        // Primary Click: Gizmo Click-to-Type OR Geometry Selection (`1` CV, `2` Edge, `3` Face, `4` Body, `5` Smart All)
         if resp.clicked_by(egui::PointerButton::Primary)
             && !mods.alt
             && let Some(pos) = ptr_pos
@@ -2664,7 +3179,191 @@ impl StudioApp {
                 self.context_menu_pos = None;
                 return;
             }
+            let handles = self.active_gizmo_handles();
+            if let Some(gh) = pick_gizmo(&handles, &self.last_vp, rect, pos) {
+                self.start_modal_from_gizmo_handle(&gh);
+                return;
+            }
             self.handle_viewport_click(rect, pos, mods.shift);
+        }
+    }
+
+    /// Launches a live precision Modal pre-locked to a clicked 3D gizmo handle so users
+    /// can either drag freehand OR single-click any gizmo handle to type an exact value.
+    pub fn start_modal_from_gizmo_handle(&mut self, gh: &GizmoHandle) {
+        match &gh.kind {
+            GizmoKind::TranslateAxis => {
+                self.start_modal_move();
+                if let Some(m) = &mut self.modal {
+                    m.focus_num = true;
+                    if let ModalKind::Move { axis, .. } = &mut m.kind {
+                        *axis = match gh.axis_name {
+                            "X" => ModalAxis::X,
+                            "Y" => ModalAxis::Y,
+                            "Z" => ModalAxis::Z,
+                            _ => ModalAxis::Free,
+                        };
+                    }
+                }
+            }
+            GizmoKind::TranslatePlane { .. } => {
+                self.start_modal_move();
+                if let Some(m) = &mut self.modal {
+                    m.focus_num = true;
+                    if let ModalKind::Move { axis, .. } = &mut m.kind {
+                        *axis = match gh.axis_name {
+                            "XY" => ModalAxis::Xy,
+                            "YZ" => ModalAxis::Yz,
+                            "XZ" => ModalAxis::Xz,
+                            _ => ModalAxis::Free,
+                        };
+                    }
+                }
+            }
+            GizmoKind::RotateRing { .. } => {
+                self.start_modal_rotate();
+                if let Some(m) = &mut self.modal {
+                    m.focus_num = true;
+                    if let ModalKind::Rotate { axis, .. } = &mut m.kind {
+                        *axis = match gh.axis_name {
+                            "Rot X" => ModalAxis::X,
+                            "Rot Y" => ModalAxis::Y,
+                            _ => ModalAxis::Z,
+                        };
+                    }
+                }
+            }
+            GizmoKind::ScaleAxis | GizmoKind::ScaleUniform { .. } => {
+                self.start_modal_scale();
+                if let Some(m) = &mut self.modal {
+                    m.focus_num = true;
+                    if let ModalKind::Scale { axis, .. } = &mut m.kind {
+                        *axis = match gh.axis_name {
+                            "Scale X" => ModalAxis::X,
+                            "Scale Y" => ModalAxis::Y,
+                            "Scale Z" => ModalAxis::Z,
+                            _ => ModalAxis::Xyz,
+                        };
+                    }
+                }
+            }
+            GizmoKind::PushPullFace => {
+                self.start_modal_push_pull();
+                if let Some(m) = &mut self.modal {
+                    m.focus_num = true;
+                }
+            }
+            GizmoKind::EdgeBevel { .. } => {
+                self.start_modal_bevel();
+                if let Some(m) = &mut self.modal {
+                    m.focus_num = true;
+                }
+            }
+        }
+    }
+
+    /// Instant direct-modeling double-click actions on 3D geometry:
+    /// - Edge -> Expand Tangent Chain & open live Fillet/Chamfer (`B`)
+    /// - Face -> Open live Push/Pull (`E`)
+    /// - Body -> Select & zoom-fit smoothly
+    /// - Empty space -> Fit entire scene
+    fn handle_viewport_double_click(&mut self, rect: Rect, pos: Pos2) {
+        if matches!(self.select_mode, SelectMode::Edge | SelectMode::All)
+            && let Some((bid, ei)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos)
+        {
+            let group = self.edge_chain_for(bid, ei);
+            self.selected_ids = vec![bid];
+            self.picked_face = None;
+            self.picked_cv = None;
+            self.picked_edges = Some(PickedEdges { body_id: bid, edge_indices: group });
+            self.start_modal_bevel();
+            return;
+        }
+        if let Some((bid, fidx)) = pick_surface(&self.doc, &self.cam, rect, pos) {
+            if matches!(self.select_mode, SelectMode::Face | SelectMode::All) && fidx >= 0 {
+                self.selected_ids = vec![bid];
+                self.picked_edges = None;
+                self.picked_cv = None;
+                self.picked_face = Some(PickedFace { body_id: bid, face_index: fidx as usize });
+                self.start_modal_push_pull();
+            } else {
+                self.select_body(bid, false);
+                self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
+            }
+        } else {
+            self.cam.frame_scene_animated(&self.doc, &[]);
+        }
+    }
+
+    /// Commits the active quick primitive/modifier `CreateTool` right from the canvas HUD or Click-to-Place.
+    pub fn apply_quick_create_tool(&mut self) {
+        let Some(tool) = self.create_tool else {
+            return;
+        };
+        let p = self.params.clone();
+        match tool {
+            CreateTool::Box => {
+                self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"create_box","w":{:.4},"d":{:.4},"h":{:.4},"x":{:.4},"y":{:.4},"z":{:.4}}}"#,
+                        p.box_w, p.box_d, p.box_h, p.pos_x, p.pos_y, p.pos_z
+                    ),
+                    false,
+                );
+            }
+            CreateTool::Cylinder => {
+                self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"create_cylinder","r":{:.4},"h":{:.4},"x":{:.4},"y":{:.4},"z":{:.4}}}"#,
+                        p.cyl_r, p.cyl_h, p.pos_x, p.pos_y, p.pos_z
+                    ),
+                    false,
+                );
+            }
+            CreateTool::Sphere => {
+                self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"create_sphere","r":{:.4},"x":{:.4},"y":{:.4},"z":{:.4}}}"#,
+                        p.sph_r, p.pos_x, p.pos_y, p.pos_z.max(p.sph_r)
+                    ),
+                    false,
+                );
+            }
+            CreateTool::Mirror if !self.selected_ids.is_empty() => {
+                self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"mirror","ids":{},"plane":"{}","union":{}}}"#,
+                        Self::ids_json(&self.selected_ids),
+                        p.mirror_plane,
+                        p.mirror_union
+                    ),
+                    false,
+                );
+            }
+            CreateTool::PlaneCut if !self.selected_ids.is_empty() => {
+                self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"plane_cut","ids":{},"axis":"{}","keep":"{}"}}"#,
+                        Self::ids_json(&self.selected_ids),
+                        p.plane_cut_axis,
+                        p.plane_cut_keep
+                    ),
+                    false,
+                );
+            }
+            CreateTool::Array if !self.selected_ids.is_empty() => {
+                self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"array","ids":{},"radial":{},"count":{},"step":{:.4}}}"#,
+                        Self::ids_json(&self.selected_ids),
+                        p.array_radial,
+                        p.array_count,
+                        p.array_step
+                    ),
+                    false,
+                );
+            }
+            _ => {}
         }
     }
 
@@ -2687,6 +3386,17 @@ impl StudioApp {
                     }
                 }
             }
+            SelectMode::All => {
+                if let Some((bid, eidx)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos) {
+                    self.hover_edge = Some((bid, eidx));
+                    self.hover_body_id = Some(bid);
+                } else if let Some((bid, fidx)) = pick_surface(&self.doc, &self.cam, rect, pos) {
+                    self.hover_body_id = Some(bid);
+                    if fidx >= 0 {
+                        self.hover_face = Some((bid, fidx as usize));
+                    }
+                }
+            }
             _ => {
                 if let Some((bid, _)) = pick_surface(&self.doc, &self.cam, rect, pos) {
                     self.hover_body_id = Some(bid);
@@ -2698,18 +3408,75 @@ impl StudioApp {
     fn drive_modal_with_pointer(&mut self, pos: Pos2, fine: bool) {
         let basis = self.cam.basis();
         let dist = self.cam.dist;
+        let snap_cfg = self.snap.clone();
+        // Check 3D object snap when moving body(s) in Modal Move
+        let move_exclude = match self.modal.as_ref().map(|m| &m.kind) {
+            Some(ModalKind::Move { ids, .. }) if ids.len() == 1 => Some(ids[0]),
+            _ => None,
+        };
+        let move_obj_snap = if matches!(self.modal.as_ref().map(|m| &m.kind), Some(ModalKind::Move { .. }))
+            && snap_cfg.enabled
+        {
+            snap_3d_object_point(
+                &self.doc,
+                &self.cam,
+                &self.last_vp,
+                self.last_viewport_rect,
+                pos,
+                &snap_cfg,
+                move_exclude,
+            )
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    crate::measure::MeasureSnapKind::Vertex
+                        | crate::measure::MeasureSnapKind::EdgeMidpoint
+                        | crate::measure::MeasureSnapKind::FaceCenter
+                )
+            })
+        } else {
+            None
+        };
+        self.active_snap_pt = None;
+
         let Some(m) = &mut self.modal else {
             return;
         };
         let dx = f64::from(pos.x - m.start_pos.x);
         let dy = f64::from(pos.y - m.start_pos.y);
         match &mut m.kind {
-            ModalKind::Move { axis, vec, value, .. }
-            | ModalKind::MoveCv { axis, vec, value, .. } => {
+            ModalKind::Move { pivot, axis, vec, value, .. } => {
+                if let Some(sp) = move_obj_snap {
+                    let rel = sp.pos - *pivot;
+                    match *axis {
+                        ModalAxis::X => { *value = rel.x; *vec = DVec3::new(rel.x, 0.0, 0.0); }
+                        ModalAxis::Y => { *value = rel.y; *vec = DVec3::new(0.0, rel.y, 0.0); }
+                        ModalAxis::Z => { *value = rel.z; *vec = DVec3::new(0.0, 0.0, rel.z); }
+                        ModalAxis::Yz => { *vec = DVec3::new(0.0, rel.y, rel.z); *value = vec.length(); }
+                        ModalAxis::Xz => { *vec = DVec3::new(rel.x, 0.0, rel.z); *value = vec.length(); }
+                        ModalAxis::Xy => { *vec = DVec3::new(rel.x, rel.y, 0.0); *value = vec.length(); }
+                        _ => { *vec = rel; *value = vec.length(); }
+                    }
+                    self.active_snap_pt = Some(sp);
+                } else {
+                    let scale = dist * 0.0022;
+                    let w = (basis.right * dx - basis.up * dy) * scale;
+                    let q = |v: f64| snap_cfg.quantize_linear(v, fine);
+                    match *axis {
+                        ModalAxis::X => { *value = q(w.x); *vec = DVec3::new(*value, 0.0, 0.0); }
+                        ModalAxis::Y => { *value = q(w.y); *vec = DVec3::new(0.0, *value, 0.0); }
+                        ModalAxis::Z => { *value = q(w.z); *vec = DVec3::new(0.0, 0.0, *value); }
+                        ModalAxis::Yz => { *vec = DVec3::new(0.0, q(w.y), q(w.z)); *value = vec.length(); }
+                        ModalAxis::Xz => { *vec = DVec3::new(q(w.x), 0.0, q(w.z)); *value = vec.length(); }
+                        ModalAxis::Xy => { *vec = DVec3::new(q(w.x), q(w.y), 0.0); *value = vec.length(); }
+                        _ => { *vec = DVec3::new(q(w.x), q(w.y), q(w.z)); *value = vec.length(); }
+                    }
+                }
+            }
+            ModalKind::MoveCv { axis, vec, value, .. } => {
                 let scale = dist * 0.0022;
                 let w = (basis.right * dx - basis.up * dy) * scale;
-                let snap = if fine { 0.02 } else { 0.08 };
-                let q = |v: f64| (v / snap).round() * snap;
+                let q = |v: f64| snap_cfg.quantize_linear(v, fine);
                 match *axis {
                     ModalAxis::X => { *value = q(w.x); *vec = DVec3::new(*value, 0.0, 0.0); }
                     ModalAxis::Y => { *value = q(w.y); *vec = DVec3::new(0.0, *value, 0.0); }
@@ -2721,12 +3488,10 @@ impl StudioApp {
                 }
             }
             ModalKind::Rotate { deg, .. } => {
-                let step = if fine { 1.0 } else { 5.0 };
-                *deg = ((dx * 0.65 / step).round() * step).clamp(-360.0, 360.0);
+                *deg = snap_cfg.quantize_angle(dx * 0.65, fine).clamp(-360.0, 360.0);
             }
             ModalKind::Scale { factor, .. } => {
-                let step = if fine { 0.01 } else { 0.05 };
-                *factor = (((1.0 + dx * 0.006) / step).round() * step).clamp(0.1, 8.0);
+                *factor = snap_cfg.quantize_scale(1.0 + dx * 0.006, fine).clamp(0.1, 8.0);
             }
             ModalKind::Bevel { value, .. } => {
                 let step = if fine { 0.01 } else { 0.02 };
@@ -3018,6 +3783,24 @@ impl StudioApp {
                         false,
                     );
                 }
+                egui::Key::N => {
+                    self.snap.enabled = !self.snap.enabled;
+                    self.active_snap_pt = None;
+                    let u = self.eng.unit;
+                    self.set_toast(
+                        if self.snap.enabled {
+                            format!(
+                                "3D Object & Grid Snapping ON ({:.2} {} / {:.0}°)",
+                                self.snap.linear_step * u.factor(),
+                                u.suffix(),
+                                self.snap.angle_step_deg
+                            )
+                        } else {
+                            "3D Snapping OFF (Free precision)".into()
+                        },
+                        false,
+                    );
+                }
                 egui::Key::V => {
                     self.measure.active = false;
                     self.box_select_mode = !self.box_select_mode;
@@ -3158,6 +3941,7 @@ impl StudioApp {
             || self.box_select_mode
             || self.marquee_drag.is_some()
             || self.create_tool.is_some()
+            || self.place_on_canvas
             || self.editing_feature_id.is_some()
             || self.eng.fea.bc_pick_mode != crate::workbenches::FeaBcPickMode::None
         {
@@ -3167,6 +3951,8 @@ impl StudioApp {
             self.box_select_mode = false;
             self.marquee_drag = None;
             self.create_tool = None;
+            self.place_on_canvas = false;
+            self.active_snap_pt = None;
             self.editing_feature_id = None;
             self.eng.fea.bc_pick_mode = crate::workbenches::FeaBcPickMode::None;
             return;
@@ -3630,10 +4416,12 @@ impl eframe::App for StudioApp {
             }
         } else {
             self.show_viewport_status_bar(&ctx);
+            self.show_command_assist_bar(&ctx);
             self.show_outliner(&ctx);
             self.show_top_right_rig(&ctx);
             self.show_top_popovers(&ctx);
             self.show_inspector(&ctx);
+            self.show_contextual_action_bar(&ctx);
             self.show_viewport_nav_bar(&ctx);
             self.show_viewport_context_menu(&ctx);
             self.show_command_palette(&ctx);
@@ -6456,6 +7244,217 @@ mod tests {
             });
             assert!(!out.shapes.is_empty(), "Milestone 13 UI pass ({preset:?}) must emit shapes cleanly");
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn milestone14_multi_mode_gizmo_snaps_contextual_action_bar_guidance_strip_and_hover_readout() {
+        let mut app = StudioApp::new_headless();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        app.last_viewport_rect = rect;
+        app.last_vp = app.cam.view_proj(rect.width() / rect.height());
+
+        // 1. Multi-mode 3D Gizmo generation across Universal / Translate / Rotate / Scale / Off
+        let body_id = app
+            .doc
+            .bodies
+            .iter()
+            .find(|b| !b.cache.edges_meta.is_empty() && !b.cache.faces_meta.is_empty())
+            .expect("starter B-Rep body")
+            .id;
+        app.select_mode = SelectMode::Body;
+        app.select_body(body_id, false);
+
+        app.gizmo_mode = GizmoMode::Universal;
+        let univ = app.active_gizmo_handles();
+        assert_eq!(univ.len(), 9, "Universal gizmo must expose 3 arrows + 3 planes + 3 rotate rings");
+        assert!(univ.iter().any(|h| matches!(h.kind, GizmoKind::TranslateAxis)));
+        assert!(univ.iter().any(|h| matches!(h.kind, GizmoKind::TranslatePlane { .. })));
+        assert!(univ.iter().any(|h| matches!(h.kind, GizmoKind::RotateRing { .. })));
+
+        app.gizmo_mode = GizmoMode::Translate;
+        assert_eq!(app.active_gizmo_handles().len(), 6, "Translate mode: 3 axes + 3 planes");
+
+        app.gizmo_mode = GizmoMode::Rotate;
+        assert_eq!(app.active_gizmo_handles().len(), 3, "Rotate mode: 3 rings");
+
+        app.gizmo_mode = GizmoMode::Scale;
+        let scl_handles = app.active_gizmo_handles();
+        assert_eq!(scl_handles.len(), 4, "Scale mode: 3 axis cubes + 1 uniform diamond");
+        assert!(scl_handles.iter().any(|h| matches!(h.kind, GizmoKind::ScaleUniform { .. })));
+
+        // Uniform scale diamond must be pickable at projected origin
+        let uni_h = scl_handles.iter().find(|h| matches!(h.kind, GizmoKind::ScaleUniform { .. })).unwrap();
+        let (sp_center, _) = project_to_screen(uni_h.origin, &app.last_vp, rect).unwrap();
+        let picked_uni = pick_gizmo(&scl_handles, &app.last_vp, rect, sp_center);
+        assert_eq!(picked_uni.as_ref().map(|h| h.axis_name), Some("Scale XYZ"));
+
+        app.gizmo_mode = GizmoMode::Off;
+        assert!(app.active_gizmo_handles().is_empty(), "Off mode hides body transform gizmos");
+
+        // 2. Click-Gizmo-to-Type launches pre-locked Modal with numeric focus
+        app.gizmo_mode = GizmoMode::Universal;
+        let xy_handle = app
+            .active_gizmo_handles()
+            .into_iter()
+            .find(|h| h.axis_name == "XY")
+            .expect("XY planar handle");
+        app.start_modal_from_gizmo_handle(&xy_handle);
+        assert!(app.modal.as_ref().is_some_and(|m| m.focus_num
+            && matches!(m.kind, ModalKind::Move { axis: ModalAxis::Xy, .. })));
+        app.cancel_modal(true);
+
+        let rotz_handle = app
+            .active_gizmo_handles()
+            .into_iter()
+            .find(|h| h.axis_name == "Rot Z")
+            .expect("Rot Z ring handle");
+        app.start_modal_from_gizmo_handle(&rotz_handle);
+        assert!(app.modal.as_ref().is_some_and(|m| m.focus_num
+            && matches!(m.kind, ModalKind::Rotate { axis: ModalAxis::Z, .. })));
+        app.cancel_modal(true);
+
+        // 3. Picked Face -> PushPullFace handle; Picked Edge -> EdgeBevel direct drag handle
+        app.picked_face = Some(PickedFace { body_id, face_index: 0 });
+        let f_handles = app.active_gizmo_handles();
+        assert_eq!(f_handles.len(), 1);
+        assert!(f_handles[0].is_push_pull());
+        app.picked_face = None;
+
+        app.picked_edges = Some(PickedEdges { body_id, edge_indices: vec![0] });
+        let e_handles = app.active_gizmo_handles();
+        assert_eq!(e_handles.len(), 1);
+        assert!(matches!(e_handles[0].kind, GizmoKind::EdgeBevel { .. }));
+        app.start_modal_from_gizmo_handle(&e_handles[0]);
+        assert!(matches!(app.modal.as_ref().map(|m| &m.kind), Some(ModalKind::Bevel { .. })));
+        app.cancel_modal(true);
+        app.picked_edges = None;
+
+        // 4. 3D Object Snap Settings quantization & vertex snapping excluding moving body
+        app.snap = SnapSettings::default();
+        assert!((app.snap.quantize_linear(0.39, false) - 0.50).abs() < 1e-6);
+        assert!((app.snap.quantize_linear(0.39, true) - 0.40).abs() < 1e-6);
+        assert!((app.snap.quantize_angle(23.0, false) - 30.0).abs() < 1e-6);
+        assert!((app.snap.quantize_angle(23.0, true) - 23.0).abs() < 1e-6);
+        assert!((app.snap.quantize_scale(1.16, false) - 1.20).abs() < 1e-6);
+        app.snap.enabled = false;
+        assert!((app.snap.quantize_linear(0.373, false) - 0.373).abs() < 1e-6);
+        app.snap.enabled = true;
+
+        // Create a second box via quick create tool & verify 3D object snap targets it while excluding body 1
+        let before_cnt = app.doc.bodies.len();
+        app.create_tool = Some(CreateTool::Box);
+        app.place_on_canvas = true;
+        app.params.pos_x = 4.5;
+        app.params.pos_y = 0.0;
+        app.params.pos_z = 0.0;
+        app.apply_quick_create_tool();
+        assert_eq!(app.doc.bodies.len(), before_cnt + 1);
+        let box2 = app.doc.bodies.last().unwrap().clone();
+        let vtx_target = box2.cache.edges_meta[0].start;
+        let (vtx_sp, _) = project_to_screen(vtx_target, &app.last_vp, rect).unwrap();
+        let snapped = snap_3d_object_point(
+            &app.doc,
+            &app.cam,
+            &app.last_vp,
+            rect,
+            vtx_sp,
+            &app.snap,
+            Some(body_id),
+        )
+        .expect("must snap to box2 vertex while excluding body 1");
+        assert_eq!(snapped.body_id, Some(box2.id));
+        assert_eq!(snapped.kind, crate::measure::MeasureSnapKind::Vertex);
+        app.active_snap_pt = Some(snapped);
+
+        // Escape cascade clears place_on_canvas + create_tool + active_snap_pt
+        app.handle_escape_cascade();
+        assert!(app.create_tool.is_none());
+        assert!(!app.place_on_canvas);
+        assert!(app.active_snap_pt.is_none());
+
+        // 5. Build ViewportFrame with live RotateRing drag sweep wedge & verify dynamic geometry
+        app.gizmo_mode = GizmoMode::Universal;
+        app.select_body(body_id, false);
+        let rot_h = app.active_gizmo_handles().into_iter().find(|h| h.axis_name == "Rot Z").unwrap();
+        app.gizmo_drag = Some(GizmoDrag {
+            handle: rot_h,
+            start_pos: Pos2::new(640.0, 400.0),
+            screen_axis: Vec2::new(1.0, 0.0),
+            start_angle_rad: 0.0,
+            value: 45.0,
+            delta_vec: DVec3::ZERO,
+            snap_hit: Some(snapped),
+        });
+        let frame = app.build_viewport_frame(rect);
+        assert!(!frame.dyn_lines.is_empty(), "Universal gizmo + rotation arc wedge must emit 3D line batches");
+
+        // 6. Headless egui passes covering Contextual Action Bar, Command Assist Strip, Snap Popover & Hover HUD
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        for preset in [ThemePreset::DarkSlate, ThemePreset::DaylightStudio] {
+            app.set_theme_preset(preset);
+            apply_studio_preset(&ctx, preset);
+
+            // Pass A: Active Gizmo Drag + Command Assist + Live HUD callout
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            let mut out_a = ctx.run_ui(input.clone(), |ui| {
+                let c = ui.ctx().clone();
+                let t = app.theme();
+                app.show_command_assist_bar(&c);
+                app.show_viewport_nav_bar(&c);
+                paint_live_viewport_hud(&app, ui.painter(), &app.last_vp, rect, &t);
+            });
+            assert!(!out_a.shapes.is_empty());
+            out_a.textures_delta.clear();
+
+            // Pass B: Single Body -> Contextual Action Bar + Hover Face + Snap Popover
+            app.gizmo_drag = None;
+            app.hover_face = Some((body_id, 0));
+            app.active_snap_pt = Some(snapped);
+            assert!(app.has_contextual_action_bar());
+            let mut out_b = ctx.run_ui(input.clone(), |ui| {
+                let c = ui.ctx().clone();
+                let t = app.theme();
+                app.show_contextual_action_bar(&c);
+                app.show_viewport_nav_bar(&c);
+                paint_live_viewport_hud(&app, ui.painter(), &app.last_vp, rect, &t);
+            });
+            assert!(!out_b.shapes.is_empty());
+            out_b.textures_delta.clear();
+
+            // Pass C: 2 Bodies Contextual Bar + Snap Popover hides Contextual Bar cleanly (no overlap!)
+            app.selected_ids = vec![body_id, box2.id];
+            assert!(app.has_contextual_action_bar());
+            app.open_popover = Some(TopPopover::Snap);
+            assert!(!app.has_contextual_action_bar(), "Snap popover must auto-hide contextual bar");
+            let mut out_c = ctx.run_ui(input.clone(), |ui| {
+                let c = ui.ctx().clone();
+                app.show_top_popovers(&c);
+                app.show_viewport_nav_bar(&c);
+            });
+            assert!(!out_c.shapes.is_empty());
+            out_c.textures_delta.clear();
+            app.open_popover = None;
+
+            // Pass D: Active Bevel Modal -> Quick Preset Chips in Command Assist + Live Modal Strip
+            app.selected_ids = vec![body_id];
+            app.picked_edges = Some(PickedEdges { body_id, edge_indices: vec![0] });
+            app.start_modal_bevel();
+            let mut out_d = ctx.run_ui(input, |ui| {
+                let c = ui.ctx().clone();
+                let t = app.theme();
+                app.show_command_assist_bar(&c);
+                app.show_viewport_nav_bar(&c);
+                paint_live_viewport_hud(&app, ui.painter(), &app.last_vp, rect, &t);
+            });
+            assert!(!out_d.shapes.is_empty());
+            out_d.textures_delta.clear();
+            app.cancel_modal(true);
+            app.picked_edges = None;
         }
     }
 }

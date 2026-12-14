@@ -13,11 +13,81 @@ use eframe::egui::{
 use kernel_math::DVec3;
 
 use crate::app::{ModalKind, StudioApp};
-use crate::camera::{Camera, MAT4_IDENTITY, Mat4, project_to_screen};
+use crate::camera::{Camera, GizmoKind, MAT4_IDENTITY, Mat4, project_to_screen};
 use crate::document::StudioDoc;
 use crate::theme::{ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL};
 use crate::viewport::{DynamicLineBatch, DynamicPointBatch};
 use crate::workbenches::LengthUnit;
+
+/// Persistent 3D Object Snap & Precision Increment settings for direct modeling,
+/// multi-mode gizmos, modals, and interactive primitive placement.
+#[derive(Debug, Clone)]
+pub struct SnapSettings {
+    pub enabled: bool,
+    pub linear_step: f64,
+    pub angle_step_deg: f64,
+    pub scale_step: f64,
+    pub snap_vertex: bool,
+    pub snap_midpoint: bool,
+    pub snap_center: bool,
+    pub snap_grid: bool,
+}
+
+impl Default for SnapSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            linear_step: 0.25,
+            angle_step_deg: 15.0,
+            scale_step: 0.10,
+            snap_vertex: true,
+            snap_midpoint: true,
+            snap_center: true,
+            snap_grid: true,
+        }
+    }
+}
+
+impl SnapSettings {
+    pub fn quantize_linear(&self, raw: f64, fine: bool) -> f64 {
+        if !self.enabled {
+            return if fine { (raw * 100.0).round() * 0.01 } else { raw };
+        }
+        let step = if fine {
+            (self.linear_step * 0.2).max(0.01)
+        } else {
+            self.linear_step.max(0.01)
+        };
+        (raw / step).round() * step
+    }
+
+    pub fn quantize_angle(&self, raw_deg: f64, fine: bool) -> f64 {
+        if !self.enabled {
+            return if fine { (raw_deg * 2.0).round() * 0.5 } else { raw_deg };
+        }
+        let step = if fine { 1.0 } else { self.angle_step_deg.max(1.0) };
+        (raw_deg / step).round() * step
+    }
+
+    pub fn quantize_scale(&self, raw: f64, fine: bool) -> f64 {
+        if !self.enabled {
+            return raw.clamp(0.1, 10.0);
+        }
+        let step = if fine { 0.01 } else { self.scale_step.max(0.01) };
+        ((raw / step).round() * step).clamp(0.1, 10.0)
+    }
+
+    pub fn short_label(&self, unit: LengthUnit) -> String {
+        if !self.enabled {
+            return "Snap OFF".into();
+        }
+        format!(
+            "Snap {:.2}{}",
+            self.linear_step * unit.factor(),
+            unit.suffix()
+        )
+    }
+}
 
 /// Smart 3D snap target category for the interactive Caliper / Measure tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +107,16 @@ impl MeasureSnapKind {
             Self::FaceCenter => "Face Center",
             Self::Surface => "Surface",
             Self::Grid => "Grid",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::Vertex => "VTX",
+            Self::EdgeMidpoint => "MID",
+            Self::FaceCenter => "CTR",
+            Self::Surface => "SRF",
+            Self::Grid => "GRD",
         }
     }
 
@@ -415,6 +495,195 @@ pub fn snap_measure_point(
     None
 }
 
+/// Configurable 3D Object Snap resolver for direct modeling (Move gizmos, Modal Move,
+/// and Click-to-Place primitives). Honors `settings` flags and optionally skips `exclude_body_id`
+/// so a dragged body snaps cleanly onto vertices, edge midpoints, or face centers of OTHER bodies.
+pub fn snap_3d_object_point(
+    doc: &StudioDoc,
+    cam: &Camera,
+    vp: &Mat4,
+    rect: Rect,
+    screen_pos: Pos2,
+    settings: &SnapSettings,
+    exclude_body_id: Option<u64>,
+) -> Option<MeasurePoint> {
+    if !settings.enabled {
+        return None;
+    }
+    let mut best_vtx: Option<(f32, f32, DVec3, u64)> = None;
+    let mut best_mid: Option<(f32, f32, DVec3, u64)> = None;
+    let mut best_fc: Option<(f32, f32, DVec3, u64)> = None;
+
+    for b in &doc.bodies {
+        if !b.visible || exclude_body_id == Some(b.id) {
+            continue;
+        }
+        if settings.snap_vertex {
+            for &pt in &b.cache.cv_points {
+                if let Some((sp, z)) = project_to_screen(pt, vp, rect) {
+                    let d = sp.distance(screen_pos);
+                    if d <= 14.0 && best_vtx.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
+                        best_vtx = Some((d, z, pt, b.id));
+                    }
+                }
+            }
+            for em in &b.cache.edges_meta {
+                for pt in [em.start, em.end] {
+                    if let Some((sp, z)) = project_to_screen(pt, vp, rect) {
+                        let d = sp.distance(screen_pos);
+                        if d <= 14.0 && best_vtx.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
+                            best_vtx = Some((d, z, pt, b.id));
+                        }
+                    }
+                }
+            }
+        }
+        if settings.snap_midpoint {
+            for em in &b.cache.edges_meta {
+                let mid = (em.start + em.end) * 0.5;
+                if let Some((sp, z)) = project_to_screen(mid, vp, rect) {
+                    let d = sp.distance(screen_pos);
+                    if d <= 13.0 && best_mid.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
+                        best_mid = Some((d, z, mid, b.id));
+                    }
+                }
+            }
+        }
+        if settings.snap_center {
+            for fm in &b.cache.faces_meta {
+                if let Some((sp, z)) = project_to_screen(fm.centroid, vp, rect) {
+                    let d = sp.distance(screen_pos);
+                    if d <= 13.0 && best_fc.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
+                        best_fc = Some((d, z, fm.centroid, b.id));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((_, _, pos, bid)) = best_vtx {
+        return Some(MeasurePoint {
+            pos,
+            kind: MeasureSnapKind::Vertex,
+            body_id: Some(bid),
+        });
+    }
+    if let Some((_, _, pos, bid)) = best_mid {
+        return Some(MeasurePoint {
+            pos,
+            kind: MeasureSnapKind::EdgeMidpoint,
+            body_id: Some(bid),
+        });
+    }
+    if let Some((_, _, pos, bid)) = best_fc {
+        return Some(MeasurePoint {
+            pos,
+            kind: MeasureSnapKind::FaceCenter,
+            body_id: Some(bid),
+        });
+    }
+
+    if settings.snap_grid {
+        let (ro, rd) = cam.ray(rect, screen_pos);
+        if rd.z.abs() > 1e-6 {
+            let t = -ro.z / rd.z;
+            if t > 0.0 && t < 1e4 {
+                let p = ro + rd * t;
+                let step = settings.linear_step.max(0.05);
+                let snapped = DVec3::new(
+                    (p.x / step).round() * step,
+                    (p.y / step).round() * step,
+                    0.0,
+                );
+                return Some(MeasurePoint {
+                    pos: snapped,
+                    kind: MeasureSnapKind::Grid,
+                    body_id: None,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Paints a crisp CAD geometric object-snap marker (`VTX` square, `MID` triangle,
+/// `CTR` circle, `GRD` crosshair) + tag directly on the 3D viewport canvas.
+pub fn paint_3d_snap_glyph(
+    painter: &Painter,
+    vp: &Mat4,
+    rect: Rect,
+    pt: MeasurePoint,
+    theme: &StudioTheme,
+) {
+    let Some((sp, _)) = project_to_screen(pt.pos, vp, rect) else {
+        return;
+    };
+    let col = pt.kind.color();
+    let stroke = Stroke::new(1.8, col);
+    match pt.kind {
+        MeasureSnapKind::Vertex => {
+            let sq = Rect::from_center_size(sp, Vec2::splat(11.0));
+            painter.rect_stroke(sq, CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
+            painter.circle_filled(sp, 2.2, col);
+        }
+        MeasureSnapKind::EdgeMidpoint => {
+            let tri = vec![
+                sp + Vec2::new(0.0, -7.0),
+                sp + Vec2::new(6.5, 5.0),
+                sp + Vec2::new(-6.5, 5.0),
+            ];
+            painter.add(egui::Shape::closed_line(tri, stroke));
+            painter.circle_filled(sp, 2.0, col);
+        }
+        MeasureSnapKind::FaceCenter => {
+            painter.circle_stroke(sp, 6.5, stroke);
+            painter.line_segment([sp - Vec2::new(4.0, 0.0), sp + Vec2::new(4.0, 0.0)], Stroke::new(1.2, col));
+            painter.line_segment([sp - Vec2::new(0.0, 4.0), sp + Vec2::new(0.0, 4.0)], Stroke::new(1.2, col));
+        }
+        MeasureSnapKind::Surface | MeasureSnapKind::Grid => {
+            painter.line_segment([sp - Vec2::new(6.0, 0.0), sp + Vec2::new(6.0, 0.0)], stroke);
+            painter.line_segment([sp - Vec2::new(0.0, 6.0), sp + Vec2::new(0.0, 6.0)], stroke);
+            painter.circle_filled(sp, 2.0, col);
+        }
+    }
+    let tag_r = Rect::from_center_size(sp + Vec2::new(22.0, -14.0), Vec2::new(32.0, 15.0));
+    painter.rect_filled(tag_r, CornerRadius::same(3), theme.panel_bg);
+    painter.rect_stroke(tag_r, CornerRadius::same(3), Stroke::new(1.0, col), egui::StrokeKind::Inside);
+    painter.text(
+        tag_r.center(),
+        Align2::CENTER_CENTER,
+        pt.kind.short_tag(),
+        FontId::monospace(8.8),
+        theme.readable_accent(col),
+    );
+}
+
+fn dominant_axis_tag(n: DVec3) -> &'static str {
+    let (ax, ay, az) = (n.x.abs(), n.y.abs(), n.z.abs());
+    if ax >= ay && ax >= az {
+        if n.x >= 0.0 { "+X" } else { "−X" }
+    } else if ay >= ax && ay >= az {
+        if n.y >= 0.0 { "+Y" } else { "−Y" }
+    } else if n.z >= 0.0 {
+        "+Z"
+    } else {
+        "−Z"
+    }
+}
+
+fn face_poly_area(poly: &[[f64; 2]]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    0.5 * sum.abs()
+}
+
 fn ray_tri_mt(ro: DVec3, rd: DVec3, v0: DVec3, v1: DVec3, v2: DVec3) -> Option<f64> {
     let e1 = v1 - v0;
     let e2 = v2 - v0;
@@ -477,8 +746,11 @@ pub fn paint_live_viewport_hud(
     let u_scale = unit.factor();
     let u_lbl = unit.suffix();
 
-    // 1. Caliper / Measure tool overlays
+    // 1. Caliper / Measure tool overlays + Active 3D Object Snap Glyph
     app.measure.paint_viewport_overlays(painter, vp, rect, unit, theme);
+    if let Some(snap_pt) = app.active_snap_pt {
+        paint_3d_snap_glyph(painter, vp, rect, snap_pt, theme);
+    }
 
     // 2. Live Modal Dimension Callout right beside the active 3D pivot / edge / face!
     if let Some(m) = &app.modal {
@@ -586,11 +858,116 @@ pub fn paint_live_viewport_hud(
             paint_callout_pill(painter, sp + Vec2::new(0.0, -24.0), &txt, col, theme);
         }
     } else if let Some(gd) = &app.gizmo_drag {
-        let pt = gd.handle.origin + gd.handle.axis * gd.value;
+        let snap_tag = gd
+            .snap_hit
+            .map(|s| format!(" [{}]", s.kind.short_tag()))
+            .unwrap_or_default();
+        let (pt, txt, col) = match &gd.handle.kind {
+            GizmoKind::TranslateAxis => (
+                gd.handle.origin + gd.delta_vec,
+                format!(
+                    "Move {} {:+.2} {u_lbl}{snap_tag}",
+                    gd.handle.axis_name,
+                    gd.value * u_scale
+                ),
+                GOLD,
+            ),
+            GizmoKind::TranslatePlane { .. } => (
+                gd.handle.origin + gd.delta_vec,
+                format!(
+                    "Plane {} ({:+.2}, {:+.2}, {:+.2}) {u_lbl}{snap_tag}",
+                    gd.handle.axis_name,
+                    gd.delta_vec.x * u_scale,
+                    gd.delta_vec.y * u_scale,
+                    gd.delta_vec.z * u_scale
+                ),
+                TEAL,
+            ),
+            GizmoKind::RotateRing { .. } => (
+                gd.handle.origin,
+                format!("Rotate {} {:+.1}°", gd.handle.axis_name, gd.value),
+                GOLD,
+            ),
+            GizmoKind::ScaleAxis => (
+                gd.handle.tip,
+                format!("Scale {} {:.2}×", gd.handle.axis_name, gd.value),
+                theme.accent,
+            ),
+            GizmoKind::ScaleUniform { .. } => (
+                gd.handle.origin,
+                format!("Uniform Scale {:.2}×", gd.value),
+                theme.accent,
+            ),
+            GizmoKind::PushPullFace => (
+                gd.handle.origin + gd.handle.axis * gd.value,
+                format!(
+                    "Push/Pull Face #{} {:+.2} {u_lbl}",
+                    gd.handle.face_index,
+                    gd.value * u_scale
+                ),
+                ORANGE,
+            ),
+            GizmoKind::EdgeBevel { .. } => {
+                let tag = if gd.value >= 0.0 { "Fillet R" } else { "Chamfer d" };
+                (
+                    gd.handle.origin + gd.handle.axis * gd.value.abs().max(0.25),
+                    format!("{tag} {:.2} {u_lbl}", gd.value.abs() * u_scale),
+                    GOLD,
+                )
+            }
+        };
         if let Some((sp, _)) = project_to_screen(pt, vp, rect) {
-            let txt = format!("{} {:+.2} {u_lbl}", gd.handle.axis_name, gd.value * u_scale);
-            paint_callout_pill(painter, sp + Vec2::new(0.0, -22.0), &txt, GOLD, theme);
+            paint_callout_pill(painter, sp + Vec2::new(0.0, -24.0), &txt, col, theme);
         }
+    } else if let Some(hov_name) = app.hovered_gizmo_axis {
+        let handles = app.active_gizmo_handles();
+        if let Some(h) = handles.iter().find(|x| x.axis_name == hov_name) {
+            let anchor = match &h.kind {
+                GizmoKind::TranslatePlane { axis_u, axis_v, offset, size } => {
+                    h.origin + (*axis_u + *axis_v) * (*offset + *size * 0.5)
+                }
+                GizmoKind::RotateRing { axis_u, radius, .. } => h.origin + *axis_u * *radius,
+                GizmoKind::ScaleUniform { .. } => h.origin,
+                _ => h.tip,
+            };
+            if let Some((sp, _)) = project_to_screen(anchor, vp, rect) {
+                paint_callout_pill(
+                    painter,
+                    sp + Vec2::new(0.0, -20.0),
+                    &h.hover_label(),
+                    GOLD,
+                    theme,
+                );
+            }
+        }
+    } else if let Some((bid, eidx)) = app.hover_edge
+        && let Some(b) = app.doc.bodies.iter().find(|x| x.id == bid)
+        && let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == eidx)
+        && let Some((sp, _)) = project_to_screen((em.start + em.end) * 0.5, vp, rect)
+    {
+        let conv = if em.is_convex { "Convex" } else { "Concave" };
+        let txt = format!(
+            "Edge #{eidx} · L {:.2} {u_lbl} · {:.0}° {conv} · 2×Click Bevel",
+            em.length * u_scale,
+            em.dihedral_deg
+        );
+        paint_callout_pill(painter, sp + Vec2::new(0.0, -18.0), &txt, GOLD, theme);
+    } else if let Some((bid, fidx)) = app.hover_face
+        && let Some(b) = app.doc.bodies.iter().find(|x| x.id == bid)
+        && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == fidx)
+        && let Some((sp, _)) = project_to_screen(fm.centroid, vp, rect)
+    {
+        let dir = dominant_axis_tag(fm.normal);
+        let area = face_poly_area(&fm.poly_2d) * u_scale * u_scale;
+        let txt = if area > 1e-4 {
+            format!(
+                "{} · Face #{fidx} ({dir}) · A {:.1} {u_lbl}² · 2×Click Push/Pull",
+                b.name, area
+            )
+        } else {
+            format!("{} · Face #{fidx} ({dir}) · 2×Click Push/Pull", b.name)
+        };
+        paint_callout_pill(painter, sp + Vec2::new(0.0, -18.0), &txt, ORANGE, theme);
     } else if let Some(pe) = &app.picked_edges
         && !pe.edge_indices.is_empty()
         && let Some(b) = app.doc.bodies.iter().find(|x| x.id == pe.body_id)
@@ -604,19 +981,26 @@ pub fn paint_live_viewport_hud(
             .sum();
         if let Some((sp, _)) = project_to_screen((em.start + em.end) * 0.5, vp, rect) {
             let txt = if pe.edge_indices.len() == 1 {
-                format!("L {:.2} {u_lbl} · {:.0}°", total_l * u_scale, em.dihedral_deg)
+                format!("L {:.2} {u_lbl} · {:.0}° · Drag Handle or B", total_l * u_scale, em.dihedral_deg)
             } else {
-                format!("{} edges · ΣL {:.2} {u_lbl}", pe.edge_indices.len(), total_l * u_scale)
+                format!("{} edges · ΣL {:.2} {u_lbl} · Drag Handle or B", pe.edge_indices.len(), total_l * u_scale)
             };
             paint_callout_pill(painter, sp + Vec2::new(0.0, -18.0), &txt, GOLD, theme);
         }
-    } else if let Some((bid, eidx)) = app.hover_edge
+    } else if let Some(bid) = app.hover_body_id
+        && !app.selected_ids.contains(&bid)
         && let Some(b) = app.doc.bodies.iter().find(|x| x.id == bid)
-        && let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == eidx)
-        && let Some((sp, _)) = project_to_screen((em.start + em.end) * 0.5, vp, rect)
+        && b.visible
     {
-        let txt = format!("L {:.2} {u_lbl} · {:.0}°", em.length * u_scale, em.dihedral_deg);
-        paint_callout_pill(painter, sp + Vec2::new(0.0, -16.0), &txt, GOLD, theme);
+        let top_c = DVec3::new(
+            0.5 * (b.cache.aabb_min.x + b.cache.aabb_max.x),
+            0.5 * (b.cache.aabb_min.y + b.cache.aabb_max.y),
+            b.cache.aabb_max.z,
+        );
+        if let Some((sp, _)) = project_to_screen(top_c, vp, rect) {
+            let txt = format!("{} · {}", b.name, b.kind.rep_info().pill);
+            paint_callout_pill(painter, sp + Vec2::new(0.0, -16.0), &txt, TEAL, theme);
+        }
     } else if app.selected_ids.len() == 1
         && app.picked_face.is_none()
         && app.picked_cv.is_none()

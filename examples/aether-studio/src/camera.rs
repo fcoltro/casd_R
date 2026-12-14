@@ -425,10 +425,76 @@ pub fn project_to_screen(pt: DVec3, vp: &Mat4, rect: Rect) -> Option<(Pos2, f32)
     Some((Pos2::new(sx, sy), cz / cw))
 }
 
-/// Interactive 3D gizmo arrow handle in world space.
+/// Active 3D viewport gizmo manipulation mode for selected bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GizmoMode {
+    /// Combined Move arrows + XY/YZ/XZ planar squares + X/Y/Z rotation arcs.
+    Universal,
+    /// XYZ linear translation arrows + XY/YZ/XZ planar move handles.
+    Translate,
+    /// X/Y/Z 3D circular rotation rings.
+    Rotate,
+    /// XYZ directional scale handles + center uniform scale diamond.
+    Scale,
+    /// Hide body transform gizmos (Face Push/Pull and Edge Bevel handles still work).
+    Off,
+}
+
+impl GizmoMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Universal => "All-in-One",
+            Self::Translate => "Move",
+            Self::Rotate => "Rotate",
+            Self::Scale => "Scale",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Universal => "All",
+            Self::Translate => "Move",
+            Self::Rotate => "Rot",
+            Self::Scale => "Scl",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Universal => Self::Translate,
+            Self::Translate => Self::Rotate,
+            Self::Rotate => Self::Scale,
+            Self::Scale => Self::Off,
+            Self::Off => Self::Universal,
+        }
+    }
+}
+
+/// Specific direct-manipulation behavior for an interactive 3D gizmo handle.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GizmoKind {
+    /// Single-axis translation arrow along `handle.axis`.
+    TranslateAxis,
+    /// Planar 2D translation square spanning `axis_u` and `axis_v` (plane normal = `handle.axis`).
+    TranslatePlane { axis_u: DVec3, axis_v: DVec3, offset: f64, size: f64 },
+    /// 3D circular rotation ring around `handle.axis` in plane `(axis_u, axis_v)`.
+    RotateRing { axis_u: DVec3, axis_v: DVec3, radius: f64 },
+    /// Single-axis scale handle along `handle.axis`.
+    ScaleAxis,
+    /// Uniform 3D center scale diamond.
+    ScaleUniform { radius: f64 },
+    /// Face Push/Pull normal arrow.
+    PushPullFace,
+    /// Direct Edge Fillet (+R) / Chamfer (-d) drag handle on picked sharp edge(s).
+    EdgeBevel { edge_indices: Vec<usize> },
+}
+
+/// Interactive 3D gizmo handle in world space.
 #[derive(Debug, Clone)]
 pub struct GizmoHandle {
-    pub is_push_pull: bool,
+    pub kind: GizmoKind,
     pub body_id: u64,
     pub face_index: usize,
     pub axis_name: &'static str,
@@ -438,25 +504,121 @@ pub struct GizmoHandle {
     pub color: [f32; 4],
 }
 
+impl GizmoHandle {
+    pub fn is_push_pull(&self) -> bool {
+        matches!(self.kind, GizmoKind::PushPullFace)
+    }
+
+    pub fn hover_label(&self) -> String {
+        match &self.kind {
+            GizmoKind::TranslateAxis => format!("Move {} (Drag · Click to type)", self.axis_name),
+            GizmoKind::TranslatePlane { .. } => format!("Move Plane {} (Drag · Click to type)", self.axis_name),
+            GizmoKind::RotateRing { .. } => format!("Rotate {} (Drag · Click to type)", self.axis_name),
+            GizmoKind::ScaleAxis => format!("Scale {} (Drag · Click to type)", self.axis_name),
+            GizmoKind::ScaleUniform { .. } => "Uniform Scale (Drag · Click to type)".into(),
+            GizmoKind::PushPullFace => format!("Push/Pull Face #{} (Drag · Click to type)", self.face_index),
+            GizmoKind::EdgeBevel { edge_indices } => {
+                if edge_indices.len() == 1 {
+                    "Fillet (+) / Chamfer (−) Edge (Drag · Click to type)".into()
+                } else {
+                    format!("Fillet (+) / Chamfer (−) {} Edges (Drag · Click to type)", edge_indices.len())
+                }
+            }
+        }
+    }
+}
+
+fn dist_point_to_seg_2d(pos: Pos2, pa: Pos2, pb: Pos2, t_min: f32, t_max: f32) -> f32 {
+    let v = pb - pa;
+    let l2 = v.length_sq();
+    let t = if l2 > 1e-6 {
+        ((pos - pa).dot(v) / l2).clamp(t_min, t_max)
+    } else {
+        0.0
+    };
+    (pos - (pa + v * t)).length()
+}
+
 pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> Option<GizmoHandle> {
     let mut best: Option<(f32, GizmoHandle)> = None;
     for h in handles {
-        let (Some((pa, _)), Some((pb, _))) = (
-            project_to_screen(h.origin, vp, rect),
-            project_to_screen(h.tip, vp, rect),
-        ) else {
-            continue;
+        let hit_score: Option<f32> = match &h.kind {
+            GizmoKind::ScaleUniform { .. } => {
+                project_to_screen(h.origin, vp, rect).and_then(|(pc, _)| {
+                    let d = (pos - pc).length();
+                    // Priority bonus so center uniform handle is easy to grab
+                    (d <= 13.0).then_some(d - 3.5)
+                })
+            }
+            GizmoKind::TranslatePlane { axis_u, axis_v, offset, size } => {
+                let p0 = h.origin + *axis_u * *offset + *axis_v * *offset;
+                let p1 = p0 + *axis_u * *size;
+                let p2 = p1 + *axis_v * *size;
+                let p3 = p0 + *axis_v * *size;
+                let pc = p0 + (*axis_u + *axis_v) * (*size * 0.5);
+                if let (Some((s0, _)), Some((s1, _)), Some((s2, _)), Some((s3, _)), Some((sc, _))) = (
+                    project_to_screen(p0, vp, rect),
+                    project_to_screen(p1, vp, rect),
+                    project_to_screen(p2, vp, rect),
+                    project_to_screen(p3, vp, rect),
+                    project_to_screen(pc, vp, rect),
+                ) {
+                    let edge_d = dist_point_to_seg_2d(pos, s0, s1, 0.0, 1.0)
+                        .min(dist_point_to_seg_2d(pos, s1, s2, 0.0, 1.0))
+                        .min(dist_point_to_seg_2d(pos, s2, s3, 0.0, 1.0))
+                        .min(dist_point_to_seg_2d(pos, s3, s0, 0.0, 1.0));
+                    let center_d = (pos - sc).length();
+                    // Check if inside quad by bounding polygon winding or close to center/edges
+                    let min_x = s0.x.min(s1.x).min(s2.x).min(s3.x) - 3.0;
+                    let max_x = s0.x.max(s1.x).max(s2.x).max(s3.x) + 3.0;
+                    let min_y = s0.y.min(s1.y).min(s2.y).min(s3.y) - 3.0;
+                    let max_y = s0.y.max(s1.y).max(s2.y).max(s3.y) + 3.0;
+                    let in_box = pos.x >= min_x && pos.x <= max_x && pos.y >= min_y && pos.y <= max_y;
+                    let d = center_d.min(edge_d);
+                    if (in_box && center_d <= 18.0) || edge_d <= 8.0 {
+                        // Slight priority over axis lines so planar squares are effortless to grab
+                        Some(d - 2.0)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            GizmoKind::RotateRing { axis_u, axis_v, radius } => {
+                let segs = 36usize;
+                let mut min_d = f32::INFINITY;
+                let mut prev: Option<Pos2> = None;
+                for k in 0..=segs {
+                    let ang = std::f64::consts::TAU * (k as f64) / (segs as f64);
+                    let p3 = h.origin + (*axis_u * ang.cos() + *axis_v * ang.sin()) * *radius;
+                    let cur = project_to_screen(p3, vp, rect).map(|(p, _)| p);
+                    if let (Some(pa), Some(pb)) = (prev, cur) {
+                        min_d = min_d.min(dist_point_to_seg_2d(pos, pa, pb, 0.0, 1.0));
+                    }
+                    prev = cur;
+                }
+                (min_d <= 11.0).then_some(min_d + 1.0)
+            }
+            GizmoKind::TranslateAxis
+            | GizmoKind::ScaleAxis
+            | GizmoKind::PushPullFace
+            | GizmoKind::EdgeBevel { .. } => {
+                if let (Some((pa, _)), Some((pb, _))) = (
+                    project_to_screen(h.origin, vp, rect),
+                    project_to_screen(h.tip, vp, rect),
+                ) {
+                    let d = dist_point_to_seg_2d(pos, pa, pb, 0.10, 1.12);
+                    (d <= 15.0).then_some(d)
+                } else {
+                    None
+                }
+            }
         };
-        let v = pb - pa;
-        let l2 = v.length_sq();
-        let t = if l2 > 1e-6 {
-            ((pos - pa).dot(v) / l2).clamp(0.08, 1.12)
-        } else {
-            0.0
-        };
-        let d = (pos - (pa + v * t)).length();
-        if d <= 16.0 && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
-            best = Some((d, h.clone()));
+        if let Some(score) = hit_score
+            && best.as_ref().is_none_or(|(bs, _)| score < *bs)
+        {
+            best = Some((score, h.clone()));
         }
     }
     best.map(|(_, h)| h)
@@ -718,6 +880,115 @@ pub fn build_arrow_segments(origin: DVec3, tip: DVec3, axis: DVec3) -> Vec<[DVec
         [c1, c2],
         [c2, c3],
         [c3, c0],
+    ]
+}
+
+/// Builds 3D wireframe square + inner cross-hatch for planar translation handles (XY/YZ/XZ).
+pub fn build_plane_quad_segments(
+    origin: DVec3,
+    u: DVec3,
+    v: DVec3,
+    offset: f64,
+    size: f64,
+) -> Vec<[DVec3; 2]> {
+    let p0 = origin + u * offset + v * offset;
+    let p1 = p0 + u * size;
+    let p2 = p1 + v * size;
+    let p3 = p0 + v * size;
+    let m0 = p0 + u * (size * 0.5);
+    let m2 = p3 + u * (size * 0.5);
+    let m1 = p0 + v * (size * 0.5);
+    let m3 = p1 + v * (size * 0.5);
+    vec![[p0, p1], [p1, p2], [p2, p3], [p3, p0], [m0, m2], [m1, m3]]
+}
+
+/// Builds a smooth 3D circular rotation ring in plane `(u, v)`.
+pub fn build_ring_segments(
+    origin: DVec3,
+    u: DVec3,
+    v: DVec3,
+    radius: f64,
+    segments: usize,
+) -> Vec<[DVec3; 2]> {
+    let n = segments.max(12);
+    let mut segs = Vec::with_capacity(n);
+    for k in 0..n {
+        let a0 = std::f64::consts::TAU * (k as f64) / (n as f64);
+        let a1 = std::f64::consts::TAU * ((k + 1) as f64) / (n as f64);
+        let p0 = origin + (u * a0.cos() + v * a0.sin()) * radius;
+        let p1 = origin + (u * a1.cos() + v * a1.sin()) * radius;
+        segs.push([p0, p1]);
+    }
+    segs
+}
+
+/// Builds a live swept angle pie-wedge for active 3D rotation feedback.
+pub fn build_arc_wedge_segments(
+    origin: DVec3,
+    u: DVec3,
+    v: DVec3,
+    radius: f64,
+    deg: f64,
+) -> Vec<[DVec3; 2]> {
+    let rad = deg.to_radians();
+    let steps = ((deg.abs() / 6.0).ceil() as usize).clamp(4, 60);
+    let mut segs = Vec::with_capacity(steps + 2);
+    let p_start = origin + u * radius;
+    let p_end = origin + (u * rad.cos() + v * rad.sin()) * radius;
+    segs.push([origin, p_start]);
+    segs.push([origin, p_end]);
+    for k in 0..steps {
+        let a0 = rad * (k as f64) / (steps as f64);
+        let a1 = rad * ((k + 1) as f64) / (steps as f64);
+        let p0 = origin + (u * a0.cos() + v * a0.sin()) * radius;
+        let p1 = origin + (u * a1.cos() + v * a1.sin()) * radius;
+        segs.push([p0, p1]);
+    }
+    segs
+}
+
+/// Builds a 3D directional scale handle (stem + miniature wireframe cube tip).
+pub fn build_scale_handle_segments(origin: DVec3, tip: DVec3, axis: DVec3) -> Vec<[DVec3; 2]> {
+    let len = (tip - origin).length().max(0.5);
+    let hs = len * 0.085;
+    let hint = if axis.x.abs() < 0.85 { DVec3::X } else { DVec3::Y };
+    let u = hint.cross(axis).normalize() * hs;
+    let v = axis.cross(u.normalize()).normalize() * hs;
+    let a = axis * hs;
+    let c = [
+        tip - a - u - v,
+        tip - a + u - v,
+        tip - a + u + v,
+        tip - a - u + v,
+        tip + a - u - v,
+        tip + a + u - v,
+        tip + a + u + v,
+        tip + a - u + v,
+    ];
+    let mut segs = Vec::with_capacity(13);
+    segs.push([origin, tip - a]);
+    for (i, j) in [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ] {
+        segs.push([c[i], c[j]]);
+    }
+    segs
+}
+
+/// Builds a compact center octahedron diamond for uniform 3D scaling.
+pub fn build_diamond_segments(origin: DVec3, radius: f64) -> Vec<[DVec3; 2]> {
+    let px = origin + DVec3::X * radius;
+    let nx = origin - DVec3::X * radius;
+    let py = origin + DVec3::Y * radius;
+    let ny = origin - DVec3::Y * radius;
+    let pz = origin + DVec3::Z * radius;
+    let nz = origin - DVec3::Z * radius;
+    vec![
+        [pz, px], [pz, py], [pz, nx], [pz, ny],
+        [nz, px], [nz, py], [nz, nx], [nz, ny],
+        [px, py], [py, nx], [nx, ny], [ny, px],
     ]
 }
 

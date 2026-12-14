@@ -7,6 +7,7 @@ use kernel_math::DVec3;
 use crate::app::{
     CreateTool, ModalAxis, ModalKind, OutlinerTab, RepFilter, SelectMode, StudioApp, TopPopover,
 };
+use crate::camera::GizmoMode;
 use crate::document::{BodyKind, RepInfo};
 use crate::features::{FeatureRecipe, FeatureStatus};
 use crate::icons::{CadIcon, icon_button, icon_label_button, paint_icon};
@@ -119,6 +120,9 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "View", name: "Save Named Camera View Bookmark", kbd: "", action: "save_view" },
     PaletteCmd { cat: "Inspect", name: "3D Point-to-Point Measure / Caliper", kbd: "M", action: "measure" },
     PaletteCmd { cat: "Select", name: "Toggle Box / Marquee Select (L->R Window, R->L Crossing)", kbd: "V", action: "box_select" },
+    PaletteCmd { cat: "Transform", name: "Toggle 3D Object & Grid Snapping", kbd: "N", action: "snap_toggle" },
+    PaletteCmd { cat: "Transform", name: "Cycle 3D Transform Gizmo Mode (All / Move / Rotate / Scale)", kbd: "", action: "gizmo_cycle" },
+    PaletteCmd { cat: "Transform", name: "Open 3D Snap & Gizmo Settings Popover", kbd: "", action: "open_snap_popover" },
     PaletteCmd { cat: "File", name: "Open Full Project (.aetherproj)", kbd: "^O", action: "open_project" },
     PaletteCmd { cat: "File", name: "Save Full Project (.aetherproj)", kbd: "^S", action: "save_project" },
     PaletteCmd { cat: "File", name: "Import ISO STEP AP242 (.step)", kbd: "", action: "import_step" },
@@ -537,6 +541,37 @@ impl StudioApp {
             }
             "eval_all_configs" => self.evaluate_all_configurations(),
             "export_configs_csv" => self.export_design_table_csv_dialog(),
+            "snap_toggle" => {
+                self.snap.enabled = !self.snap.enabled;
+                self.active_snap_pt = None;
+                let u = self.eng.unit;
+                self.set_toast(
+                    if self.snap.enabled {
+                        format!(
+                            "3D Object & Grid Snapping ON ({:.2} {} / {:.0}°)",
+                            self.snap.linear_step * u.factor(),
+                            u.suffix(),
+                            self.snap.angle_step_deg
+                        )
+                    } else {
+                        "3D Snapping OFF (Free precision)".into()
+                    },
+                    false,
+                );
+            }
+            "gizmo_cycle" => {
+                self.gizmo_mode = self.gizmo_mode.next();
+                self.set_toast(
+                    format!("3D Gizmo Mode: {}", self.gizmo_mode.label()),
+                    false,
+                );
+            }
+            "open_snap_popover" => {
+                self.open_popover = Some(TopPopover::Snap);
+                self.open_ribbon_group = None;
+                self.context_menu_pos = None;
+                self.popover_opened_this_frame = true;
+            }
             "show_shortcuts" => self.eng.shortcuts_open = !self.eng.shortcuts_open,
             "undo" => { self.exec_cmd(r#"{"op":"undo"}"#, false); }
             "redo" => { self.exec_cmd(r#"{"op":"redo"}"#, false); }
@@ -592,6 +627,18 @@ impl StudioApp {
             .filter(|e| e.is_convex)
             .map(|e| e.edge_index)
             .collect();
+    }
+
+    /// Returns true if any top-center dismissible viewport status pill is currently visible.
+    pub fn has_viewport_status_pills(&self) -> bool {
+        self.section_axis != 0
+            || self.cplane.is_some()
+            || self.cam.ortho
+            || self.shader_mode != 0
+            || self.show_wire
+            || self.measure.active
+            || self.box_select_mode
+            || self.doc.bodies.iter().any(|b| !b.visible)
     }
 
     /// Persistent one-click dismissible viewport status pills (Section Cut, CPlane, Ortho,
@@ -1810,7 +1857,9 @@ impl StudioApp {
         let u_scale = self.eng.unit.factor();
         let u_lbl = self.eng.unit.suffix();
         let (anchor, offset) = match pop {
-            TopPopover::Shade => (Align2::CENTER_BOTTOM, Vec2::new(0.0, -(HISTORY_BAR_H + 48.0))),
+            TopPopover::Shade | TopPopover::Snap => {
+                (Align2::CENTER_BOTTOM, Vec2::new(0.0, -(HISTORY_BAR_H + 48.0)))
+            }
             TopPopover::File => (Align2::LEFT_TOP, Vec2::new(12.0, APP_BAR_H + 6.0)),
         };
         let area_resp = egui::Area::new(egui::Id::unique("aether_top_pop"))
@@ -2025,6 +2074,112 @@ impl StudioApp {
                             if c[0].button(".PLY Binary").clicked() { self.export_file_dialog("ply"); }
                             if c[1].button("aether_kernel.h").clicked() { self.export_file_dialog("h"); }
                         });
+                    }
+                    TopPopover::Snap => {
+                        ui.set_width(276.0);
+                        let badge_txt = if self.snap.enabled { "ON" } else { "OFF" };
+                        let badge_col = if self.snap.enabled { GREEN } else { RED };
+                        card_header_band(ui, &theme, "3D Object Snaps & Gizmo", Some((badge_txt, badge_col)));
+
+                        if toggle_button(
+                            ui,
+                            &theme,
+                            if self.snap.enabled {
+                                "3D Snapping Enabled (N)"
+                            } else {
+                                "3D Snapping Disabled — Click to Enable (N)"
+                            },
+                            self.snap.enabled,
+                            GREEN,
+                        )
+                        .clicked()
+                        {
+                            self.snap.enabled = !self.snap.enabled;
+                            self.active_snap_pt = None;
+                        }
+
+                        section_header(ui, "Object Snap Targets", None);
+                        ui.columns(2, |c| {
+                            if toggle_button(&mut c[0], &theme, "Vertex / CV (VTX)", self.snap.snap_vertex, GREEN).clicked() {
+                                self.snap.snap_vertex = !self.snap.snap_vertex;
+                            }
+                            if toggle_button(&mut c[1], &theme, "Midpoint (MID)", self.snap.snap_midpoint, TEAL).clicked() {
+                                self.snap.snap_midpoint = !self.snap.snap_midpoint;
+                            }
+                        });
+                        ui.columns(2, |c| {
+                            if toggle_button(&mut c[0], &theme, "Face Center (CTR)", self.snap.snap_center, ORANGE).clicked() {
+                                self.snap.snap_center = !self.snap.snap_center;
+                            }
+                            if toggle_button(&mut c[1], &theme, "Floor Grid (GRD)", self.snap.snap_grid, ACCENT).clicked() {
+                                self.snap.snap_grid = !self.snap.snap_grid;
+                            }
+                        });
+
+                        section_header(
+                            ui,
+                            "Linear Step",
+                            Some((&format!("{:.2} {u_lbl}", self.snap.linear_step * u_scale), theme.accent)),
+                        );
+                        ui.columns(5, |c| {
+                            for (i, step) in [0.05_f64, 0.10, 0.25, 0.50, 1.00].into_iter().enumerate() {
+                                let lbl = format!("{:.2}", step * u_scale);
+                                let active = (self.snap.linear_step - step).abs() < 1e-4;
+                                if toggle_button(&mut c[i], &theme, &lbl, active, theme.accent).clicked() {
+                                    self.snap.linear_step = step;
+                                    self.snap.enabled = true;
+                                }
+                            }
+                        });
+
+                        section_header(
+                            ui,
+                            "Rotation Angle Step",
+                            Some((&format!("{:.0}°", self.snap.angle_step_deg), GOLD)),
+                        );
+                        ui.columns(4, |c| {
+                            for (i, deg) in [1.0_f64, 5.0, 15.0, 45.0].into_iter().enumerate() {
+                                let lbl = format!("{deg:.0}°");
+                                let active = (self.snap.angle_step_deg - deg).abs() < 0.1;
+                                if toggle_button(&mut c[i], &theme, &lbl, active, GOLD).clicked() {
+                                    self.snap.angle_step_deg = deg;
+                                    self.snap.enabled = true;
+                                }
+                            }
+                        });
+
+                        hairline(ui, &theme);
+                        section_header(
+                            ui,
+                            "3D Transform Gizmo Mode",
+                            Some((self.gizmo_mode.label(), theme.accent)),
+                        );
+                        ui.columns(5, |c| {
+                            for (i, mode) in [
+                                GizmoMode::Universal,
+                                GizmoMode::Translate,
+                                GizmoMode::Rotate,
+                                GizmoMode::Scale,
+                                GizmoMode::Off,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                if toggle_button(&mut c[i], &theme, mode.short_label(), self.gizmo_mode == mode, theme.accent)
+                                    .on_hover_text(format!("3D Gizmo: {}", mode.label()))
+                                    .clicked()
+                                {
+                                    self.gizmo_mode = mode;
+                                }
+                            }
+                        });
+
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("Hold Shift for 5× fine step · Click any 3D handle to type exact values")
+                                .size(9.2)
+                                .color(theme.muted),
+                        );
                     }
                 });
             });
