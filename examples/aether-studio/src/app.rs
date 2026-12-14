@@ -367,6 +367,10 @@ pub struct StudioApp {
     pub collapsed_groups: HashSet<String>,
     pub ol_collapsed: bool,
     pub insp_collapsed: bool,
+    pub ol_height: Option<f32>,
+    pub ol_width: Option<f32>,
+    pub insp_height: Option<f32>,
+    pub insp_width: Option<f32>,
     pub browser_doc_nodes_open: bool,
     pub open_popover: Option<TopPopover>,
     pub popover_opened_this_frame: bool,
@@ -487,6 +491,10 @@ impl StudioApp {
             collapsed_groups: HashSet::new(),
             ol_collapsed: false,
             insp_collapsed: false,
+            ol_height: None,
+            ol_width: None,
+            insp_height: None,
+            insp_width: None,
             browser_doc_nodes_open: false,
             open_popover: None,
             popover_opened_this_frame: false,
@@ -7433,6 +7441,33 @@ mod tests {
             out_d.textures_delta.clear();
             app.cancel_modal(true);
             app.picked_edges = None;
+
+            // Pass E: Generous & User-Resized Floating Side Panels (Browser Scene/Features/Assets + Inspector)
+            app.inspector_pinned = true;
+            app.ol_height = Some(620.0);
+            app.ol_width = Some(300.0);
+            app.insp_height = Some(540.0);
+            app.insp_width = Some(320.0);
+            for tab in [OutlinerTab::Scene, OutlinerTab::Features, OutlinerTab::Assets] {
+                app.ol_tab = tab;
+                let mut out_e = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let c = ui.ctx().clone();
+                        app.show_outliner(&c);
+                        app.show_inspector(&c);
+                    },
+                );
+                assert!(!out_e.shapes.is_empty(), "Resized side panels ({tab:?}, {preset:?}) must render cleanly");
+                out_e.textures_delta.clear();
+            }
+            app.ol_height = None;
+            app.ol_width = None;
+            app.insp_height = None;
+            app.insp_width = None;
         }
     }
 }

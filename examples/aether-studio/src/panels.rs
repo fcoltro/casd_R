@@ -783,12 +783,23 @@ impl StudioApp {
             return;
         }
 
-        let ol_w = (ctx.content_rect().width() * 0.21).clamp(228.0, 256.0);
+        let screen = ctx.content_rect();
+        let max_ol_w = (screen.width() * 0.38).clamp(240.0, 440.0);
+        let default_ol_w = (screen.width() * 0.21).clamp(228.0, 264.0);
+        let ol_w = self.ol_width.unwrap_or(default_ol_w).clamp(216.0, max_ol_w);
+        let max_ol_h = (screen.height() - top_y - HISTORY_BAR_H - 44.0).max(180.0);
+        let default_ol_h = (max_ol_h * 0.78).clamp(220.0_f32.min(max_ol_h), max_ol_h);
+        let ol_h = self.ol_height.unwrap_or(default_ol_h).clamp(180.0, max_ol_h);
+        let mut new_ol_h = self.ol_height;
+        let mut new_ol_w = self.ol_width;
+
         egui::Area::new(egui::Id::unique("aether_outliner"))
             .anchor(Align2::LEFT_TOP, Vec2::new(12.0, top_y))
             .show(ctx, |ui| {
                 theme.panel_frame(8).show(ui, |ui| {
                     ui.set_width(ol_w);
+                    ui.set_min_height(ol_h);
+                    let content_top = ui.cursor().top();
                     // Crisp SolidCraft-style Browser header band
                     egui::Frame::NONE
                         .fill(theme.panel_header)
@@ -845,15 +856,18 @@ impl StudioApp {
                         }
                     });
 
-                    if self.ol_tab == OutlinerTab::Features {
-                        self.show_features_tab(ui, &theme);
-                        return;
-                    }
-                    if self.ol_tab == OutlinerTab::Assets {
-                        self.show_assets_tab(ui, &theme);
-                        return;
-                    }
-
+                    match self.ol_tab {
+                        OutlinerTab::Features => {
+                            let used_h = (ui.cursor().top() - content_top).max(0.0);
+                            let body_h = (ol_h - used_h - 18.0).max(100.0);
+                            self.show_features_tab(ui, &theme, body_h);
+                        }
+                        OutlinerTab::Assets => {
+                            let used_h = (ui.cursor().top() - content_top).max(0.0);
+                            let body_h = (ol_h - used_h - 18.0).max(100.0);
+                            self.show_assets_tab(ui, &theme, body_h);
+                        }
+                        OutlinerTab::Scene => {
                     // Collapsible Document Nodes (Origin / CPlane, fx Parameters & Named Camera Views)
                     egui::Frame::NONE
                         .fill(theme.row_bg)
@@ -1109,9 +1123,14 @@ impl StudioApp {
                     let mut reset_filters = false;
                     let shift = ui.input(|i| i.modifiers.shift);
 
-                    egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - top_y - HISTORY_BAR_H - 170.0).clamp(160.0, 520.0))
-                        .show(ui, |ui| {
+                    let used_h = (ui.cursor().top() - content_top).max(0.0);
+                    let scroll_h = (ol_h - used_h - 18.0).max(100.0);
+                    ui.allocate_ui(Vec2::new(ol_w, scroll_h), |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("aether_ol_scene_scroll")
+                            .auto_shrink([false, false])
+                            .max_height(scroll_h)
+                            .show(ui, |ui| {
                             if self.doc.bodies.is_empty() {
                                 theme.metric_frame().show(ui, |ui| {
                                     ui.label(
@@ -1237,6 +1256,7 @@ impl StudioApp {
                                 );
                             }
                         });
+                    });
 
                     if let Some(ids) = pending_select_group {
                         self.selected_ids = ids;
@@ -1276,8 +1296,27 @@ impl StudioApp {
                         self.preset_name = "starter".into();
                         self.exec_cmd(r#"{"op":"preset","preset":"starter"}"#, true);
                     }
+                        }
+                    }
+
+                    // Interactive Bottom & Corner Resize Handle Bar for Left Browser
+                    panel_resize_footer(
+                        ui,
+                        &theme,
+                        ol_w,
+                        ol_h,
+                        180.0,
+                        max_ol_h,
+                        216.0,
+                        max_ol_w,
+                        true,
+                        &mut new_ol_h,
+                        &mut new_ol_w,
+                    );
                 });
             });
+        self.ol_height = new_ol_h;
+        self.ol_width = new_ol_w;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1401,7 +1440,8 @@ impl StudioApp {
             });
     }
 
-    fn show_features_tab(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+    fn show_features_tab(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, body_h: f32) {
+        let tab_top = ui.cursor().top();
         let is_dark = theme.mode == ThemeMode::Dark;
         let feat_count = self.doc.features.len();
         let active_limit = self.doc.rollback_limit.unwrap_or(feat_count).min(feat_count);
@@ -1502,17 +1542,26 @@ impl StudioApp {
             });
         });
 
+        let used = (ui.cursor().top() - tab_top).max(0.0);
+        let list_h = (body_h - used).max(80.0);
         if feat_count == 0 {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "No parametric features recorded yet.\n\nCreate a Box, Cylinder, Sketch Extrude, Fillet, Chamfer, Shell, or Boolean — every step appears here as an editable, formula-bindable feature.",
-                )
-                .size(10.2)
-                .color(theme.muted),
-            );
+            ui.allocate_ui(Vec2::new(ui.available_width(), list_h), |ui| {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "No parametric features recorded yet.\n\nCreate a Box, Cylinder, Sketch Extrude, Fillet, Chamfer, Shell, or Boolean — every step appears here as an editable, formula-bindable feature.",
+                    )
+                    .size(10.2)
+                    .color(theme.muted),
+                );
+            });
         } else {
-            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+            ui.allocate_ui(Vec2::new(ui.available_width(), list_h), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("aether_ol_features_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(list_h)
+                    .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 if active_limit == 0 {
                     draw_rollback_divider(ui, GOLD, "Rollback Bar (Seed)");
@@ -1720,6 +1769,7 @@ impl StudioApp {
                         draw_rollback_divider(ui, GOLD, "Rollback Bar");
                     }
                 }
+                });
             });
         }
 
@@ -1755,7 +1805,8 @@ impl StudioApp {
         }
     }
 
-    fn show_assets_tab(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+    fn show_assets_tab(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, body_h: f32) {
+        let tab_top = ui.cursor().top();
         section_header(ui, "Reusable Mechanical & User Assets", None);
         if soft_button(ui, "+ Save Selected Body as Asset", TEAL).clicked() {
             self.save_selected_asset();
@@ -1769,7 +1820,14 @@ impl StudioApp {
         ];
         let mut spawn_key: Option<String> = None;
         let mut del_key: Option<String> = None;
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+        let used = (ui.cursor().top() - tab_top).max(0.0);
+        let list_h = (body_h - used).max(80.0);
+        ui.allocate_ui(Vec2::new(ui.available_width(), list_h), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("aether_ol_assets_scroll")
+                .auto_shrink([false, false])
+                .max_height(list_h)
+                .show(ui, |ui| {
             for (key, name, cat, pill) in builtins {
                 theme.metric_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1799,6 +1857,7 @@ impl StudioApp {
                     });
                 });
             }
+            });
         });
         if let Some(k) = spawn_key {
             let pos = self.cplane.as_ref().map(|c| c.origin).unwrap_or_default();
@@ -2217,7 +2276,15 @@ impl StudioApp {
             return;
         }
         let is_modal = self.modal.is_some();
-        let insp_w = (ctx.content_rect().width() * 0.23).clamp(264.0, 288.0);
+        let screen = ctx.content_rect();
+        let max_insp_w = (screen.width() * 0.40).clamp(276.0, 460.0);
+        let default_insp_w = (screen.width() * 0.23).clamp(264.0, 296.0);
+        let insp_w = self.insp_width.unwrap_or(default_insp_w).clamp(248.0, max_insp_w);
+        let max_insp_h = (screen.height() - insp_top - HISTORY_BAR_H - 14.0).max(180.0);
+        let default_insp_h = (max_insp_h * 0.84).clamp(220.0_f32.min(max_insp_h), max_insp_h);
+        let insp_h = self.insp_height.unwrap_or(default_insp_h).clamp(180.0, max_insp_h);
+        let mut new_insp_h = self.insp_height;
+        let mut new_insp_w = self.insp_width;
         let ctx_title = if is_modal {
             "Live Modal"
         } else if self.measure.active {
@@ -2238,6 +2305,8 @@ impl StudioApp {
                 let frame = if is_modal { theme.modal_frame(10) } else { theme.panel_frame(10) };
                 frame.show(ui, |ui| {
                     ui.set_width(insp_w);
+                    ui.set_min_height(insp_h);
+                    let content_top = ui.cursor().top();
                     // Compact Inspector Utility Strip: Context Title · Pin Toggle · Collapse Button
                     ui.horizontal(|ui| {
                         ui.label(
@@ -2286,32 +2355,55 @@ impl StudioApp {
                     });
                     hairline(ui, &theme);
 
-                    egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - insp_top - HISTORY_BAR_H - 46.0).max(160.0))
-                        .show(ui, |ui| {
-                            if is_modal {
-                                self.show_modal_inspector(ui, &theme);
-                            } else if self.measure.active {
-                                self.show_measure_inspector(ui, &theme);
-                            } else if let Some(tool) = self.create_tool {
-                                self.show_create_tool_inspector(ui, &theme, tool);
-                            } else if let Some(fid) = self.editing_feature_id {
-                                self.show_feature_editor_inspector(ui, &theme, fid);
-                            } else if self.eng.workbench != ActiveWorkbench::Modeling {
-                                self.show_workbench_inspector(ui, &theme);
-                            } else if !self.measure.pinned.is_empty()
-                                && self.selected_ids.is_empty()
-                                && self.picked_face.is_none()
-                                && self.picked_edges.is_none()
-                                && self.picked_cv.is_none()
-                            {
-                                self.show_measure_inspector(ui, &theme);
-                            } else {
-                                self.show_context_inspector(ui, &theme);
-                            }
-                        });
+                    let used_h = (ui.cursor().top() - content_top).max(0.0);
+                    let scroll_h = (insp_h - used_h - 18.0).max(100.0);
+                    ui.allocate_ui(Vec2::new(insp_w, scroll_h), |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("aether_insp_scroll")
+                            .auto_shrink([false, false])
+                            .max_height(scroll_h)
+                            .show(ui, |ui| {
+                                if is_modal {
+                                    self.show_modal_inspector(ui, &theme);
+                                } else if self.measure.active {
+                                    self.show_measure_inspector(ui, &theme);
+                                } else if let Some(tool) = self.create_tool {
+                                    self.show_create_tool_inspector(ui, &theme, tool);
+                                } else if let Some(fid) = self.editing_feature_id {
+                                    self.show_feature_editor_inspector(ui, &theme, fid);
+                                } else if self.eng.workbench != ActiveWorkbench::Modeling {
+                                    self.show_workbench_inspector(ui, &theme);
+                                } else if !self.measure.pinned.is_empty()
+                                    && self.selected_ids.is_empty()
+                                    && self.picked_face.is_none()
+                                    && self.picked_edges.is_none()
+                                    && self.picked_cv.is_none()
+                                {
+                                    self.show_measure_inspector(ui, &theme);
+                                } else {
+                                    self.show_context_inspector(ui, &theme);
+                                }
+                            });
+                    });
+
+                    // Interactive Bottom & Corner Resize Handle Bar for Right Inspector
+                    panel_resize_footer(
+                        ui,
+                        &theme,
+                        insp_w,
+                        insp_h,
+                        180.0,
+                        max_insp_h,
+                        248.0,
+                        max_insp_w,
+                        false,
+                        &mut new_insp_h,
+                        &mut new_insp_w,
+                    );
                 });
             });
+        self.insp_height = new_insp_h;
+        self.insp_width = new_insp_w;
         if collapse_now {
             self.inspector_pinned = false;
             self.insp_collapsed = true;
@@ -4970,4 +5062,120 @@ fn feature_fx_bind_popover(
     };
     menu_resp.response.on_hover_text(hover);
     changed
+}
+
+/// Interactive bottom vertical + corner resize grip bar for floating side CAD panels
+/// (Left Browser / Outliner and Right Context Inspector).
+#[allow(clippy::too_many_arguments)]
+fn panel_resize_footer(
+    ui: &mut egui::Ui,
+    theme: &StudioTheme,
+    cur_w: f32,
+    cur_h: f32,
+    min_h: f32,
+    max_h: f32,
+    min_w: f32,
+    max_w: f32,
+    corner_on_right: bool,
+    out_h: &mut Option<f32>,
+    out_w: &mut Option<f32>,
+) {
+    let footer_h = 14.0;
+    let corner_w = 16.0;
+    let bar_w = (cur_w - corner_w).max(40.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+        let draw_corner = |ui: &mut egui::Ui, out_h: &mut Option<f32>, out_w: &mut Option<f32>| {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(corner_w, footer_h), egui::Sense::click_and_drag());
+            let cursor = if corner_on_right {
+                egui::CursorIcon::ResizeNwSe
+            } else {
+                egui::CursorIcon::ResizeNeSw
+            };
+            let resp = resp
+                .on_hover_cursor(cursor)
+                .on_hover_text("Drag corner to resize width & height · Double-click to reset");
+            let hot = resp.hovered() || resp.dragged();
+            let col = if hot {
+                theme.accent
+            } else {
+                theme.muted.gamma_multiply(0.55)
+            };
+            let p = ui.painter();
+            p.line_segment(
+                [egui::Pos2::new(rect.left(), rect.top() + 0.5), egui::Pos2::new(rect.right(), rect.top() + 0.5)],
+                Stroke::new(1.0, theme.divider),
+            );
+            if corner_on_right {
+                p.line_segment(
+                    [egui::Pos2::new(rect.right() - 10.0, rect.bottom() - 2.0), egui::Pos2::new(rect.right() - 2.0, rect.bottom() - 10.0)],
+                    Stroke::new(1.2, col),
+                );
+                p.line_segment(
+                    [egui::Pos2::new(rect.right() - 6.0, rect.bottom() - 2.0), egui::Pos2::new(rect.right() - 2.0, rect.bottom() - 6.0)],
+                    Stroke::new(1.2, col),
+                );
+            } else {
+                p.line_segment(
+                    [egui::Pos2::new(rect.left() + 2.0, rect.bottom() - 10.0), egui::Pos2::new(rect.left() + 10.0, rect.bottom() - 2.0)],
+                    Stroke::new(1.2, col),
+                );
+                p.line_segment(
+                    [egui::Pos2::new(rect.left() + 2.0, rect.bottom() - 6.0), egui::Pos2::new(rect.left() + 6.0, rect.bottom() - 2.0)],
+                    Stroke::new(1.2, col),
+                );
+            }
+            if resp.dragged() {
+                let d = resp.drag_delta();
+                let dx = if corner_on_right { d.x } else { -d.x };
+                *out_w = Some((cur_w + dx).clamp(min_w, max_w));
+                *out_h = Some((cur_h + d.y).clamp(min_h, max_h));
+            } else if resp.double_clicked() {
+                *out_w = None;
+                *out_h = None;
+            }
+        };
+
+        let draw_vbar = |ui: &mut egui::Ui, out_h: &mut Option<f32>| {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(bar_w, footer_h), egui::Sense::click_and_drag());
+            let resp = resp
+                .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+                .on_hover_text("Drag to resize panel downward · Double-click to toggle Full / Default height");
+            let hot = resp.hovered() || resp.dragged();
+            let p = ui.painter();
+            p.line_segment(
+                [egui::Pos2::new(rect.left(), rect.top() + 0.5), egui::Pos2::new(rect.right(), rect.top() + 0.5)],
+                Stroke::new(1.0, if hot { theme.accent } else { theme.divider }),
+            );
+            let pill_col = if hot {
+                theme.accent
+            } else {
+                theme.muted.gamma_multiply(0.45)
+            };
+            let pill = egui::Rect::from_center_size(
+                egui::Pos2::new(rect.center().x, rect.center().y + 1.0),
+                Vec2::new(if hot { 44.0 } else { 34.0 }, 3.0),
+            );
+            p.rect_filled(pill, CornerRadius::same(2), pill_col);
+            if resp.dragged() {
+                *out_h = Some((cur_h + resp.drag_delta().y).clamp(min_h, max_h));
+            } else if resp.double_clicked() {
+                if cur_h >= max_h - 24.0 {
+                    *out_h = None;
+                } else {
+                    *out_h = Some(max_h);
+                }
+            }
+        };
+
+        if corner_on_right {
+            draw_vbar(ui, out_h);
+            draw_corner(ui, out_h, out_w);
+        } else {
+            draw_corner(ui, out_h, out_w);
+            draw_vbar(ui, out_h);
+        }
+    });
 }
