@@ -203,6 +203,26 @@ impl Camera {
         (f64::from(viewport_height_px.max(10.0)) * 0.5) / half_h_world
     }
 
+    /// Computes the exact world-space length at `origin` that projects to `target_px` logical
+    /// screen pixels, keeping 3D gizmos sleek and constant-size at any zoom level.
+    pub fn world_length_for_px(
+        &self,
+        origin: DVec3,
+        target_px: f64,
+        viewport_height_px: f32,
+    ) -> f64 {
+        let depth = if self.ortho {
+            self.dist
+        } else {
+            let b = self.basis();
+            (origin - b.eye).dot(b.fwd).max(0.45)
+        };
+        let half_h_world = depth * (0.75_f64 * 0.5).tan();
+        let px_per_unit =
+            (f64::from(viewport_height_px.max(120.0)) * 0.5) / half_h_world.max(1e-6);
+        (target_px / px_per_unit.max(1e-4)).clamp(0.05, 16.0)
+    }
+
     fn compute_frame_target(doc: &StudioDoc, selected_ids: &[u64]) -> (DVec3, f64) {
         let mut mn = DVec3::splat(f64::INFINITY);
         let mut mx = DVec3::splat(f64::NEG_INFINITY);
@@ -479,8 +499,15 @@ pub enum GizmoKind {
     TranslateAxis,
     /// Planar 2D translation square spanning `axis_u` and `axis_v` (plane normal = `handle.axis`).
     TranslatePlane { axis_u: DVec3, axis_v: DVec3, offset: f64, size: f64 },
-    /// 3D circular rotation ring around `handle.axis` in plane `(axis_u, axis_v)`.
-    RotateRing { axis_u: DVec3, axis_v: DVec3, radius: f64 },
+    /// 3D circular rotation arc/ring around `handle.axis` in plane `(axis_u, axis_v)`.
+    /// Universal mode uses a sleek 90° quarter-arc (`start_rad..end_rad`); dedicated Rotate mode uses `0..TAU`.
+    RotateRing {
+        axis_u: DVec3,
+        axis_v: DVec3,
+        radius: f64,
+        start_rad: f64,
+        end_rad: f64,
+    },
     /// Single-axis scale handle along `handle.axis`.
     ScaleAxis,
     /// Uniform 3D center scale diamond.
@@ -563,34 +590,40 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
                     project_to_screen(p3, vp, rect),
                     project_to_screen(pc, vp, rect),
                 ) {
-                    let edge_d = dist_point_to_seg_2d(pos, s0, s1, 0.0, 1.0)
-                        .min(dist_point_to_seg_2d(pos, s1, s2, 0.0, 1.0))
-                        .min(dist_point_to_seg_2d(pos, s2, s3, 0.0, 1.0))
-                        .min(dist_point_to_seg_2d(pos, s3, s0, 0.0, 1.0));
-                    let center_d = (pos - sc).length();
-                    // Check if inside quad by bounding polygon winding or close to center/edges
-                    let min_x = s0.x.min(s1.x).min(s2.x).min(s3.x) - 3.0;
-                    let max_x = s0.x.max(s1.x).max(s2.x).max(s3.x) + 3.0;
-                    let min_y = s0.y.min(s1.y).min(s2.y).min(s3.y) - 3.0;
-                    let max_y = s0.y.max(s1.y).max(s2.y).max(s3.y) + 3.0;
-                    let in_box = pos.x >= min_x && pos.x <= max_x && pos.y >= min_y && pos.y <= max_y;
-                    let d = center_d.min(edge_d);
-                    if (in_box && center_d <= 18.0) || edge_d <= 8.0 {
-                        // Slight priority over axis lines so planar squares are effortless to grab
-                        Some(d - 2.0)
-                    } else {
+                    // Skip severely foreshortened / edge-on planar tiles
+                    let area2 = ((s1.x - s0.x) * (s3.y - s0.y) - (s1.y - s0.y) * (s3.x - s0.x)).abs();
+                    if area2 < 24.0 {
                         None
+                    } else {
+                        let edge_d = dist_point_to_seg_2d(pos, s0, s1, 0.0, 1.0)
+                            .min(dist_point_to_seg_2d(pos, s1, s2, 0.0, 1.0))
+                            .min(dist_point_to_seg_2d(pos, s2, s3, 0.0, 1.0))
+                            .min(dist_point_to_seg_2d(pos, s3, s0, 0.0, 1.0));
+                        let center_d = (pos - sc).length();
+                        let min_x = s0.x.min(s1.x).min(s2.x).min(s3.x) - 2.5;
+                        let max_x = s0.x.max(s1.x).max(s2.x).max(s3.x) + 2.5;
+                        let min_y = s0.y.min(s1.y).min(s2.y).min(s3.y) - 2.5;
+                        let max_y = s0.y.max(s1.y).max(s2.y).max(s3.y) + 2.5;
+                        let in_box = pos.x >= min_x && pos.x <= max_x && pos.y >= min_y && pos.y <= max_y;
+                        let d = center_d.min(edge_d);
+                        if (in_box && center_d <= 14.0) || edge_d <= 7.0 {
+                            Some(d - 2.5)
+                        } else {
+                            None
+                        }
                     }
                 } else {
                     None
                 }
             }
-            GizmoKind::RotateRing { axis_u, axis_v, radius } => {
-                let segs = 36usize;
+            GizmoKind::RotateRing { axis_u, axis_v, radius, start_rad, end_rad } => {
+                let span = (*end_rad - *start_rad).abs();
+                let segs = ((span / std::f64::consts::TAU * 40.0).ceil() as usize).clamp(12, 40);
                 let mut min_d = f32::INFINITY;
                 let mut prev: Option<Pos2> = None;
                 for k in 0..=segs {
-                    let ang = std::f64::consts::TAU * (k as f64) / (segs as f64);
+                    let t = (k as f64) / (segs as f64);
+                    let ang = *start_rad + (*end_rad - *start_rad) * t;
                     let p3 = h.origin + (*axis_u * ang.cos() + *axis_v * ang.sin()) * *radius;
                     let cur = project_to_screen(p3, vp, rect).map(|(p, _)| p);
                     if let (Some(pa), Some(pb)) = (prev, cur) {
@@ -598,7 +631,7 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
                     }
                     prev = cur;
                 }
-                (min_d <= 11.0).then_some(min_d + 1.0)
+                (min_d <= 10.0).then_some(min_d + 0.5)
             }
             GizmoKind::TranslateAxis
             | GizmoKind::ScaleAxis
@@ -608,8 +641,13 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
                     project_to_screen(h.origin, vp, rect),
                     project_to_screen(h.tip, vp, rect),
                 ) {
-                    let d = dist_point_to_seg_2d(pos, pa, pb, 0.10, 1.12);
-                    (d <= 15.0).then_some(d)
+                    // Ignore axes pointing almost straight at the camera
+                    if (pb - pa).length() < 9.0 {
+                        None
+                    } else {
+                        let d = dist_point_to_seg_2d(pos, pa, pb, 0.14, 1.12);
+                        (d <= 12.0).then_some(d)
+                    }
                 } else {
                     None
                 }
@@ -855,141 +893,6 @@ fn ray_tri(orig: DVec3, dir: DVec3, v0: DVec3, v1: DVec3, v2: DVec3) -> Option<f
     }
     let t = f * e2.dot(q);
     if t > -50.0 { Some(t) } else { None }
-}
-
-/// Builds 3D arrow wireframe segments for interactive axis/normal gizmo rendering.
-pub fn build_arrow_segments(origin: DVec3, tip: DVec3, axis: DVec3) -> Vec<[DVec3; 2]> {
-    let len = (tip - origin).length().max(0.5);
-    let hs = len * 0.22;
-    let hr = len * 0.088;
-    let base = tip - axis * hs;
-    let hint = if axis.x.abs() < 0.85 { DVec3::X } else { DVec3::Y };
-    let u = hint.cross(axis).normalize();
-    let v = axis.cross(u).normalize();
-    let c0 = base + u * hr;
-    let c1 = base + v * hr;
-    let c2 = base - u * hr;
-    let c3 = base - v * hr;
-    vec![
-        [origin, tip],
-        [tip, c0],
-        [tip, c1],
-        [tip, c2],
-        [tip, c3],
-        [c0, c1],
-        [c1, c2],
-        [c2, c3],
-        [c3, c0],
-    ]
-}
-
-/// Builds 3D wireframe square + inner cross-hatch for planar translation handles (XY/YZ/XZ).
-pub fn build_plane_quad_segments(
-    origin: DVec3,
-    u: DVec3,
-    v: DVec3,
-    offset: f64,
-    size: f64,
-) -> Vec<[DVec3; 2]> {
-    let p0 = origin + u * offset + v * offset;
-    let p1 = p0 + u * size;
-    let p2 = p1 + v * size;
-    let p3 = p0 + v * size;
-    let m0 = p0 + u * (size * 0.5);
-    let m2 = p3 + u * (size * 0.5);
-    let m1 = p0 + v * (size * 0.5);
-    let m3 = p1 + v * (size * 0.5);
-    vec![[p0, p1], [p1, p2], [p2, p3], [p3, p0], [m0, m2], [m1, m3]]
-}
-
-/// Builds a smooth 3D circular rotation ring in plane `(u, v)`.
-pub fn build_ring_segments(
-    origin: DVec3,
-    u: DVec3,
-    v: DVec3,
-    radius: f64,
-    segments: usize,
-) -> Vec<[DVec3; 2]> {
-    let n = segments.max(12);
-    let mut segs = Vec::with_capacity(n);
-    for k in 0..n {
-        let a0 = std::f64::consts::TAU * (k as f64) / (n as f64);
-        let a1 = std::f64::consts::TAU * ((k + 1) as f64) / (n as f64);
-        let p0 = origin + (u * a0.cos() + v * a0.sin()) * radius;
-        let p1 = origin + (u * a1.cos() + v * a1.sin()) * radius;
-        segs.push([p0, p1]);
-    }
-    segs
-}
-
-/// Builds a live swept angle pie-wedge for active 3D rotation feedback.
-pub fn build_arc_wedge_segments(
-    origin: DVec3,
-    u: DVec3,
-    v: DVec3,
-    radius: f64,
-    deg: f64,
-) -> Vec<[DVec3; 2]> {
-    let rad = deg.to_radians();
-    let steps = ((deg.abs() / 6.0).ceil() as usize).clamp(4, 60);
-    let mut segs = Vec::with_capacity(steps + 2);
-    let p_start = origin + u * radius;
-    let p_end = origin + (u * rad.cos() + v * rad.sin()) * radius;
-    segs.push([origin, p_start]);
-    segs.push([origin, p_end]);
-    for k in 0..steps {
-        let a0 = rad * (k as f64) / (steps as f64);
-        let a1 = rad * ((k + 1) as f64) / (steps as f64);
-        let p0 = origin + (u * a0.cos() + v * a0.sin()) * radius;
-        let p1 = origin + (u * a1.cos() + v * a1.sin()) * radius;
-        segs.push([p0, p1]);
-    }
-    segs
-}
-
-/// Builds a 3D directional scale handle (stem + miniature wireframe cube tip).
-pub fn build_scale_handle_segments(origin: DVec3, tip: DVec3, axis: DVec3) -> Vec<[DVec3; 2]> {
-    let len = (tip - origin).length().max(0.5);
-    let hs = len * 0.085;
-    let hint = if axis.x.abs() < 0.85 { DVec3::X } else { DVec3::Y };
-    let u = hint.cross(axis).normalize() * hs;
-    let v = axis.cross(u.normalize()).normalize() * hs;
-    let a = axis * hs;
-    let c = [
-        tip - a - u - v,
-        tip - a + u - v,
-        tip - a + u + v,
-        tip - a - u + v,
-        tip + a - u - v,
-        tip + a + u - v,
-        tip + a + u + v,
-        tip + a - u + v,
-    ];
-    let mut segs = Vec::with_capacity(13);
-    segs.push([origin, tip - a]);
-    for (i, j) in [
-        (0, 1), (1, 2), (2, 3), (3, 0),
-        (4, 5), (5, 6), (6, 7), (7, 4),
-        (0, 4), (1, 5), (2, 6), (3, 7),
-    ] {
-        segs.push([c[i], c[j]]);
-    }
-    segs
-}
-
-/// Builds a compact center octahedron diamond for uniform 3D scaling.
-pub fn build_diamond_segments(origin: DVec3, radius: f64) -> Vec<[DVec3; 2]> {
-    let px = origin + DVec3::X * radius;
-    let nx = origin - DVec3::X * radius;
-    let py = origin + DVec3::Y * radius;
-    let ny = origin - DVec3::Y * radius;
-    let pz = origin + DVec3::Z * radius;
-    let nz = origin - DVec3::Z * radius;
-    vec![
-        [pz, px], [pz, py], [pz, nx], [pz, ny],
-        [nz, px], [nz, py], [nz, nx], [nz, ny],
-        [px, py], [py, nx], [nx, ny], [ny, px],
-    ]
 }
 
 #[cfg(test)]

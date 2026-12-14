@@ -8,10 +8,9 @@ use kernel_geom::{Axis3, ParametricCurve};
 use kernel_math::DVec3;
 
 use crate::camera::{
-    Camera, GizmoHandle, GizmoKind, GizmoMode, MAT4_IDENTITY, Mat4, build_arc_wedge_segments,
-    build_arrow_segments, build_diamond_segments, build_plane_quad_segments, build_ring_segments,
-    build_scale_handle_segments, mat4_rotate_pivot, mat4_scale_pivot, mat4_translate,
-    pick_curve_body, pick_cv, pick_edge, pick_gizmo, pick_surface, project_to_screen,
+    Camera, GizmoHandle, GizmoKind, GizmoMode, MAT4_IDENTITY, Mat4, mat4_rotate_pivot,
+    mat4_scale_pivot, mat4_translate, pick_curve_body, pick_cv, pick_edge, pick_gizmo,
+    pick_surface, project_to_screen,
 };
 use crate::document::{BodyKind, StudioDoc};
 use crate::measure::{
@@ -1660,13 +1659,14 @@ impl StudioApp {
         if self.modal.is_some() {
             return Vec::new();
         }
-        let len = (self.cam.dist * 0.14).max(1.15);
+        let vp_h = self.last_viewport_rect.height().max(240.0);
 
-        // 1. Face picked -> Direct Push/Pull Normal Arrow
+        // 1. Face picked -> Compact Modern Push/Pull Normal Arrow (~50 px)
         if let Some(pf) = &self.picked_face
             && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
             && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
         {
+            let len = self.cam.world_length_for_px(fm.centroid, 50.0, vp_h);
             return vec![GizmoHandle {
                 kind: GizmoKind::PushPullFace,
                 body_id: b.id,
@@ -1675,11 +1675,11 @@ impl StudioApp {
                 origin: fm.centroid,
                 axis: fm.normal,
                 tip: fm.centroid + fm.normal * len,
-                color: [1.0, 0.58, 0.14, 1.0],
+                color: [1.0, 0.54, 0.17, 1.0],
             }];
         }
 
-        // 2. Sharp Edge(s) picked -> Direct Fillet (+R) / Chamfer (-d) Outward Handle
+        // 2. Sharp Edge(s) picked -> Compact Golden Direct Fillet (+R) / Chamfer (-d) Handle (~42 px)
         if let Some(pe) = &self.picked_edges
             && !pe.edge_indices.is_empty()
             && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pe.body_id)
@@ -1703,7 +1703,7 @@ impl StudioApp {
                 let fallback = if edge_dir.z.abs() < 0.85 { DVec3::Z } else { DVec3::X };
                 edge_dir.cross(fallback).normalize()
             };
-            let hlen = (len * 0.72).max(0.75);
+            let hlen = self.cam.world_length_for_px(mid, 42.0, vp_h);
             return vec![GizmoHandle {
                 kind: GizmoKind::EdgeBevel {
                     edge_indices: pe.edge_indices.clone(),
@@ -1714,11 +1714,11 @@ impl StudioApp {
                 origin: mid,
                 axis: out_dir,
                 tip: mid + out_dir * hlen,
-                color: [1.0, 0.82, 0.20, 1.0],
+                color: [0.97, 0.78, 0.19, 1.0],
             }];
         }
 
-        // 3. Single Body Selected -> Multi-Mode 3D Transform Gizmo (Universal / Move / Rotate / Scale)
+        // 3. Single Body Selected -> Compact Constant-Screen-Size Modern 3D Gizmo (~56 px arm)
         if self.gizmo_mode != GizmoMode::Off
             && matches!(self.select_mode, SelectMode::Body | SelectMode::All)
             && self.selected_ids.len() == 1
@@ -1728,13 +1728,13 @@ impl StudioApp {
             && !b.locked
         {
             let c = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
+            let len = self.cam.world_length_for_px(c, 56.0, vp_h);
             let mut out = Vec::with_capacity(9);
-            let col_x = [0.96, 0.28, 0.32, 1.0];
-            let col_y = [0.22, 0.88, 0.48, 1.0];
-            let col_z = [0.26, 0.62, 1.00, 1.0];
+            let col_x = [0.96, 0.29, 0.34, 1.0];
+            let col_y = [0.16, 0.83, 0.45, 1.0];
+            let col_z = [0.22, 0.55, 1.00, 1.0];
 
             if matches!(self.gizmo_mode, GizmoMode::Universal | GizmoMode::Translate) {
-                // XYZ linear arrows
                 for (name, axis, color) in [
                     ("X", DVec3::X, col_x),
                     ("Y", DVec3::Y, col_y),
@@ -1751,13 +1751,13 @@ impl StudioApp {
                         color,
                     });
                 }
-                // XY / YZ / XZ planar 2D move squares
-                let p_off = len * 0.26;
-                let p_sz = len * 0.24;
+                // Sleek compact translucent planar move tiles tucked tightly near origin
+                let p_off = len * 0.24;
+                let p_sz = len * 0.19;
                 for (name, normal, u, v, color) in [
-                    ("XY", DVec3::Z, DVec3::X, DVec3::Y, [0.28, 0.68, 1.00, 0.90]),
-                    ("YZ", DVec3::X, DVec3::Y, DVec3::Z, [0.98, 0.36, 0.40, 0.90]),
-                    ("XZ", DVec3::Y, DVec3::X, DVec3::Z, [0.24, 0.90, 0.54, 0.90]),
+                    ("XY", DVec3::Z, DVec3::X, DVec3::Y, col_z),
+                    ("YZ", DVec3::X, DVec3::Y, DVec3::Z, col_x),
+                    ("XZ", DVec3::Y, DVec3::X, DVec3::Z, col_y),
                 ] {
                     out.push(GizmoHandle {
                         kind: GizmoKind::TranslatePlane {
@@ -1778,21 +1778,25 @@ impl StudioApp {
             }
 
             if matches!(self.gizmo_mode, GizmoMode::Universal | GizmoMode::Rotate) {
-                let r = if self.gizmo_mode == GizmoMode::Rotate {
-                    len * 0.92
+                let is_full = self.gizmo_mode == GizmoMode::Rotate;
+                let r = if is_full { len * 0.86 } else { len * 0.64 };
+                let (start_rad, end_rad) = if is_full {
+                    (0.0, std::f64::consts::TAU)
                 } else {
-                    len * 0.80
+                    (0.28, std::f64::consts::FRAC_PI_2 - 0.28)
                 };
                 for (name, axis, u, v, color) in [
-                    ("Rot X", DVec3::X, DVec3::Y, DVec3::Z, [0.96, 0.32, 0.36, 0.82]),
-                    ("Rot Y", DVec3::Y, DVec3::Z, DVec3::X, [0.24, 0.88, 0.50, 0.82]),
-                    ("Rot Z", DVec3::Z, DVec3::X, DVec3::Y, [0.28, 0.64, 1.00, 0.82]),
+                    ("Rot X", DVec3::X, DVec3::Y, DVec3::Z, col_x),
+                    ("Rot Y", DVec3::Y, DVec3::Z, DVec3::X, col_y),
+                    ("Rot Z", DVec3::Z, DVec3::X, DVec3::Y, col_z),
                 ] {
                     out.push(GizmoHandle {
                         kind: GizmoKind::RotateRing {
                             axis_u: u,
                             axis_v: v,
                             radius: r,
+                            start_rad,
+                            end_rad,
                         },
                         body_id: b.id,
                         face_index: 0,
@@ -1806,6 +1810,7 @@ impl StudioApp {
             }
 
             if self.gizmo_mode == GizmoMode::Scale {
+                let s_len = len * 0.92;
                 for (name, axis, color) in [
                     ("Scale X", DVec3::X, col_x),
                     ("Scale Y", DVec3::Y, col_y),
@@ -1818,7 +1823,7 @@ impl StudioApp {
                         axis_name: name,
                         origin: c,
                         axis,
-                        tip: c + axis * len,
+                        tip: c + axis * s_len,
                         color,
                     });
                 }
@@ -1830,7 +1835,7 @@ impl StudioApp {
                     origin: c,
                     axis: DVec3::Z,
                     tip: c,
-                    color: [1.0, 0.86, 0.28, 1.0],
+                    color: [0.97, 0.78, 0.19, 1.0],
                 });
             }
             return out;
@@ -2172,86 +2177,33 @@ impl StudioApp {
             });
         }
 
-        // Interactive 3D Transform / Face Push-Pull / Edge Bevel Gizmos
-        for h in self.active_gizmo_handles() {
-            let shift = if let Some(gd) = &self.gizmo_drag
-                && gd.handle.body_id == h.body_id
-            {
-                match &gd.handle.kind {
-                    GizmoKind::TranslateAxis | GizmoKind::TranslatePlane { .. } => {
-                        mat4_translate(gd.delta_vec)
-                    }
-                    GizmoKind::PushPullFace => mat4_translate(gd.handle.axis * gd.value),
-                    _ => MAT4_IDENTITY,
+        // Subtle 3D reference guideline while actively dragging a Gizmo handle
+        // (The modern anti-aliased vector 3D gizmo itself is painted cleanly in `paint_live_viewport_hud`.)
+        if let Some(gd) = &self.gizmo_drag {
+            match &gd.handle.kind {
+                GizmoKind::TranslateAxis | GizmoKind::TranslatePlane { .. }
+                    if gd.delta_vec.length() > 1e-4 =>
+                {
+                    dyn_lines.push(DynamicLineBatch {
+                        segments: vec![[gd.handle.origin, gd.handle.origin + gd.delta_vec]],
+                        model: MAT4_IDENTITY,
+                        color: [0.22, 0.94, 0.98, 0.92],
+                        width_px: 2.0,
+                        depth_test: false,
+                    });
                 }
-            } else {
-                MAT4_IDENTITY
-            };
-            let is_active = self
-                .gizmo_drag
-                .as_ref()
-                .is_some_and(|gd| gd.handle.axis_name == h.axis_name);
-            let is_hot = is_active
-                || (self.gizmo_drag.is_none() && self.hovered_gizmo_axis == Some(h.axis_name));
-            let col = if is_hot { [1.0, 0.96, 0.55, 1.0] } else { h.color };
-            let segs = match &h.kind {
-                GizmoKind::TranslateAxis | GizmoKind::PushPullFace | GizmoKind::EdgeBevel { .. } => {
-                    build_arrow_segments(h.origin, h.tip, h.axis)
+                GizmoKind::RotateRing { .. } => {
+                    let ax = gd.handle.axis;
+                    let p = gd.handle.origin;
+                    dyn_lines.push(DynamicLineBatch {
+                        segments: vec![[p - ax * 12.0, p + ax * 12.0]],
+                        model: MAT4_IDENTITY,
+                        color: [gd.handle.color[0], gd.handle.color[1], gd.handle.color[2], 0.55],
+                        width_px: 1.5,
+                        depth_test: false,
+                    });
                 }
-                GizmoKind::TranslatePlane { axis_u, axis_v, offset, size } => {
-                    build_plane_quad_segments(h.origin, *axis_u, *axis_v, *offset, *size)
-                }
-                GizmoKind::RotateRing { axis_u, axis_v, radius } => {
-                    build_ring_segments(h.origin, *axis_u, *axis_v, *radius, 40)
-                }
-                GizmoKind::ScaleAxis => build_scale_handle_segments(h.origin, h.tip, h.axis),
-                GizmoKind::ScaleUniform { radius } => build_diamond_segments(h.origin, *radius),
-            };
-            let width = match &h.kind {
-                GizmoKind::RotateRing { .. } => if is_hot { 2.8 } else { 1.75 },
-                GizmoKind::TranslatePlane { .. } => if is_hot { 2.6 } else { 1.85 },
-                _ => if is_hot { 3.2 } else { 2.4 },
-            };
-            dyn_lines.push(DynamicLineBatch {
-                segments: segs,
-                model: shift,
-                color: col,
-                width_px: width,
-                depth_test: false,
-            });
-            // Live rotation sweep pie-wedge or displacement vector line during active drag
-            if is_active
-                && let Some(gd) = &self.gizmo_drag
-            {
-                match &h.kind {
-                    GizmoKind::RotateRing { axis_u, axis_v, radius } if gd.value.abs() > 0.2 => {
-                        dyn_lines.push(DynamicLineBatch {
-                            segments: build_arc_wedge_segments(
-                                h.origin,
-                                *axis_u,
-                                *axis_v,
-                                *radius,
-                                gd.value,
-                            ),
-                            model: MAT4_IDENTITY,
-                            color: [1.0, 0.90, 0.30, 0.95],
-                            width_px: 2.6,
-                            depth_test: false,
-                        });
-                    }
-                    GizmoKind::TranslateAxis | GizmoKind::TranslatePlane { .. }
-                        if gd.delta_vec.length() > 1e-4 =>
-                    {
-                        dyn_lines.push(DynamicLineBatch {
-                            segments: vec![[h.origin, h.origin + gd.delta_vec]],
-                            model: MAT4_IDENTITY,
-                            color: [0.22, 0.94, 0.98, 0.95],
-                            width_px: 2.2,
-                            depth_test: false,
-                        });
-                    }
-                    _ => {}
-                }
+                _ => {}
             }
         }
 
@@ -7267,16 +7219,42 @@ mod tests {
 
         app.gizmo_mode = GizmoMode::Universal;
         let univ = app.active_gizmo_handles();
-        assert_eq!(univ.len(), 9, "Universal gizmo must expose 3 arrows + 3 planes + 3 rotate rings");
+        assert_eq!(univ.len(), 9, "Universal gizmo must expose 3 arrows + 3 planes + 3 rotate arcs");
         assert!(univ.iter().any(|h| matches!(h.kind, GizmoKind::TranslateAxis)));
         assert!(univ.iter().any(|h| matches!(h.kind, GizmoKind::TranslatePlane { .. })));
-        assert!(univ.iter().any(|h| matches!(h.kind, GizmoKind::RotateRing { .. })));
+        assert!(univ.iter().any(|h| matches!(
+            h.kind,
+            GizmoKind::RotateRing { start_rad, end_rad, .. } if (end_rad - start_rad) < std::f64::consts::FRAC_PI_2
+        )), "Universal mode must render sleek compact quarter-arcs, not giant 360° wire cages");
+
+        // Constant compact screen-space size even when zoomed right up close
+        let prev_dist = app.cam.dist;
+        app.cam.dist = 3.5;
+        let close_vp = app.cam.view_proj(rect.width() / rect.height());
+        let close_z = app
+            .active_gizmo_handles()
+            .into_iter()
+            .find(|h| h.axis_name == "Z")
+            .unwrap();
+        let (p0_close, _) = project_to_screen(close_z.origin, &close_vp, rect).unwrap();
+        let (p1_close, _) = project_to_screen(close_z.tip, &close_vp, rect).unwrap();
+        let px_len = (p1_close - p0_close).length();
+        assert!(
+            px_len <= 72.0,
+            "Modern gizmo must stay compact (<= 72px) even when zoomed in closely, got {px_len:.1}px"
+        );
+        app.cam.dist = prev_dist;
 
         app.gizmo_mode = GizmoMode::Translate;
         assert_eq!(app.active_gizmo_handles().len(), 6, "Translate mode: 3 axes + 3 planes");
 
         app.gizmo_mode = GizmoMode::Rotate;
-        assert_eq!(app.active_gizmo_handles().len(), 3, "Rotate mode: 3 rings");
+        let rot_handles = app.active_gizmo_handles();
+        assert_eq!(rot_handles.len(), 3, "Rotate mode: 3 full rings");
+        assert!(rot_handles.iter().all(|h| matches!(
+            h.kind,
+            GizmoKind::RotateRing { start_rad, end_rad, .. } if (end_rad - start_rad) > 6.0
+        )));
 
         app.gizmo_mode = GizmoMode::Scale;
         let scl_handles = app.active_gizmo_handles();
