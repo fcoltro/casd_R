@@ -432,6 +432,40 @@ fn dropdown_cmd_row(
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
+/// Renders a dark-chrome Top App Bar menu trigger (`File ▾`, `mm ▾`, Theme Picker) whose
+/// trigger button stays dark with high-contrast light ink even under Light themes (preventing
+/// white-on-white invisible buttons), while restoring the active studio theme inside its dropdown popup.
+fn dark_bar_menu_button<R>(
+    ui: &mut egui::Ui,
+    label: RichText,
+    bar_stroke: Color32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) {
+    let orig_style = ui.style().clone();
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        let idle_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
+        let hov_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
+        let act_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 42);
+        w.inactive.weak_bg_fill = idle_bg;
+        w.inactive.bg_fill = idle_bg;
+        w.inactive.bg_stroke = Stroke::new(1.0, bar_stroke);
+        w.hovered.weak_bg_fill = hov_bg;
+        w.hovered.bg_fill = hov_bg;
+        w.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 72));
+        w.active.weak_bg_fill = act_bg;
+        w.active.bg_fill = act_bg;
+        w.active.bg_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 96));
+        w.open.weak_bg_fill = act_bg;
+        w.open.bg_fill = act_bg;
+        w.open.bg_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 96));
+        ui.menu_button(label, |ui| {
+            ui.set_style((*orig_style).clone());
+            add_contents(ui)
+        });
+    });
+}
+
 impl StudioApp {
     /// Renders Tier 1: SolidCraft-style `34px` Top App Bar (Brand, File menu, Save/Undo/Redo,
     /// Document Tab strip, `fx Params`, Units, 4-Theme Preset switcher, Inspector pin & `F1` Help).
@@ -473,9 +507,11 @@ impl StudioApp {
                             Color32::WHITE,
                         );
 
-                        // File Menu
-                        ui.menu_button(
+                        // File Menu (styled cleanly for the dark App Bar across all 4 presets)
+                        dark_bar_menu_button(
+                            ui,
                             RichText::new("File ▾").size(11.4).strong().color(bar_fg),
+                            bar_stroke,
                             |ui| {
                                 ui.set_min_width(238.0);
                                 if ui.button("New Document Tab                Ctrl+T").clicked() {
@@ -744,18 +780,23 @@ impl StudioApp {
                             });
 
                         // "+" New Document Tab button (Ctrl+T)
-                        let plus_btn = egui::Button::new(RichText::new("+").size(12.5).strong().color(bar_muted))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(5));
-                        if ui
-                            .add_sized(Vec2::splat(22.0), plus_btn)
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Open New Part Document Tab (Ctrl+T)")
-                            .clicked()
-                        {
-                            self.new_document_tab("empty");
-                        }
+                        ui.scope(|ui| {
+                            let w = &mut ui.visuals_mut().widgets;
+                            w.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
+                            w.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
+                            let plus_btn = egui::Button::new(RichText::new("+").size(12.5).strong().color(bar_muted))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(5));
+                            if ui
+                                .add_sized(Vec2::splat(22.0), plus_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Open New Part Document Tab (Ctrl+T)")
+                                .clicked()
+                            {
+                                self.new_document_tab("empty");
+                            }
+                        });
 
                         // Right-aligned utilities: Help, Theme Preset, Units, fx Params, Inspector Pin
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -775,23 +816,31 @@ impl StudioApp {
                                 self.eng.shortcuts_open = !self.eng.shortcuts_open;
                             }
 
-                            let about_btn = egui::Button::new(RichText::new("About").size(10.2).color(bar_muted))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE);
-                            if ui
-                                .add(about_btn)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("About Aether Studio & Kernel Architecture")
-                                .clicked()
-                            {
-                                self.eng.about_open = !self.eng.about_open;
-                            }
+                            ui.scope(|ui| {
+                                let w = &mut ui.visuals_mut().widgets;
+                                w.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
+                                w.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
+                                let about_btn = egui::Button::new(RichText::new("About").size(10.2).color(bar_muted))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(5));
+                                if ui
+                                    .add(about_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("About Aether Studio & Kernel Architecture")
+                                    .clicked()
+                                {
+                                    self.eng.about_open = !self.eng.about_open;
+                                }
+                            });
 
-                            // 4-Theme Preset Picker
-                            ui.menu_button(
+                            // 4-Theme Preset Picker (dark-chrome trigger in all 4 presets!)
+                            dark_bar_menu_button(
+                                ui,
                                 RichText::new(format!("{} ▾", self.theme_preset.label()))
                                     .size(10.4)
                                     .color(bar_fg),
+                                bar_stroke,
                                 |ui| {
                                     ui.set_min_width(172.0);
                                     ui.label(RichText::new("STUDIO COLOR THEME").size(9.2).color(theme.muted));
@@ -800,7 +849,7 @@ impl StudioApp {
                                         let pt = StudioTheme::for_preset(preset);
                                         let lbl = format!("{} {}", if active { "●" } else { "○" }, preset.label());
                                         if ui
-                                            .button(RichText::new(lbl).color(if active { pt.accent } else { theme.text }))
+                                            .button(RichText::new(lbl).color(if active { theme.readable_accent(pt.accent) } else { theme.text }))
                                             .clicked()
                                         {
                                             self.set_theme_preset(preset);
@@ -810,12 +859,14 @@ impl StudioApp {
                                 },
                             );
 
-                            // Units Menu (styled seamlessly for the dark App Bar across all 4 presets)
-                            ui.menu_button(
+                            // Units Menu (dark-chrome trigger across all 4 presets!)
+                            dark_bar_menu_button(
+                                ui,
                                 RichText::new(format!("{} ▾", self.eng.unit.suffix()))
                                     .monospace()
                                     .size(10.4)
                                     .color(bar_fg),
+                                bar_stroke,
                                 |ui| {
                                     ui.set_min_width(126.0);
                                     ui.label(RichText::new("DISPLAY UNITS").size(9.2).color(theme.muted));
@@ -823,7 +874,7 @@ impl StudioApp {
                                         let active = self.eng.unit == u;
                                         let lbl = format!("{} {}", if active { "●" } else { "○" }, u.suffix());
                                         if ui
-                                            .button(RichText::new(lbl).monospace().color(if active { theme.accent } else { theme.text }))
+                                            .button(RichText::new(lbl).monospace().color(if active { theme.readable_accent(theme.accent) } else { theme.text }))
                                             .clicked()
                                         {
                                             self.eng.unit = u;

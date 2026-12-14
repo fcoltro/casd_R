@@ -7457,6 +7457,7 @@ mod tests {
                     },
                     |ui| {
                         let c = ui.ctx().clone();
+                        app.show_solidcraft_app_bar(&c);
                         app.show_outliner(&c);
                         app.show_inspector(&c);
                     },

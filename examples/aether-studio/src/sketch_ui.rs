@@ -97,7 +97,7 @@ impl SketchTool {
             Self::Project => "Click any 3D solid edge, curve, or planar face to project locked reference geometry (U)",
             Self::LinearPattern => "Adjust Cols × Rows & Step in Sketch Palette, then click Apply Linear Pattern (Enter)",
             Self::CircularPattern => "Adjust Count, Angle & Center in Sketch Palette, then click Apply Circular Pattern (Enter)",
-            Self::Dimension => "Click a line, circle, 2 points, or 2 lines to place an editable GCS or =fx dimension",
+            Self::Dimension => "Click a line, circle, arc, or 2 points -> move cursor to position (Auto H/V/Aligned) -> click to place · Drag any dimension to move",
         }
     }
 }
@@ -179,8 +179,36 @@ impl SketchSnapshot {
 struct SketchUndoEntry {
     sketch: Sketch2D,
     dim_exprs: BTreeMap<usize, String>,
+    dim_anchors: BTreeMap<usize, DVec2>,
     projected_lines: HashSet<usize>,
     projected_circles: HashSet<usize>,
+}
+
+/// Resolved alignment orientation for a 2-point / line Smart Dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DimOrient {
+    Aligned,
+    Horizontal,
+    Vertical,
+}
+
+/// Interactive 2-step Smart Dimension placement state (click entity -> live rubber-band preview -> click to place).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingDim {
+    /// Clicked 1 Line: move cursor to place Length/ΔX/ΔY, or click a 2nd Line for Angle / Parallel Spacing.
+    Line(usize),
+    /// Clicked 1 Point: click a 2nd Point (or Circle center) to dimension distance.
+    Point(usize),
+    /// Clicked 2 Points: move cursor to choose Horizontal (ΔX), Vertical (ΔY), or Aligned Distance, then click to place.
+    TwoPoints { a: usize, b: usize },
+    /// Clicked 2 Non-Parallel Lines: move cursor to place Angle arc, then click to place.
+    TwoLinesAngle { l1: usize, l2: usize },
+    /// Clicked 2 Parallel Lines: move cursor to place perpendicular spacing, then click to place.
+    TwoLinesParallel { l1: usize, l2: usize },
+    /// Clicked 1 Circle: move cursor to position Radius/Diameter leader, then click to place.
+    Circle(usize),
+    /// Clicked 1 Arc: move cursor to position Arc Radius leader, then click to place.
+    Arc(usize),
 }
 
 /// Selection state inside the active 2D sketch.
@@ -211,7 +239,7 @@ impl SketchSelection {
     }
 }
 
-/// Active live drag operation inside `SketchTool::Select`.
+/// Active live drag operation inside `SketchTool::Select` or `SketchTool::Dimension`.
 #[derive(Debug, Clone)]
 enum SketchDrag {
     Point {
@@ -226,6 +254,9 @@ enum SketchDrag {
     },
     CircleRim {
         cid: usize,
+    },
+    DimensionAnchor {
+        ci: usize,
     },
 }
 
@@ -287,6 +318,8 @@ pub struct SketchModalState {
     pub sketch: Sketch2D,
     /// Symbolic `fx` Formula Sheet expression bindings per constraint index (`ci -> expr`).
     pub dim_exprs: BTreeMap<usize, String>,
+    /// User-placed 2D anchor positions for dimension callouts (`ci -> DVec2`).
+    pub dim_anchors: BTreeMap<usize, DVec2>,
     /// Line indices projected from 3D solid edges/faces (rendered in violet).
     pub projected_lines: HashSet<usize>,
     /// Circle indices projected from 3D geometry (rendered in violet).
@@ -311,10 +344,12 @@ pub struct SketchModalState {
     pub selection: SketchSelection,
     drag: Option<SketchDrag>,
 
-    // Inline dimension editor
+    // Inline dimension editor & interactive 2-step placement state
+    pub pending_dim: Option<PendingDim>,
     pub editing_constraint: Option<usize>,
     pub editing_dim_text: String,
     pub focus_dim_input: bool,
+    pub editing_dim_screen_pos: Option<Pos2>,
 
     // Tool & 2D Pattern parameters
     pub poly_sides: usize,
@@ -374,6 +409,7 @@ impl Default for SketchModalState {
             editing_feature_id: None,
             sketch: Self::fresh_sketch(),
             dim_exprs: BTreeMap::new(),
+            dim_anchors: BTreeMap::new(),
             projected_lines: HashSet::new(),
             projected_circles: HashSet::new(),
             undo_stack: Vec::new(),
@@ -400,9 +436,11 @@ impl Default for SketchModalState {
             hover_screen: None,
             selection: SketchSelection::default(),
             drag: None,
+            pending_dim: None,
             editing_constraint: None,
             editing_dim_text: String::new(),
             focus_dim_input: false,
+            editing_dim_screen_pos: None,
             poly_sides: 6,
             fillet_r: 0.35,
             offset_dist: 0.40,
@@ -583,6 +621,7 @@ impl SketchModalState {
     fn reset_session(&mut self) {
         self.sketch = Self::fresh_sketch();
         self.dim_exprs.clear();
+        self.dim_anchors.clear();
         self.projected_lines.clear();
         self.projected_circles.clear();
         self.hover_project_segs.clear();
@@ -594,6 +633,7 @@ impl SketchModalState {
         self.selection.clear();
         self.drag = None;
         self.editing_constraint = None;
+        self.editing_dim_screen_pos = None;
         self.recompute();
     }
 
@@ -645,6 +685,7 @@ impl SketchModalState {
         self.tool_pt_ids.clear();
         self.chain_start_pid = None;
         self.typed_input.clear();
+        self.pending_dim = None;
         self.drag = None;
     }
 
@@ -652,6 +693,7 @@ impl SketchModalState {
         self.undo_stack.push(SketchUndoEntry {
             sketch: self.sketch.clone(),
             dim_exprs: self.dim_exprs.clone(),
+            dim_anchors: self.dim_anchors.clone(),
             projected_lines: self.projected_lines.clone(),
             projected_circles: self.projected_circles.clone(),
         });
@@ -666,11 +708,13 @@ impl SketchModalState {
             self.redo_stack.push(SketchUndoEntry {
                 sketch: self.sketch.clone(),
                 dim_exprs: self.dim_exprs.clone(),
+                dim_anchors: self.dim_anchors.clone(),
                 projected_lines: self.projected_lines.clone(),
                 projected_circles: self.projected_circles.clone(),
             });
             self.sketch = prev.sketch;
             self.dim_exprs = prev.dim_exprs;
+            self.dim_anchors = prev.dim_anchors;
             self.projected_lines = prev.projected_lines;
             self.projected_circles = prev.projected_circles;
             self.cancel_active_tool();
@@ -685,11 +729,13 @@ impl SketchModalState {
             self.undo_stack.push(SketchUndoEntry {
                 sketch: self.sketch.clone(),
                 dim_exprs: self.dim_exprs.clone(),
+                dim_anchors: self.dim_anchors.clone(),
                 projected_lines: self.projected_lines.clone(),
                 projected_circles: self.projected_circles.clone(),
             });
             self.sketch = next.sketch;
             self.dim_exprs = next.dim_exprs;
+            self.dim_anchors = next.dim_anchors;
             self.projected_lines = next.projected_lines;
             self.projected_circles = next.projected_circles;
             self.cancel_active_tool();
@@ -703,11 +749,13 @@ impl SketchModalState {
         self.push_undo();
         self.sketch = Self::fresh_sketch();
         self.dim_exprs.clear();
+        self.dim_anchors.clear();
         self.projected_lines.clear();
         self.projected_circles.clear();
         self.cancel_active_tool();
         self.selection.clear();
         self.editing_constraint = None;
+        self.editing_dim_screen_pos = None;
         self.recompute();
         self.status_msg = "Cleared sketch geometry".into();
     }
@@ -1188,19 +1236,30 @@ impl SketchModalState {
         best.map(|(_, i)| i)
     }
 
+    fn resolved_dim_anchor(&self, ci: usize) -> Option<DVec2> {
+        let con = self.sketch.constraints.get(ci)?;
+        self.dim_anchors
+            .get(&ci)
+            .copied()
+            .or_else(|| constraint_dim_anchor(&self.sketch, con))
+    }
+
     fn hit_dimension_callout(&self, screen_pos: Pos2, vp: &Mat4, rect: Rect) -> Option<usize> {
         if !self.show_dims {
             return None;
         }
-        for (ci, con) in self.sketch.constraints.iter().enumerate() {
-            if let Some(pos_2d) = constraint_dim_anchor(&self.sketch, con)
+        let mut best: Option<(f32, usize)> = None;
+        for ci in 0..self.sketch.constraints.len() {
+            if let Some(pos_2d) = self.resolved_dim_anchor(ci)
                 && let Some((sp, _)) = project_to_screen(self.to_world(pos_2d), vp, rect)
-                && (screen_pos - sp).length() <= 24.0
             {
-                return Some(ci);
+                let d = (screen_pos - sp).length();
+                if d <= 26.0 && best.is_none_or(|b| d < b.0) {
+                    best = Some((d, ci));
+                }
             }
         }
-        None
+        best.map(|(_, ci)| ci)
     }
 
     // ===================== Tool Geometry Creation & Editing =====================
@@ -2250,6 +2309,14 @@ impl SketchModalState {
         }
         self.dim_exprs = new_exprs;
 
+        let mut new_anchors = BTreeMap::new();
+        for (old_ci, pos) in std::mem::take(&mut self.dim_anchors) {
+            if let Some(Some(new_ci)) = con_map.get(old_ci) {
+                new_anchors.insert(*new_ci, pos);
+            }
+        }
+        self.dim_anchors = new_anchors;
+
         let mut new_pl = HashSet::new();
         for old_li in std::mem::take(&mut self.projected_lines) {
             if let Some(Some(new_li)) = line_map.get(old_li) {
@@ -2267,75 +2334,224 @@ impl SketchModalState {
         self.projected_circles = new_pc;
     }
 
-    fn place_dimension_from_click(&mut self, screen_pos: Pos2, vp: &Mat4, rect: Rect) {
-        // 1. Clicking an existing dimension callout edits it inline!
-        if let Some(ci) = self.hit_dimension_callout(screen_pos, vp, rect) {
-            self.open_dim_editor(ci);
-            return;
-        }
-        // 2. Clicking a Circle adds a Radius dimension
-        if let Some(cid) = self.hit_circle(screen_pos, vp, rect) {
-            let r = self.sketch.circles[cid].radius;
-            self.push_undo();
-            self.sketch.constrain(Constraint2D::Radius {
-                circle: Circle2Id(cid),
-                radius: r,
-            });
-            let idx = self.sketch.constraints.len() - 1;
-            self.recompute();
-            self.open_dim_editor(idx);
-            return;
-        }
-        // 3. Clicking a Line: if another line was already selected, add Angle; else add Line Length!
-        if let Some(lid) = self.hit_line(screen_pos, vp, rect) {
-            if self.selection.lines.len() == 1 && self.selection.lines[0] != lid {
-                let l1 = self.sketch.lines[self.selection.lines[0]];
-                let l2 = self.sketch.lines[lid];
-                let d1 = (self.sketch.points[l1.end.0].pos - self.sketch.points[l1.start.0].pos).normalize();
-                let d2 = (self.sketch.points[l2.end.0].pos - self.sketch.points[l2.start.0].pos).normalize();
+    /// Commits a placed Smart Dimension at `anchor_2d` (phase 2 of click-entity -> drag/position -> click-to-place).
+    pub fn commit_pending_dimension(&mut self, anchor_2d: DVec2, vp: &Mat4, rect: Rect) -> Option<usize> {
+        let pending = self.pending_dim.take()?;
+        let con_opt: Option<Constraint2D> = match pending {
+            PendingDim::Line(lid) => {
+                let l = *self.sketch.lines.get(lid)?;
+                let pa = self.sketch.points.get(l.start.0)?.pos;
+                let pb = self.sketch.points.get(l.end.0)?.pos;
+                match infer_dim_orient(pa, pb, anchor_2d) {
+                    DimOrient::Horizontal => Some(Constraint2D::HorizontalDistance {
+                        a: l.start,
+                        b: l.end,
+                        dx: pb.x - pa.x,
+                    }),
+                    DimOrient::Vertical => Some(Constraint2D::VerticalDistance {
+                        a: l.start,
+                        b: l.end,
+                        dy: pb.y - pa.y,
+                    }),
+                    DimOrient::Aligned => {
+                        let dist = (pb - pa).length();
+                        (dist > 1e-4).then_some(Constraint2D::Distance {
+                            a: l.start,
+                            b: l.end,
+                            dist,
+                        })
+                    }
+                }
+            }
+            PendingDim::TwoPoints { a, b } => {
+                let pa = self.sketch.points.get(a)?.pos;
+                let pb = self.sketch.points.get(b)?.pos;
+                match infer_dim_orient(pa, pb, anchor_2d) {
+                    DimOrient::Horizontal => Some(Constraint2D::HorizontalDistance {
+                        a: Point2Id(a),
+                        b: Point2Id(b),
+                        dx: pb.x - pa.x,
+                    }),
+                    DimOrient::Vertical => Some(Constraint2D::VerticalDistance {
+                        a: Point2Id(a),
+                        b: Point2Id(b),
+                        dy: pb.y - pa.y,
+                    }),
+                    DimOrient::Aligned => {
+                        let dist = (pb - pa).length();
+                        (dist > 1e-4).then_some(Constraint2D::Distance {
+                            a: Point2Id(a),
+                            b: Point2Id(b),
+                            dist,
+                        })
+                    }
+                }
+            }
+            PendingDim::TwoLinesAngle { l1, l2 } => {
+                let la = *self.sketch.lines.get(l1)?;
+                let lb = *self.sketch.lines.get(l2)?;
+                let d1 = (self.sketch.points[la.end.0].pos - self.sketch.points[la.start.0].pos).normalize();
+                let d2 = (self.sketch.points[lb.end.0].pos - self.sketch.points[lb.start.0].pos).normalize();
                 let ang = cross2(d1, d2).atan2(d1.dot(d2));
-                self.push_undo();
-                self.sketch.constrain(Constraint2D::Angle {
-                    l1: Line2Id(self.selection.lines[0]),
-                    l2: Line2Id(lid),
+                Some(Constraint2D::Angle {
+                    l1: Line2Id(l1),
+                    l2: Line2Id(l2),
                     radians: ang,
-                });
-                let idx = self.sketch.constraints.len() - 1;
-                self.selection.clear();
-                self.recompute();
-                self.open_dim_editor(idx);
-                return;
+                })
             }
-            let l = self.sketch.lines[lid];
-            let dist = (self.sketch.points[l.end.0].pos - self.sketch.points[l.start.0].pos).length();
-            self.push_undo();
-            self.sketch.constrain(Constraint2D::Distance {
-                a: l.start,
-                b: l.end,
-                dist,
-            });
-            let idx = self.sketch.constraints.len() - 1;
-            self.recompute();
-            self.open_dim_editor(idx);
+            PendingDim::TwoLinesParallel { l1, l2 } => {
+                let la = *self.sketch.lines.get(l1)?;
+                let lb = *self.sketch.lines.get(l2)?;
+                let a1 = self.sketch.points[la.start.0].pos;
+                let a2 = self.sketch.points[la.end.0].pos;
+                let b1 = self.sketch.points[lb.start.0].pos;
+                let dir = (a2 - a1).normalize();
+                if dir.y.abs() < 0.05 {
+                    // Two horizontal parallel lines -> exact vertical spacing!
+                    Some(Constraint2D::VerticalDistance {
+                        a: la.start,
+                        b: lb.start,
+                        dy: b1.y - a1.y,
+                    })
+                } else if dir.x.abs() < 0.05 {
+                    // Two vertical parallel lines -> exact horizontal spacing!
+                    Some(Constraint2D::HorizontalDistance {
+                        a: la.start,
+                        b: lb.start,
+                        dx: b1.x - a1.x,
+                    })
+                } else {
+                    let b2 = self.sketch.points[lb.end.0].pos;
+                    let target = if (b1 - a1).length() <= (b2 - a1).length() {
+                        lb.start
+                    } else {
+                        lb.end
+                    };
+                    let dist = (self.sketch.points[target.0].pos - a1).length();
+                    (dist > 1e-4).then_some(Constraint2D::Distance {
+                        a: la.start,
+                        b: target,
+                        dist,
+                    })
+                }
+            }
+            PendingDim::Circle(cid) => {
+                let r = self.sketch.circles.get(cid)?.radius;
+                Some(Constraint2D::Radius {
+                    circle: Circle2Id(cid),
+                    radius: r,
+                })
+            }
+            PendingDim::Arc(aid) => {
+                let arc = *self.sketch.arcs.get(aid)?;
+                let cen = self.sketch.points.get(arc.center.0)?.pos;
+                let st = self.sketch.points.get(arc.start.0)?.pos;
+                let r = (st - cen).length();
+                (r > 1e-4).then_some(Constraint2D::Distance {
+                    a: arc.center,
+                    b: arc.start,
+                    dist: r,
+                })
+            }
+            PendingDim::Point(_) => None,
+        };
+
+        let con = con_opt?;
+        self.push_undo();
+        self.sketch.constrain(con);
+        let idx = self.sketch.constraints.len() - 1;
+        self.dim_anchors.insert(idx, anchor_2d);
+        self.selection.clear();
+        self.recompute();
+        self.open_dim_editor_at(idx, vp, rect);
+        Some(idx)
+    }
+
+    fn place_dimension_from_click(&mut self, screen_pos: Pos2, cursor_2d: DVec2, vp: &Mat4, rect: Rect) {
+        // Phase 2: A dimension is already picked and following the cursor -> either upgrade to a 2-entity dim OR place it!
+        if let Some(pending) = self.pending_dim.clone() {
+            match pending {
+                PendingDim::Point(p1) => {
+                    if let Some(p2) = self.hit_point(screen_pos, vp, rect)
+                        && p2 != p1
+                    {
+                        self.pending_dim = Some(PendingDim::TwoPoints { a: p1, b: p2 });
+                        self.status_msg = "Move cursor to place Horizontal (ΔX), Vertical (ΔY), or Aligned dimension — click to place".into();
+                    } else if let Some(cid) = self.hit_circle(screen_pos, vp, rect) {
+                        let c_pid = self.sketch.circles[cid].center.0;
+                        if c_pid != p1 {
+                            self.pending_dim = Some(PendingDim::TwoPoints { a: p1, b: c_pid });
+                            self.status_msg = "Move cursor to place Point-to-Center dimension — click to place".into();
+                        }
+                    } else {
+                        self.status_msg = "Click a 2nd point or circle center (Esc cancels)".into();
+                    }
+                    return;
+                }
+                PendingDim::Line(l1) => {
+                    // Clicking a 2nd distinct line seamlessly upgrades to Angle or Parallel Line Spacing!
+                    if let Some(l2) = self.hit_line(screen_pos, vp, rect)
+                        && l2 != l1
+                    {
+                        let la = self.sketch.lines[l1];
+                        let lb = self.sketch.lines[l2];
+                        let d1 = (self.sketch.points[la.end.0].pos - self.sketch.points[la.start.0].pos).normalize();
+                        let d2 = (self.sketch.points[lb.end.0].pos - self.sketch.points[lb.start.0].pos).normalize();
+                        if cross2(d1, d2).abs() < 0.03 {
+                            self.pending_dim = Some(PendingDim::TwoLinesParallel { l1, l2 });
+                            self.status_msg = "Move cursor to place Parallel Line Spacing — click to place".into();
+                        } else {
+                            self.pending_dim = Some(PendingDim::TwoLinesAngle { l1, l2 });
+                            self.status_msg = "Move cursor to choose Angle quadrant — click to place".into();
+                        }
+                        return;
+                    }
+                    self.commit_pending_dimension(cursor_2d, vp, rect);
+                    return;
+                }
+                PendingDim::TwoPoints { .. }
+                | PendingDim::TwoLinesAngle { .. }
+                | PendingDim::TwoLinesParallel { .. }
+                | PendingDim::Circle(_)
+                | PendingDim::Arc(_) => {
+                    self.commit_pending_dimension(cursor_2d, vp, rect);
+                    return;
+                }
+            }
+        }
+
+        // Phase 1: No pending dimension yet -> Edit existing pill OR pick Point / Circle / Arc / Line!
+        if let Some(ci) = self.hit_dimension_callout(screen_pos, vp, rect) {
+            self.open_dim_editor_at(ci, vp, rect);
             return;
         }
-        // 4. Clicking 2 points adds a Point-to-Point Distance
+        // Check Points FIRST so clicking rectangle corners / circle centers cleanly starts 2-Point Distance!
         if let Some(pid) = self.hit_point(screen_pos, vp, rect) {
-            if self.selection.points.len() == 1 && self.selection.points[0] != pid {
-                let a = Point2Id(self.selection.points[0]);
-                let b = Point2Id(pid);
-                let dist = (self.sketch.points[b.0].pos - self.sketch.points[a.0].pos).length();
-                self.push_undo();
-                self.sketch.constrain(Constraint2D::Distance { a, b, dist });
-                let idx = self.sketch.constraints.len() - 1;
-                self.selection.clear();
-                self.recompute();
-                self.open_dim_editor(idx);
-            } else {
-                self.selection.clear();
-                self.selection.points.push(pid);
-                self.status_msg = "Click second point to place distance dimension".into();
-            }
+            self.selection.clear();
+            self.selection.points.push(pid);
+            self.pending_dim = Some(PendingDim::Point(pid));
+            self.status_msg = "Point 1 picked — click a 2nd point or circle center".into();
+            return;
+        }
+        if let Some(cid) = self.hit_circle(screen_pos, vp, rect) {
+            self.selection.clear();
+            self.selection.circles.push(cid);
+            self.pending_dim = Some(PendingDim::Circle(cid));
+            self.status_msg = "Move cursor to position Radius / Diameter leader — click to place".into();
+            return;
+        }
+        if let Some(aid) = self.hit_arc(screen_pos, vp, rect) {
+            self.selection.clear();
+            self.selection.arcs.push(aid);
+            self.pending_dim = Some(PendingDim::Arc(aid));
+            self.status_msg = "Move cursor to position Arc Radius leader — click to place".into();
+            return;
+        }
+        if let Some(lid) = self.hit_line(screen_pos, vp, rect) {
+            self.selection.clear();
+            self.selection.lines.push(lid);
+            self.pending_dim = Some(PendingDim::Line(lid));
+            self.status_msg = "Move cursor & click to place Length, or click a 2nd line for Angle / Spacing".into();
         }
     }
 
@@ -2352,6 +2568,14 @@ impl SketchModalState {
         }
     }
 
+    fn open_dim_editor_at(&mut self, ci: usize, vp: &Mat4, rect: Rect) {
+        self.open_dim_editor(ci);
+        self.editing_dim_screen_pos = self
+            .resolved_dim_anchor(ci)
+            .and_then(|p2| project_to_screen(self.to_world(p2), vp, rect))
+            .map(|(sp, _)| sp);
+    }
+
     pub fn commit_dim_edit(&mut self, formulas: &FormulaSheetState) {
         let Some(ci) = self.editing_constraint else {
             return;
@@ -2365,9 +2589,30 @@ impl SketchModalState {
             self.editing_constraint = None;
             return;
         }
-        let is_formula = raw.starts_with('=') || raw.parse::<f64>().is_err();
+        // Support diameter shorthand (`Ø10`, `d10`, `D10`) when editing a Circle Radius dimension!
+        let is_radius = matches!(self.sketch.constraints[ci], Constraint2D::Radius { .. });
+        let (effective_raw, div_by_2) = if is_radius {
+            if let Some(rest) = raw
+                .strip_prefix('Ø')
+                .or_else(|| raw.strip_prefix('ø'))
+                .or_else(|| raw.strip_prefix('D'))
+                .or_else(|| raw.strip_prefix('d'))
+            {
+                let trimmed = rest.trim();
+                if trimmed.parse::<f64>().is_ok() {
+                    (trimmed.to_string(), true)
+                } else {
+                    (raw.clone(), false)
+                }
+            } else {
+                (raw.clone(), false)
+            }
+        } else {
+            (raw.clone(), false)
+        };
+        let is_formula = effective_raw.starts_with('=') || effective_raw.parse::<f64>().is_err();
         let (val, bound_expr) = if is_formula {
-            let cleaned = raw.trim_start_matches('=').trim().to_string();
+            let cleaned = effective_raw.trim_start_matches('=').trim().to_string();
             match formulas.eval_expr(&cleaned) {
                 Ok(v) => (v, Some(cleaned)),
                 Err(e) => {
@@ -2376,8 +2621,8 @@ impl SketchModalState {
                 }
             }
         } else {
-            match raw.parse::<f64>() {
-                Ok(v) if v.is_finite() => (v, None),
+            match effective_raw.parse::<f64>() {
+                Ok(v) if v.is_finite() => (if div_by_2 { v * 0.5 } else { v }, None),
                 _ => {
                     self.status_msg = format!("Invalid numeric dimension '{raw}'");
                     return;
@@ -2396,9 +2641,14 @@ impl SketchModalState {
             self.status_msg = format!("Bound Smart Dimension = {expr} → {val:.3}");
         } else {
             self.dim_exprs.remove(&ci);
-            self.status_msg = format!("Solved sketch with updated dimension = {val:.3}");
+            self.status_msg = if div_by_2 {
+                format!("Solved sketch with Ø{:.3} (R {val:.3})", val * 2.0)
+            } else {
+                format!("Solved sketch with updated dimension = {val:.3}")
+            };
         }
         self.editing_constraint = None;
+        self.editing_dim_screen_pos = None;
         self.recompute();
     }
 
@@ -2521,7 +2771,7 @@ impl SketchModalState {
             }
             match key {
                 egui::Key::Escape => {
-                    if !self.tool_pts.is_empty() || self.drag.is_some() {
+                    if !self.tool_pts.is_empty() || self.pending_dim.is_some() || self.drag.is_some() {
                         self.cancel_active_tool();
                     } else if self.tool != SketchTool::Select {
                         self.set_tool(SketchTool::Select);
@@ -2623,9 +2873,9 @@ impl SketchModalState {
             }
         }
 
-        // Right-click finishes active polyline chain or returns to Select tool
+        // Right-click finishes active polyline chain / pending dimension or returns to Select tool
         if resp.clicked_by(egui::PointerButton::Secondary) {
-            if !self.tool_pts.is_empty() {
+            if !self.tool_pts.is_empty() || self.pending_dim.is_some() {
                 self.cancel_active_tool();
             } else if self.tool != SketchTool::Select {
                 self.set_tool(SketchTool::Select);
@@ -2633,51 +2883,73 @@ impl SketchModalState {
             return;
         }
 
-        // Select tool: live interactive vertex / line / circle dragging with real-time GCS solving!
-        if self.tool == SketchTool::Select {
+        // Keep inline dimension editor smoothly anchored next to the edited dimension on pan/zoom
+        if let Some(ci) = self.editing_constraint {
+            self.editing_dim_screen_pos = self
+                .resolved_dim_anchor(ci)
+                .and_then(|p2| project_to_screen(self.to_world(p2), vp, rect))
+                .map(|(sp, _)| sp);
+        }
+
+        // Select & Dimension tools: drag placed dimension callouts smoothly to reposition them;
+        // in Select mode also drag vertices, lines, and circle rims with live GCS solving!
+        if matches!(self.tool, SketchTool::Select | SketchTool::Dimension) {
             if resp.drag_started_by(egui::PointerButton::Primary)
                 && !mods.alt
                 && let Some(sp) = resp.interact_pointer_pos()
             {
-                if let Some(pid) = self.hit_point(sp, vp, rect)
-                    && pid > 0
+                if self.pending_dim.is_none()
+                    && let Some(ci) = self.hit_dimension_callout(sp, vp, rect)
                 {
-                    self.push_undo();
-                    self.drag = Some(SketchDrag::Point {
-                        pid,
-                        was_fixed: self.sketch.points[pid].fixed,
-                    });
+                    self.drag = Some(SketchDrag::DimensionAnchor { ci });
                     self.selection.clear();
-                    self.selection.points.push(pid);
-                } else if let Some(cid) = self.hit_circle(sp, vp, rect) {
-                    self.push_undo();
-                    self.drag = Some(SketchDrag::CircleRim { cid });
-                    self.selection.clear();
-                    self.selection.circles.push(cid);
-                } else if let Some(lid) = self.hit_line(sp, vp, rect)
-                    && let Some(r2) = raw_2d
-                {
-                    let l = self.sketch.lines[lid];
-                    self.push_undo();
-                    self.drag = Some(SketchDrag::Line {
-                        lid,
-                        start_cursor: r2,
-                        orig_a: self.sketch.points[l.start.0].pos,
-                        orig_b: self.sketch.points[l.end.0].pos,
-                    });
-                    self.selection.clear();
-                    self.selection.lines.push(lid);
+                    self.selection.constraint = Some(ci);
+                } else if self.tool == SketchTool::Select {
+                    if let Some(pid) = self.hit_point(sp, vp, rect)
+                        && pid > 0
+                    {
+                        self.push_undo();
+                        self.drag = Some(SketchDrag::Point {
+                            pid,
+                            was_fixed: self.sketch.points[pid].fixed,
+                        });
+                        self.selection.clear();
+                        self.selection.points.push(pid);
+                    } else if let Some(cid) = self.hit_circle(sp, vp, rect) {
+                        self.push_undo();
+                        self.drag = Some(SketchDrag::CircleRim { cid });
+                        self.selection.clear();
+                        self.selection.circles.push(cid);
+                    } else if let Some(lid) = self.hit_line(sp, vp, rect)
+                        && let Some(r2) = raw_2d
+                    {
+                        let l = self.sketch.lines[lid];
+                        self.push_undo();
+                        self.drag = Some(SketchDrag::Line {
+                            lid,
+                            start_cursor: r2,
+                            orig_a: self.sketch.points[l.start.0].pos,
+                            orig_b: self.sketch.points[l.end.0].pos,
+                        });
+                        self.selection.clear();
+                        self.selection.lines.push(lid);
+                    }
                 }
             }
             if resp.dragged_by(egui::PointerButton::Primary)
-                && let (Some(drag), Some(snap)) = (self.drag.clone(), self.hover_snap.clone())
+                && let Some(drag) = self.drag.clone()
             {
                 match drag {
+                    SketchDrag::DimensionAnchor { ci } => {
+                        if let Some(r2) = raw_2d {
+                            self.dim_anchors.insert(ci, r2);
+                        }
+                    }
                     SketchDrag::Point { pid, was_fixed } => {
-                        if pid < self.sketch.points.len() {
+                        if let Some(snap) = self.hover_snap.clone()
+                            && pid < self.sketch.points.len()
+                        {
                             self.sketch.points[pid].pos = snap.pos;
-                            // Try solving with dragged point momentarily pinned; if over-constrained,
-                            // relax pin so LM solver projects smoothly onto the constraint manifold!
                             self.sketch.points[pid].fixed = true;
                             let trial = self.sketch.clone();
                             let cfg = SolverConfig {
@@ -2697,7 +2969,9 @@ impl SketchModalState {
                         }
                     }
                     SketchDrag::CircleRim { cid } => {
-                        if cid < self.sketch.circles.len() {
+                        if let Some(snap) = self.hover_snap.clone()
+                            && cid < self.sketch.circles.len()
+                        {
                             let cen = self.sketch.points[self.sketch.circles[cid].center.0].pos;
                             let r = (snap.pos - cen).length().max(0.05);
                             self.sketch.circles[cid].radius = r;
@@ -2710,7 +2984,9 @@ impl SketchModalState {
                         orig_a,
                         orig_b,
                     } => {
-                        if lid < self.sketch.lines.len() {
+                        if let Some(snap) = self.hover_snap.clone()
+                            && lid < self.sketch.lines.len()
+                        {
                             let delta = snap.pos - start_cursor;
                             let l = self.sketch.lines[lid];
                             if !self.sketch.points[l.start.0].fixed {
@@ -2737,7 +3013,7 @@ impl SketchModalState {
             match self.tool {
                 SketchTool::Select => {
                     if let Some(ci) = self.hit_dimension_callout(sp, vp, rect) {
-                        self.open_dim_editor(ci);
+                        self.open_dim_editor_at(ci, vp, rect);
                         return;
                     }
                     if !mods.shift {
@@ -2848,7 +3124,8 @@ impl SketchModalState {
                 }
                 SketchTool::LinearPattern | SketchTool::CircularPattern => {}
                 SketchTool::Dimension => {
-                    self.place_dimension_from_click(sp, vp, rect);
+                    let pos_2d = raw_2d.unwrap_or(snap.pos);
+                    self.place_dimension_from_click(sp, pos_2d, vp, rect);
                 }
             }
         }
@@ -3103,8 +3380,7 @@ impl SketchModalState {
                 painter.text(r.center(), Align2::CENTER_CENTER, badge, egui::FontId::monospace(9.5), fg);
             }
             if self.show_dims
-                && let Some(p2) = constraint_dim_anchor(&self.sketch, con)
-                && let Some(sp) = proj(p2)
+                && let Some(anchor_2d) = self.resolved_dim_anchor(ci)
                 && let Some(base_lbl) = constraint_dim_label(con)
             {
                 let fx_expr = self.dim_exprs.get(&ci);
@@ -3114,20 +3390,31 @@ impl SketchModalState {
                     base_lbl
                 };
                 let active = self.editing_constraint == Some(ci) || self.selection.constraint == Some(ci);
-                let pill_r = Rect::from_center_size(sp, Vec2::new(lbl.len() as f32 * 6.5 + 14.0, 18.0));
-                let bg = if active { GOLD } else { Color32::from_rgba_unmultiplied(15, 23, 42, 225) };
-                let fg = if active {
-                    Color32::from_rgb(15, 23, 42)
-                } else if fx_expr.is_some() {
-                    TEAL
-                } else {
-                    Color32::WHITE
-                };
-                let border = if fx_expr.is_some() { TEAL } else { ACCENT };
-                painter.rect_filled(pill_r, CornerRadius::same(4), bg);
-                painter.rect_stroke(pill_r, CornerRadius::same(4), Stroke::new(1.0, border), egui::StrokeKind::Inside);
-                painter.text(pill_r.center(), Align2::CENTER_CENTER, lbl, egui::FontId::monospace(10.0), fg);
+                paint_sketch_constraint_dim(
+                    painter,
+                    &self.sketch,
+                    con,
+                    anchor_2d,
+                    &lbl,
+                    active,
+                    fx_expr.is_some(),
+                    false,
+                    &proj,
+                    theme,
+                );
             }
+        }
+
+        // 8a. Live Rubber-Band Smart Dimension Placement Preview (ISO extension lines, arrowheads & live value!)
+        if self.tool == SketchTool::Dimension
+            && let Some(pending) = &self.pending_dim
+        {
+            let cursor_2d = self
+                .hover_snap
+                .as_ref()
+                .map(|s| s.pos)
+                .unwrap_or(DVec2::ZERO);
+            paint_pending_dimension_preview(painter, &self.sketch, pending, cursor_2d, &proj, theme);
         }
 
         // 8b. Live Project 3D hover preview (vivid violet) & 2D Pattern ghost preview (gold dashed)
@@ -4028,22 +4315,36 @@ pub fn show_sketch_hud(
         }
     }
 
-    // 3. Inline Smart Dimension & Live `=fx` Formula Editor Modal (crisp floating box below Sketch Ribbon)
+    // 3. Inline Smart Dimension & Live `=fx` Formula Editor Modal (anchored right next to the dimension!)
     if let Some(ci) = st.editing_constraint {
         let mut commit = false;
         let mut cancel = false;
-        egui::Area::new(egui::Id::unique("aether_sketch_dim_edit"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, TOP_CHROME_H + 10.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
+        let is_radius = st
+            .sketch
+            .constraints
+            .get(ci)
+            .is_some_and(|c| matches!(c, Constraint2D::Radius { .. }));
+        let screen = ctx.content_rect();
+        let edit_w = 340.0_f32;
+        let area = egui::Area::new(egui::Id::unique("aether_sketch_dim_edit"))
+            .order(egui::Order::Foreground);
+        let area = if let Some(sp) = st.editing_dim_screen_pos {
+            let x = (sp.x - edit_w * 0.5).clamp(screen.left() + 12.0, (screen.right() - edit_w - 12.0).max(12.0));
+            let y = (sp.y - 54.0).clamp(TOP_CHROME_H + 10.0, (screen.bottom() - 128.0).max(TOP_CHROME_H + 10.0));
+            area.fixed_pos(Pos2::new(x, y))
+        } else {
+            area.anchor(Align2::CENTER_TOP, Vec2::new(0.0, TOP_CHROME_H + 10.0))
+        };
+        area.show(ctx, |ui| {
                 theme.modal_frame(8).show(ui, |ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Smart Dimension / fx:").strong().color(GOLD));
+                            let hdr = if is_radius { "Radius / Ø:" } else { "Dimension:" };
+                            ui.label(egui::RichText::new(hdr).strong().color(theme.readable_accent(GOLD)));
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut st.editing_dim_text)
-                                    .desired_width(148.0)
-                                    .hint_text("12.5 or =base_w / 10"),
+                                    .desired_width(136.0)
+                                    .hint_text(if is_radius { "2.5, Ø5, or =r_var" } else { "12.5 or =base_w / 10" }),
                             );
                             if st.focus_dim_input {
                                 resp.request_focus();
@@ -4052,7 +4353,7 @@ pub fn show_sketch_hud(
                             if ui.input(|i| i.key_pressed(egui::Key::Enter)) || ui.button("Apply").clicked() {
                                 commit = true;
                             }
-                            if ui.button("×").clicked() {
+                            if ui.button("×").on_hover_text("Keep current value & close (Esc)").clicked() {
                                 cancel = true;
                             }
                             if ui.small_button(egui::RichText::new("Remove").color(RED)).clicked() {
@@ -4531,30 +4832,552 @@ fn constraint_glyph(sk: &Sketch2D, c: &Constraint2D) -> Option<(&'static str, DV
     }
 }
 
+/// Infers whether a Smart Dimension between `pa` and `pb` should be Horizontal (`ΔX`),
+/// Vertical (`ΔY`), or Aligned based on where the user pulls the cursor.
+pub fn infer_dim_orient(pa: DVec2, pb: DVec2, cursor: DVec2) -> DimOrient {
+    let dx = (pb.x - pa.x).abs();
+    let dy = (pb.y - pa.y).abs();
+    // Already axis-aligned segments stay crisp Aligned `Distance`
+    if dx < 1e-3 || dy < 1e-3 {
+        return DimOrient::Aligned;
+    }
+    let min_x = pa.x.min(pb.x);
+    let max_x = pa.x.max(pb.x);
+    let min_y = pa.y.min(pb.y);
+    let max_y = pa.y.max(pb.y);
+    let in_x = cursor.x >= min_x - dx * 0.15 && cursor.x <= max_x + dx * 0.15;
+    let in_y = cursor.y >= min_y - dy * 0.15 && cursor.y <= max_y + dy * 0.15;
+    if in_x && !in_y {
+        DimOrient::Horizontal
+    } else if in_y && !in_x {
+        DimOrient::Vertical
+    } else {
+        DimOrient::Aligned
+    }
+}
+
+fn line_line_intersection_2d(a1: DVec2, a2: DVec2, b1: DVec2, b2: DVec2) -> Option<DVec2> {
+    let da = a2 - a1;
+    let db = b2 - b1;
+    let denom = cross2(da, db);
+    if denom.abs() < 1e-8 {
+        return None;
+    }
+    let t = cross2(b1 - a1, db) / denom;
+    Some(a1 + da * t)
+}
+
+fn paint_dim_arrowhead(painter: &egui::Painter, tip: Pos2, from: Pos2, col: Color32) {
+    let v = tip - from;
+    let l = v.length();
+    if l < 1.0 {
+        return;
+    }
+    let dir = v / l;
+    let perp = Vec2::new(-dir.y, dir.x);
+    let base = tip - dir * 8.0;
+    painter.add(Shape::convex_polygon(
+        vec![tip, base + perp * 2.9, base - perp * 2.9],
+        col,
+        Stroke::NONE,
+    ));
+}
+
+fn paint_dim_pill(
+    painter: &egui::Painter,
+    center: Pos2,
+    lbl: &str,
+    active: bool,
+    is_fx: bool,
+    is_preview: bool,
+    theme: &StudioTheme,
+) {
+    let pill_w = (lbl.len() as f32 * 6.5 + 14.0).max(40.0);
+    let pill_r = Rect::from_center_size(center, Vec2::new(pill_w, 19.0));
+    let bg = if active {
+        GOLD
+    } else if is_preview {
+        match theme.mode {
+            ThemeMode::Dark => Color32::from_rgba_unmultiplied(15, 23, 42, 235),
+            ThemeMode::Light => Color32::from_rgba_unmultiplied(255, 255, 255, 242),
+        }
+    } else {
+        match theme.mode {
+            ThemeMode::Dark => Color32::from_rgba_unmultiplied(15, 23, 42, 228),
+            ThemeMode::Light => Color32::from_rgba_unmultiplied(255, 255, 255, 236),
+        }
+    };
+    let border = if active {
+        GOLD
+    } else if is_preview || is_fx {
+        TEAL
+    } else {
+        theme.accent
+    };
+    let fg = if active {
+        Color32::from_rgb(15, 23, 42)
+    } else if is_fx || is_preview {
+        theme.readable_accent(TEAL)
+    } else {
+        theme.text
+    };
+    painter.rect_filled(pill_r, CornerRadius::same(4), bg);
+    painter.rect_stroke(
+        pill_r,
+        CornerRadius::same(4),
+        Stroke::new(if active || is_preview { 1.3 } else { 1.0 }, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        pill_r.center(),
+        Align2::CENTER_CENTER,
+        lbl,
+        egui::FontId::monospace(10.0),
+        fg,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_linear_drafting_dim(
+    painter: &egui::Painter,
+    pa: DVec2,
+    pb: DVec2,
+    anchor: DVec2,
+    orient: DimOrient,
+    lbl: &str,
+    active: bool,
+    is_fx: bool,
+    is_preview: bool,
+    proj: &impl Fn(DVec2) -> Option<Pos2>,
+    theme: &StudioTheme,
+) {
+    let (da, db) = match orient {
+        DimOrient::Horizontal => (DVec2::new(pa.x, anchor.y), DVec2::new(pb.x, anchor.y)),
+        DimOrient::Vertical => (DVec2::new(anchor.x, pa.y), DVec2::new(anchor.x, pb.y)),
+        DimOrient::Aligned => {
+            let v = pb - pa;
+            let len = v.length();
+            if len < 1e-6 {
+                return;
+            }
+            let dir = v / len;
+            let perp = DVec2::new(-dir.y, dir.x);
+            let off = (anchor - pa).dot(perp);
+            (pa + perp * off, pb + perp * off)
+        }
+    };
+
+    let (Some(sa), Some(sb), Some(sda), Some(sdb), Some(s_anc)) =
+        (proj(pa), proj(pb), proj(da), proj(db), proj(anchor))
+    else {
+        return;
+    };
+
+    let line_col = if active {
+        GOLD
+    } else if is_preview || is_fx {
+        theme.readable_accent(TEAL)
+    } else {
+        theme.readable_accent(theme.accent)
+    };
+    let witness_col = Color32::from_rgba_unmultiplied(
+        line_col.r(),
+        line_col.g(),
+        line_col.b(),
+        if is_preview { 165 } else { 135 },
+    );
+    let witness_stroke = Stroke::new(1.0, witness_col);
+    let dim_stroke = Stroke::new(if active || is_preview { 1.5 } else { 1.2 }, line_col);
+
+    // Witness / extension lines with clean ISO gap (4px from vertex) & overshoot (5px past dim line)
+    for (p_geom, p_dim) in [(sa, sda), (sb, sdb)] {
+        let dv = p_dim - p_geom;
+        let dl = dv.length();
+        if dl > 6.0 {
+            let u = dv / dl;
+            let start = p_geom + u * 4.0;
+            let end = p_dim + u * 5.0;
+            painter.line_segment([start, end], witness_stroke);
+        }
+    }
+
+    // Main dimension line (extending to anchor if user dragged label outside the segment!)
+    let span = (sdb - sda).length();
+    if is_preview {
+        draw_dashed_segment(painter, sda, sdb, 5.0, 3.0, dim_stroke);
+    } else {
+        painter.line_segment([sda, sdb], dim_stroke);
+    }
+    if span >= 22.0 {
+        paint_dim_arrowhead(painter, sda, sdb, line_col);
+        paint_dim_arrowhead(painter, sdb, sda, line_col);
+    } else if span >= 2.0 {
+        let dir = (sdb - sda) / span;
+        painter.line_segment([sda - dir * 12.0, sda], dim_stroke);
+        painter.line_segment([sdb, sdb + dir * 12.0], dim_stroke);
+        paint_dim_arrowhead(painter, sda, sda - dir * 12.0, line_col);
+        paint_dim_arrowhead(painter, sdb, sdb + dir * 12.0, line_col);
+    }
+
+    // Subtle leader tick if label was dragged past either end of the dimension line
+    let dim_mid = Pos2::new(0.5 * (sda.x + sdb.x), 0.5 * (sda.y + sdb.y));
+    let seg_v = sdb - sda;
+    let l2 = seg_v.length_sq();
+    let t_proj = if l2 > 1e-4 {
+        ((s_anc - sda).dot(seg_v) / l2).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let nearest = sda + seg_v * t_proj;
+    if (s_anc - nearest).length() > 14.0 {
+        painter.line_segment([nearest, s_anc], witness_stroke);
+    } else if (s_anc - dim_mid).length() > span * 0.52 {
+        painter.line_segment([nearest, s_anc], dim_stroke);
+    }
+
+    paint_dim_pill(painter, s_anc, lbl, active, is_fx, is_preview, theme);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_radius_drafting_dim(
+    painter: &egui::Painter,
+    cen: DVec2,
+    radius: f64,
+    anchor: DVec2,
+    lbl: &str,
+    active: bool,
+    is_fx: bool,
+    is_preview: bool,
+    proj: &impl Fn(DVec2) -> Option<Pos2>,
+    theme: &StudioTheme,
+) {
+    let dir_raw = anchor - cen;
+    let dir = if dir_raw.length() > 1e-5 {
+        dir_raw.normalize()
+    } else {
+        DVec2::new(0.707, 0.707)
+    };
+    let rim = cen + dir * radius;
+    let (Some(s_cen), Some(s_rim), Some(s_anc)) = (proj(cen), proj(rim), proj(anchor)) else {
+        return;
+    };
+    let col = if active {
+        GOLD
+    } else if is_preview || is_fx {
+        theme.readable_accent(TEAL)
+    } else {
+        theme.readable_accent(theme.accent)
+    };
+    let stroke = Stroke::new(if active || is_preview { 1.5 } else { 1.2 }, col);
+    // Crisp center mark (+)
+    painter.line_segment([s_cen - Vec2::new(4.5, 0.0), s_cen + Vec2::new(4.5, 0.0)], Stroke::new(1.0, col));
+    painter.line_segment([s_cen - Vec2::new(0.0, 4.5), s_cen + Vec2::new(0.0, 4.5)], Stroke::new(1.0, col));
+    // Radial leader line from center through rim to label
+    if is_preview {
+        draw_dashed_segment(painter, s_cen, s_anc, 5.0, 3.0, stroke);
+    } else {
+        painter.line_segment([s_cen, s_rim], Stroke::new(1.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 130)));
+        painter.line_segment([s_rim, s_anc], stroke);
+    }
+    paint_dim_arrowhead(painter, s_rim, s_cen, col);
+    paint_dim_pill(painter, s_anc, lbl, active, is_fx, is_preview, theme);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_angle_drafting_dim(
+    painter: &egui::Painter,
+    a1: DVec2,
+    a2: DVec2,
+    b1: DVec2,
+    b2: DVec2,
+    anchor: DVec2,
+    lbl: &str,
+    active: bool,
+    is_fx: bool,
+    is_preview: bool,
+    proj: &impl Fn(DVec2) -> Option<Pos2>,
+    theme: &StudioTheme,
+) {
+    let vertex = line_line_intersection_2d(a1, a2, b1, b2).unwrap_or(a1);
+    let r = (anchor - vertex).length().max(0.35);
+    let mut d1 = (a2 - a1).normalize();
+    let mut d2 = (b2 - b1).normalize();
+    // Point both rays into the half-plane closest to `anchor`
+    let to_anc = (anchor - vertex).normalize();
+    if d1.dot(to_anc) < 0.0 {
+        d1 = -d1;
+    }
+    if d2.dot(to_anc) < 0.0 {
+        d2 = -d2;
+    }
+    let ang1 = d1.y.atan2(d1.x);
+    let mut sweep = cross2(d1, d2).atan2(d1.dot(d2));
+    if sweep.abs() < 1e-4 {
+        sweep = 0.25;
+    }
+
+    let col = if active {
+        GOLD
+    } else if is_preview || is_fx {
+        theme.readable_accent(TEAL)
+    } else {
+        theme.readable_accent(theme.accent)
+    };
+    let stroke = Stroke::new(if active || is_preview { 1.5 } else { 1.2 }, col);
+    let ext_col = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 130);
+
+    let arc_end1 = vertex + d1 * r;
+    let arc_end2 = vertex + d2 * r;
+    if let (Some(sv), Some(se1), Some(se2)) = (proj(vertex), proj(arc_end1), proj(arc_end2)) {
+        painter.line_segment([sv, se1], Stroke::new(1.0, ext_col));
+        painter.line_segment([sv, se2], Stroke::new(1.0, ext_col));
+    }
+
+    let steps = 24usize;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for k in 0..=steps {
+        let a = ang1 + sweep * (k as f64) / (steps as f64);
+        let p = vertex + DVec2::new(a.cos(), a.sin()) * r;
+        if let Some(sp) = proj(p) {
+            pts.push(sp);
+        }
+    }
+    if pts.len() >= 2 {
+        painter.add(Shape::line(pts.clone(), stroke));
+        paint_dim_arrowhead(painter, pts[0], pts[1], col);
+        paint_dim_arrowhead(painter, pts[pts.len() - 1], pts[pts.len() - 2], col);
+    }
+    if let Some(s_anc) = proj(anchor) {
+        paint_dim_pill(painter, s_anc, lbl, active, is_fx, is_preview, theme);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_sketch_constraint_dim(
+    painter: &egui::Painter,
+    sk: &Sketch2D,
+    con: &Constraint2D,
+    anchor: DVec2,
+    lbl: &str,
+    active: bool,
+    is_fx: bool,
+    is_preview: bool,
+    proj: &impl Fn(DVec2) -> Option<Pos2>,
+    theme: &StudioTheme,
+) {
+    match *con {
+        Constraint2D::Distance { a, b, .. } => {
+            if let (Some(pa), Some(pb)) = (sk.points.get(a.0), sk.points.get(b.0)) {
+                paint_linear_drafting_dim(
+                    painter, pa.pos, pb.pos, anchor, DimOrient::Aligned, lbl, active, is_fx, is_preview, proj, theme,
+                );
+            }
+        }
+        Constraint2D::HorizontalDistance { a, b, .. } => {
+            if let (Some(pa), Some(pb)) = (sk.points.get(a.0), sk.points.get(b.0)) {
+                paint_linear_drafting_dim(
+                    painter, pa.pos, pb.pos, anchor, DimOrient::Horizontal, lbl, active, is_fx, is_preview, proj, theme,
+                );
+            }
+        }
+        Constraint2D::VerticalDistance { a, b, .. } => {
+            if let (Some(pa), Some(pb)) = (sk.points.get(a.0), sk.points.get(b.0)) {
+                paint_linear_drafting_dim(
+                    painter, pa.pos, pb.pos, anchor, DimOrient::Vertical, lbl, active, is_fx, is_preview, proj, theme,
+                );
+            }
+        }
+        Constraint2D::Radius { circle, .. } => {
+            if let Some(c) = sk.circles.get(circle.0)
+                && let Some(cen) = sk.points.get(c.center.0)
+            {
+                paint_radius_drafting_dim(
+                    painter, cen.pos, c.radius, anchor, lbl, active, is_fx, is_preview, proj, theme,
+                );
+            }
+        }
+        Constraint2D::Angle { l1, l2, .. } => {
+            if let (Some(la), Some(lb)) = (sk.lines.get(l1.0), sk.lines.get(l2.0))
+                && let (Some(a1), Some(a2), Some(b1), Some(b2)) = (
+                    sk.points.get(la.start.0),
+                    sk.points.get(la.end.0),
+                    sk.points.get(lb.start.0),
+                    sk.points.get(lb.end.0),
+                )
+            {
+                paint_angle_drafting_dim(
+                    painter, a1.pos, a2.pos, b1.pos, b2.pos, anchor, lbl, active, is_fx, is_preview, proj, theme,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn paint_pending_dimension_preview(
+    painter: &egui::Painter,
+    sk: &Sketch2D,
+    pending: &PendingDim,
+    cursor: DVec2,
+    proj: &impl Fn(DVec2) -> Option<Pos2>,
+    theme: &StudioTheme,
+) {
+    match *pending {
+        PendingDim::Point(p1) => {
+            if let Some(pt) = sk.points.get(p1)
+                && let (Some(sp1), Some(sc)) = (proj(pt.pos), proj(cursor))
+            {
+                painter.circle_stroke(sp1, 7.5, Stroke::new(2.0, GOLD));
+                draw_dashed_segment(painter, sp1, sc, 5.0, 4.0, Stroke::new(1.3, TEAL));
+            }
+        }
+        PendingDim::Line(lid) => {
+            if let Some(l) = sk.lines.get(lid)
+                && let (Some(pa), Some(pb)) = (sk.points.get(l.start.0), sk.points.get(l.end.0))
+            {
+                if let (Some(sa), Some(sb)) = (proj(pa.pos), proj(pb.pos)) {
+                    painter.line_segment([sa, sb], Stroke::new(3.0, GOLD));
+                }
+                let orient = infer_dim_orient(pa.pos, pb.pos, cursor);
+                let lbl = match orient {
+                    DimOrient::Horizontal => format!("ΔX {:.2}", (pb.pos.x - pa.pos.x).abs()),
+                    DimOrient::Vertical => format!("ΔY {:.2}", (pb.pos.y - pa.pos.y).abs()),
+                    DimOrient::Aligned => format!("{:.2}", (pb.pos - pa.pos).length()),
+                };
+                paint_linear_drafting_dim(
+                    painter, pa.pos, pb.pos, cursor, orient, &lbl, false, false, true, proj, theme,
+                );
+            }
+        }
+        PendingDim::TwoPoints { a, b } => {
+            if let (Some(pa), Some(pb)) = (sk.points.get(a), sk.points.get(b)) {
+                if let Some(sa) = proj(pa.pos) {
+                    painter.circle_stroke(sa, 6.5, Stroke::new(2.0, GOLD));
+                }
+                if let Some(sb) = proj(pb.pos) {
+                    painter.circle_stroke(sb, 6.5, Stroke::new(2.0, GOLD));
+                }
+                let orient = infer_dim_orient(pa.pos, pb.pos, cursor);
+                let lbl = match orient {
+                    DimOrient::Horizontal => format!("ΔX {:.2}", (pb.pos.x - pa.pos.x).abs()),
+                    DimOrient::Vertical => format!("ΔY {:.2}", (pb.pos.y - pa.pos.y).abs()),
+                    DimOrient::Aligned => format!("{:.2}", (pb.pos - pa.pos).length()),
+                };
+                paint_linear_drafting_dim(
+                    painter, pa.pos, pb.pos, cursor, orient, &lbl, false, false, true, proj, theme,
+                );
+            }
+        }
+        PendingDim::TwoLinesAngle { l1, l2 } => {
+            if let (Some(la), Some(lb)) = (sk.lines.get(l1), sk.lines.get(l2))
+                && let (Some(a1), Some(a2), Some(b1), Some(b2)) = (
+                    sk.points.get(la.start.0),
+                    sk.points.get(la.end.0),
+                    sk.points.get(lb.start.0),
+                    sk.points.get(lb.end.0),
+                )
+            {
+                if let (Some(s1), Some(s2)) = (proj(a1.pos), proj(a2.pos)) {
+                    painter.line_segment([s1, s2], Stroke::new(2.8, GOLD));
+                }
+                if let (Some(s1), Some(s2)) = (proj(b1.pos), proj(b2.pos)) {
+                    painter.line_segment([s1, s2], Stroke::new(2.8, GOLD));
+                }
+                let d1 = (a2.pos - a1.pos).normalize();
+                let d2 = (b2.pos - b1.pos).normalize();
+                let deg = cross2(d1, d2).atan2(d1.dot(d2)).abs().to_degrees();
+                let lbl = format!("{deg:.1}°");
+                paint_angle_drafting_dim(
+                    painter, a1.pos, a2.pos, b1.pos, b2.pos, cursor, &lbl, false, false, true, proj, theme,
+                );
+            }
+        }
+        PendingDim::TwoLinesParallel { l1, l2 } => {
+            if let (Some(la), Some(lb)) = (sk.lines.get(l1), sk.lines.get(l2))
+                && let (Some(a1), Some(a2), Some(b1)) = (
+                    sk.points.get(la.start.0),
+                    sk.points.get(la.end.0),
+                    sk.points.get(lb.start.0),
+                )
+            {
+                let dir = (a2.pos - a1.pos).normalize();
+                let (orient, val) = if dir.y.abs() < 0.05 {
+                    (DimOrient::Vertical, (b1.pos.y - a1.pos.y).abs())
+                } else if dir.x.abs() < 0.05 {
+                    (DimOrient::Horizontal, (b1.pos.x - a1.pos.x).abs())
+                } else {
+                    (DimOrient::Aligned, (b1.pos - a1.pos).length())
+                };
+                let lbl = format!("{val:.2}");
+                paint_linear_drafting_dim(
+                    painter, a1.pos, b1.pos, cursor, orient, &lbl, false, false, true, proj, theme,
+                );
+            }
+        }
+        PendingDim::Circle(cid) => {
+            if let Some(c) = sk.circles.get(cid)
+                && let Some(cen) = sk.points.get(c.center.0)
+            {
+                let lbl = format!("R {:.2} (Ø {:.2})", c.radius, c.radius * 2.0);
+                paint_radius_drafting_dim(
+                    painter, cen.pos, c.radius, cursor, &lbl, false, false, true, proj, theme,
+                );
+            }
+        }
+        PendingDim::Arc(aid) => {
+            if let Some(arc) = sk.arcs.get(aid)
+                && let (Some(cen), Some(st)) = (sk.points.get(arc.center.0), sk.points.get(arc.start.0))
+            {
+                let r = (st.pos - cen.pos).length();
+                let lbl = format!("R {r:.2}");
+                paint_radius_drafting_dim(
+                    painter, cen.pos, r, cursor, &lbl, false, false, true, proj, theme,
+                );
+            }
+        }
+    }
+}
+
 fn constraint_dim_anchor(sk: &Sketch2D, c: &Constraint2D) -> Option<DVec2> {
     match *c {
-        Constraint2D::Distance { a, b, .. }
-        | Constraint2D::HorizontalDistance { a, b, .. }
-        | Constraint2D::VerticalDistance { a, b, .. } => {
+        Constraint2D::Distance { a, b, .. } => {
             let pa = sk.points.get(a.0)?.pos;
             let pb = sk.points.get(b.0)?.pos;
             let mid = (pa + pb) * 0.5;
             let d = pb - pa;
             let perp = if d.length() > 1e-6 {
-                DVec2::new(-d.y, d.x).normalize() * 0.35
+                DVec2::new(-d.y, d.x).normalize() * 0.45
             } else {
-                DVec2::new(0.0, 0.35)
+                DVec2::new(0.0, 0.45)
             };
             Some(mid + perp)
+        }
+        Constraint2D::HorizontalDistance { a, b, .. } => {
+            let pa = sk.points.get(a.0)?.pos;
+            let pb = sk.points.get(b.0)?.pos;
+            Some(DVec2::new(0.5 * (pa.x + pb.x), pa.y.max(pb.y) + 0.48))
+        }
+        Constraint2D::VerticalDistance { a, b, .. } => {
+            let pa = sk.points.get(a.0)?.pos;
+            let pb = sk.points.get(b.0)?.pos;
+            Some(DVec2::new(pa.x.max(pb.x) + 0.55, 0.5 * (pa.y + pb.y)))
         }
         Constraint2D::Radius { circle, .. } => {
             let c = sk.circles.get(circle.0)?;
             let cen = sk.points.get(c.center.0)?.pos;
-            Some(cen + DVec2::new(c.radius * 0.72, c.radius * 0.72))
+            Some(cen + DVec2::new(c.radius + 0.45, c.radius * 0.45))
         }
-        Constraint2D::Angle { l1, .. } => {
-            let l = sk.lines.get(l1.0)?;
-            Some(sk.points.get(l.start.0)?.pos + DVec2::new(0.35, 0.35))
+        Constraint2D::Angle { l1, l2, .. } => {
+            let la = sk.lines.get(l1.0)?;
+            let lb = sk.lines.get(l2.0)?;
+            let a1 = sk.points.get(la.start.0)?.pos;
+            let a2 = sk.points.get(la.end.0)?.pos;
+            let b1 = sk.points.get(lb.start.0)?.pos;
+            let b2 = sk.points.get(lb.end.0)?.pos;
+            let v = line_line_intersection_2d(a1, a2, b1, b2).unwrap_or(a1);
+            let bis = (a2 - a1).normalize() + (b2 - b1).normalize();
+            let dir = if bis.length() > 1e-4 { bis.normalize() } else { DVec2::new(0.707, 0.707) };
+            Some(v + dir * 0.65)
         }
         _ => None,
     }
@@ -4896,5 +5719,107 @@ mod tests {
         st.set_plane_preset(SketchPlanePreset::WorldXY, None);
         let hit = st.ray_to_2d(DVec3::new(3.5, -2.25, 10.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
         assert!((hit - DVec2::new(3.5, -2.25)).length() < 1e-10);
+    }
+
+    #[test]
+    fn sketch_smart_dimensions_two_step_placement_hv_aligned_angle_diameter_and_drafting_overlay() {
+        let mut st = SketchModalState {
+            open: true,
+            ..SketchModalState::default()
+        };
+        st.set_tool(SketchTool::Dimension);
+
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let mut cam = Camera::default();
+        cam.look_at_plane(st.plane.origin, st.plane.z_axis, Some(12.0));
+        let vp = cam.view_proj(rect.width() / rect.height());
+
+        // 1. Auto-orientation detection between diagonal points (0,0) and (3,2)
+        let pa = DVec2::new(0.0, 0.0);
+        let pb = DVec2::new(3.0, 2.0);
+        assert_eq!(infer_dim_orient(pa, pb, DVec2::new(1.5, 3.2)), DimOrient::Horizontal);
+        assert_eq!(infer_dim_orient(pa, pb, DVec2::new(4.2, 1.0)), DimOrient::Vertical);
+        assert_eq!(infer_dim_orient(pa, pb, DVec2::new(4.5, 3.5)), DimOrient::Aligned);
+
+        // 2. Draw rectangle + circle + diagonal line for 2-step placement tests
+        st.commit_rectangle(DVec2::new(0.0, 0.0), DVec2::new(4.0, 3.0), false);
+        st.commit_circle(DVec2::new(2.0, 1.5), None, 0.75);
+        let p_a = st.sketch.add_point(0.0, 0.0);
+        let p_b = st.sketch.add_point(3.0, 2.0);
+        let diag_lid = st.sketch.add_line(p_a, p_b).0;
+
+        // 3. 2-Point Horizontal vs Vertical placement with custom dim_anchors
+        st.pending_dim = Some(PendingDim::TwoPoints { a: p_a.0, b: p_b.0 });
+        let ci_h = st
+            .commit_pending_dimension(DVec2::new(1.5, 3.5), &vp, rect)
+            .expect("commit horizontal distance");
+        assert!(matches!(st.sketch.constraints[ci_h], Constraint2D::HorizontalDistance { .. }));
+        assert_eq!(st.dim_anchors.get(&ci_h), Some(&DVec2::new(1.5, 3.5)));
+        assert_eq!(st.editing_constraint, Some(ci_h));
+        assert!(st.editing_dim_screen_pos.is_some());
+
+        // 4. Two Parallel Lines spacing -> VerticalDistance between horizontal top & bottom edges
+        st.pending_dim = Some(PendingDim::TwoLinesParallel { l1: 0, l2: 2 });
+        let ci_par = st
+            .commit_pending_dimension(DVec2::new(5.0, 1.5), &vp, rect)
+            .expect("commit parallel line spacing");
+        assert!(matches!(st.sketch.constraints[ci_par], Constraint2D::VerticalDistance { .. }));
+
+        // 5. Two Non-Parallel Lines -> Angle constraint
+        st.pending_dim = Some(PendingDim::TwoLinesAngle { l1: 0, l2: diag_lid });
+        let ci_ang = st
+            .commit_pending_dimension(DVec2::new(1.4, 0.5), &vp, rect)
+            .expect("commit 2-line angle");
+        assert!(matches!(st.sketch.constraints[ci_ang], Constraint2D::Angle { .. }));
+
+        // 6. Circle Radius placement + Diameter shorthand (`Ø2.0` -> Radius 1.0!)
+        st.pending_dim = Some(PendingDim::Circle(0));
+        let ci_rad = st
+            .commit_pending_dimension(DVec2::new(3.4, 2.4), &vp, rect)
+            .expect("commit circle radius");
+        assert!(matches!(st.sketch.constraints[ci_rad], Constraint2D::Radius { .. }));
+        st.editing_dim_text = "Ø2.0".into();
+        let formulas = FormulaSheetState::default();
+        st.commit_dim_edit(&formulas);
+        assert!(
+            (st.sketch.circles[0].radius - 1.0).abs() < 1e-4,
+            "Typing Ø2.0 in Radius editor must solve circle radius to 1.0, got {}",
+            st.sketch.circles[0].radius
+        );
+
+        // 7. Repositioned anchor is hit-testable cleanly & drafting overlay renders in Dark + Light themes
+        let moved_anchor = DVec2::new(-1.2, 4.2);
+        st.dim_anchors.insert(ci_h, moved_anchor);
+        let (sp_moved, _) = project_to_screen(st.to_world(moved_anchor), &vp, rect).unwrap();
+        assert_eq!(st.hit_dimension_callout(sp_moved, &vp, rect), Some(ci_h));
+
+        // Live preview rendering with pending dimension + placed drafting dimensions
+        st.pending_dim = Some(PendingDim::Line(diag_lid));
+        st.hover_snap = Some(SnapMatch {
+            pos: DVec2::new(1.5, 3.4),
+            point_id: None,
+            badge: None,
+            hv_guides: Vec::new(),
+            auto_h: false,
+            auto_v: false,
+        });
+        let ctx = egui::Context::default();
+        for preset in [crate::theme::ThemePreset::DarkSlate, crate::theme::ThemePreset::DaylightStudio] {
+            let theme = StudioTheme::for_preset(preset);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    st.paint_viewport_overlay(ui.painter(), &vp, rect, &theme);
+                },
+            );
+            assert!(
+                !out.shapes.is_empty(),
+                "ISO sketch drafting dimensions & live preview ({preset:?}) must emit shapes"
+            );
+            out.textures_delta.clear();
+        }
     }
 }
