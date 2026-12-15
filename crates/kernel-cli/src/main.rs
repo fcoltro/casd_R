@@ -104,14 +104,12 @@ fn main() {
         let _ = fs::write(out_dir.join(format!("{stem}.3mf")), &res.threemf_zip);
         let _ = fs::write(out_dir.join(format!("{stem}.stl")), &res.stl_binary);
         let _ = fs::write(out_dir.join(format!("{stem}.aetherb")), &res.aetherb_binary);
-        let _ = fs::write(out_dir.join(format!("{stem}.gcode")), &res.additive_gcode);
         println!(
-            "Pipeline OK: '{}' | vol={:.3} | manifold={} (χ={}) | layers={} | outputs -> {}",
+            "Pipeline OK: '{}' | vol={:.3} | manifold={} (χ={}) | outputs -> {}",
             res.part_name,
             res.volume,
             res.is_closed_manifold,
             res.euler_characteristic,
-            res.additive_plan.layers.len(),
             out_dir.display()
         );
         return;

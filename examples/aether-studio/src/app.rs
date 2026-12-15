@@ -551,7 +551,7 @@ impl StudioApp {
 
     /// Activates a named Design Configuration from the Part Family Table, applying its `fx`
     /// formula overrides & feature suppression matrix, rebuilding via Persistent Topological
-    /// Naming (`ProvenanceDag`), updating Title Block part number, and refreshing the 3D scene.
+    /// Naming (`ProvenanceDag`), and refreshing the 3D scene.
     pub fn activate_configuration(&mut self, cfg_id: u64) {
         match self
             .eng
@@ -559,10 +559,6 @@ impl StudioApp {
             .apply_to_workspace(cfg_id, &mut self.doc, &mut self.eng.formulas)
         {
             Ok((_, err)) => {
-                let pn = self.eng.configs.active_part_number().to_string();
-                if !pn.is_empty() {
-                    self.eng.drawing.annotations.title_block.part_number = pn;
-                }
                 self.sync_doc_changed();
                 self.set_toast(self.eng.configs.last_status.clone(), err > 0);
             }
@@ -1591,28 +1587,6 @@ impl StudioApp {
             Ok((stem, text)) => self.save_bytes_dialog(&stem, "step", text.into_bytes()),
             Err(e) => self.set_toast(e, true),
         }
-    }
-
-    pub fn export_hlr_dialog(&mut self, as_dxf: bool) {
-        let res = if as_dxf {
-            self.eng.drawing.export_dxf().map(|(s, t)| (s, "dxf", t.into_bytes()))
-        } else {
-            self.eng.drawing.export_svg().map(|(s, t)| (s, "svg", t.into_bytes()))
-        };
-        match res {
-            Ok((stem, ext, bytes)) => self.save_bytes_dialog(&stem, ext, bytes),
-            Err(e) => self.set_toast(e, true),
-        }
-    }
-
-    pub fn export_gcode_dialog(&mut self) {
-        if self.eng.cam.gcode_preview.is_empty() {
-            self.set_toast("Generate a CNC toolpath or 3D print slice first", true);
-            return;
-        }
-        let ext = if self.eng.cam.additive_plan.is_some() { "gcode" } else { "nc" };
-        let bytes = self.eng.cam.gcode_preview.clone().into_bytes();
-        self.save_bytes_dialog("aether_toolpath", ext, bytes);
     }
 
     fn save_bytes_dialog(&mut self, stem: &str, ext: &str, bytes: Vec<u8>) {
@@ -3552,21 +3526,6 @@ impl StudioApp {
         }
 
         if let Some((bid, fidx)) = pick_surface(&self.doc, &self.cam, rect, pos) {
-            if self.eng.workbench == ActiveWorkbench::Fea
-                && self.eng.fea.bc_pick_mode != crate::workbenches::FeaBcPickMode::None
-                && fidx >= 0
-            {
-                let mode = self.eng.fea.bc_pick_mode;
-                self.selected_ids = vec![bid];
-                self.picked_face = Some(PickedFace { body_id: bid, face_index: fidx as usize });
-                if let Some(body) = self.doc.bodies.iter().find(|b| b.id == bid).cloned() {
-                    match self.eng.fea.assign_face_bc_from_body(&body, fidx as usize, mode) {
-                        Ok(msg) => self.set_toast(msg, false),
-                        Err(e) => self.set_toast(e, true),
-                    }
-                }
-                return;
-            }
             if (self.select_mode == SelectMode::Face || (self.select_mode == SelectMode::All && fidx >= 0))
                 && fidx >= 0
             {
@@ -3698,10 +3657,7 @@ impl StudioApp {
                     egui::Key::Num1 => Some(ActiveWorkbench::Modeling),
                     egui::Key::Num2 => Some(ActiveWorkbench::SheetMetal),
                     egui::Key::Num3 => Some(ActiveWorkbench::Assembly),
-                    egui::Key::Num4 => Some(ActiveWorkbench::Drawing),
-                    egui::Key::Num5 => Some(ActiveWorkbench::Cam),
-                    egui::Key::Num6 => Some(ActiveWorkbench::Fea),
-                    egui::Key::Num7 => Some(ActiveWorkbench::Inspect),
+                    egui::Key::Num4 => Some(ActiveWorkbench::Inspect),
                     _ => None,
                 };
                 if let Some(wb) = wb_opt {
@@ -3924,7 +3880,6 @@ impl StudioApp {
             || self.create_tool.is_some()
             || self.place_on_canvas
             || self.editing_feature_id.is_some()
-            || self.eng.fea.bc_pick_mode != crate::workbenches::FeaBcPickMode::None
         {
             self.measure.active = false;
             self.measure.first = None;
@@ -3935,7 +3890,6 @@ impl StudioApp {
             self.place_on_canvas = false;
             self.active_snap_pt = None;
             self.editing_feature_id = None;
-            self.eng.fea.bc_pick_mode = crate::workbenches::FeaBcPickMode::None;
             return;
         }
         self.selected_ids.clear();
@@ -4306,7 +4260,6 @@ impl eframe::App for StudioApp {
         let dt_sec = now.duration_since(self.last_frame_time).as_secs_f64().clamp(0.0, 0.1);
         self.last_frame_time = now;
         let cam_animating = self.cam.step_animation();
-        let cam_sim_active = self.eng.cam.step_simulation(dt_sec);
         let asm_anim_active = if self.eng.assembly.anim_playing {
             if let Some(msg) = self.eng.assembly.step_kinematic_animation(&self.doc, dt_sec) {
                 self.set_toast(msg, self.eng.assembly.collision_stopped);
@@ -4413,18 +4366,12 @@ impl eframe::App for StudioApp {
         self.show_close_tab_confirm_modal(&ctx);
         self.show_help_modals(&ctx);
 
-        // Keep camera easing, pulsing failure highlight, live modals, FEA load/modal anim, CAM playback & sketch preview smooth
-        let fea_animating = self.eng.workbench == ActiveWorkbench::Fea
-            && (self.eng.fea.animate_load
-                || (self.eng.fea.contour_field == crate::workbenches::FeaContourField::ModalMode
-                    && !self.eng.fea.modal_results.is_empty()));
+        // Keep camera easing, pulsing failure highlight, live modals, assembly motion & sketch preview smooth
         let zebra_animating =
             self.eng.class_a.zebra_animate && matches!(self.shader_mode, 1 | 12);
         if cam_animating
             || self.cam.is_animating()
-            || cam_sim_active
             || asm_anim_active
-            || fea_animating
             || zebra_animating
             || self.fail_flash.is_some()
             || self.modal.is_some()
@@ -4696,63 +4643,35 @@ mod tests {
         let _ = app.eng.assembly.run_tolerance_analysis();
         assert!(app.eng.assembly.export_step().unwrap().1.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE"));
 
-        // 4. HLR 4-View Technical Drawing + SVG & DXF
-        app.eng.drawing.generate_for_body(&target_body).expect("4-view HLR");
-        assert_eq!(app.eng.drawing.views.len(), 4);
-        assert!(app.eng.drawing.export_svg().unwrap().1.contains("<svg"));
-        assert!(app.eng.drawing.export_dxf().unwrap().1.contains("VISIBLE"));
-
-        // 5. CAM (3-Axis Gouge-Checked + 3D Print Gyroid Slicer) + 3D Viewport Overlays
-        app.set_workbench(ActiveWorkbench::Cam);
-        app.eng.cam.mode = crate::workbenches::CamSubMode::Surface3Axis;
-        app.eng.cam.generate_for_body(&target_body).expect("3-axis CAM");
-        assert!(app.eng.cam.gouge.as_ref().is_some_and(|g| g.is_gouge_free));
-        let cam_frame = app.build_viewport_frame(vp_rect);
-        assert!(!cam_frame.dyn_lines.is_empty());
-
-        app.eng.cam.mode = crate::workbenches::CamSubMode::Additive3DPrint;
-        app.eng.cam.generate_for_body(&target_body).expect("3D print slicer");
-        assert!(app.eng.cam.additive_plan.as_ref().is_some_and(|p| !p.layers.is_empty()));
-
-        // 6. FEA (TET4 Static/Modal + Thermal + 3D SIMP Generative TopOpt -> Insert Organic Mesh!)
-        app.set_workbench(ActiveWorkbench::Fea);
-        app.eng.fea.run_static_and_modal(&target_body).expect("FEA static+modal");
-        app.eng.fea.run_thermal(&target_body).expect("FEA thermal");
-        app.eng.fea.simp_iters = 7;
-        app.eng.fea.run_simp_topopt().expect("SIMP 3D topopt");
-        let (top_id, _) = app.eng.fea.insert_topopt_mesh_into_doc(&mut app.doc).expect("insert SIMP mesh");
-        app.sync_doc_changed();
-        assert!(app.doc.bodies.iter().any(|b| b.id == top_id && matches!(b.kind, BodyKind::PolygonMesh { .. })));
-
-        // 7. Inspect, Mold, QEM Decimation, Isotropic Remeshing & Mass/Distance/Section
+        // 4. Inspect, Mold, QEM Decimation, Isotropic Remeshing & Mass/Distance/Section
         app.set_workbench(ActiveWorkbench::Inspect);
         let _ = app.eng.inspect.compute_mass(&target_body);
         let _ = app.eng.inspect.compute_section(&target_body);
         app.eng.inspect.analyze_features_and_mold(&target_body).expect("features + mold");
-        let top_body = app.doc.bodies.iter().find(|b| b.id == top_id).unwrap().clone();
-        app.eng.inspect.measure_between(&target_body, &top_body).expect("shortest distance");
+        let sm_body = app.doc.bodies.iter().find(|b| b.id == sm_id).unwrap().clone();
+        app.eng.inspect.measure_between(&target_body, &sm_body).expect("shortest distance");
         let insp_frame = app.build_viewport_frame(vp_rect);
         assert!(!insp_frame.dyn_lines.is_empty() && !insp_frame.dyn_points.is_empty());
 
-        app.eng.inspect.run_qem_decimate(&mut app.doc, top_id).expect("QEM decimate");
-        app.eng.inspect.run_isotropic_remesh(&mut app.doc, top_id).expect("isotropic remesh");
+        app.eng.inspect.run_qem_decimate(&mut app.doc, sm_id).expect("QEM decimate");
+        app.eng.inspect.run_isotropic_remesh(&mut app.doc, sm_id).expect("isotropic remesh");
         app.sync_doc_changed();
 
-        // 8. Multi-Format StudioDoc I/O Round-Trips (.aetherb, IGES 5.3, .3mf, .obj, .ply Binary)
+        // 5. Multi-Format StudioDoc I/O Round-Trips (.aetherb, IGES 5.3, .3mf, .obj, .ply Binary)
         let (_, aeth_bytes) = app.doc.export_aetherb(Some(brep_id)).expect("export .aetherb");
         app.doc.import_aetherb_bytes("reopened", &aeth_bytes).expect("import .aetherb");
         let (_, iges_txt) = app.doc.export_iges(Some(brep_id)).expect("export IGES");
         app.doc.import_iges_text("reopened_igs", &iges_txt).expect("import IGES");
         let (_, tm_bytes) = app.doc.export_3mf(Some(brep_id)).expect("export 3MF");
         assert_eq!(&tm_bytes[0..4], b"PK\x03\x04");
-        let (_, obj_txt) = app.doc.export_obj(Some(top_id)).expect("export OBJ");
+        let (_, obj_txt) = app.doc.export_obj(Some(sm_id)).expect("export OBJ");
         app.doc.import_obj_text("reopened_obj", &obj_txt).expect("import OBJ");
-        let (_, ply_bytes) = app.doc.export_ply(Some(top_id), true).expect("export PLY binary");
+        let (_, ply_bytes) = app.doc.export_ply(Some(sm_id), true).expect("export PLY binary");
         app.doc.import_ply_bytes("reopened_ply", &ply_bytes).expect("import PLY binary");
         app.sync_doc_changed();
 
-        // 9. Headless egui rendering pass across ALL 7 workbenches, 2-Tier App Bar + CAD Ribbon,
-        //    Floating Browser, View Compass, Nav Pill, History Timeline, Formula Sheet, 4-View HLR,
+        // 6. Headless egui rendering pass across ALL 4 workbenches, 2-Tier App Bar + CAD Ribbon,
+        //    Floating Browser, View Compass, Nav Pill, History Timeline, Formula Sheet,
         //    Sheet Metal 2D Canvas, Tolerance Histogram & Modals!
         app.eng.shortcuts_open = true;
         app.eng.about_open = true;
@@ -5260,7 +5179,7 @@ mod tests {
         assert_eq!(app.pending_close_tab, Some(dirty_tab), "dirty tab must trigger confirmation modal");
 
         // 5. Headless egui pass rendering: Dirty-Tab Confirm Modal, Interactive Live Modal Strip
-        //    (Move / Rotate / Bevel), Quad-Strip Radial Pie Menu, and 2D HLR + Sheet Metal Zoom/Pan Viewers!
+        //    (Move / Rotate / Bevel), Quad-Strip Radial Pie Menu, and Sheet Metal Zoom/Pan 2D Viewer!
         let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
         let ctx = egui::Context::default();
         install_studio_fonts(&ctx);
@@ -5268,8 +5187,6 @@ mod tests {
 
         let body = app.doc.bodies[0].clone();
         app.select_body(body.id, false);
-        app.eng.drawing.generate_for_body(&body).expect("4-view HLR");
-        app.eng.drawing.view.zoom_by(1.5, [10.0, 5.0]);
         app.eng.sheet_metal.unfold_now().expect("sheet metal unfold");
         app.eng.sheet_metal.view.zoom_by(1.4, [0.0, 0.0]);
         app.start_modal_move();
@@ -5291,8 +5208,8 @@ mod tests {
     }
 
     #[test]
-    fn engineering_viz_shaded_fea_thermal_contours_gpu_draft_cam_playback_and_live_section_area() {
-        use crate::workbenches::{CamSubMode, FeaContourField, compute_live_section_contours};
+    fn engineering_viz_gpu_draft_curvature_legend_and_live_section_area() {
+        use crate::workbenches::compute_live_section_contours;
 
         let mut app = StudioApp::new_headless();
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
@@ -5322,54 +5239,12 @@ mod tests {
         assert!(!sec_frame.dyn_lines.is_empty());
         app.section_axis = 0;
 
-        // 2. Shaded 3D FEA von Mises, Displacement & Fourier Thermal Contour Meshes + Safety Factor
-        app.set_workbench(ActiveWorkbench::Fea);
-        app.eng.fea.run_static_and_modal(&box_body).expect("static FEA");
-        assert!(app.eng.fea.safety_factor().is_some_and(|sf| sf > 0.5));
-        let vm_frame = app.build_viewport_frame(vp_rect);
-        assert!(
-            !vm_frame.dyn_color_tris.is_empty(),
-            "FEA von Mises contour must emit shaded boundary triangles"
-        );
-        assert!(vm_frame.dyn_color_tris.iter().all(|t| t.normal.length() > 0.99));
-        let legend_vm = app.eng.active_contour_legend(app.shader_mode).expect("von Mises legend");
-        assert!(legend_vm.max_val > 0.0 && legend_vm.badge.is_some());
+        // 2. Curvature & GPU Mold Draft Analysis (shader_mode = 3 & 11) + Floating Engineering Legends
+        app.run_action("sh_3");
+        assert_eq!(app.shader_mode, 3);
+        let curv_legend = app.eng.active_contour_legend(app.shader_mode).expect("curvature legend");
+        assert!(!curv_legend.is_draft && curv_legend.max_val > 0.0);
 
-        app.eng.fea.contour_field = FeaContourField::Displacement;
-        app.eng.fea.animate_load = true;
-        let disp_frame = app.build_viewport_frame(vp_rect);
-        assert!(!disp_frame.dyn_color_tris.is_empty());
-
-        app.eng.fea.run_thermal(&box_body).expect("thermal FEA");
-        assert_eq!(app.eng.fea.contour_field, FeaContourField::Thermal);
-        let th_frame = app.build_viewport_frame(vp_rect);
-        assert!(!th_frame.dyn_color_tris.is_empty());
-        let legend_th = app.eng.active_contour_legend(app.shader_mode).expect("thermal legend");
-        assert!(legend_th.is_thermal && legend_th.max_val > legend_th.min_val);
-
-        // 3. CAM CNC Toolpath & 3D-Print Extruder Simulation Playback + Live 3D Spindle Marker
-        app.set_workbench(ActiveWorkbench::Cam);
-        app.eng.cam.mode = CamSubMode::Surface3Axis;
-        app.eng.cam.generate_for_body(&box_body).expect("3-axis CAM");
-        app.eng.cam.sim_progress = 0.0;
-        app.eng.cam.sim_playing = true;
-        assert!(app.eng.cam.step_simulation(0.5));
-        assert!(app.eng.cam.sim_progress > 0.01 && app.eng.cam.sim_progress < 1.0);
-        let (tip, tag) = app.eng.cam.active_tool_pos().expect("active CNC tool tip");
-        assert!(tip.x.is_finite() && !tag.is_empty());
-        let cam_frame = app.build_viewport_frame(vp_rect);
-        assert!(!cam_frame.dyn_lines.is_empty() && !cam_frame.dyn_points.is_empty());
-
-        app.eng.cam.mode = CamSubMode::Additive3DPrint;
-        app.eng.cam.generate_for_body(&box_body).expect("3D print slicer");
-        app.eng.cam.sim_progress = 0.0;
-        app.eng.cam.sim_playing = true;
-        assert!(app.eng.cam.step_simulation(2.0));
-        assert!(app.eng.cam.active_layer > 0);
-        let print_frame = app.build_viewport_frame(vp_rect);
-        assert!(!print_frame.dyn_lines.is_empty() && !print_frame.dyn_points.is_empty());
-
-        // 4. GPU Mold Draft Analysis (shader_mode = 11) + Floating Engineering Legends headless egui pass
         app.run_action("sh_11");
         assert_eq!(app.shader_mode, 11);
         let draft_legend = app.eng.active_contour_legend(app.shader_mode).expect("draft legend");
@@ -5896,368 +5771,6 @@ mod tests {
     }
 
     #[test]
-    fn production_2d_drawings_title_block_auto_dims_center_marks_interactive_dim_and_svg_dxf_export() {
-        use crate::workbenches::{ActiveWorkbench, BOM_MATERIALS, LengthUnit};
-        use kernel_hlr::SheetStandard;
-        use kernel_math::DVec2;
-
-        let mut app = StudioApp::new_headless();
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-        assert!(app.exec_cmd(r#"{"op":"create_cylinder","r":1.5,"h":3.0,"x":0,"y":0,"z":0}"#, false));
-        let cyl_body = app.doc.bodies[0].clone();
-
-        // 1. Generate annotated 4-View HLR sheet with Auto Overall Dims, Center Marks & Title Block
-        let (mat, dens) = BOM_MATERIALS[1]; // Carbon Steel 1045
-        let msg = app
-            .eng
-            .drawing
-            .generate_for_body_annotated(&cyl_body, LengthUnit::Mm, mat, dens)
-            .expect("annotated 4-view HLR");
-        assert!(msg.contains("auto dims") && msg.contains("center marks"), "msg={msg}");
-        assert_eq!(app.eng.drawing.views.len(), 4);
-        assert_eq!(app.eng.drawing.annotations.auto_dims.len(), 6);
-        assert!(
-            app.eng
-                .drawing
-                .annotations
-                .center_marks
-                .iter()
-                .any(|cm| cm.view_idx == 0 && cm.center.length() < 0.05 && (cm.radius - 1.5).abs() < 0.1),
-            "Top orthographic view of cylinder must detect circular Center Mark at origin (R=1.5), got {:?}",
-            app.eng.drawing.annotations.center_marks
-        );
-        assert_eq!(app.eng.drawing.annotations.title_block.material, mat);
-        assert!(app.eng.drawing.annotations.title_block.mass_label.ends_with('g'));
-
-        // 2. Live unit switching automatically updates Title Block units and dimension labels
-        app.eng.drawing.sync_units(LengthUnit::Inch);
-        assert_eq!(app.eng.drawing.annotations.title_block.units_label, "in");
-        assert!(app.eng.drawing.annotations.auto_dims.iter().all(|d| d.label.ends_with(" in")));
-        app.eng.drawing.sync_units(LengthUnit::Mm);
-        assert_eq!(app.eng.drawing.annotations.title_block.units_label, "mm");
-
-        // 3. Interactive 2D Dimension placement & Editable Title Block + ANSI B switch
-        let placed = app
-            .eng
-            .drawing
-            .add_user_dim(0, DVec2::new(-1.5, 0.0), DVec2::new(1.5, 0.0), LengthUnit::Mm)
-            .expect("user 2D dim");
-        assert_eq!(placed, "3.00 mm");
-        assert_eq!(app.eng.drawing.annotations.user_dims.len(), 1);
-
-        app.eng.drawing.annotations.title_block.standard = SheetStandard::AnsiB;
-        app.eng.drawing.annotations.title_block.part_number = "AE-9001".into();
-        app.eng.drawing.annotations.title_block.rev = "B".into();
-        app.eng.drawing.annotations.title_block.drawn_by = "Lead Eng".into();
-
-        // 4. Annotated Vector SVG & 5-Layer DXF export verification
-        let (_, svg) = app.eng.drawing.export_svg().expect("annotated SVG");
-        for needle in [
-            "id=\"sheet-border\"",
-            "id=\"title-block\"",
-            "id=\"third-angle-symbol\"",
-            "AE-9001",
-            "ANSI B",
-            "Lead Eng",
-            "3.00 mm",
-            "stroke-dasharray=\"8,2,2,2\"",
-        ] {
-            assert!(svg.contains(needle), "Exported SVG missing `{needle}`");
-        }
-        let (_, dxf) = app.eng.drawing.export_dxf().expect("5-layer annotated DXF");
-        for needle in [
-            "VISIBLE",
-            "HIDDEN",
-            "CENTER",
-            "DIMENSIONS",
-            "TITLEBLOCK",
-            "AE-9001",
-            "ANSI B",
-            "3.00 mm",
-        ] {
-            assert!(dxf.contains(needle), "Exported 5-layer DXF missing `{needle}`");
-        }
-
-        // 5. Headless egui pass for Drawing Inspector + Production 2D Blueprint Window with active 2D Dim Tool
-        app.eng.workbench = ActiveWorkbench::Drawing;
-        app.eng.drawing.preview_open = true;
-        app.eng.drawing.dim_tool_active = true;
-        app.eng.drawing.dim_pick_first = Some((0, DVec2::new(-1.5, 0.0)));
-        let ctx = egui::Context::default();
-        install_studio_fonts(&ctx);
-        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
-        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
-        let input = egui::RawInput {
-            screen_rect: Some(vp_rect),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            let c = ui.ctx().clone();
-            app.show_inspector(&c);
-            app.show_engineering_windows(&c);
-        });
-        assert!(!out.shapes.is_empty(), "Drawing Inspector & 2D Blueprint window must emit shapes cleanly");
-        out.textures_delta.clear();
-
-        app.eng.drawing.clear_user_dims();
-        assert!(app.eng.drawing.annotations.user_dims.is_empty());
-        assert!(app.eng.drawing.dim_pick_first.is_none());
-    }
-
-    #[test]
-    fn structural_fea_face_picked_bcs_safety_factor_modal_animation_coupled_thermal_and_topopt_brep() {
-        use crate::document::BodyKind;
-        use crate::workbenches::{ActiveWorkbench, FeaBcPickMode, FeaContourField, FeaSubMode};
-
-        let mut app = StudioApp::new_headless();
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":1.5,"h":1.5,"x":0,"y":0,"z":0}"#, false));
-        let body = app.doc.bodies[0].clone();
-        app.set_workbench(ActiveWorkbench::Fea);
-
-        // 1. Assign real interactive Face-Picked Boundary Conditions (Fixed -X, Pressure +Z, Force +X)
-        let f_neg_x = body.cache.faces_meta.iter().find(|f| f.normal.x < -0.9).expect("-X face").face_index;
-        let f_pos_z = body.cache.faces_meta.iter().find(|f| f.normal.z > 0.9).expect("+Z face").face_index;
-        let f_pos_x = body.cache.faces_meta.iter().find(|f| f.normal.x > 0.9).expect("+X face").face_index;
-
-        app.eng.fea.traction_mpa = 20.0;
-        app.eng.fea.assign_face_bc_from_body(&body, f_neg_x, FeaBcPickMode::FixedSupport).unwrap();
-        app.eng.fea.assign_face_bc_from_body(&body, f_pos_z, FeaBcPickMode::PressureLoad).unwrap();
-        app.eng.fea.draft_load_dir = 6; // -Z shear
-        app.eng.fea.assign_face_bc_from_body(&body, f_pos_x, FeaBcPickMode::ForceLoad).unwrap();
-        assert_eq!(app.eng.fea.fixed_faces.len(), 1);
-        assert_eq!(app.eng.fea.load_faces.len(), 2);
-
-        // 2. Solve Static + 3-Mode Modal FEA using the face-picked BCs
-        let msg = app.eng.fea.run_static_and_modal(&body).expect("face-BC FEA solve");
-        assert!(msg.contains("face-BCs"), "Expected custom face-BC solve, got {msg}");
-        assert_eq!(app.eng.fea.modal_results.len(), 3, "Must compute 3 natural vibration modes");
-        assert_eq!(app.eng.fea.modal_freqs_hz.len(), 3);
-        assert!(app.eng.fea.safety_factor().is_some_and(|sf| sf > 0.1));
-
-        // 3. Emit 3D BC Glyphs + Safety Factor Contour + Harmonic Modal Mode Animation
-        let mut tris_sf = Vec::new();
-        let mut lines_sf = Vec::new();
-        let mut pts_sf = Vec::new();
-        app.eng.fea.contour_field = FeaContourField::SafetyFactor;
-        let sf_leg = app.eng.active_contour_legend(0).expect("Safety Factor legend");
-        assert!(sf_leg.is_safety_factor && sf_leg.title.contains("Safety Factor"));
-        app.eng.emit_3d_overlays(&app.doc, &mut tris_sf, &mut lines_sf, &mut pts_sf, 0.25);
-        assert!(!tris_sf.is_empty(), "Safety Factor contour mesh must emit triangles");
-        assert!(!lines_sf.is_empty() && !pts_sf.is_empty(), "3D Fixed/Pressure/Force BC glyphs must emit");
-
-        let mut tris_m1 = Vec::new();
-        let mut tris_m2 = Vec::new();
-        let mut lines_m = Vec::new();
-        let mut pts_m = Vec::new();
-        app.eng.fea.contour_field = FeaContourField::ModalMode;
-        app.eng.fea.active_mode_idx = 1;
-        app.eng.fea.animate_load = true;
-        let mod_leg = app.eng.active_contour_legend(0).expect("Modal legend");
-        assert!(mod_leg.title.contains("Modal Mode 2"));
-        app.eng.emit_3d_overlays(&app.doc, &mut tris_m1, &mut lines_m, &mut pts_m, 0.2);
-        app.eng.emit_3d_overlays(&app.doc, &mut tris_m2, &mut lines_m, &mut pts_m, 0.8);
-        assert!(!tris_m1.is_empty() && tris_m1.len() == tris_m2.len());
-        assert!(
-            tris_m1.iter().zip(tris_m2.iter()).any(|(a, b)| (a.positions[0] - b.positions[0]).length() > 1e-4),
-            "Modal harmonic animation must displace triangles over time"
-        );
-
-        // 4. Face-Picked Coupled Thermo-Mechanical Thermal FEA
-        app.eng.fea.assign_face_bc_from_body(&body, f_neg_x, FeaBcPickMode::ThermalCold).unwrap();
-        app.eng.fea.assign_face_bc_from_body(&body, f_pos_x, FeaBcPickMode::ThermalHot).unwrap();
-        app.eng.fea.coupled_thermo_mech = true;
-        let th_msg = app.eng.fea.run_thermal(&body).expect("coupled thermal FEA");
-        assert!(th_msg.contains("σ_th="), "Coupled thermo-mechanical must report thermal stress: {th_msg}");
-
-        // 5. Real-Body SIMP 3D Generative Design + Export to Editable Smooth B-Rep Solid
-        app.eng.fea.simp_iters = 7;
-        app.eng.fea.topopt_use_body_domain = true;
-        app.eng.fea.topopt_taubin_iters = 3;
-        let simp_msg = app.eng.fea.run_simp_topopt_for_body(Some(&body)).expect("body-domain SIMP");
-        assert!(simp_msg.contains("SIMP 3D"), "msg={simp_msg}");
-        let (brep_id, brep_msg) = app
-            .eng
-            .fea
-            .insert_topopt_as_brep_into_doc(&mut app.doc)
-            .expect("SIMP export to editable B-Rep");
-        assert!(brep_msg.contains("SIMP Generative"), "msg={brep_msg}");
-        let gen_body = app.doc.bodies.iter().find(|b| b.id == brep_id).expect("inserted SIMP body");
-        assert!(
-            matches!(gen_body.kind, BodyKind::SolidBRep { .. } | BodyKind::PolygonMesh { .. }),
-            "Exported SIMP geometry must be valid SolidBRep or smooth mesh"
-        );
-
-        // 6. Headless egui pass across StaticModal, Thermal, and TopOpt inspector panels + contour legend
-        let ctx = egui::Context::default();
-        install_studio_fonts(&ctx);
-        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
-        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
-        for mode in [FeaSubMode::StaticModal, FeaSubMode::Thermal, FeaSubMode::TopOpt] {
-            app.eng.fea.mode = mode;
-            let input = egui::RawInput {
-                screen_rect: Some(vp_rect),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| {
-                let c = ui.ctx().clone();
-                app.show_inspector(&c);
-                app.show_engineering_contour_legend(&c);
-            });
-            assert!(!out.shapes.is_empty(), "FEA inspector mode {mode:?} must emit shapes cleanly");
-            out.textures_delta.clear();
-        }
-    }
-
-    #[test]
-    fn multi_op_cam_setup_stock_wcs_tool_library_gouge_check_simulation_and_post_processor() {
-        use crate::workbenches::{ActiveWorkbench, CamOpKind, WcsOriginPreset};
-        use kernel_cam::PostProcessor;
-
-        let mut app = StudioApp::new_headless();
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":3.0,"h":1.5,"x":0,"y":0,"z":0}"#, false));
-        let body = app.doc.bodies[0].clone();
-        app.set_workbench(ActiveWorkbench::Cam);
-
-        // 1. Configure Stock Box, WCS G55 Top-Center, Haas NGC Post-Processor & 4-Op Setup (Face + Contour + Drill + 3-Axis)
-        app.eng.cam.stock_pad_xy = 0.5;
-        app.eng.cam.stock_pad_z_top = 0.3;
-        app.eng.cam.wcs_preset = WcsOriginPreset::StockTopCenter;
-        app.eng.cam.wcs_code_idx = 1; // G55
-        app.eng.cam.post_processor = PostProcessor::HaasNgc;
-        app.eng.cam.add_default_setup_ops();
-        app.eng.cam.add_operation(CamOpKind::PeckDrill);
-        assert_eq!(app.eng.cam.operations.len(), 4);
-
-        let msg = app.eng.cam.generate_setup_for_body(&body).expect("Multi-Op CAM Setup");
-        assert!(msg.contains("4 ops") && msg.contains("G55") && msg.contains("HAAS"), "msg={msg}");
-        assert_eq!(app.eng.cam.total_setup_gouges, 0, "All setup ops must pass BVH gouge check");
-        assert!(app.eng.cam.has_stock);
-        assert!((app.eng.cam.wcs_origin.z - (body.cache.aabb_max.z + 0.3)).abs() < 1e-6);
-
-        // 2. Verify Post-Processed Multi-Tool G-Code has WCS, Tool Changes & Coolant
-        let gc = &app.eng.cam.gcode_preview;
-        for needle in ["O1001", "G55", "T05 M06", "T01 M06", "T02 M06", "T04 M06", "G43 H", "M08", "M30"] {
-            assert!(gc.contains(needle), "Multi-Op Haas G-code missing `{needle}`");
-        }
-
-        // 3. Verify animated multi-op simulation + 3D Stock Box & WCS Triad overlays
-        app.eng.cam.sim_progress = 0.0;
-        app.eng.cam.sim_playing = true;
-        assert!(app.eng.cam.step_simulation(1.2));
-        assert!(app.eng.cam.sim_progress > 0.1 && app.eng.cam.active_tool_pos().is_some());
-        let mut tris = Vec::new();
-        let mut lines = Vec::new();
-        let mut pts = Vec::new();
-        app.eng.emit_3d_overlays(&app.doc, &mut tris, &mut lines, &mut pts, 0.5);
-        assert!(lines.len() >= 5, "Must emit Stock Box, WCS Triad, Rapids, Cuts, and 3D Spindle Cutter");
-        assert!(pts.len() >= 2, "Must emit WCS Origin marker & active cutter tip point");
-
-        // 4. Headless egui pass for upgraded Multi-Op CAM Setup Inspector
-        let ctx = egui::Context::default();
-        install_studio_fonts(&ctx);
-        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
-        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
-        let input = egui::RawInput {
-            screen_rect: Some(vp_rect),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            let c = ui.ctx().clone();
-            app.show_inspector(&c);
-        });
-        assert!(!out.shapes.is_empty(), "CAM Setup Inspector must emit shapes cleanly");
-        out.textures_delta.clear();
-    }
-
-    #[test]
-    fn drawing_section_view_ansi_hatching_detail_view_radial_dims_and_gdt_fcf_export() {
-        use crate::workbenches::{ActiveWorkbench, BOM_MATERIALS, LengthUnit};
-        use kernel_hlr::GdtSymbol;
-
-        let mut app = StudioApp::new_headless();
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-        assert!(app.exec_cmd(r#"{"op":"create_cylinder","r":1.5,"h":3.0,"x":0,"y":0,"z":0}"#, false));
-        let cyl_body = app.doc.bodies[0].clone();
-        app.set_workbench(ActiveWorkbench::Drawing);
-
-        let (mat, dens) = BOM_MATERIALS[0];
-        app.eng
-            .drawing
-            .generate_for_body_annotated(&cyl_body, LengthUnit::Mm, mat, dens)
-            .expect("annotated drawing");
-        assert!(
-            !app.eng.drawing.annotations.radial_dims.is_empty()
-                && app.eng.drawing.annotations.radial_dims.iter().any(|r| r.label.starts_with("Ø3.00")),
-            "Auto radial dims must emit Ø3.00 mm diameter callout for R=1.5 cylinder"
-        );
-
-        // 1. Enable live Section View A-A (Y-cut with 45° ANSI hatching) & Magnified Detail View B
-        app.eng.drawing.section_enabled = true;
-        app.eng.drawing.section_axis = 1;
-        app.eng.drawing.section_pos_frac = 0.5;
-        app.eng.drawing.detail_enabled = true;
-        app.eng.drawing.detail_view_idx = 0;
-        app.eng.drawing.detail_u_frac = 0.5;
-        app.eng.drawing.detail_v_frac = 0.5;
-        app.eng.drawing.detail_radius_frac = 0.50;
-        app.eng.drawing.detail_scale = 2.5;
-        app.eng.drawing.rebuild_auxiliary_views();
-
-        let sec = app.eng.drawing.annotations.section_view.as_ref().expect("Section A-A");
-        assert!(!sec.outline_segments.is_empty() && !sec.hatch_segments.is_empty(), "Section A-A must have outline + 45° hatch");
-        let det = app.eng.drawing.annotations.detail_view.as_ref().expect("Detail B");
-        assert!(!det.clipped_segments.is_empty(), "Detail B must clip visible geometry");
-
-        // 2. Populate Auto GD&T Feature Control Frames + custom Cylindricity FCF
-        let gdt_msg = app.eng.drawing.populate_auto_gdt().expect("auto GD&T");
-        assert!(gdt_msg.contains("ASME Y14.5"));
-        app.eng.drawing.draft_gdt_symbol = GdtSymbol::Cylindricity;
-        app.eng.drawing.draft_gdt_tol = "0.015".into();
-        app.eng.drawing.add_gdt_callout().expect("custom FCF");
-        assert!(app.eng.drawing.annotations.gdt_callouts.len() >= 4);
-
-        // 3. Export Annotated SVG & 6-Layer DXF verifying Section Hatch, Detail View, Ø Dim & GD&T FCFs
-        let (_, svg) = app.eng.drawing.export_svg().expect("annotated SVG");
-        for needle in [
-            "id=\"section-view\"",
-            "id=\"section-hatch\"",
-            "id=\"detail-view\"",
-            "SECTION A-A",
-            "DETAIL B (2.5:1)",
-            "Ø3.00 mm",
-            "⏥ | 0.02 | A",
-            "⌭ | 0.015",
-            "√ Ra 1.6",
-        ] {
-            assert!(svg.contains(needle), "Milestone 5 SVG missing `{needle}`");
-        }
-        let (_, dxf) = app.eng.drawing.export_dxf().expect("6-layer DXF");
-        for needle in ["VISIBLE", "HIDDEN", "CENTER", "DIMENSIONS", "HATCH", "TITLEBLOCK", "SECTION A-A", "DETAIL B (2.5:1)", "[FLAT|0.02|A]", "[CYL|0.015"] {
-            assert!(dxf.contains(needle), "Milestone 5 6-layer DXF missing `{needle}`");
-        }
-
-        // 4. Headless egui pass rendering upgraded Drawing Inspector + Blueprint Window with Section A-A, Detail B & GD&T
-        app.eng.drawing.preview_open = true;
-        let ctx = egui::Context::default();
-        install_studio_fonts(&ctx);
-        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
-        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
-        let input = egui::RawInput {
-            screen_rect: Some(vp_rect),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            let c = ui.ctx().clone();
-            app.show_inspector(&c);
-            app.show_engineering_windows(&c);
-        });
-        assert!(!out.shapes.is_empty(), "Upgraded Drawing Inspector & Blueprint Sheet must emit shapes cleanly");
-        out.textures_delta.clear();
-    }
-
-    #[test]
     fn sheet_metal_flange_tree_gauges_bend_table_real_part_nesting_and_svg_csv_export() {
         use crate::workbenches::{
             ActiveWorkbench, Sheet2DTab, SheetCutoutKind, SheetOpKind,
@@ -6322,12 +5835,8 @@ mod tests {
     fn aetherproj_v4_full_multi_workbench_persistence_roundtrip_and_body_id_preservation() {
         use crate::project_io::{decode_project_bytes, encode_project_v4_bytes};
         use crate::workbenches::{
-            ActiveWorkbench, BOM_MATERIALS, CamOpKind, FeaBcPickMode, FeaContourField,
-            LengthUnit, SceneMateKind, SheetCutoutKind, WcsOriginPreset,
+            ActiveWorkbench, LengthUnit, SceneMateKind, SheetCutoutKind,
         };
-        use kernel_cam::PostProcessor;
-        use kernel_hlr::{GdtSymbol, SheetStandard};
-        use kernel_math::DVec2;
 
         // 1. Build multi-body scene with non-sequential Body IDs [id1, id3] by deleting middle Body id2
         let mut app = StudioApp::new_headless();
@@ -6341,7 +5850,6 @@ mod tests {
         assert!(app.exec_cmd(&format!(r#"{{"op":"delete","id":{id2}}}"#), false));
         let orig_ids: Vec<u64> = app.doc.bodies.iter().map(|b| b.id).collect();
         assert_eq!(orig_ids, vec![id1, id3], "Surviving bodies must have non-sequential IDs [{id1}, {id3}]");
-        let body3 = app.doc.bodies.iter().find(|b| b.id == id3).unwrap().clone();
 
         // 2. Configure Assembly: Ground id1 + Coincident & Driven Concentric mates (id1 <-> id3) + Explode + BOM
         app.eng.assembly.toggle_ground(id1);
@@ -6362,62 +5870,7 @@ mod tests {
         assert!(asm_msg.contains("converged"), "asm_msg={asm_msg}");
         let orig_cap_tf = app.eng.assembly.scene_poses[&id3];
 
-        // 3. Configure Drawing: Title Block (ANSI B, AE-V4, Rev D) + User Dim + GD&T + Section A-A + Detail B
-        let (mat, dens) = BOM_MATERIALS[1];
-        app.eng
-            .drawing
-            .generate_for_body_annotated(&body3, LengthUnit::Mm, mat, dens)
-            .expect("initial drawing");
-        app.eng.drawing.show_hidden = false;
-        app.eng.drawing.annotations.title_block.standard = SheetStandard::AnsiB;
-        app.eng.drawing.annotations.title_block.part_number = "AE-V4".into();
-        app.eng.drawing.annotations.title_block.rev = "D".into();
-        app.eng.drawing.annotations.title_block.drawn_by = "QA_LEAD".into();
-        app.eng
-            .drawing
-            .add_user_dim(0, DVec2::new(-1.0, 0.0), DVec2::new(1.0, 0.0), LengthUnit::Mm)
-            .expect("user dim");
-        app.eng.drawing.draft_gdt_symbol = GdtSymbol::Position;
-        app.eng.drawing.draft_gdt_tol = "0.025".into();
-        app.eng.drawing.draft_gdt_datum_a = "A".into();
-        app.eng.drawing.draft_gdt_datum_b = "B".into();
-        app.eng.drawing.add_gdt_callout().expect("GD&T FCF");
-        app.eng.drawing.section_enabled = true;
-        app.eng.drawing.section_axis = 0;
-        app.eng.drawing.section_pos_frac = 0.4;
-        app.eng.drawing.section_hatch_spacing = 0.12;
-        app.eng.drawing.detail_enabled = true;
-        app.eng.drawing.detail_scale = 3.0;
-        app.eng.drawing.detail_radius_frac = 0.35;
-
-        // 4. Configure Multi-Op CAM: 4 ops + Stock + WCS G56 + Haas NGC post-processor
-        app.eng.cam.stock_pad_xy = 0.6;
-        app.eng.cam.stock_pad_z_top = 0.25;
-        app.eng.cam.wcs_preset = WcsOriginPreset::StockTopCenter;
-        app.eng.cam.wcs_code_idx = 2; // G56
-        app.eng.cam.post_processor = PostProcessor::HaasNgc;
-        app.eng.cam.use_coolant = false;
-        app.eng.cam.add_default_setup_ops();
-        app.eng.cam.add_operation(CamOpKind::PeckDrill);
-        assert_eq!(app.eng.cam.operations.len(), 4);
-
-        // 5. Configure Structural/Thermal FEA: Face-Picked BCs bound to non-sequential Body #3
-        let f_neg_x = body3.cache.faces_meta.iter().find(|f| f.normal.x < -0.9).unwrap().face_index;
-        let f_pos_z = body3.cache.faces_meta.iter().find(|f| f.normal.z > 0.9).unwrap().face_index;
-        let f_pos_x = body3.cache.faces_meta.iter().find(|f| f.normal.x > 0.9).unwrap().face_index;
-        app.eng.fea.material_idx = 2;
-        app.eng.fea.use_tet10 = true;
-        app.eng.fea.coupled_thermo_mech = true;
-        app.eng.fea.contour_field = FeaContourField::SafetyFactor;
-        app.eng.fea.traction_mpa = 25.0;
-        app.eng.fea.simp_vol_frac = 0.35;
-        app.eng.fea.topopt_taubin_iters = 4;
-        app.eng.fea.assign_face_bc_from_body(&body3, f_neg_x, FeaBcPickMode::FixedSupport).unwrap();
-        app.eng.fea.assign_face_bc_from_body(&body3, f_pos_z, FeaBcPickMode::PressureLoad).unwrap();
-        app.eng.fea.assign_face_bc_from_body(&body3, f_neg_x, FeaBcPickMode::ThermalCold).unwrap();
-        app.eng.fea.assign_face_bc_from_body(&body3, f_pos_x, FeaBcPickMode::ThermalHot).unwrap();
-
-        // 6. Configure Sheet Metal: Non-default Gauge Preset #2 + Z-Jog Bracket Flange/Cutout Tree + Multi-Qty Nesting
+        // 3. Configure Sheet Metal: Non-default Gauge Preset #2 + Z-Jog Bracket Flange/Cutout Tree + Multi-Qty Nesting
         app.eng.sheet_metal.apply_gauge_preset(2);
         let orig_sm_thick = app.eng.sheet_metal.thickness;
         app.eng.sheet_metal.load_preset_z_jog_bracket();
@@ -6429,8 +5882,8 @@ mod tests {
         let orig_flanges = app.eng.sheet_metal.flange_tree.len();
         let orig_cutouts = app.eng.sheet_metal.cutout_tree.len();
 
-        // 7. Set Active Workbench & Units, then Encode `.aetherproj` v4 + Verify CRC Tamper Rejection
-        app.set_workbench(ActiveWorkbench::Cam);
+        // 4. Set Active Workbench & Units, then Encode `.aetherproj` v4 + Verify CRC Tamper Rejection
+        app.set_workbench(ActiveWorkbench::SheetMetal);
         app.eng.unit = LengthUnit::Inch;
         let bytes = encode_project_v4_bytes(
             &app.doc,
@@ -6447,7 +5900,7 @@ mod tests {
         tampered[idx] ^= 0x5A;
         assert!(decode_project_bytes(&tampered).is_err(), "CRC-32 must reject tampered v4 workbench payload");
 
-        // 8. Reload into a brand-new StudioApp and Verify 100% Full Engineering Workspace Restoration
+        // 5. Reload into a brand-new StudioApp and Verify 100% Full Engineering Workspace Restoration
         let mut reloaded = StudioApp::new_headless();
         let load_msg = reloaded
             .load_project_bytes("V4Workspace", &bytes)
@@ -6457,8 +5910,8 @@ mod tests {
         // Exact non-sequential Body IDs [id1, id3] preserved!
         let new_ids: Vec<u64> = reloaded.doc.bodies.iter().map(|b| b.id).collect();
         assert_eq!(new_ids, vec![id1, id3], "v4 reload must preserve exact non-sequential Body IDs");
-        assert_eq!(reloaded.eng.workbench, ActiveWorkbench::Cam);
-        assert_eq!(reloaded.ribbon_tab, RibbonTab::Cam);
+        assert_eq!(reloaded.eng.workbench, ActiveWorkbench::SheetMetal);
+        assert_eq!(reloaded.ribbon_tab, RibbonTab::SheetMetal);
         assert_eq!(reloaded.eng.unit, LengthUnit::Inch);
 
         // Assembly auto re-solved with exact poses & grounded ID id1!
@@ -6472,54 +5925,6 @@ mod tests {
         let p_orig = orig_cap_tf.transform_point(DVec3::new(4.0, 2.0, 3.5));
         let p_new = reloaded_tf.transform_point(DVec3::new(4.0, 2.0, 3.5));
         assert!((p_orig - p_new).length() < 1e-4, "Reloaded SE(3) assembly pose must match saved pose");
-
-        // Drawing metadata, custom dims, GD&T FCF, Section A-A & Detail B preserved (and survive HLR regeneration!)
-        assert!(!reloaded.eng.drawing.show_hidden);
-        assert_eq!(reloaded.eng.drawing.annotations.title_block.standard, SheetStandard::AnsiB);
-        assert_eq!(reloaded.eng.drawing.annotations.title_block.part_number, "AE-V4");
-        assert_eq!(reloaded.eng.drawing.annotations.title_block.rev, "D");
-        assert_eq!(reloaded.eng.drawing.annotations.title_block.drawn_by, "QA_LEAD");
-        assert_eq!(reloaded.eng.drawing.annotations.user_dims.len(), 1);
-        assert_eq!(reloaded.eng.drawing.annotations.gdt_callouts.len(), 1);
-        assert_eq!(reloaded.eng.drawing.annotations.gdt_callouts[0].symbol, GdtSymbol::Position);
-        assert!(reloaded.eng.drawing.section_enabled && reloaded.eng.drawing.section_axis == 0);
-        assert!((reloaded.eng.drawing.section_pos_frac - 0.4).abs() < 1e-9);
-        assert!(reloaded.eng.drawing.detail_enabled && (reloaded.eng.drawing.detail_scale - 3.0).abs() < 1e-9);
-        let r_body3 = reloaded.doc.bodies.iter().find(|b| b.id == id3).unwrap().clone();
-        reloaded
-            .eng
-            .drawing
-            .generate_for_body_annotated(&r_body3, LengthUnit::Mm, mat, dens)
-            .expect("regenerate HLR on reloaded body id3");
-        assert_eq!(reloaded.eng.drawing.annotations.title_block.part_number, "AE-V4");
-        assert_eq!(reloaded.eng.drawing.annotations.user_dims.len(), 1);
-        assert_eq!(reloaded.eng.drawing.annotations.gdt_callouts.len(), 1);
-        assert!(reloaded.eng.drawing.annotations.section_view.is_some());
-        assert!(reloaded.eng.drawing.annotations.detail_view.is_some());
-
-        // CAM 4-op Setup + Stock + WCS G56 + Haas NGC preserved & regenerates cleanly
-        assert_eq!(reloaded.eng.cam.operations.len(), 4);
-        assert_eq!(reloaded.eng.cam.wcs_code_idx, 2);
-        assert_eq!(reloaded.eng.cam.post_processor, PostProcessor::HaasNgc);
-        assert!(!reloaded.eng.cam.use_coolant);
-        assert!((reloaded.eng.cam.stock_pad_xy - 0.6).abs() < 1e-9);
-        let cam_msg = reloaded.eng.cam.generate_setup_for_body(&r_body3).expect("reloaded CAM setup");
-        assert!(cam_msg.contains("4 ops") && cam_msg.contains("G56") && cam_msg.contains("HAAS"), "cam_msg={cam_msg}");
-        assert_eq!(reloaded.eng.cam.total_setup_gouges, 0);
-
-        // FEA Face-Picked BCs still bound to exact Body id3 and solve immediately!
-        assert_eq!(reloaded.eng.fea.material_idx, 2);
-        assert!(reloaded.eng.fea.use_tet10 && reloaded.eng.fea.coupled_thermo_mech);
-        assert_eq!(reloaded.eng.fea.contour_field, FeaContourField::SafetyFactor);
-        assert_eq!(reloaded.eng.fea.fixed_faces.len(), 1);
-        assert_eq!(reloaded.eng.fea.fixed_faces[0].body_id, id3);
-        assert_eq!(reloaded.eng.fea.load_faces.len(), 1);
-        assert_eq!(reloaded.eng.fea.load_faces[0].body_id, id3);
-        assert_eq!(reloaded.eng.fea.thermal_faces.len(), 2);
-        // Switch back to fast Tet4 after verifying use_tet10=true persisted, so debug solve finishes quickly
-        reloaded.eng.fea.use_tet10 = false;
-        let fea_msg = reloaded.eng.fea.run_static_and_modal(&r_body3).expect("reloaded face-BC FEA solve");
-        assert!(fea_msg.contains("face-BCs"), "Reloaded FEA must solve using persisted face-BCs: {fea_msg}");
 
         // Sheet Metal Gauge + Z-Jog Flange/Cutout Tree + Nesting Params preserved & unfold cleanly
         assert_eq!(reloaded.eng.sheet_metal.gauge_idx, 2);
@@ -7151,10 +6556,10 @@ mod tests {
             c_default.cached_mass_g
         );
 
-        // Switching to Heavy-Duty updates Title Block Part Number and rebuilds cleanly
+        // Switching to Heavy-Duty activates its part number and rebuilds cleanly
         app.activate_configuration(heavy_id);
         assert_eq!(app.eng.configs.active_id, heavy_id);
-        assert_eq!(app.eng.drawing.annotations.title_block.part_number, "AETH-100-HD");
+        assert_eq!(app.eng.configs.active_part_number(), "AETH-100-HD");
 
         // 4. Design Table CSV Export & Roundtrip Import
         let csv = app.eng.configs.export_csv(&app.eng.formulas, &app.doc.features);

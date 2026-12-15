@@ -142,6 +142,7 @@ impl ConfigurationTableState {
             .unwrap_or("Default")
     }
 
+    #[allow(dead_code)]
     pub fn active_part_number(&self) -> &str {
         self.active_config()
             .map(|c| c.part_number.as_str())

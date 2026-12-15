@@ -6,7 +6,7 @@ use eframe::egui::{self, RichText, Vec2};
 use kernel_math::DVec3;
 
 use crate::app::StudioApp;
-use crate::theme::{ACCENT, GOLD, GREEN, ORANGE, RED, TEAL, VIOLET, hairline, kbd_badge};
+use crate::theme::{ACCENT, GOLD, GREEN, ORANGE, TEAL, VIOLET, hairline, kbd_badge};
 
 impl StudioApp {
     /// Computes the live 3D cursor world coordinate by intersecting the pointer ray with the active
@@ -93,7 +93,7 @@ impl StudioApp {
                             ("Q / C / L / ⇧P", "Boolean Cut / Split / Loft / Sweep"),
                             ("T / W", "Rep Colors / Wireframe Overlay"),
                             ("F2 / Dbl-Click", "Inline Rename Body"),
-                            ("Alt+1 .. Alt+7", "Switch CAD/CAE/CAM Workbench"),
+                            ("Alt+1 .. Alt+4", "Switch CAD Workbench"),
                             ("Ctrl+T / Ctrl+W", "New Document Tab / Close Tab"),
                             ("Ctrl+S / Ctrl+O", "Save / Open .aetherproj v4"),
                             ("Ctrl+Z / Ctrl+Y", "Undo / Redo Timeline"),
@@ -107,7 +107,7 @@ impl StudioApp {
                     hairline(ui, &theme);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Tip: Press F or Ctrl+K anytime to search all 100+ CAD/CAE/CAM commands · Press Esc to close.")
+                            RichText::new("Tip: Press F or Ctrl+K anytime to search all CAD commands · Press Esc to close.")
                                 .size(10.0)
                                 .color(theme.muted),
                         );
@@ -126,24 +126,23 @@ impl StudioApp {
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(
-                        RichText::new("Aether Studio · Pure-Rust CAD / CAE / CAM")
+                        RichText::new("Aether Studio · Pure-Rust Parametric & Direct CAD")
                             .size(14.5)
                             .strong()
                             .color(theme.accent),
                     );
                     ui.label(
-                        RichText::new("Powered by aether-kernel (20 zero-dependency Rust crates · #![forbid(unsafe_code)])")
+                        RichText::new("Powered by aether-kernel (zero-dependency Rust CAD crates · #![forbid(unsafe_code)])")
                             .size(10.6)
                             .color(theme.muted),
                     );
                     hairline(ui, &theme);
                     for (tag, desc, col) in [
                         ("Geometry & B-Rep", "Exact NURBS, Class-A G0–G3 + Isophotes, xNURBS, SubD, SSI, Curved Booleans, Fillets", ACCENT),
-                        ("Parametric Sketch", "Live Feature Tree & Replay, 3D Projection, Patterns, =fx Smart Dimensions", GREEN),
-                        ("Sheet Metal & HLR", "DIN 6935 Gauge/K-Factor Flange Tree, Multi-Qty Nesting, Section A-A, Detail B & GD&T", TEAL),
+                        ("Parametric Sketch", "Live Feature Tree & Replay, 3D Projection, Marquee Select, Patterns, =fx Smart Dimensions", GREEN),
+                        ("Sheet Metal", "DIN 6935 Gauge/K-Factor Flange Tree, 2D Flat Pattern Unfold, Multi-Qty Nesting & Bend Tables", TEAL),
                         ("Assembly & Motion", "SE(3) Mates, Gear/Rack-Pinion, Joint Limits, Rigid Sub-Assemblies, 60 FPS BVH Playback", GOLD),
-                        ("CAM & 3D Printing", "Multi-Op Setup Tree, Tool Library, Gouge-Checked Milling, Post-Processors & Gyroid Slicer", ORANGE),
-                        ("FEA & Generative", "TET4/TET10 Static & Modal Modes, Thermal-Mech, 3D SIMP Topology Optimization → B-Rep", RED),
+                        ("Inspect & Mesh", "Mass/Inertia, Shortest Distance, Section Slices, Mold Draft/Split, Feature Recognition & QEM", ORANGE),
                         ("Interchange & SDK", "STEP AP242 Sub-Assemblies+PMI, IGES 5.3, 3MF, GLB, STL, OBJ, PLY, .aetherproj v4 & C-ABI", VIOLET),
                     ] {
                         ui.horizontal_wrapped(|ui| {

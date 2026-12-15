@@ -45,24 +45,6 @@ use kernel_assembly::{
     analyze_tolerance_stack, check_assembly_interference, evaluate_kinematic_sweep,
     export_assembly_step, import_assembly_step, run_assembly_mate_monte_carlo,
 };
-use kernel_cam::{
-    AdditiveConfig, CamConfig, IndexedOrientation, InfillPattern, MoveKind, ToolGeometry,
-    export_additive_gcode, export_indexed_5axis_gcode, export_toolpath_gcode,
-    generate_25d_pocket_toolpath, generate_25d_profile_contour, generate_3axis_finishing_trimmed,
-    generate_constant_z_waterline_brep, generate_indexed_5axis_finishing, point_in_polygon_2d,
-    slice_brep_for_3d_printing, verify_toolpath_gouge_free,
-};
-use kernel_fea::{
-    FixedSupport, FixedTemperature, IsotropicMaterial, SimpConfig, Tet10Mesh, ThermalMaterial,
-    compute_fundamental_frequency_hz, compute_tet10_modal_modes, consistent_traction_forces,
-    consistent_traction_forces_tet10, delaunay_tetrahedralize_3d, generate_box_tet_mesh,
-    generate_brep_tet_mesh, run_simp_topology_optimization, solve_linear_static,
-    solve_steady_state_thermal, solve_tet10_static, solve_thermo_mechanical_static,
-};
-use kernel_hlr::{
-    EdgeKind, EdgeVisibility, OrthoCamera, ProjectionView, compute_hlr_brep, compute_hlr_trimmed,
-    export_hlr_dxf, export_hlr_svg, export_multiview_svg,
-};
 use kernel_mesh::{
     AdaptiveMeshConfig, compute_brep_mass_properties, compute_mass_properties, inspect_mesh,
     min_triangle_angle_deg, remesh_isotropic, repair_mesh, simplify_mesh_qem,
@@ -84,7 +66,7 @@ use kernel_brep::{
     BRep, BooleanOp, FeatureId, SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid,
     add_rib_feature, analyze_moldability, apply_draft_to_faces, boolean_op,
     brep_solid_to_trimmed_solid, constrained_delaunay_2d, create_trimmed_box, create_trimmed_cone,
-    create_trimmed_cylinder, create_trimmed_sphere, create_trimmed_torus, curved_boolean_op,
+    create_trimmed_cylinder, create_trimmed_torus, curved_boolean_op,
     defeature_brep_solid, defeature_trimmed_holes, delete_faces_and_heal, imprint_and_offset_face,
     mesh_signed_volume, recognize_brep_features, recognize_trimmed_features, shell_trimmed_solid,
     split_mold_core_cavity, tessellate_trimmed_solid, validate_trimmed_solid,
@@ -1269,66 +1251,6 @@ fn torture_16_sheet_metal_jog_hem_relief_unfolding_watertight_fold_and_dxf() {
 }
 
 #[test]
-fn torture_17_hlr_multiview_curved_silhouettes_occlusion_svg_and_dxf() {
-    // 1. Multi-view 4-panel orthographic + isometric HLR on L-bracket
-    let mut brep = BRep::new();
-    let a = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 2.0, 2.0), FeatureId(1));
-    let b = brep.create_box(DVec3::ZERO, DVec3::new(2.0, 4.0, 2.0), FeatureId(2));
-    let l_solid = boolean_op(&mut brep, a, b, BooleanOp::Union, FeatureId(3)).unwrap();
-
-    let top = compute_hlr_brep(&brep, l_solid, &OrthoCamera::preset(ProjectionView::Top));
-    let front = compute_hlr_brep(&brep, l_solid, &OrthoCamera::preset(ProjectionView::Front));
-    let right = compute_hlr_brep(&brep, l_solid, &OrthoCamera::preset(ProjectionView::Right));
-    let iso = compute_hlr_brep(&brep, l_solid, &OrthoCamera::preset(ProjectionView::Isometric));
-    assert!(iso.visible_count() >= 10 && iso.hidden_count() >= 3);
-
-    let multiview_svg = export_multiview_svg(&[top, front, right, iso.clone()], 1200.0, 900.0);
-    assert!(multiview_svg.contains("<svg") && multiview_svg.contains("ISOMETRIC"));
-    assert!(multiview_svg.contains("stroke-dasharray"));
-    let dxf = export_hlr_dxf(&iso);
-    assert!(dxf.contains("VISIBLE") && dxf.contains("HIDDEN"));
-
-    // 2. Curved TrimmedSolid (Box \ Cylinder): exact cylinder bore silhouettes classified as HIDDEN
-    let mut tbrep = TrimmedBRep::new();
-    let bx = create_trimmed_box(
-        &mut tbrep,
-        DVec3::new(-2.0, -2.0, 0.0),
-        DVec3::new(2.0, 2.0, 2.0),
-        FeatureId(10),
-    );
-    let cyl = create_trimmed_cylinder(
-        &mut tbrep,
-        DVec3::new(0.0, 0.0, -1.0),
-        0.9,
-        4.0,
-        FeatureId(11),
-    );
-    let drilled = curved_boolean_op(
-        &mut tbrep,
-        &bx,
-        &cyl,
-        BooleanOp::Difference,
-        SsiConfig::default(),
-        FeatureId(12),
-    );
-    let front_curved = compute_hlr_trimmed(
-        &tbrep,
-        &drilled,
-        &OrthoCamera::preset(ProjectionView::Front),
-        18,
-        16,
-    );
-    let hidden_sils = front_curved
-        .segments
-        .iter()
-        .filter(|s| s.kind == EdgeKind::Silhouette && s.visibility == EdgeVisibility::Hidden)
-        .count();
-    assert!(hidden_sils >= 2, "Expected >=2 hidden bore silhouettes, got {hidden_sils}");
-    let svg = export_hlr_svg(&front_curved, 640.0, 480.0);
-    assert!(svg.contains("<svg") && svg.contains("stroke-dasharray"));
-}
-
-#[test]
 fn torture_18_exact_inertia_tensor_adaptive_curved_mesher_and_watertight_repair() {
     // 1. Exact Mass-Inertia Tensor + Jacobi Principal Axes invariance under 3D double rotation
     let mut brep = BRep::new();
@@ -1736,70 +1658,6 @@ fn torture_21_g2_constrained_loft_variable_rmf_sweep_helix_thread_draft_and_ribs
 }
 
 #[test]
-fn torture_22_cam_25d_island_pocket_3axis_ball_finishing_gouge_check_and_gcode() {
-    // 1. Multi-depth 2.5D pocket clearing with keep-out island + profile contour + RS-274 G-code
-    let pocket = vec![
-        DVec2::new(0.0, 0.0),
-        DVec2::new(40.0, 0.0),
-        DVec2::new(40.0, 30.0),
-        DVec2::new(0.0, 30.0),
-    ];
-    let island = vec![
-        DVec2::new(16.0, 11.0),
-        DVec2::new(24.0, 11.0),
-        DVec2::new(24.0, 19.0),
-        DVec2::new(16.0, 19.0),
-    ];
-    let flat_mill = ToolGeometry::FlatEndMill {
-        radius: 2.0,
-        flute_length: 12.0,
-    };
-    let cfg = CamConfig {
-        stepdown: 2.5,
-        stepover: 3.0,
-        ..CamConfig::default()
-    };
-    let p_tp = generate_25d_pocket_toolpath("cnc_pocket", &pocket, std::slice::from_ref(&island), 0.0, -5.0, flat_mill, cfg);
-    assert!(p_tp.total_cut_length > 200.0);
-    for m in &p_tp.moves {
-        if m.kind == MoveKind::LinearCut {
-            assert!(!point_in_polygon_2d(DVec2::new(m.target.x, m.target.y), &island));
-        }
-    }
-    let prof_tp = generate_25d_profile_contour("outer_profile", &pocket, 0.0, -5.0, true, flat_mill, cfg);
-    assert!(prof_tp.total_cut_length > 250.0);
-    let gcode = export_toolpath_gcode(&p_tp, cfg);
-    assert!(gcode.starts_with('%') && gcode.contains("G90 G21 G17") && gcode.contains("M30"));
-
-    // 2. 3-axis scallop-controlled ball-mill surface finishing over curved TrimmedSolid dome + BVH gouge check
-    let mut tbrep = TrimmedBRep::new();
-    let sph = create_trimmed_sphere(&mut tbrep, DVec3::ZERO, 4.0, FeatureId(1));
-    let mesh = tessellate_trimmed_solid(&tbrep, &sph, 24, 16);
-    let ball = ToolGeometry::BallEndMill {
-        radius: 1.0,
-        flute_length: 10.0,
-    };
-    let finish_tp = generate_3axis_finishing_trimmed(
-        "dome_finish",
-        &tbrep,
-        &sph,
-        24,
-        16,
-        ball,
-        0.0,
-        0.12,
-        0.5,
-        CamConfig {
-            safe_z: 10.0,
-            stepover: 1.2,
-            ..CamConfig::default()
-        },
-    );
-    let gouge = verify_toolpath_gouge_free(&mesh.positions, &mesh.triangles, &finish_tp, 0.05);
-    assert!(gouge.is_gouge_free && gouge.sample_count > 100);
-}
-
-#[test]
 fn torture_23_step_ap242_pmi_gdt_colors_pcurves_and_full_binary_aetherb_ecosystem() {
     // 1. STEP AP242 PMI (RGB layers, 2D PCURVEs, GD&T Datums & Tolerances) round-trip
     let mut tbrep = TrimmedBRep::new();
@@ -1908,19 +1766,6 @@ fn torture_24_shewchuk_exact_insphere_parallel_map_and_3d_delaunay() {
     let par = parallel_map(&nums, 16, |&v| v * v + 7 * v + 3);
     assert_eq!(par.len(), 512);
     assert_eq!(par[333], 333 * 333 + 7 * 333 + 3);
-
-    // 3. Exact 3D Bowyer-Watson Delaunay tetrahedralization on 27-point cube lattice
-    let mut pts = Vec::new();
-    for ix in 0..=2 {
-        for iy in 0..=2 {
-            for iz in 0..=2 {
-                pts.push(DVec3::new(ix as f64, iy as f64, iz as f64));
-            }
-        }
-    }
-    let del = delaunay_tetrahedralize_3d(&pts);
-    assert!(del.tets.len() >= 40 && del.min_signed_volume() > 0.0);
-    assert!((del.total_volume() - 8.0).abs() < 1e-10);
 }
 
 #[test]
@@ -1975,186 +1820,6 @@ fn torture_25_feature_recognition_defeaturing_mold_undercuts_and_core_cavity_spl
     let c_slot = brep.create_box(DVec3::new(1.5, -1.0, 1.0), DVec3::new(5.0, 5.0, 3.0), FeatureId(31));
     let overhang = boolean_op(&mut brep, c_outer, c_slot, BooleanOp::Difference, FeatureId(32)).unwrap();
     assert!(analyze_moldability(&brep, overhang, DVec3::Z, 1.0).has_undercuts);
-}
-
-#[test]
-fn torture_26_fea_linear_static_hooke_von_mises_and_modal_natural_frequencies() {
-    // 1. Uniaxial steel bar: exact Hooke's law ΔL = σ*L/E (< 1e-10) & von Mises stress (< 1e-9)
-    let mat = IsotropicMaterial {
-        name: "Hooke Steel",
-        youngs_modulus_pa: 200.0e9,
-        poissons_ratio: 0.0,
-        density_kg_m3: 7850.0,
-    };
-    let (l, w, sigma) = (1.0, 0.1, 10.0e6);
-    let mesh = generate_box_tet_mesh(DVec3::ZERO, DVec3::new(l, w, w), 8, 2, 2);
-    let supports: Vec<_> = mesh
-        .nodes_where(|p| p.x < 1e-9)
-        .into_iter()
-        .map(FixedSupport::clamp_all)
-        .collect();
-    let forces = consistent_traction_forces(&mesh, |p| (p.x - l).abs() < 1e-9, DVec3::new(sigma, 0.0, 0.0));
-    let stat = solve_linear_static(&mesh, mat, &supports, &forces).expect("static FEA");
-    assert!(stat.converged);
-    let exact_dl = sigma * l / mat.youngs_modulus_pa;
-    assert!((stat.max_displacement - exact_dl).abs() / exact_dl < 1e-10);
-    assert!((stat.max_von_mises - sigma).abs() / sigma < 1e-9);
-
-    // 2. BRep volumetric tet mesher + 3D Cantilever bending & 1D Axial wave modal resonance!
-    let mut brep = BRep::new();
-    let beam = brep.create_box(DVec3::ZERO, DVec3::new(1.0, 0.12, 0.12), FeatureId(1));
-    let bmesh = generate_brep_tet_mesh(&brep, beam, 0.04).expect("brep tet mesh");
-    let bsup: Vec<_> = bmesh
-        .nodes_where(|p| p.x < 1e-9)
-        .into_iter()
-        .map(FixedSupport::clamp_all)
-        .collect();
-    let bend_modal = compute_fundamental_frequency_hz(&bmesh, IsotropicMaterial::STRUCTURAL_STEEL, &bsup, 30)
-        .expect("cantilever modal");
-    assert!(bend_modal.fundamental_freq_hz > 85.0 && bend_modal.fundamental_freq_hz < 130.0);
-
-    let amesh = generate_box_tet_mesh(DVec3::ZERO, DVec3::new(1.0, 0.1, 0.1), 16, 1, 1);
-    let asup: Vec<_> = (0..amesh.nodes.len())
-        .map(|i| FixedSupport {
-            node: i,
-            fix_x: amesh.nodes[i].x < 1e-9,
-            fix_y: true,
-            fix_z: true,
-        })
-        .collect();
-    let axial_modal = compute_fundamental_frequency_hz(&amesh, mat, &asup, 30).expect("axial modal");
-    let f1_exact = (mat.youngs_modulus_pa / mat.density_kg_m3).sqrt() / 4.0;
-    assert!((axial_modal.fundamental_freq_hz - f1_exact).abs() / f1_exact < 0.005);
-}
-
-#[test]
-fn torture_27_cam_indexed_5axis_tilted_finishing_and_constant_z_waterline() {
-    let mut brep = BRep::new();
-    let raw = brep.create_box(DVec3::ZERO, DVec3::new(10.0, 8.0, 6.0), FeatureId(1));
-    let sides: Vec<_> = brep
-        .solids
-        .get(raw)
-        .unwrap()
-        .faces
-        .iter()
-        .copied()
-        .filter(|&fid| brep.faces.get(fid).unwrap().normal.z.abs() < 0.5)
-        .collect();
-    let drafted = apply_draft_to_faces(&mut brep, raw, &sides, DVec3::ZERO, DVec3::Z, 10.0_f64.to_radians(), FeatureId(2))
-        .unwrap();
-    let cfg = CamConfig {
-        safe_z: 15.0,
-        ..CamConfig::default()
-    };
-
-    // 1. Constant-Z waterline finishing on drafted mold walls
-    let wl = generate_constant_z_waterline_brep(
-        "waterline_walls",
-        &brep,
-        drafted,
-        ToolGeometry::FlatEndMill {
-            radius: 1.5,
-            flute_length: 12.0,
-        },
-        6.0,
-        0.0,
-        1.5,
-        cfg,
-    );
-    assert!(wl.total_cut_length > 150.0);
-
-    // 2. 3+2 Indexed 5-Axis 45°-tilted ball-mill finishing certified gouge-free + G68.2 G-code
-    let (pos, _, tris) = brep.tessellate_solid(drafted);
-    let ori = IndexedOrientation::from_tool_axis("tilt_45", DVec3::new(1.0, 0.0, 1.0));
-    let idx = generate_indexed_5axis_finishing(
-        "angled_5ax",
-        &pos,
-        &tris,
-        ori,
-        ToolGeometry::BallEndMill {
-            radius: 1.0,
-            flute_length: 10.0,
-        },
-        0.0,
-        0.15,
-        0.8,
-        cfg,
-    );
-    assert!(idx.gouge_report.is_gouge_free && idx.world_moves.len() > 20);
-    let gcode5 = export_indexed_5axis_gcode(&idx, cfg);
-    assert!(gcode5.contains("G00 A45.000") && gcode5.contains("G68.2") && gcode5.contains("G69"));
-}
-
-#[test]
-fn torture_28_quadratic_tet10_bending_multimode_modal_and_coupled_thermo_mechanical_fea() {
-    let mat = IsotropicMaterial {
-        name: "Euler-Bernoulli Steel",
-        youngs_modulus_pa: 200.0e9,
-        poissons_ratio: 0.0,
-        density_kg_m3: 7850.0,
-    };
-    let (l, b, h) = (1.0, 0.08, 0.08);
-    let tet4 = generate_box_tet_mesh(DVec3::ZERO, DVec3::new(l, b, h), 10, 1, 1);
-    let tet10 = Tet10Mesh::from_tet4(&tet4);
-
-    let sup10: Vec<_> = tet10
-        .nodes_where(|p| p.x < 1e-9)
-        .into_iter()
-        .map(FixedSupport::clamp_all)
-        .collect();
-    let tip_f = 1000.0;
-    let area = b * h;
-    let i_yy = b * h * h * h / 12.0;
-    let forces10 = consistent_traction_forces_tet10(
-        &tet10,
-        |p| (p.x - l).abs() < 1e-9,
-        DVec3::new(0.0, 0.0, -tip_f / area),
-    );
-    let stat = solve_tet10_static(&tet10, mat, &sup10, &forces10).expect("TET10 static");
-    let end_nodes = tet10.nodes_where(|p| (p.x - l).abs() < 1e-9);
-    let avg_w = end_nodes.iter().map(|&i| -stat.displacements[i].z).sum::<f64>() / (end_nodes.len() as f64);
-    let exact_w = tip_f * l.powi(3) / (3.0 * mat.youngs_modulus_pa * i_yy);
-    assert!((avg_w - exact_w).abs() / exact_w < 0.025);
-
-    let modes = compute_tet10_modal_modes(&tet10, mat, &sup10, 2, 25).expect("TET10 2-mode modal");
-    let f1_exact = (1.8751_f64.powi(2) / TAU) * ((mat.youngs_modulus_pa * i_yy) / (mat.density_kg_m3 * area * l.powi(4))).sqrt();
-    assert!((modes[0].fundamental_freq_hz - f1_exact).abs() / f1_exact < 0.03);
-
-    // Steady-state 3D Fourier conduction + coupled thermo-mechanical clamped stress
-    let tmat = ThermalMaterial::STRUCTURAL_STEEL;
-    let mut tbcs = Vec::new();
-    for ni in tet4.nodes_where(|p| p.x < 1e-9) {
-        tbcs.push(FixedTemperature { node: ni, temp_k: 300.0 });
-    }
-    for ni in tet4.nodes_where(|p| (p.x - l).abs() < 1e-9) {
-        tbcs.push(FixedTemperature { node: ni, temp_k: 400.0 });
-    }
-    let therm = solve_steady_state_thermal(&tet4, tmat, &tbcs, 0.0).expect("thermal solve");
-    assert!((therm.element_heat_flux[0].x - (-5000.0)).abs() < 1e-7);
-
-    let uniform_t = vec![tmat.reference_temp_k + 100.0; tet4.nodes.len()];
-    let mut clamp_sup: Vec<_> = tet4
-        .nodes_where(|p| p.x < 1e-9)
-        .into_iter()
-        .map(|ni| FixedSupport {
-            node: ni,
-            fix_x: true,
-            fix_y: tet4.nodes[ni].y < 1e-9,
-            fix_z: tet4.nodes[ni].z < 1e-9,
-        })
-        .collect();
-    for ni in tet4.nodes_where(|p| (p.x - l).abs() < 1e-9) {
-        clamp_sup.push(FixedSupport {
-            node: ni,
-            fix_x: true,
-            fix_y: false,
-            fix_z: false,
-        });
-    }
-    let tm = solve_thermo_mechanical_static(&tet4, mat, tmat, &uniform_t, &clamp_sup, &[])
-        .expect("thermo-mechanical");
-    let exact_sigma = mat.youngs_modulus_pa * tmat.thermal_expansion_per_k * 100.0;
-    assert!((tm.max_von_mises - exact_sigma).abs() / exact_sigma < 1e-8);
 }
 
 #[test]
@@ -2259,28 +1924,10 @@ fn torture_30_true_shape_2d_sheet_nesting_and_3d_additive_gyroid_slicer_with_sup
     ));
     let dxf = export_nested_layout_dxf(&nest);
     assert!(dxf.contains("SHEET_BORDER") && dxf.contains("PART_CONTOURS"));
-
-    // 2. 3D overhang bracket additive slicing with automatic support pillars + Gyroid infill + FDM G-code
-    let mut brep = BRep::new();
-    let col = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 6.0, 6.0), FeatureId(1));
-    let arm = brep.create_box(DVec3::new(3.0, 0.0, 4.0), DVec3::new(10.0, 6.0, 6.0), FeatureId(2));
-    let part = boolean_op(&mut brep, col, arm, BooleanOp::Union, FeatureId(3)).unwrap();
-    let acfg = AdditiveConfig {
-        layer_height: 0.5,
-        infill_pattern: InfillPattern::Gyroid,
-        infill_density: 0.30,
-        ..AdditiveConfig::default()
-    };
-    let plan = slice_brep_for_3d_printing(&brep, part, acfg);
-    assert_eq!(plan.layers.len(), 12);
-    assert!(plan.overhang_face_count >= 1 && plan.support_pillar_count >= 1);
-    assert!(plan.layers.iter().any(|l| !l.support_segments.is_empty()));
-    let gcode = export_additive_gcode(&plan, acfg);
-    assert!(gcode.contains("M109 S210") && gcode.contains(";LAYER:0") && gcode.contains(" E"));
 }
 
 #[test]
-fn torture_31_iges_53_threemf_zip_and_headless_aether_fea_cam_pipeline() {
+fn torture_31_iges_53_threemf_zip_and_headless_aether_pipeline() {
     // 1. IGES 5.3 strict 80-column Type-128 & Type-126 rational NURBS round-trip
     let mut grid = Vec::new();
     for i in 0..=3 {
@@ -2311,7 +1958,7 @@ fn torture_31_iges_53_threemf_zip_and_headless_aether_fea_cam_pipeline() {
     assert_eq!(entries.len(), 3);
     assert!(std::str::from_utf8(&entries[2].1).unwrap().contains("torture_3mf"));
 
-    // 3. Full headless .aether -> rebuild -> FEA -> additive slice + G-code -> STEP/3MF/STL/.aetherb pipeline
+    // 3. Full headless .aether -> rebuild -> STEP/3MF/STL/.aetherb pipeline
     let mut part = ParametricPart::new("headless_bracket");
     part.set_param("w", 8.0);
     part.set_param("h", 4.0);
@@ -2329,59 +1976,9 @@ fn torture_31_iges_53_threemf_zip_and_headless_aether_fea_cam_pipeline() {
     let out = run_headless_cad_pipeline(&part.to_aether_text(), &HeadlessPipelineConfig::default())
         .expect("headless pipeline");
     assert!(out.is_closed_manifold && (out.volume - 96.0).abs() < 1e-6);
-    assert!(out.fea_result.as_ref().is_some_and(|f| f.converged && f.max_von_mises > 0.0));
     assert!(out.step_ap242.contains("MANIFOLD_SOLID_BREP"));
     assert_eq!(&out.threemf_zip[0..4], b"PK\x03\x04");
     assert_eq!(&out.aetherb_binary[0..4], b"AETH");
-    assert!(out.additive_gcode.contains(";LAYER:0"));
-}
-
-#[test]
-fn torture_32_simp_3d_topology_optimization_and_sdf_organic_mesh() {
-    // 3D SIMP cantilever bracket: clamped at x=0, downward tip shear at x=nx, z=0
-    let (nx, ny, nz) = (10, 4, 4);
-    let cfg = SimpConfig {
-        volume_fraction: 0.40,
-        iterations: 12,
-        ..SimpConfig::default()
-    };
-    let top = run_simp_topology_optimization(
-        nx,
-        ny,
-        nz,
-        DVec3::ZERO,
-        DVec3::new(10.0, 4.0, 4.0),
-        |ix, _, _| ix == 0,
-        |ix, _, iz| {
-            if ix == nx && iz == 0 {
-                Some(DVec3::new(0.0, 0.0, -1.0))
-            } else {
-                None
-            }
-        },
-        cfg,
-    )
-    .expect("SIMP 3D topology optimization");
-
-    assert!(
-        (top.realized_volume_fraction - 0.40).abs() < 1e-3,
-        "Volume fraction drift: {}",
-        top.realized_volume_fraction
-    );
-    assert!(
-        top.final_compliance < top.initial_compliance * 0.45,
-        "Expected >55% compliance drop: init={:.3}, final={:.3}",
-        top.initial_compliance,
-        top.final_compliance
-    );
-
-    // Smooth organic mesh extraction through kernel-sdf & Wavefront OBJ / Binary PLY export
-    let mesh = top.extract_smooth_mesh(0.5, 22, 10, 10);
-    assert!(mesh.positions.len() > 100 && mesh.triangles.len() > 200);
-    let obj = export_mesh_obj("simp_bracket", &mesh.positions, None, &mesh.triangles);
-    let obj_back = import_mesh_obj(&obj);
-    assert_eq!(obj_back.positions.len(), mesh.positions.len());
-    assert_eq!(obj_back.triangles.len(), mesh.triangles.len());
 }
 
 #[test]
@@ -2486,22 +2083,18 @@ fn torture_34_symbolic_formula_param_sheet_and_2d_ellipses_slots_filleted_offset
 fn torture_35_unified_sdk_json_rpc_across_all_subsystems_and_c_abi_header() {
     let mut sess = AetherSession::new();
 
-    // Geometry + Booleans + Mass Properties + HLR SVG
+    // Geometry + Booleans + Mass Properties
     assert!(sess.execute_json(r#"{"op":"create_box","min":[0,0,0],"max":[4,2,6]}"#).unwrap().contains(r#""solid":1"#));
     assert!(sess.execute_json(r#"{"op":"create_box","min":[2,0,0],"max":[4,2,3]}"#).unwrap().contains(r#""solid":2"#));
     assert!(sess.execute_json(r#"{"op":"boolean_diff","a":1,"b":2}"#).unwrap().contains(r#""manifold":true"#));
     let mp = sess.execute_json(r#"{"op":"mass_properties","solid":3,"density":2.0}"#).unwrap();
     // 4*2*6 - 2*2*3 = 36.0 volume -> 72.0 mass
     assert!(mp.contains(r#""volume":36.000000"#) && mp.contains(r#""mass":72.000000"#));
-    assert!(sess.execute_json(r#"{"op":"hlr_svg","solid":3,"view":"iso"}"#).unwrap().contains(r#""ok":true"#));
 
-    // Sheet Metal + FEA + CAM + Tolerance Stack + Symbolic Formula + SIMP TopOpt + Class-A G3
+    // Sheet Metal + Tolerance Stack + Symbolic Formula + Class-A G3
     assert!(sess.execute_json(r#"{"op":"sheet_metal_unfold","width":40,"length":25,"thickness":2,"flange_len":14}"#).unwrap().contains(r#""bend_count":1"#));
-    assert!(sess.execute_json(r#"{"op":"fea_static_bar","length":1.0,"width":0.1,"traction_pa":1e7}"#).unwrap().contains(r#""converged":true"#));
-    assert!(sess.execute_json(r#"{"op":"cam_pocket_gcode","width":30,"height":20,"depth":4,"tool_r":2}"#).unwrap().contains(r#""ok":true"#));
     assert!(sess.execute_json(r#"{"op":"tolerance_stack","samples":2000}"#).unwrap().contains(r#""nominal_gap":0.500000"#));
     assert!(sess.execute_json(r#"{"op":"eval_formula","expr":"2^10 + sin(rad(90)) * 24"}"#).unwrap().contains(r#""value":1048.000000000000"#));
-    assert!(sess.execute_json(r#"{"op":"topopt_cantilever","vol_frac":0.40,"iters":8}"#).unwrap().contains(r#""ok":true"#));
     let fp = sess.execute_json(r#"{"op":"create_fender_pair"}"#).unwrap();
     assert!(fp.contains(r#""ok":true"#));
     assert!(sess.execute_json(r#"{"op":"stats"}"#).unwrap().contains(r#""solids":3"#));
@@ -2510,5 +2103,5 @@ fn torture_35_unified_sdk_json_rpc_across_all_subsystems_and_c_abi_header() {
     let header = generate_aether_c_header();
     assert_eq!(AETHER_C_ABI_VERSION_MAJOR, 1);
     assert!(header.contains("#ifndef AETHER_KERNEL_H") && header.contains(r#"extern "C""#));
-    assert!(header.contains("aether_session_execute_json") && header.contains("aether_run_simp_topopt_cantilever"));
+    assert!(header.contains("aether_session_execute_json") && header.contains("aether_run_tolerance_stack"));
 }

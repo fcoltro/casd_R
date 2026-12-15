@@ -139,13 +139,10 @@ dependencies = [
  "eframe",
  "kernel-assembly",
  "kernel-brep",
- "kernel-cam",
  "kernel-class-a",
  "kernel-diag",
- "kernel-fea",
  "kernel-fillet",
  "kernel-geom",
- "kernel-hlr",
  "kernel-io",
  "kernel-math",
  "kernel-mesh",
@@ -1710,14 +1707,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kernel-cam"
-version = "0.1.0"
-dependencies = [
- "kernel-brep",
- "kernel-math",
-]
-
-[[package]]
 name = "kernel-class-a"
 version = "0.1.0"
 dependencies = [
@@ -1731,13 +1720,10 @@ version = "0.1.0"
 dependencies = [
  "kernel-assembly",
  "kernel-brep",
- "kernel-cam",
  "kernel-class-a",
  "kernel-diag",
- "kernel-fea",
  "kernel-fillet",
  "kernel-geom",
- "kernel-hlr",
  "kernel-io",
  "kernel-math",
  "kernel-mesh",
@@ -1759,15 +1745,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kernel-fea"
-version = "0.1.0"
-dependencies = [
- "kernel-brep",
- "kernel-math",
- "kernel-sdf",
-]
-
-[[package]]
 name = "kernel-fillet"
 version = "0.1.0"
 dependencies = [
@@ -1784,16 +1761,6 @@ name = "kernel-geom"
 version = "0.1.0"
 dependencies = [
  "kernel-math",
-]
-
-[[package]]
-name = "kernel-hlr"
-version = "0.1.0"
-dependencies = [
- "kernel-brep",
- "kernel-geom",
- "kernel-math",
- "kernel-ssi",
 ]
 
 [[package]]
@@ -1833,13 +1800,10 @@ version = "0.1.0"
 dependencies = [
  "kernel-assembly",
  "kernel-brep",
- "kernel-cam",
  "kernel-class-a",
  "kernel-diag",
- "kernel-fea",
  "kernel-fillet",
  "kernel-geom",
- "kernel-hlr",
  "kernel-io",
  "kernel-math",
  "kernel-mesh",

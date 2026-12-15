@@ -3,7 +3,7 @@
 //!   Document Tab pill, `fx Params`, Units, 4-Theme Preset Picker (`Dark Slate`, `Daylight Studio`,
 //!   `Graphite Carbon`, `CAD Blueprint`), Inspector pin toggle, and `F1` Help.
 //! - **Tier 2 (`86px`) CAD Ribbon**: Left Workspace Switcher Tile, Ribbon Tabs (`Model`, `Surface`,
-//!   `Sheet Metal`, `Assembly`, `Drawing`, `CAM / Print`, `FEA / TopOpt`, `Inspect`), right-aligned
+//!   `Sheet Metal`, `Assembly`, `Inspect`), right-aligned
 //!   `Search commands [F]` pill, grouped `26px` HiDPI isometric CAD icon-over-label buttons, and
 //!   clickable group dropdown footers (`Sketch ▾`, `Create ▾`, `Modify ▾`, `Arrange ▾`, etc.).
 //! - **Floating Bottom-Center Viewport Navigation Bar**: Compact Selection Mode pills (`1–5`) +
@@ -27,7 +27,7 @@ use crate::theme::{
     kbd_badge, unit_drag,
 };
 use kernel_math::DVec3;
-use crate::workbenches::{ActiveWorkbench, CamSubMode, FeaSubMode, LengthUnit};
+use crate::workbenches::{ActiveWorkbench, LengthUnit};
 
 /// Top-level contextual Ribbon tab in Aether Studio's 2-tier CAD chrome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,21 +37,15 @@ pub enum RibbonTab {
     Surface,
     SheetMetal,
     Assembly,
-    Drawing,
-    Cam,
-    Fea,
     Inspect,
 }
 
 impl RibbonTab {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 5] = [
         Self::Model,
         Self::Surface,
         Self::SheetMetal,
         Self::Assembly,
-        Self::Drawing,
-        Self::Cam,
-        Self::Fea,
         Self::Inspect,
     ];
 
@@ -61,9 +55,6 @@ impl RibbonTab {
             Self::Surface => "Surface",
             Self::SheetMetal => "Sheet Metal",
             Self::Assembly => "Assembly",
-            Self::Drawing => "Drawing",
-            Self::Cam => "CAM / Print",
-            Self::Fea => "FEA / TopOpt",
             Self::Inspect => "Inspect",
         }
     }
@@ -74,9 +65,6 @@ impl RibbonTab {
             Self::Surface => ORANGE,
             Self::SheetMetal => TEAL,
             Self::Assembly => GOLD,
-            Self::Drawing => VIOLET,
-            Self::Cam => ORANGE,
-            Self::Fea => RED,
             Self::Inspect => GREEN,
         }
     }
@@ -86,9 +74,6 @@ impl RibbonTab {
             ActiveWorkbench::Modeling => Self::Model,
             ActiveWorkbench::SheetMetal => Self::SheetMetal,
             ActiveWorkbench::Assembly => Self::Assembly,
-            ActiveWorkbench::Drawing => Self::Drawing,
-            ActiveWorkbench::Cam => Self::Cam,
-            ActiveWorkbench::Fea => Self::Fea,
             ActiveWorkbench::Inspect => Self::Inspect,
         }
     }
@@ -98,9 +83,6 @@ impl RibbonTab {
             Self::Model | Self::Surface => ActiveWorkbench::Modeling,
             Self::SheetMetal => ActiveWorkbench::SheetMetal,
             Self::Assembly => ActiveWorkbench::Assembly,
-            Self::Drawing => ActiveWorkbench::Drawing,
-            Self::Cam => ActiveWorkbench::Cam,
-            Self::Fea => ActiveWorkbench::Fea,
             Self::Inspect => ActiveWorkbench::Inspect,
         }
     }
@@ -117,9 +99,6 @@ fn workbench_icon(wb: ActiveWorkbench) -> StudioIcon {
         ActiveWorkbench::Modeling => StudioIcon::WorkspaceDesign,
         ActiveWorkbench::SheetMetal => StudioIcon::SheetMetal,
         ActiveWorkbench::Assembly => StudioIcon::Assembly,
-        ActiveWorkbench::Drawing => StudioIcon::DrawingHlr,
-        ActiveWorkbench::Cam => StudioIcon::CamMill,
-        ActiveWorkbench::Fea => StudioIcon::FeaMesh,
         ActiveWorkbench::Inspect => StudioIcon::MassProps,
     }
 }
@@ -129,9 +108,6 @@ fn workbench_short(wb: ActiveWorkbench) -> &'static str {
         ActiveWorkbench::Modeling => "Design",
         ActiveWorkbench::SheetMetal => "Sheet",
         ActiveWorkbench::Assembly => "Assembly",
-        ActiveWorkbench::Drawing => "Drawing",
-        ActiveWorkbench::Cam => "CAM",
-        ActiveWorkbench::Fea => "FEA",
         ActiveWorkbench::Inspect => "Inspect",
     }
 }
@@ -1365,91 +1341,6 @@ impl StudioApp {
                                                     }
                                                 });
                                             }
-                                            RibbonTab::Drawing => {
-                                                ribbon_group(ui, &theme, None, "4-View HLR Blueprints", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::DrawingHlr, Some(IconAccent::Violet), "4-View HLR", false, "Project Front/Top/Right/Iso Hidden-Line Drawing with Auto Dims & Title Block").clicked() {
-                                                        pending_wb_op = Some("draw_hlr");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Gold), "2D Dim Tool", self.eng.drawing.dim_tool_active, "Place Interactive Point-to-Point 2D Dimensions on the Blueprint Sheet").clicked() {
-                                                        self.eng.drawing.dim_tool_active = !self.eng.drawing.dim_tool_active;
-                                                        if !self.eng.drawing.dim_tool_active {
-                                                            self.eng.drawing.dim_pick_first = None;
-                                                        } else if !self.eng.drawing.views.is_empty() {
-                                                            self.eng.drawing.preview_open = true;
-                                                        }
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ExportFile, Some(IconAccent::Violet), "Export SVG", false, "Export Annotated ISO/ANSI Multi-View Blueprint (.svg)").clicked() {
-                                                        pending_wb_op = Some("draw_svg");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ExportFile, Some(IconAccent::Teal), "Export DXF", false, "Export 5-Layer Production Engineering Sheet (.dxf)").clicked() {
-                                                        pending_wb_op = Some("draw_dxf");
-                                                    }
-                                                });
-                                            }
-                                            RibbonTab::Cam => {
-                                                ribbon_group(ui, &theme, None, "CNC Milling & 3D Printing", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamMill, Some(IconAccent::Orange), "Multi-Op Setup", self.eng.cam.setup_view_open && self.eng.cam.mode != CamSubMode::Additive3DPrint, "Generate Full Multi-Op CNC Setup (Stock + WCS + Gouge Check + Post G-Code)").clicked() {
-                                                        self.eng.cam.setup_view_open = true;
-                                                        self.eng.cam.mode = CamSubMode::Surface3Axis;
-                                                        pending_wb_op = Some("cam_setup");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamPocket, Some(IconAccent::Orange), "2.5D Pocket", !self.eng.cam.setup_view_open && self.eng.cam.mode == CamSubMode::Pocket25D, "Generate 2.5D Pocket Clearing Toolpath").clicked() {
-                                                        self.eng.cam.setup_view_open = false;
-                                                        self.eng.cam.mode = CamSubMode::Pocket25D;
-                                                        pending_wb_op = Some("cam_gen");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CamFiveAxis, Some(IconAccent::Gold), "3+2 5-Axis", !self.eng.cam.setup_view_open && self.eng.cam.mode == CamSubMode::Indexed5Axis, "Generate Indexed 3+2 5-Axis Toolpath").clicked() {
-                                                        self.eng.cam.setup_view_open = false;
-                                                        self.eng.cam.mode = CamSubMode::Indexed5Axis;
-                                                        pending_wb_op = Some("cam_gen");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Print3D, Some(IconAccent::Teal), "3D Print", self.eng.cam.mode == CamSubMode::Additive3DPrint, "Slice B-Rep with Gyroid FDM Infill").clicked() {
-                                                        self.eng.cam.mode = CamSubMode::Additive3DPrint;
-                                                        pending_wb_op = Some("cam_gen");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ExportFile, Some(IconAccent::Blue), "Post G-Code", false, "Export Post-Processed Multi-Op ISO G-Code (.nc / .gcode)").clicked() {
-                                                        pending_wb_op = Some("cam_gcode");
-                                                    }
-                                                });
-                                            }
-                                            RibbonTab::Fea => {
-                                                ribbon_group(ui, &theme, None, "Finite Element & Generative", &mut open_group, &mut open_x, |ui| {
-                                                    let fix_on = self.eng.fea.bc_pick_mode == crate::workbenches::FeaBcPickMode::FixedSupport;
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FeaFixed, Some(IconAccent::Green), "Pick Fixed", fix_on, "Click 3D faces to assign Fixed Support clamps").clicked() {
-                                                        self.eng.fea.bc_pick_mode = if fix_on {
-                                                            crate::workbenches::FeaBcPickMode::None
-                                                        } else {
-                                                            crate::workbenches::FeaBcPickMode::FixedSupport
-                                                        };
-                                                    }
-                                                    let load_on = matches!(
-                                                        self.eng.fea.bc_pick_mode,
-                                                        crate::workbenches::FeaBcPickMode::PressureLoad | crate::workbenches::FeaBcPickMode::ForceLoad
-                                                    );
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FeaLoad, Some(IconAccent::Orange), "Pick Load", load_on, "Click 3D faces to apply Surface Pressure or Force Traction").clicked() {
-                                                        self.eng.fea.bc_pick_mode = if load_on {
-                                                            crate::workbenches::FeaBcPickMode::None
-                                                        } else {
-                                                            crate::workbenches::FeaBcPickMode::PressureLoad
-                                                        };
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FeaMesh, Some(IconAccent::Red), "Static/Modal", self.eng.fea.mode == FeaSubMode::StaticModal, "Solve TET4/TET10 Static Von Mises, Safety Factor & 3 Modal Modes").clicked() {
-                                                        self.eng.fea.mode = FeaSubMode::StaticModal;
-                                                        pending_wb_op = Some("fea_static");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FeaThermal, Some(IconAccent::Orange), "Thermal", self.eng.fea.mode == FeaSubMode::Thermal, "Solve Steady-State 3D Fourier Heat & Coupled Thermo-Mechanical").clicked() {
-                                                        self.eng.fea.mode = FeaSubMode::Thermal;
-                                                        pending_wb_op = Some("fea_thermal");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SimpTopOpt, Some(IconAccent::Red), "SIMP TopOpt", self.eng.fea.mode == FeaSubMode::TopOpt, "Run 3D SIMP Generative Topology Optimization on Active Solid").clicked() {
-                                                        self.eng.fea.mode = FeaSubMode::TopOpt;
-                                                        pending_wb_op = Some("fea_simp");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MeshToBrep, Some(IconAccent::Green), "To B-Rep", false, "Export Taubin-Smoothed SIMP TopOpt as Editable B-Rep Solid").clicked() {
-                                                        pending_wb_op = Some("fea_insert_brep");
-                                                    }
-                                                });
-                                            }
                                             RibbonTab::Inspect => {
                                                 ribbon_group(ui, &theme, None, "Inspection, Mold & Remesh", &mut open_group, &mut open_x, |ui| {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::MassProps, Some(IconAccent::Green), "Mass Props", false, "Compute Exact Volume, Area, Centroid & Inertia").clicked() {
@@ -1830,83 +1721,6 @@ impl StudioApp {
                 }
                 self.export_assembly_step_dialog();
             }
-            "draw_hlr" => {
-                if let Some(body) = target {
-                    let (mat, dens) = crate::workbenches::BOM_MATERIALS
-                        .get(self.eng.assembly.bom_material_idx)
-                        .copied()
-                        .unwrap_or(crate::workbenches::BOM_MATERIALS[0]);
-                    match self.eng.drawing.generate_for_body_annotated(&body, self.eng.unit, mat, dens) {
-                        Ok(msg) => self.set_toast(msg, false),
-                        Err(e) => self.set_toast(e, true),
-                    }
-                } else {
-                    self.set_toast("Create or select a 3D body first", true);
-                }
-            }
-            "draw_svg" => self.export_hlr_dialog(false),
-            "draw_dxf" => self.export_hlr_dialog(true),
-            "cam_setup" => {
-                if let Some(body) = target {
-                    match self.eng.cam.generate_setup_for_body(&body) {
-                        Ok(msg) => self.set_toast(msg, false),
-                        Err(e) => self.set_toast(e, true),
-                    }
-                } else {
-                    self.set_toast("Create or select a 3D body first", true);
-                }
-            }
-            "cam_gen" => {
-                if let Some(body) = target {
-                    match self.eng.cam.generate_for_body(&body) {
-                        Ok(msg) => self.set_toast(msg, false),
-                        Err(e) => self.set_toast(e, true),
-                    }
-                } else {
-                    self.set_toast("Create or select a 3D body first", true);
-                }
-            }
-            "cam_gcode" => self.export_gcode_dialog(),
-            "fea_static" => {
-                if let Some(body) = target {
-                    match self.eng.fea.run_static_and_modal(&body) {
-                        Ok(msg) => self.set_toast(msg, false),
-                        Err(e) => self.set_toast(e, true),
-                    }
-                } else {
-                    self.set_toast("Create or select a 3D body first", true);
-                }
-            }
-            "fea_thermal" => {
-                if let Some(body) = target {
-                    match self.eng.fea.run_thermal(&body) {
-                        Ok(msg) => self.set_toast(msg, false),
-                        Err(e) => self.set_toast(e, true),
-                    }
-                } else {
-                    self.set_toast("Create or select a 3D body first", true);
-                }
-            }
-            "fea_simp" => match self.eng.fea.run_simp_topopt_for_body(target.as_ref()) {
-                Ok(msg) => self.set_toast(msg, false),
-                Err(e) => self.set_toast(e, true),
-            },
-            "fea_insert" => match self.eng.fea.insert_topopt_mesh_into_doc(&mut self.doc) {
-                Ok((id, msg)) => {
-                    self.sync_doc_changed();
-                    self.select_body(id, false);
-                    self.set_toast(msg, false);
-                }
-                Err(e) => self.set_toast(e, true),
-            },
-            "fea_insert_brep" => match self.eng.fea.insert_topopt_as_brep_into_doc(&mut self.doc) {
-                Ok((id, msg)) => {
-                    self.sync_doc_changed();
-                    self.select_body(id, false);
-                    self.set_toast(msg, false);
-                }
-                Err(e) => self.set_toast(e, true),
-            },
             "insp_mass" => {
                 if let Some(body) = target {
                     let msg = self.eng.inspect.compute_mass(&body);
@@ -1982,15 +1796,12 @@ impl StudioApp {
     /// 1-click precision preset chips, axis/plane lock chips, Click-to-Place on canvas, and
     /// crisp keycap hints (`Drag · Shift Fine · Tab Type · Enter OK · Esc Cancel`).
     pub fn show_command_assist_bar(&mut self, ctx: &egui::Context) {
-        let fea_picking = self.eng.workbench == ActiveWorkbench::Fea
-            && self.eng.fea.bc_pick_mode != crate::workbenches::FeaBcPickMode::None;
         if self.sketch.open
             || (self.modal.is_none()
                 && self.gizmo_drag.is_none()
                 && self.create_tool.is_none()
                 && !self.measure.active
-                && !self.box_select_mode
-                && !fea_picking)
+                && !self.box_select_mode)
         {
             return;
         }
@@ -2342,21 +2153,6 @@ impl StudioApp {
                                     .color(theme.text),
                             );
                             if preset_chip(ui, "Done [Esc]", false, GREEN) {
-                                cancel_active = true;
-                            }
-                        } else if fea_picking {
-                            ui.label(
-                                RichText::new("PICK FEA FACE")
-                                    .size(9.6)
-                                    .strong()
-                                    .color(theme.readable_accent(ORANGE)),
-                            );
-                            ui.label(
-                                RichText::new("Click any solid face in the 3D viewport to assign boundary condition")
-                                    .size(9.6)
-                                    .color(theme.text),
-                            );
-                            if preset_chip(ui, "Cancel [Esc]", false, RED) {
                                 cancel_active = true;
                             }
                         }

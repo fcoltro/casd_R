@@ -15,10 +15,7 @@ members = [
     "crates/kernel-sketch",
     "crates/kernel-assembly",
     "crates/kernel-sheetmetal",
-    "crates/kernel-hlr",
     "crates/kernel-mesh",
-    "crates/kernel-cam",
-    "crates/kernel-fea",
     "crates/kernel-sdk",
     "crates/kernel-cli",
     "examples/aether-studio",
@@ -44,10 +41,7 @@ kernel-sdf = { path = "crates/kernel-sdf" }
 kernel-sketch = { path = "crates/kernel-sketch" }
 kernel-assembly = { path = "crates/kernel-assembly" }
 kernel-sheetmetal = { path = "crates/kernel-sheetmetal" }
-kernel-hlr = { path = "crates/kernel-hlr" }
 kernel-mesh = { path = "crates/kernel-mesh" }
-kernel-cam = { path = "crates/kernel-cam" }
-kernel-fea = { path = "crates/kernel-fea" }
 kernel-sdk = { path = "crates/kernel-sdk" }
 
 [workspace.lints.rust]

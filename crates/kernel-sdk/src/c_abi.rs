@@ -31,7 +31,7 @@ pub fn generate_aether_c_header() -> String {
 extern "C" {{
 #endif
 
-/** Opaque handle owning an AetherSession (B-Rep, Class-A NURBS, Sketch, FEA, CAM, Assembly). */
+/** Opaque handle owning an AetherSession (B-Rep, Class-A NURBS, Sketch, Sheet Metal, Assembly). */
 typedef struct AetherSessionHandle AetherSessionHandle;
 
 /** Uniform status code returned by every Aether C-ABI function. */
@@ -61,15 +61,6 @@ typedef struct AetherMassProps {{
     double principal_moments[3];
 }} AetherMassProps;
 
-/** Linear static 3D FEA summary metrics. */
-typedef struct AetherFeaSummary {{
-    uint8_t converged;
-    uint32_t element_count;
-    double max_displacement_m;
-    double max_von_mises_pa;
-    double strain_energy_j;
-}} AetherFeaSummary;
-
 /** Statistical 1D / 3D assembly tolerance stack-up summary metrics. */
 typedef struct AetherToleranceSummary {{
     double nominal_gap;
@@ -80,15 +71,7 @@ typedef struct AetherToleranceSummary {{
     double yield_pct;
 }} AetherToleranceSummary;
 
-/** 3D SIMP generative topology optimization summary metrics. */
-typedef struct AetherTopOptSummary {{
-    double initial_compliance;
-    double final_compliance;
-    double realized_volume_fraction;
-    uint32_t extracted_triangles;
-}} AetherTopOptSummary;
-
-/** Kernel-allocated byte buffer (UTF-8 JSON/STEP/IGES/SVG/DXF/G-Code or binary .aetherb/.3mf/.glb). */
+/** Kernel-allocated byte buffer (UTF-8 JSON/STEP/IGES/SVG/DXF or binary .aetherb/.3mf/.glb). */
 typedef struct AetherOwnedBuffer {{
     uint8_t* data;
     size_t len;
@@ -106,8 +89,8 @@ void aether_buffer_free(AetherOwnedBuffer buf);
 
 /**
  * Executes any AetherSession JSON-RPC command (create_box, boolean_diff, validate_solid,
- * mass_properties, hlr_svg, sheet_metal_unfold, fea_static_bar, cam_pocket_gcode,
- * tolerance_stack, eval_formula, topopt_cantilever, create_fender_pair, align_g3, stats).
+ * mass_properties, sheet_metal_unfold, tolerance_stack, eval_formula, create_fender_pair,
+ * align_g3, stats).
  */
 AetherStatus aether_session_execute_json(
     AetherSessionHandle* session,
@@ -156,22 +139,9 @@ AetherStatus aether_eval_formula(
     double* out_value
 );
 
-AetherStatus aether_run_fea_static_bar(
-    double length_m,
-    double width_m,
-    double traction_pa,
-    AetherFeaSummary* out_summary
-);
-
 AetherStatus aether_run_tolerance_stack(
     uint32_t monte_carlo_samples,
     AetherToleranceSummary* out_summary
-);
-
-AetherStatus aether_run_simp_topopt_cantilever(
-    double target_volume_fraction,
-    uint32_t iterations,
-    AetherTopOptSummary* out_summary
 );
 
 #ifdef __cplusplus
@@ -198,10 +168,8 @@ mod tests {
         assert!(h.contains(r#"extern "C""#));
         assert!(h.contains("typedef struct AetherSessionHandle AetherSessionHandle;"));
         assert!(h.contains("typedef struct AetherMassProps"));
-        assert!(h.contains("typedef struct AetherFeaSummary"));
         assert!(h.contains("typedef struct AetherToleranceSummary"));
-        assert!(h.contains("typedef struct AetherTopOptSummary"));
         assert!(h.contains("aether_session_execute_json"));
-        assert!(h.contains("aether_run_simp_topopt_cantilever"));
+        assert!(h.contains("aether_run_tolerance_stack"));
     }
 }

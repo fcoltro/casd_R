@@ -134,7 +134,7 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "File", name: "Export ISO STEP AP242 (.step)", kbd: "", action: "exp_step" },
     PaletteCmd { cat: "File", name: "Export IGES 5.3 NURBS (.igs)", kbd: "", action: "exp_igs" },
     PaletteCmd { cat: "File", name: "Export 3MF Print Package (.3mf)", kbd: "", action: "exp_3mf" },
-    PaletteCmd { cat: "File", name: "Export 2D Hidden-Line Technical Drawing (.svg)", kbd: "", action: "exp_svg" },
+    PaletteCmd { cat: "File", name: "Export 2D Vector Snapshot (.svg)", kbd: "", action: "exp_svg" },
     PaletteCmd { cat: "File", name: "Export glTF 2.0 (.glb)", kbd: "", action: "exp_glb" },
     PaletteCmd { cat: "File", name: "Export Binary STL (.stl)", kbd: "", action: "exp_stl" },
     PaletteCmd { cat: "File", name: "Export Wavefront OBJ (.obj)", kbd: "", action: "exp_obj" },
@@ -143,10 +143,7 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Workbench", name: "Switch Workbench: Direct & NURBS Modeling", kbd: "Alt+1", action: "wb_model" },
     PaletteCmd { cat: "Workbench", name: "Switch Workbench: Sheet Metal & 2D Nesting", kbd: "Alt+2", action: "wb_sheet" },
     PaletteCmd { cat: "Workbench", name: "Switch Workbench: 3D Assembly & GD&T Tolerance", kbd: "Alt+3", action: "wb_asm" },
-    PaletteCmd { cat: "Workbench", name: "Switch Workbench: 4-View HLR Technical Drawings", kbd: "Alt+4", action: "wb_draw" },
-    PaletteCmd { cat: "Workbench", name: "Switch Workbench: CNC CAM & 3D Printing Slicer", kbd: "Alt+5", action: "wb_cam" },
-    PaletteCmd { cat: "Workbench", name: "Switch Workbench: FEA, Thermal & SIMP TopOpt", kbd: "Alt+6", action: "wb_fea" },
-    PaletteCmd { cat: "Workbench", name: "Switch Workbench: Inspect, Mold, Defeature & Mesh", kbd: "Alt+7", action: "wb_inspect" },
+    PaletteCmd { cat: "Workbench", name: "Switch Workbench: Inspect, Mold, Defeature & Mesh", kbd: "Alt+4", action: "wb_inspect" },
     PaletteCmd { cat: "Params", name: "Open fx Symbolic Formula & Parameter Sheet", kbd: "", action: "toggle_formulas" },
     PaletteCmd { cat: "Params", name: "Open Design Configurations / Part Family Table", kbd: "", action: "toggle_configs" },
     PaletteCmd { cat: "Params", name: "Generate 3-Size Part Family (Compact / Default / Heavy-Duty)", kbd: "", action: "gen_3size_family" },
@@ -525,9 +522,6 @@ impl StudioApp {
             "wb_model" => self.set_workbench(ActiveWorkbench::Modeling),
             "wb_sheet" => self.set_workbench(ActiveWorkbench::SheetMetal),
             "wb_asm" => self.set_workbench(ActiveWorkbench::Assembly),
-            "wb_draw" => self.set_workbench(ActiveWorkbench::Drawing),
-            "wb_cam" => self.set_workbench(ActiveWorkbench::Cam),
-            "wb_fea" => self.set_workbench(ActiveWorkbench::Fea),
             "wb_inspect" => self.set_workbench(ActiveWorkbench::Inspect),
             "toggle_formulas" => self.eng.formulas.open = !self.eng.formulas.open,
             "toggle_configs" => self.eng.configs.open = !self.eng.configs.open,
@@ -2116,7 +2110,7 @@ impl StudioApp {
                             if c[2].button("OBJ").clicked() { self.import_obj_dialog(); }
                             if c[3].button("PLY").clicked() { self.import_ply_dialog(); }
                         });
-                        section_header(ui, "Export Exact CAD & Drawings", None);
+                        section_header(ui, "Export Exact CAD & Vector", None);
                         ui.columns(3, |c| {
                             if soft_button(&mut c[0], ".STEP", TEAL).clicked() { self.export_file_dialog("step"); }
                             if soft_button(&mut c[1], ".IGES", ACCENT).clicked() { self.export_file_dialog("igs"); }
@@ -4432,7 +4426,7 @@ impl StudioApp {
         });
         ui.columns(2, |c| {
             if c[0].button("Rep Colors (T)").clicked() { self.run_action("toggle_rep"); }
-            if c[1].button("2D .SVG Drawing").clicked() { self.export_file_dialog("svg"); }
+            if c[1].button("Export .SVG View").clicked() { self.export_file_dialog("svg"); }
         });
     }
 

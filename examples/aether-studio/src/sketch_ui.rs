@@ -83,7 +83,7 @@ impl SketchTool {
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Select => "Click to select, Shift+Click multi-select, drag points/curves live with GCS",
+            Self::Select => "Click to select · Drag box (L→R Window / R→L Crossing) · Shift adds · Drag points/lines/dims to edit",
             Self::Line => "Click points for continuous chain (click start to close, Esc/RMB finishes; type length + Enter)",
             Self::RectCorner => "Click corner 1, then corner 2 (type W,H + Enter for exact size)",
             Self::RectCenter => "Click center, then corner (type W,H + Enter for exact size)",
@@ -237,6 +237,14 @@ impl SketchSelection {
             && self.arcs.is_empty()
             && self.constraint.is_none()
     }
+
+    pub fn entity_count(&self) -> usize {
+        self.points.len()
+            + self.lines.len()
+            + self.circles.len()
+            + self.arcs.len()
+            + usize::from(self.constraint.is_some())
+    }
 }
 
 /// Active live drag operation inside `SketchTool::Select` or `SketchTool::Dimension`.
@@ -342,6 +350,7 @@ pub struct SketchModalState {
     pub hover_snap: Option<SnapMatch>,
     pub hover_screen: Option<Pos2>,
     pub selection: SketchSelection,
+    pub marquee_drag: Option<(Pos2, Pos2)>,
     drag: Option<SketchDrag>,
 
     // Inline dimension editor & interactive 2-step placement state
@@ -435,6 +444,7 @@ impl Default for SketchModalState {
             hover_snap: None,
             hover_screen: None,
             selection: SketchSelection::default(),
+            marquee_drag: None,
             drag: None,
             pending_dim: None,
             editing_constraint: None,
@@ -631,6 +641,7 @@ impl SketchModalState {
         self.construction_mode = false;
         self.cancel_active_tool();
         self.selection.clear();
+        self.marquee_drag = None;
         self.drag = None;
         self.editing_constraint = None;
         self.editing_dim_screen_pos = None;
@@ -686,6 +697,7 @@ impl SketchModalState {
         self.chain_start_pid = None;
         self.typed_input.clear();
         self.pending_dim = None;
+        self.marquee_drag = None;
         self.drag = None;
     }
 
@@ -2769,9 +2781,17 @@ impl SketchModalState {
                 self.redo();
                 continue;
             }
+            if mods.ctrl && key == egui::Key::A {
+                self.select_all();
+                continue;
+            }
             match key {
                 egui::Key::Escape => {
-                    if !self.tool_pts.is_empty() || self.pending_dim.is_some() || self.drag.is_some() {
+                    if !self.tool_pts.is_empty()
+                        || self.pending_dim.is_some()
+                        || self.drag.is_some()
+                        || self.marquee_drag.is_some()
+                    {
                         self.cancel_active_tool();
                     } else if self.tool != SketchTool::Select {
                         self.set_tool(SketchTool::Select);
@@ -2873,9 +2893,9 @@ impl SketchModalState {
             }
         }
 
-        // Right-click finishes active polyline chain / pending dimension or returns to Select tool
+        // Right-click finishes active polyline chain / pending dimension / marquee or returns to Select tool
         if resp.clicked_by(egui::PointerButton::Secondary) {
-            if !self.tool_pts.is_empty() || self.pending_dim.is_some() {
+            if !self.tool_pts.is_empty() || self.pending_dim.is_some() || self.marquee_drag.is_some() {
                 self.cancel_active_tool();
             } else if self.tool != SketchTool::Select {
                 self.set_tool(SketchTool::Select);
@@ -2892,20 +2912,26 @@ impl SketchModalState {
         }
 
         // Select & Dimension tools: drag placed dimension callouts smoothly to reposition them;
-        // in Select mode also drag vertices, lines, and circle rims with live GCS solving!
+        // in Select mode also drag vertices/lines/circle rims with live GCS solving, or LMB-drag
+        // on empty canvas (or Shift+drag anywhere) for Marquee Box Selection (L→R Window, R→L Crossing)!
         if matches!(self.tool, SketchTool::Select | SketchTool::Dimension) {
             if resp.drag_started_by(egui::PointerButton::Primary)
                 && !mods.alt
                 && let Some(sp) = resp.interact_pointer_pos()
             {
+                let origin = ctx
+                    .input(|i| i.pointer.press_origin())
+                    .unwrap_or(sp);
                 if self.pending_dim.is_none()
-                    && let Some(ci) = self.hit_dimension_callout(sp, vp, rect)
+                    && !mods.shift
+                    && let Some(ci) = self.hit_dimension_callout(origin, vp, rect)
                 {
                     self.drag = Some(SketchDrag::DimensionAnchor { ci });
                     self.selection.clear();
                     self.selection.constraint = Some(ci);
                 } else if self.tool == SketchTool::Select {
-                    if let Some(pid) = self.hit_point(sp, vp, rect)
+                    if !mods.shift
+                        && let Some(pid) = self.hit_point(origin, vp, rect)
                         && pid > 0
                     {
                         self.push_undo();
@@ -2915,13 +2941,19 @@ impl SketchModalState {
                         });
                         self.selection.clear();
                         self.selection.points.push(pid);
-                    } else if let Some(cid) = self.hit_circle(sp, vp, rect) {
+                    } else if !mods.shift
+                        && let Some(cid) = self.hit_circle(origin, vp, rect)
+                    {
                         self.push_undo();
                         self.drag = Some(SketchDrag::CircleRim { cid });
                         self.selection.clear();
                         self.selection.circles.push(cid);
-                    } else if let Some(lid) = self.hit_line(sp, vp, rect)
-                        && let Some(r2) = raw_2d
+                    } else if !mods.shift
+                        && let Some(lid) = self.hit_line(origin, vp, rect)
+                        && let Some(r2) = {
+                            let (ro, rd) = cam.ray(rect, origin);
+                            self.ray_to_2d(ro, rd).or(raw_2d)
+                        }
                     {
                         let l = self.sketch.lines[lid];
                         self.push_undo();
@@ -2933,7 +2965,27 @@ impl SketchModalState {
                         });
                         self.selection.clear();
                         self.selection.lines.push(lid);
+                    } else {
+                        // Empty canvas (or Shift+drag): start 2D Marquee Box Selection!
+                        self.marquee_drag = Some((origin, sp));
                     }
+                }
+            }
+            if let Some((a, cur_b)) = self.marquee_drag {
+                if resp.drag_stopped_by(egui::PointerButton::Primary)
+                    || !ctx.input(|i| i.pointer.primary_down())
+                {
+                    let end = ptr_pos.unwrap_or(cur_b);
+                    self.marquee_drag = None;
+                    if (end - a).length() >= 4.0 {
+                        self.select_in_marquee(vp, rect, a, end, mods.shift);
+                    } else if !mods.shift {
+                        self.selection.clear();
+                    }
+                } else if resp.dragged_by(egui::PointerButton::Primary)
+                    && let Some(cur) = ptr_pos
+                {
+                    self.marquee_drag = Some((a, cur));
                 }
             }
             if resp.dragged_by(egui::PointerButton::Primary)
@@ -3654,7 +3706,9 @@ impl SketchModalState {
             }
 
             // Snap marker & cursor coordinate/dimension readout beside pointer
-            if let Some(sp) = proj(snap.pos) {
+            if self.marquee_drag.is_none()
+                && let Some(sp) = proj(snap.pos)
+            {
                 if let Some(badge) = snap.badge {
                     painter.circle_stroke(sp, 6.5, Stroke::new(1.8, GREEN));
                     let br = Rect::from_min_size(sp + Vec2::new(10.0, -20.0), Vec2::new(badge.len() as f32 * 6.5 + 10.0, 16.0));
@@ -3700,6 +3754,278 @@ impl SketchModalState {
                 }
             }
         }
+
+        // 10. Live 2D Marquee Box Selection rectangle (L→R solid blue Window · R→L dashed green Crossing)
+        if let Some((a, b)) = self.marquee_drag
+            && (b - a).length() >= 2.0
+        {
+            let mrect = Rect::from_two_pos(a, b);
+            let crossing = b.x < a.x;
+            let (col, tag) = if crossing {
+                (GREEN, "CROSSING")
+            } else {
+                (ACCENT, "WINDOW")
+            };
+            let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 30);
+            painter.rect_filled(mrect, CornerRadius::same(2), fill);
+            let stroke = Stroke::new(1.5, col);
+            if crossing {
+                let tl = mrect.left_top();
+                let tr = mrect.right_top();
+                let br = mrect.right_bottom();
+                let bl = mrect.left_bottom();
+                draw_dashed_segment(painter, tl, tr, 6.0, 4.0, stroke);
+                draw_dashed_segment(painter, tr, br, 6.0, 4.0, stroke);
+                draw_dashed_segment(painter, br, bl, 6.0, 4.0, stroke);
+                draw_dashed_segment(painter, bl, tl, 6.0, 4.0, stroke);
+            } else {
+                painter.rect_stroke(mrect, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            }
+            let badge_w = tag.len() as f32 * 6.2 + 10.0;
+            let badge_pos = Pos2::new(
+                mrect.left().max(rect.left() + 4.0),
+                (mrect.top() - 18.0).max(rect.top() + 4.0),
+            );
+            let badge_rect = Rect::from_min_size(badge_pos, Vec2::new(badge_w, 15.0));
+            painter.rect_filled(
+                badge_rect,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(15, 23, 42, 224),
+            );
+            painter.rect_stroke(
+                badge_rect,
+                CornerRadius::same(3),
+                Stroke::new(1.0, col),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                tag,
+                egui::FontId::monospace(8.8),
+                col,
+            );
+        }
+    }
+
+    /// Selects all visible sketch entities (lines, circles, arcs, and free points).
+    pub fn select_all(&mut self) {
+        self.selection.clear();
+        for pid in 1..self.sketch.points.len() {
+            self.selection.points.push(pid);
+        }
+        for (li, l) in self.sketch.lines.iter().enumerate() {
+            if !l.construction || self.show_construction {
+                self.selection.lines.push(li);
+            }
+        }
+        for (ci, c) in self.sketch.circles.iter().enumerate() {
+            if !c.construction || self.show_construction {
+                self.selection.circles.push(ci);
+            }
+        }
+        for ai in 0..self.sketch.arcs.len() {
+            self.selection.arcs.push(ai);
+        }
+        self.status_msg = format!(
+            "Selected all sketch entities ({} lines, {} circles, {} arcs, {} pts)",
+            self.selection.lines.len(),
+            self.selection.circles.len(),
+            self.selection.arcs.len(),
+            self.selection.points.len()
+        );
+    }
+
+    /// Evaluates a 2D screen-space Marquee Box Selection from `a` to `b`:
+    /// - **Left → Right (`b.x >= a.x`)**: **Window Select** — selects entities completely enclosed in the box.
+    /// - **Right → Left (`b.x < a.x`)**: **Crossing Select** — selects entities enclosed in or crossed by the box.
+    ///
+    /// When `additive` is `true` (Shift held), merges newly matched entities into the existing selection.
+    pub fn select_in_marquee(
+        &mut self,
+        vp: &Mat4,
+        rect: Rect,
+        a: Pos2,
+        b: Pos2,
+        additive: bool,
+    ) -> usize {
+        let mrect = Rect::from_two_pos(a, b);
+        let crossing = b.x < a.x;
+        let plane = self.plane;
+        let proj = |p2: DVec2| {
+            let w = plane.origin + plane.x_axis * p2.x + plane.y_axis * p2.y;
+            project_to_screen(w, vp, rect).map(|(sp, _)| sp)
+        };
+
+        if !additive {
+            self.selection.clear();
+        }
+        self.selection.constraint = None;
+
+        let mut hit_lines = Vec::new();
+        for (li, l) in self.sketch.lines.iter().enumerate() {
+            if l.construction && !self.show_construction {
+                continue;
+            }
+            let (Some(sa), Some(sb)) = (
+                proj(self.sketch.points[l.start.0].pos),
+                proj(self.sketch.points[l.end.0].pos),
+            ) else {
+                continue;
+            };
+            let matched = if crossing {
+                segment_intersects_rect(sa, sb, mrect)
+            } else {
+                mrect.contains(sa) && mrect.contains(sb)
+            };
+            if matched {
+                hit_lines.push(li);
+            }
+        }
+
+        let mut hit_circles = Vec::new();
+        for (ci, c) in self.sketch.circles.iter().enumerate() {
+            if c.construction && !self.show_construction {
+                continue;
+            }
+            let cen = self.sketch.points[c.center.0].pos;
+            let n = 24usize;
+            let mut spts = Vec::with_capacity(n);
+            let mut all_ok = true;
+            for k in 0..n {
+                let ang = (k as f64 / n as f64) * TAU;
+                let p2 = cen + DVec2::new(ang.cos() * c.radius, ang.sin() * c.radius);
+                if let Some(sp) = proj(p2) {
+                    spts.push(sp);
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if !all_ok || spts.is_empty() {
+                continue;
+            }
+            let matched = if crossing {
+                (0..spts.len()).any(|k| segment_intersects_rect(spts[k], spts[(k + 1) % spts.len()], mrect))
+            } else {
+                spts.iter().all(|&sp| mrect.contains(sp))
+            };
+            if matched {
+                hit_circles.push(ci);
+            }
+        }
+
+        let mut hit_arcs = Vec::new();
+        for (ai, arc) in self.sketch.arcs.iter().enumerate() {
+            let cen = self.sketch.points[arc.center.0].pos;
+            let pa = self.sketch.points[arc.start.0].pos;
+            let pb = self.sketch.points[arc.end.0].pos;
+            let r = (pa - cen).length();
+            if r < 1e-6 {
+                continue;
+            }
+            let sampled = sample_arc_points(cen, pa, pb, r, arc.ccw, 16);
+            let mut spts = Vec::with_capacity(sampled.len());
+            let mut all_ok = true;
+            for p2 in sampled {
+                if let Some(sp) = proj(p2) {
+                    spts.push(sp);
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if !all_ok || spts.len() < 2 {
+                continue;
+            }
+            let matched = if crossing {
+                spts.windows(2).any(|w| segment_intersects_rect(w[0], w[1], mrect))
+            } else {
+                spts.iter().all(|&sp| mrect.contains(sp))
+            };
+            if matched {
+                hit_arcs.push(ai);
+            }
+        }
+
+        // Merge matched curves into selection
+        for &li in &hit_lines {
+            if !self.selection.lines.contains(&li) {
+                self.selection.lines.push(li);
+            }
+        }
+        for &ci in &hit_circles {
+            if !self.selection.circles.contains(&ci) {
+                self.selection.circles.push(ci);
+            }
+        }
+        for &ai in &hit_arcs {
+            if !self.selection.arcs.contains(&ai) {
+                self.selection.arcs.push(ai);
+            }
+        }
+
+        // Smart Point Selection:
+        // - If no curves matched the marquee box, select all enclosed free points (`pid > 0`) so
+        //   users can easily box-select corner vertices for Coincident / Fix / Symmetry constraints.
+        // - If curves DID match, only include boxed points that are standalone or whose every
+        //   attached curve is also selected, so deleting a single window-selected edge never
+        //   cascades into deleting adjacent unselected edges!
+        let curves_matched = !hit_lines.is_empty() || !hit_circles.is_empty() || !hit_arcs.is_empty();
+        let sel_lines: HashSet<usize> = self.selection.lines.iter().copied().collect();
+        let sel_circs: HashSet<usize> = self.selection.circles.iter().copied().collect();
+        let sel_arcs: HashSet<usize> = self.selection.arcs.iter().copied().collect();
+        let mut hit_pts = Vec::new();
+        for pid in 1..self.sketch.points.len() {
+            let Some(sp) = proj(self.sketch.points[pid].pos) else {
+                continue;
+            };
+            if !mrect.contains(sp) {
+                continue;
+            }
+            if curves_matched {
+                let touches_unselected = self.sketch.lines.iter().enumerate().any(|(li, l)| {
+                    (l.start.0 == pid || l.end.0 == pid) && !sel_lines.contains(&li)
+                }) || self.sketch.circles.iter().enumerate().any(|(ci, c)| {
+                    c.center.0 == pid && !sel_circs.contains(&ci)
+                }) || self.sketch.arcs.iter().enumerate().any(|(ai, arc)| {
+                    (arc.center.0 == pid || arc.start.0 == pid || arc.end.0 == pid)
+                        && !sel_arcs.contains(&ai)
+                });
+                if touches_unselected {
+                    continue;
+                }
+            }
+            hit_pts.push(pid);
+            if !self.selection.points.contains(&pid) {
+                self.selection.points.push(pid);
+            }
+        }
+
+        let total_hits = hit_lines.len() + hit_circles.len() + hit_arcs.len() + hit_pts.len();
+        let mode_lbl = if crossing { "Crossing" } else { "Window" };
+        if total_hits == 0 {
+            self.status_msg = format!(
+                "{mode_lbl} selection: no sketch entities {}",
+                if crossing { "crossed" } else { "enclosed" }
+            );
+        } else {
+            let mut parts = Vec::new();
+            if !hit_lines.is_empty() {
+                parts.push(format!("{} line(s)", hit_lines.len()));
+            }
+            if !hit_circles.is_empty() {
+                parts.push(format!("{} circle(s)", hit_circles.len()));
+            }
+            if !hit_arcs.is_empty() {
+                parts.push(format!("{} arc(s)", hit_arcs.len()));
+            }
+            if !hit_pts.is_empty() {
+                parts.push(format!("{} pt(s)", hit_pts.len()));
+            }
+            self.status_msg = format!("{mode_lbl} selected {}", parts.join(", "));
+        }
+        total_hits
     }
 }
 
@@ -3810,13 +4136,21 @@ pub fn show_sketch_hud(
                                 if soft_button(ui, "Look At (N)", TEAL).clicked() {
                                     st.request_look_at = true;
                                 }
-                                if !st.selection.is_empty()
-                                    && ui
+                                if !st.selection.is_empty() {
+                                    if ui
                                         .small_button(egui::RichText::new("Delete").color(RED))
                                         .on_hover_text("Delete selected sketch entities (Del)")
                                         .clicked()
-                                {
-                                    st.delete_selected();
+                                    {
+                                        st.delete_selected();
+                                    }
+                                    let n_sel = st.selection.entity_count();
+                                    ui.label(
+                                        egui::RichText::new(format!("{n_sel} sel"))
+                                            .monospace()
+                                            .size(9.6)
+                                            .color(theme.readable_accent(ACCENT)),
+                                    );
                                 }
                                 if flat_svg_btn(ui, StudioIcon::FlatRedo, 20.0, false, is_dark, theme.accent, "Sketch Redo (Ctrl+Y)").clicked() {
                                     st.redo();
@@ -3844,7 +4178,7 @@ pub fn show_sketch_hud(
                                         let row = ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 2.0;
                                             let create_tools: [(SketchTool, StudioIcon, Option<IconAccent>, &str, &str); 7] = [
-                                                (SketchTool::Select,     StudioIcon::SelectCursor,  Some(IconAccent::Blue),  "Select",  "Select / Drag Entities (V)"),
+                                                (SketchTool::Select,     StudioIcon::SelectCursor,  Some(IconAccent::Blue),  "Select",  "Select · Drag Box (L→R Window / R→L Crossing) · Drag Entities (V)"),
                                                 (SketchTool::Line,       StudioIcon::LinePoly,      Some(IconAccent::Green), "Line",    "2-Point Line Chain (L)"),
                                                 (SketchTool::RectCorner, StudioIcon::SketchRect,    Some(IconAccent::Green), "Rect",    "2-Point / Center Rectangle (R)"),
                                                 (SketchTool::Circle,     StudioIcon::Circle,        Some(IconAccent::Green), "Circle",  "Center-Radius Circle (C)"),
@@ -4458,6 +4792,47 @@ fn dist_point_to_seg_2d(p: Pos2, a: Pos2, b: Pos2) -> f32 {
         0.0
     };
     (p - (a + v * t)).length()
+}
+
+/// Exact Liang-Barsky 2D segment-vs-axis-aligned-rectangle intersection test.
+fn segment_intersects_rect(a: Pos2, b: Pos2, rect: Rect) -> bool {
+    if rect.contains(a) || rect.contains(b) {
+        return true;
+    }
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    for (p, q) in [
+        (-dx, a.x - rect.min.x),
+        (dx, rect.max.x - a.x),
+        (-dy, a.y - rect.min.y),
+        (dy, rect.max.y - a.y),
+    ] {
+        if p.abs() < 1e-9 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
 }
 
 #[inline]
@@ -5819,6 +6194,108 @@ mod tests {
                 !out.shapes.is_empty(),
                 "ISO sketch drafting dimensions & live preview ({preset:?}) must emit shapes"
             );
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn sketch_2d_marquee_window_and_crossing_selection_and_safe_partial_delete() {
+        let mut st = SketchModalState {
+            open: true,
+            ..SketchModalState::default()
+        };
+        st.set_tool(SketchTool::Select);
+
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let mut cam = Camera::default();
+        cam.look_at_plane(st.plane.origin, st.plane.z_axis, Some(14.0));
+        let vp = cam.view_proj(rect.width() / rect.height());
+        let plane = st.plane;
+        let proj = |p2: DVec2| {
+            let w = plane.origin + plane.x_axis * p2.x + plane.y_axis * p2.y;
+            project_to_screen(w, &vp, rect).unwrap().0
+        };
+
+        // Draw a 4x2 rectangle centered around X in [-2, 2], Y in [-1, 1] + a circle at (3.8, 0) R=0.6
+        st.commit_rectangle(DVec2::new(-2.0, -1.0), DVec2::new(2.0, 1.0), false);
+        st.commit_circle(DVec2::new(3.8, 0.0), None, 0.6);
+        assert_eq!(st.sketch.lines.len(), 4);
+        assert_eq!(st.sketch.circles.len(), 1);
+
+        // 1. L -> R Window Select around ONLY the top horizontal line (Y = +1.0, X in [-2.2, 2.2]):
+        //    Must select ONLY that top line (NOT vertical side lines, NOT shared corner points!)
+        let tl = proj(DVec2::new(-2.3, 1.3));
+        let br = proj(DVec2::new(2.3, 0.7));
+        assert!(br.x > tl.x, "Window drag must go left-to-right");
+        let hits_win = st.select_in_marquee(&vp, rect, tl, br, false);
+        assert_eq!(hits_win, 1, "Window around top edge must match exactly 1 line, got status: {}", st.status_msg);
+        assert_eq!(st.selection.lines.len(), 1);
+        assert!(st.selection.circles.is_empty());
+        assert!(
+            st.selection.points.is_empty(),
+            "Shared corner endpoints of unselected adjacent lines must NOT be auto-selected"
+        );
+
+        // 2. R -> L Crossing Select slicing vertically through BOTH horizontal edges (X in [-0.4, 0.4], Y in [-1.5, 1.5]):
+        //    Must select BOTH top and bottom horizontal lines without either endpoint inside the box!
+        let cr_start = proj(DVec2::new(0.4, 1.5));
+        let cr_end = proj(DVec2::new(-0.4, -1.5));
+        assert!(cr_end.x < cr_start.x, "Crossing drag must go right-to-left");
+        let hits_cross = st.select_in_marquee(&vp, rect, cr_start, cr_end, false);
+        assert_eq!(hits_cross, 2, "Crossing slice must match both horizontal lines");
+        assert_eq!(st.selection.lines.len(), 2);
+
+        // 3. Shift + Crossing Select touching only the left rim of the circle at (3.8, 0) adds the circle!
+        let c_start = proj(DVec2::new(3.5, 0.9));
+        let c_end = proj(DVec2::new(2.9, -0.9));
+        assert!(c_end.x < c_start.x);
+        let hits_add = st.select_in_marquee(&vp, rect, c_start, c_end, true);
+        assert_eq!(hits_add, 1, "Crossing touching circle rim must select circle");
+        assert_eq!(st.selection.lines.len(), 2, "Additive Shift marquee must keep previous lines");
+        assert_eq!(st.selection.circles, vec![0]);
+
+        // 4. L -> R Window Select strictly around ONLY the top-left corner vertex (-2, 1):
+        //    No curves are enclosed, so the smart rule selects that vertex!
+        let v_tl = proj(DVec2::new(-2.25, 1.25));
+        let v_br = proj(DVec2::new(-1.75, 0.75));
+        let hits_pt = st.select_in_marquee(&vp, rect, v_tl, v_br, false);
+        assert_eq!(hits_pt, 1, "Window tightly around 1 corner vertex must select that point");
+        assert_eq!(st.selection.points.len(), 1);
+        assert!(st.selection.lines.is_empty());
+
+        // 5. Deleting a single Window-selected top edge leaves the remaining 3 rectangle lines intact!
+        st.select_in_marquee(&vp, rect, tl, br, false);
+        assert_eq!(st.selection.lines.len(), 1);
+        st.delete_selected();
+        assert_eq!(
+            st.sketch.lines.len(),
+            3,
+            "Deleting 1 window-selected edge must leave the other 3 rectangle edges intact"
+        );
+
+        // 6. Full Window Select over entire sketch selects all remaining curves & points cleanly
+        let all_tl = proj(DVec2::new(-3.0, 2.0));
+        let all_br = proj(DVec2::new(5.0, -2.0));
+        st.select_in_marquee(&vp, rect, all_tl, all_br, false);
+        assert_eq!(st.selection.lines.len(), 3);
+        assert_eq!(st.selection.circles.len(), 1);
+        assert!(st.selection.points.len() >= 4);
+
+        // 7. Live Marquee overlay paints cleanly for both Window (L->R) and Crossing (R->L) modes
+        let ctx = egui::Context::default();
+        let theme = StudioTheme::for_preset(crate::theme::ThemePreset::DarkSlate);
+        for drag in [(all_tl, all_br), (cr_start, cr_end)] {
+            st.marquee_drag = Some(drag);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    st.paint_viewport_overlay(ui.painter(), &vp, rect, &theme);
+                },
+            );
+            assert!(!out.shapes.is_empty(), "Marquee overlay must emit painted shapes");
             out.textures_delta.clear();
         }
     }

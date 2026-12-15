@@ -4,21 +4,15 @@ use std::fmt;
 
 use kernel_assembly::{ToleranceDimension, analyze_tolerance_stack};
 use kernel_brep::{BRep, BooleanOp, FeatureId, ManifoldReport, SolidId, boolean_op};
-use kernel_cam::{CamConfig, ToolGeometry, export_toolpath_gcode, generate_25d_pocket_toolpath};
 use kernel_class_a::{
     Continuity, SurfaceAlignOptions, SurfaceSeamReport, align_bezier_surface,
     measure_surface_seam,
 };
-use kernel_fea::{
-    FixedSupport, IsotropicMaterial, SimpConfig, consistent_traction_forces, generate_box_tet_mesh,
-    run_simp_topology_optimization, solve_linear_static,
-};
 use kernel_geom::{BezierSurface, EdgeSide};
-use kernel_hlr::{OrthoCamera, ProjectionView, compute_hlr_brep, export_hlr_svg};
 use kernel_io::{
     StepImportResult, export_bezier_surfaces_step, export_brep_solid_step, import_step_ap242,
 };
-use kernel_math::{DVec2, DVec3};
+use kernel_math::DVec3;
 use kernel_mesh::compute_brep_mass_properties;
 use kernel_sheetmetal::{
     BendDirection, EdgeFlangeSpec, FlangeEdge, SheetMetalParams, SheetMetalPart,
@@ -258,29 +252,6 @@ impl AetherSession {
                     mp.principal_moments[2],
                 ))
             }
-            "hlr_svg" => {
-                let s = extract_json_u64(cmd, "solid")
-                    .ok_or_else(|| SdkError::InvalidCommand("missing \"solid\"".into()))?;
-                let sid = *self
-                    .solids
-                    .get(&SolidHandle(s))
-                    .ok_or(SdkError::InvalidHandle(s))?;
-                let view_str = extract_json_str(cmd, "view").unwrap_or_else(|| "iso".into());
-                let view = match view_str.as_str() {
-                    "top" => ProjectionView::Top,
-                    "front" => ProjectionView::Front,
-                    "right" => ProjectionView::Right,
-                    _ => ProjectionView::Isometric,
-                };
-                let drawing = compute_hlr_brep(&self.brep, sid, &OrthoCamera::preset(view));
-                let svg = export_hlr_svg(&drawing, 800.0, 600.0);
-                Ok(format!(
-                    r#"{{"ok":true,"visible_edges":{},"hidden_edges":{},"svg_bytes":{}}}"#,
-                    drawing.visible_count(),
-                    drawing.hidden_count(),
-                    svg.len()
-                ))
-            }
             "sheet_metal_unfold" => {
                 let width = extract_json_f64(cmd, "width").unwrap_or(40.0);
                 let length = extract_json_f64(cmd, "length").unwrap_or(25.0);
@@ -316,74 +287,6 @@ impl AetherSession {
                     dxf.len()
                 ))
             }
-            "fea_static_bar" => {
-                let length = extract_json_f64(cmd, "length").unwrap_or(1.0);
-                let width = extract_json_f64(cmd, "width").unwrap_or(0.1);
-                let traction_pa = extract_json_f64(cmd, "traction_pa").unwrap_or(10.0e6);
-                let mesh = generate_box_tet_mesh(DVec3::ZERO, DVec3::new(length, width, width), 6, 2, 2);
-                let supports: Vec<FixedSupport> = mesh
-                    .nodes_where(|p| p.x < 1e-9)
-                    .into_iter()
-                    .map(FixedSupport::clamp_all)
-                    .collect();
-                let forces = consistent_traction_forces(
-                    &mesh,
-                    |p| (p.x - length).abs() < 1e-9,
-                    DVec3::new(traction_pa, 0.0, 0.0),
-                );
-                let res = solve_linear_static(
-                    &mesh,
-                    IsotropicMaterial::STRUCTURAL_STEEL,
-                    &supports,
-                    &forces,
-                )
-                .map_err(|e| SdkError::OperationFailed(e.to_string()))?;
-                Ok(format!(
-                    r#"{{"ok":true,"converged":{},"elements":{},"max_displacement":{:.6e},"max_von_mises":{:.6e}}}"#,
-                    res.converged,
-                    mesh.tets.len(),
-                    res.max_displacement,
-                    res.max_von_mises
-                ))
-            }
-            "cam_pocket_gcode" => {
-                let width = extract_json_f64(cmd, "width").unwrap_or(30.0);
-                let height = extract_json_f64(cmd, "height").unwrap_or(20.0);
-                let depth = extract_json_f64(cmd, "depth").unwrap_or(4.0).abs();
-                let tool_r = extract_json_f64(cmd, "tool_r").unwrap_or(2.0);
-                let pocket = vec![
-                    DVec2::new(0.0, 0.0),
-                    DVec2::new(width, 0.0),
-                    DVec2::new(width, height),
-                    DVec2::new(0.0, height),
-                ];
-                let tool = ToolGeometry::FlatEndMill {
-                    radius: tool_r,
-                    flute_length: depth * 2.0 + 4.0,
-                };
-                let cfg = CamConfig {
-                    stepdown: (depth * 0.5).max(0.5),
-                    stepover: tool_r * 1.4,
-                    ..CamConfig::default()
-                };
-                let tp = generate_25d_pocket_toolpath(
-                    "rpc_pocket",
-                    &pocket,
-                    &[],
-                    0.0,
-                    -depth,
-                    tool,
-                    cfg,
-                );
-                let gcode = export_toolpath_gcode(&tp, cfg);
-                Ok(format!(
-                    r#"{{"ok":true,"cut_length":{:.3},"move_count":{},"gcode_lines":{},"gcode_bytes":{}}}"#,
-                    tp.total_cut_length,
-                    tp.moves.len(),
-                    gcode.lines().count(),
-                    gcode.len()
-                ))
-            }
             "tolerance_stack" => {
                 let samples = extract_json_u64(cmd, "samples").unwrap_or(4000) as usize;
                 let seed = extract_json_u64(cmd, "seed").unwrap_or(42);
@@ -409,41 +312,6 @@ impl AetherSession {
                 let val = eval_formula(&expr, &HashMap::new())
                     .map_err(|e| SdkError::OperationFailed(e.to_string()))?;
                 Ok(format!(r#"{{"ok":true,"value":{val:.12}}}"#))
-            }
-            "topopt_cantilever" => {
-                let vol_frac = extract_json_f64(cmd, "vol_frac").unwrap_or(0.40);
-                let iters = extract_json_u64(cmd, "iters").unwrap_or(8) as usize;
-                let (nx, ny, nz) = (8, 3, 3);
-                let cfg = SimpConfig {
-                    volume_fraction: vol_frac,
-                    iterations: iters,
-                    ..SimpConfig::default()
-                };
-                let top = run_simp_topology_optimization(
-                    nx,
-                    ny,
-                    nz,
-                    DVec3::ZERO,
-                    DVec3::new(8.0, 3.0, 3.0),
-                    |ix, _, _| ix == 0,
-                    |ix, _, iz| {
-                        if ix == nx && iz == 0 {
-                            Some(DVec3::new(0.0, 0.0, -1.0))
-                        } else {
-                            None
-                        }
-                    },
-                    cfg,
-                )
-                .map_err(|e| SdkError::OperationFailed(e.to_string()))?;
-                let mesh = top.extract_smooth_mesh(0.5, 16, 8, 8);
-                Ok(format!(
-                    r#"{{"ok":true,"initial_compliance":{:.6},"final_compliance":{:.6},"realized_volume_fraction":{:.6},"mesh_triangles":{}}}"#,
-                    top.initial_compliance,
-                    top.final_compliance,
-                    top.realized_volume_fraction,
-                    mesh.triangles.len()
-                ))
             }
             "create_fender_pair" => {
                 let make = |x_off: f64, du: usize, crown: f64| {
@@ -601,29 +469,12 @@ mod tests {
             .unwrap();
         assert!(r_mp.contains(r#""volume":48.000000"#) && r_mp.contains(r#""mass":120.000000"#));
 
-        let r_hlr = sess
-            .execute_json(r#"{"op":"hlr_svg","solid":1,"view":"iso"}"#)
-            .unwrap();
-        assert!(r_hlr.contains(r#""ok":true"#) && r_hlr.contains(r#""visible_edges""#));
-
         let r_sm = sess
             .execute_json(
                 r#"{"op":"sheet_metal_unfold","width":40,"length":25,"thickness":2,"flange_len":14}"#,
             )
             .unwrap();
         assert!(r_sm.contains(r#""bend_count":1"#) && r_sm.contains(r#""dxf_bytes""#));
-
-        let r_fea = sess
-            .execute_json(r#"{"op":"fea_static_bar","length":1.0,"width":0.1,"traction_pa":1e7}"#)
-            .unwrap();
-        assert!(r_fea.contains(r#""converged":true"#));
-
-        let r_cam = sess
-            .execute_json(
-                r#"{"op":"cam_pocket_gcode","width":30,"height":20,"depth":4,"tool_r":2}"#,
-            )
-            .unwrap();
-        assert!(r_cam.contains(r#""ok":true"#) && r_cam.contains(r#""gcode_lines""#));
 
         let r_tol = sess
             .execute_json(r#"{"op":"tolerance_stack","samples":2000}"#)
@@ -634,10 +485,5 @@ mod tests {
             .execute_json(r#"{"op":"eval_formula","expr":"sqrt(3^2 + 4^2) * cos(rad(60))"}"#)
             .unwrap();
         assert!(r_expr.contains(r#""value":2.500000000000"#));
-
-        let r_top = sess
-            .execute_json(r#"{"op":"topopt_cantilever","vol_frac":0.4,"iters":8}"#)
-            .unwrap();
-        assert!(r_top.contains(r#""ok":true"#) && r_top.contains(r#""mesh_triangles""#));
     }
 }
