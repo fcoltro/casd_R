@@ -2955,7 +2955,7 @@ impl StudioApp {
                         if ui
                             .add_sized(Vec2::new(if compact_nav { 30.0 } else { 36.0 }, 24.0), box_btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Toggle Marquee Box Select (V) — L→R Window / R→L Crossing (or Ctrl+LMB anytime)")
+                            .on_hover_text("Lock Marquee Box Select (V) — LMB Drag already box-selects off gizmos (L→R Window / R→L Crossing); MMB Drag orbits")
                             .clicked()
                         {
                             self.run_action("box_select");

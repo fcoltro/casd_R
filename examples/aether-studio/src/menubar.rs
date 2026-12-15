@@ -57,11 +57,12 @@ impl StudioApp {
                         );
                         c[0].add_space(3.0);
                         for (k, v) in [
-                            ("LMB / MMB", "Orbit 3D Camera"),
-                            ("RMB / Alt+LMB", "Pan 3D Camera"),
+                            ("LMB Click / Drag", "Select / Box Select (L→R Win, R→L Cross)"),
+                            ("MMB Drag", "Orbit 3D Camera (or Alt+LMB)"),
+                            ("RMB / Shift+MMB", "Pan 3D Camera"),
                             ("Scroll Wheel", "Smooth Zoom"),
                             ("/ · Home · ⇧F", "Frame Scene / Selection (or MMB×2)"),
-                            ("Ctrl+LMB / V", "Box Select (L→R Win / R→L Cross)"),
+                            ("V", "Box Select Lock (Ignore Gizmos)"),
                             ("M / N", "3D Caliper Measure / Toggle 3D Snaps"),
                             ("2×Click 3D", "Face Push/Pull · Edge Bevel · Body Fit"),
                             ("Click Gizmo", "Type Exact Value (Drag for Freehand)"),

@@ -495,9 +495,9 @@ impl StudioApp {
                 self.box_select_mode = !self.box_select_mode;
                 self.set_toast(
                     if self.box_select_mode {
-                        "Box Select ON (V) — Drag L→R Window / R→L Crossing"
+                        "Box Select Lock ON (V) — LMB Drag ignores gizmos (L→R Window / R→L Crossing)"
                     } else {
-                        "Box Select OFF"
+                        "Box Select Lock OFF (LMB Drag box-selects off gizmos · MMB orbits)"
                     },
                     false,
                 );

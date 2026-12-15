@@ -2674,16 +2674,18 @@ impl StudioApp {
                 Some(CreateTool::Box | CreateTool::Cylinder | CreateTool::Sphere)
             )
         {
-            if resp.dragged() {
+            if resp.dragged_by(egui::PointerButton::Secondary)
+                || (resp.dragged_by(egui::PointerButton::Middle) && mods.shift)
+                || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt && mods.shift)
+            {
                 let d = resp.drag_delta();
-                if resp.dragged_by(egui::PointerButton::Secondary)
-                    || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt)
-                    || (resp.dragged_by(egui::PointerButton::Middle) && mods.shift)
-                {
-                    self.cam.pan(d.x, d.y);
-                } else {
-                    self.cam.orbit(d.x, d.y);
-                }
+                self.cam.pan(d.x, d.y);
+                return;
+            } else if resp.dragged_by(egui::PointerButton::Middle)
+                || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt)
+            {
+                let d = resp.drag_delta();
+                self.cam.orbit(d.x, d.y);
                 return;
             }
             if resp.hovered()
@@ -2734,46 +2736,12 @@ impl StudioApp {
             return;
         }
 
-        // Window (L->R) / Crossing (R->L) Marquee Box Selection (`V` mode or `Ctrl+LMB Drag`)
-        if (self.box_select_mode || mods.ctrl)
+        // 1. Multi-Mode 3D Gizmo Drag Start (prioritized on LMB drag unless Box-Select lock `V`/`Ctrl` is active)
+        if !self.box_select_mode
+            && !mods.ctrl
+            && !mods.alt
+            && self.marquee_drag.is_none()
             && resp.drag_started_by(egui::PointerButton::Primary)
-            && !mods.alt
-            && let Some(pos) = ptr_pos
-        {
-            self.context_menu_pos = None;
-            self.marquee_drag = Some((pos, pos));
-        }
-        if let Some((_start, end)) = &mut self.marquee_drag {
-            if let Some(pos) = ptr_pos {
-                *end = pos;
-            }
-            if resp.drag_stopped() {
-                let (a, b) = self.marquee_drag.take().unwrap();
-                let hits = select_bodies_in_marquee(&self.doc, &self.last_vp, rect, a, b);
-                let mode_name = if b.x < a.x { "Crossing" } else { "Window" };
-                if mods.shift {
-                    for id in hits {
-                        if !self.selected_ids.contains(&id) {
-                            self.selected_ids.push(id);
-                        }
-                    }
-                } else {
-                    self.selected_ids = hits;
-                }
-                self.picked_face = None;
-                self.picked_edges = None;
-                self.picked_cv = None;
-                self.set_toast(
-                    format!("{mode_name} selected {} body(s)", self.selected_ids.len()),
-                    false,
-                );
-            }
-            return;
-        }
-
-        // Multi-Mode 3D Gizmo Drag Start / Update / Commit
-        if resp.drag_started_by(egui::PointerButton::Primary)
-            && !mods.alt
             && let Some(pos) = ptr_pos
         {
             let handles = self.active_gizmo_handles();
@@ -2805,6 +2773,56 @@ impl StudioApp {
                 });
             }
         }
+
+        // 2. Direct LMB Drag -> Window (L->R) / Crossing (R->L) Marquee Box Selection!
+        if self.gizmo_drag.is_none()
+            && !mods.alt
+            && (resp.drag_started_by(egui::PointerButton::Primary)
+                || (self.marquee_drag.is_none() && resp.dragged_by(egui::PointerButton::Primary)))
+            && let Some(pos) = ptr_pos
+        {
+            self.open_popover = None;
+            self.open_ribbon_group = None;
+            self.context_menu_pos = None;
+            let start = ctx.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+            self.marquee_drag = Some((start, pos));
+        }
+        if let Some((_start, end)) = &mut self.marquee_drag {
+            if let Some(pos) = ptr_pos {
+                *end = pos;
+            }
+            if resp.drag_stopped() {
+                let (a, b) = self.marquee_drag.take().unwrap();
+                if (b - a).length() >= 4.0 {
+                    let hits = select_bodies_in_marquee(&self.doc, &self.last_vp, rect, a, b);
+                    let mode_name = if b.x < a.x { "Crossing" } else { "Window" };
+                    if mods.shift {
+                        for id in hits {
+                            if !self.selected_ids.contains(&id) {
+                                self.selected_ids.push(id);
+                            }
+                        }
+                    } else {
+                        self.selected_ids = hits;
+                    }
+                    self.picked_face = None;
+                    self.picked_edges = None;
+                    self.picked_cv = None;
+                    self.set_toast(
+                        format!("{mode_name} selected {} body(s)", self.selected_ids.len()),
+                        false,
+                    );
+                    return;
+                } else if !resp.clicked_by(egui::PointerButton::Primary) {
+                    self.handle_viewport_click(rect, b, mods.shift);
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+
+        // 3. Active Multi-Mode 3D Gizmo Drag Update / Commit
         if self.gizmo_drag.is_some() {
             let mut live_msg: Option<String> = None;
             let mut live_snap: Option<MeasurePoint> = None;
@@ -3091,16 +3109,19 @@ impl StudioApp {
             self.hover_edge = None;
         }
 
-        // Camera Orbit (LMB drag / MMB drag) & Pan (RMB drag / Alt+LMB / Shift+MMB)
+        // Camera Orbit (MMB drag / Alt+LMB fallback) & Pan (RMB drag / Shift+MMB / Alt+Shift+LMB)
         if resp.dragged() {
-            self.context_menu_pos = None;
             let d = resp.drag_delta();
             if resp.dragged_by(egui::PointerButton::Secondary)
-                || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt)
                 || (resp.dragged_by(egui::PointerButton::Middle) && mods.shift)
+                || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt && mods.shift)
             {
+                self.context_menu_pos = None;
                 self.cam.pan(d.x, d.y);
-            } else {
+            } else if resp.dragged_by(egui::PointerButton::Middle)
+                || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt)
+            {
+                self.context_menu_pos = None;
                 self.cam.orbit(d.x, d.y);
             }
         }
@@ -3766,9 +3787,9 @@ impl StudioApp {
                     self.box_select_mode = !self.box_select_mode;
                     self.set_toast(
                         if self.box_select_mode {
-                            "Box Select ON (V) — Drag L→R Window / R→L Crossing (or hold Ctrl+LMB anytime)"
+                            "Box Select Lock ON (V) — LMB Drag ignores gizmos (L→R Window / R→L Crossing)"
                         } else {
-                            "Box Select OFF (Orbit mode)"
+                            "Box Select Lock OFF (LMB Drag still box-selects off gizmos · MMB orbits)"
                         },
                         false,
                     );
@@ -7470,5 +7491,73 @@ mod tests {
             app.insp_height = None;
             app.insp_width = None;
         }
+
+        // 7. Verify LMB Drag -> Marquee Box Select (no camera orbit) & MMB Drag -> Camera Orbit!
+        app.selected_ids.clear();
+        app.box_select_mode = false;
+        let yaw_before = app.cam.yaw;
+        let pitch_before = app.cam.pitch;
+        let run_vp_frame = |app: &mut StudioApp, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let c = ui.ctx().clone();
+                    egui::CentralPanel::no_frame().show(ui, |ui| {
+                        let r = ui.max_rect();
+                        let resp = ui.allocate_rect(r, Sense::click_and_drag());
+                        app.handle_viewport_input(&c, r, &resp);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        };
+        // Warm up CentralPanel viewport rect so egui registers its hit-test area before pointer press
+        run_vp_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(200.0, 200.0))]);
+        run_vp_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(200.0, 200.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_vp_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(340.0, 320.0))]);
+        assert!(app.marquee_drag.is_some(), "LMB drag on canvas must start marquee box selection");
+        assert!(
+            (app.cam.yaw - yaw_before).abs() < 1e-6 && (app.cam.pitch - pitch_before).abs() < 1e-6,
+            "LMB drag must NOT orbit the camera"
+        );
+        run_vp_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(340.0, 320.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.marquee_drag.is_none());
+
+        // MMB drag must orbit the 3D camera directly
+        run_vp_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(500.0, 400.0))]);
+        run_vp_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(500.0, 400.0),
+                button: egui::PointerButton::Middle,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_vp_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(620.0, 430.0))]);
+        assert!(
+            (app.cam.yaw - yaw_before).abs() > 0.05,
+            "MMB drag must orbit the 3D camera directly"
+        );
     }
 }
