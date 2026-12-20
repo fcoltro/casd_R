@@ -11,6 +11,7 @@ mod menubar;
 mod panels;
 mod project_io;
 mod ribbon;
+mod sketch_import;
 mod sketch_ui;
 mod svg_icons;
 mod theme;
@@ -25,7 +26,7 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Aether Studio — Pure-Rust CAD / CAE / CAM")
+            .with_title("Aether Studio — Pure-Rust Parametric & Direct CAD")
             .with_inner_size([1480.0, 920.0])
             .with_min_inner_size([1024.0, 640.0])
             .with_active(true),

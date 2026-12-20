@@ -24,7 +24,7 @@ use kernel_sdk::{
 };
 use kernel_sheetmetal::{BendDirection, FlangeEdge};
 use kernel_sketch::{
-    Arc2, Circle2, Circle2Id, Constraint2D, Line2, Line2Id, Point2, Point2Id, Sketch2D,
+    Arc2, Circle2, Circle2Id, Constraint2D, Line2, Line2Id, Point2, Point2Id, Sketch2D, Spline2,
 };
 use kernel_subd::SubdControlNet;
 
@@ -2197,6 +2197,18 @@ fn write_opt_sketch_snapshot(w: &mut BinWriter, snap: Option<&SketchSnapshot>) {
     }
     w.usize_slice(&s.projected_lines);
     w.usize_slice(&s.projected_circles);
+    if !sk.splines.is_empty() {
+        w.u32(0x5350_4C32); // "SPL2" optional backward-compatible trailing 2D B-splines block
+        w.u32(sk.splines.len() as u32);
+        for sp in &sk.splines {
+            w.u32(sp.control_points.len() as u32);
+            for &pid in &sp.control_points {
+                w.u32(pid.0 as u32);
+            }
+            w.bool(sp.closed);
+            w.bool(sp.construction);
+        }
+    }
 }
 
 fn read_opt_sketch_snapshot(r: &mut BinReader<'_>) -> Result<Option<SketchSnapshot>, String> {
@@ -2321,6 +2333,25 @@ fn read_opt_sketch_snapshot(r: &mut BinReader<'_>) -> Result<Option<SketchSnapsh
     }
     let projected_lines = r.usize_vec()?;
     let projected_circles = r.usize_vec()?;
+    if r.pos + 4 <= r.buf.len() && r.buf[r.pos..r.pos + 4] == 0x5350_4C32u32.to_le_bytes() {
+        let _magic = r.u32()?;
+        let spn = r.u32()? as usize;
+        sk.splines.reserve(spn.min(1024));
+        for _ in 0..spn {
+            let ncp = r.u32()? as usize;
+            let mut control_points = Vec::with_capacity(ncp.min(512));
+            for _ in 0..ncp {
+                control_points.push(Point2Id(r.u32()? as usize));
+            }
+            let closed = r.bool()?;
+            let construction = r.bool()?;
+            sk.splines.push(Spline2 {
+                control_points,
+                closed,
+                construction,
+            });
+        }
+    }
     Ok(Some(SketchSnapshot {
         sketch: sk,
         dim_exprs,
