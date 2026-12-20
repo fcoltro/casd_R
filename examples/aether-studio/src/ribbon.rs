@@ -138,6 +138,7 @@ pub(crate) fn icon_for_history_op(op: &str) -> StudioIcon {
         "chamfer_edges" => StudioIcon::Chamfer,
         "shell" => StudioIcon::Shell,
         "draft_face" => StudioIcon::Draft,
+        "hole_wizard" => StudioIcon::Hole,
         "boolean" => StudioIcon::BooleanCut,
         "plane_cut" => StudioIcon::PlaneCut,
         "translate" | "move_cv" => StudioIcon::Move,
@@ -1195,6 +1196,9 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::PushPull, Some(IconAccent::Blue), "Push/Pull", false, "Direct Face Push / Pull (E)").clicked() {
                                                         pending_action = Some("push_pull");
                                                     }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Hole, Some(IconAccent::Orange), "Hole", self.create_tool == Some(CreateTool::HoleWizard), "Parametric Hole Wizard (Simple / Counterbore / Countersink / Thru-All)").clicked() {
+                                                        pending_tool = Some(CreateTool::HoleWizard);
+                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::BooleanCut, Some(IconAccent::Orange), "Combine", false, "Boolean Difference A \\ B (Q)").clicked() {
                                                         pending_action = Some("bool_diff");
                                                     }
@@ -1524,7 +1528,10 @@ impl StudioApp {
                             if dropdown_cmd_row(ui, theme, StudioIcon::PushPull, "Push / Pull Face", "E") {
                                 *pending_action = Some("push_pull");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Draft, "Draft / Taper Face (+5°)", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Hole, "Parametric Hole Wizard", "") {
+                                *pending_tool = Some(CreateTool::HoleWizard);
+                            }
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Draft, "Draft / Taper Face (Interactive)", "") {
                                 *pending_action = Some("draft_face");
                             }
                             if dropdown_cmd_row(ui, theme, StudioIcon::Shell, "Shell / Hollow Solid", "O") {
@@ -1972,6 +1979,28 @@ impl StudioApp {
                                     }
                                     ui.label(RichText::new("Enter apply").size(9.4).color(theme.muted));
                                 }
+                                ModalKind::Draft { pull_axis, angle_deg, .. } => {
+                                    ui.label(
+                                        RichText::new("DRAFT")
+                                            .size(9.2)
+                                            .strong()
+                                            .color(theme.readable_accent(GOLD)),
+                                    );
+                                    for a in [1.0_f64, 2.0, 5.0, 10.0, 15.0] {
+                                        let lbl = format!("{a:.0}°");
+                                        if preset_chip(ui, &lbl, (*angle_deg - a).abs() < 0.2, GOLD) {
+                                            *angle_deg = a;
+                                        }
+                                    }
+                                    if preset_chip(ui, "±Flip", false, theme.accent) {
+                                        *angle_deg = -*angle_deg;
+                                    }
+                                    for ax in [ModalAxis::X, ModalAxis::Y, ModalAxis::Z] {
+                                        if preset_chip(ui, ax.label(), *pull_axis == ax, TEAL) {
+                                            *pull_axis = ax;
+                                        }
+                                    }
+                                }
                                 ModalKind::ExtrudeCurve { depth, .. } => {
                                     ui.label(
                                         RichText::new("DEPTH")
@@ -2029,6 +2058,9 @@ impl StudioApp {
                                 GizmoKind::ScaleUniform { .. } => "DRAG UNIFORM SCALE".into(),
                                 GizmoKind::PushPullFace => format!("DRAG PUSH/PULL #{}", gd.handle.face_index),
                                 GizmoKind::EdgeBevel { .. } => "DRAG EDGE FILLET (+) / CHAMFER (−)".into(),
+                                GizmoKind::ExtrudeCurve => "DRAG EXTRUDE CURVE DEPTH".into(),
+                                GizmoKind::HoleDepth => "DRAG HOLE DEPTH".into(),
+                                GizmoKind::HoleDiameter => "DRAG HOLE BORE Ø".into(),
                             };
                             ui.label(
                                 RichText::new(label)
@@ -2054,6 +2086,7 @@ impl StudioApp {
                                 CreateTool::Mirror => "MIRROR BODY",
                                 CreateTool::PlaneCut => "PLANE CUT / SPLIT",
                                 CreateTool::Array => "LINEAR / RADIAL PATTERN",
+                                CreateTool::HoleWizard => "HOLE WIZARD",
                                 _ => "ACTIVE TOOL",
                             };
                             ui.label(
@@ -2107,6 +2140,19 @@ impl StudioApp {
                                         self.params.array_radial = false;
                                     }
                                     if preset_chip(ui, "✓ Pattern", true, GREEN) {
+                                        apply_create_now = true;
+                                    }
+                                }
+                                CreateTool::HoleWizard => {
+                                    for (k, lbl) in [("simple", "Simple"), ("counterbore", "CBore"), ("countersink", "CSink")] {
+                                        if preset_chip(ui, lbl, self.params.hole_type == k, ORANGE) {
+                                            self.params.hole_type = k.into();
+                                        }
+                                    }
+                                    if preset_chip(ui, "Thru-All", self.params.hole_through_all, TEAL) {
+                                        self.params.hole_through_all = !self.params.hole_through_all;
+                                    }
+                                    if preset_chip(ui, "✓ Drill", true, GREEN) {
                                         apply_create_now = true;
                                     }
                                 }
@@ -2268,11 +2314,17 @@ impl StudioApp {
                         };
 
                         if let Some(pf) = &self.picked_face {
-                            badge(ui, &format!("FACE #{}", pf.face_index), ORANGE);
+                            let f_badge = if pf.len() == 1 {
+                                format!("FACE #{}", pf.face_index)
+                            } else {
+                                format!("{} FACES", pf.len())
+                            };
+                            badge(ui, &f_badge, ORANGE);
                             if ctx_btn(ui, StudioIcon::PushPull, "Push/Pull", "E", "Direct Push/Pull Face (E) — or drag orange 3D arrow") { act = Some("push_pull"); }
+                            if ctx_btn(ui, StudioIcon::Hole, "Hole", "", "Drill Parametric Hole (Simple / Counterbore / Countersink) on this Face") { act = Some("tool_hole"); }
                             if ctx_btn(ui, StudioIcon::NewSketch, "Sketch", "K", "Create 2D Sketch on this Face (K)") { act = Some("sketch"); }
-                            if ctx_btn(ui, StudioIcon::Shell, "Shell", "O", "Hollow Solid removing this Face (O)") { act = Some("shell"); }
-                            if ctx_btn(ui, StudioIcon::Draft, "Draft", "", "Taper / Draft selected side Face (+5°)") { act = Some("draft_face"); }
+                            if ctx_btn(ui, StudioIcon::Shell, "Shell", "O", "Hollow Solid removing selected Face(s) (O)") { act = Some("shell"); }
+                            if ctx_btn(ui, StudioIcon::Draft, "Draft", "", "Interactive Mold Draft / Taper on selected Face") { act = Some("draft_face"); }
                             if ctx_btn(ui, StudioIcon::FlatCPlane, "CPlane", "␣", "Align temporary Construction Plane to this Face (Space)") { act = Some("cplane"); }
                             if ctx_btn(ui, StudioIcon::Fillet, "Edges", "^2", "Select boundary edges of this Face (Ctrl+2)") { act = Some("conv_edge"); }
                         } else if let Some(pe) = &self.picked_edges
@@ -2290,7 +2342,12 @@ impl StudioApp {
                             if ctx_btn(ui, StudioIcon::Spline, "Extract", "", "Extract selected edges as a standalone 3D Curve") { act = Some("extract_edge_curve"); }
                             if ctx_btn(ui, StudioIcon::Box, "Body", "^4", "Switch selection to parent Solid Body (Ctrl+4)") { act = Some("conv_body"); }
                         } else if let Some(cv) = &self.picked_cv {
-                            badge(ui, &format!("CV #{}", cv.cv_index), VIOLET);
+                            let cv_badge = if cv.len() == 1 {
+                                format!("CV #{}", cv.cv_index)
+                            } else {
+                                format!("{} CVs", cv.len())
+                            };
+                            badge(ui, &cv_badge, VIOLET);
                             if ctx_btn(ui, StudioIcon::Move, "Drag CV", "G", "Live 3D Control Vertex Drag (G)") { act = Some("move"); }
                             if ctx_btn(ui, StudioIcon::Box, "Parent Body", "4", "Switch to Body selection mode (4)") { act = Some("mode_body"); }
                         } else if !sel_curves.is_empty() && sel_curves.len() == self.selected_ids.len() {
@@ -2653,9 +2710,23 @@ impl StudioApp {
                                     ui.label(RichText::new(format!("PUSH/PULL #{face_index}")).strong().color(ORANGE));
                                     unit_drag(ui, value, 0.05, None, "Δ ", unit, true);
                                 }
-                                ModalKind::Shell { face_index, thickness, .. } => {
-                                    ui.label(RichText::new(format!("SHELL #{face_index}")).strong().color(ORANGE));
+                                ModalKind::Shell { face_indices, thickness, .. } => {
+                                    let slbl = if face_indices.len() > 1 {
+                                        format!("SHELL ({} FACES)", face_indices.len())
+                                    } else {
+                                        format!("SHELL #{}", face_indices.first().copied().unwrap_or(0))
+                                    };
+                                    ui.label(RichText::new(slbl).strong().color(ORANGE));
                                     unit_drag(ui, thickness, 0.02, Some(0.05..=2.0), "t ", unit, true);
+                                }
+                                ModalKind::Draft { face_index, pull_axis, angle_deg, .. } => {
+                                    ui.label(RichText::new(format!("DRAFT #{face_index}")).strong().color(GOLD));
+                                    for ax in [ModalAxis::X, ModalAxis::Y, ModalAxis::Z] {
+                                        if axis_chip(ui, ax, *pull_axis) {
+                                            *pull_axis = ax;
+                                        }
+                                    }
+                                    ui.add(egui::DragValue::new(angle_deg).speed(0.5).range(-35.0..=35.0).suffix("°"));
                                 }
                                 ModalKind::ExtrudeCurve { depth, .. } => {
                                     ui.label(RichText::new("EXTRUDE").strong().color(TEAL));

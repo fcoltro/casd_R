@@ -516,6 +516,12 @@ pub enum GizmoKind {
     PushPullFace,
     /// Direct Edge Fillet (+R) / Chamfer (-d) drag handle on picked sharp edge(s).
     EdgeBevel { edge_indices: Vec<usize> },
+    /// Direct 3D Curve Extrude normal drag arrow (pull to extrude curve into solid/sheet).
+    ExtrudeCurve,
+    /// Interactive Hole Wizard depth drag arrow pointing inward along drill direction.
+    HoleDepth,
+    /// Interactive Hole Wizard radial bore diameter drag handle.
+    HoleDiameter,
 }
 
 /// Interactive 3D gizmo handle in world space.
@@ -551,6 +557,9 @@ impl GizmoHandle {
                     format!("Fillet (+) / Chamfer (−) {} Edges (Drag · Click to type)", edge_indices.len())
                 }
             }
+            GizmoKind::ExtrudeCurve => "Extrude Curve (Drag · Click to type)".into(),
+            GizmoKind::HoleDepth => "Hole Depth (Drag inward/outward)".into(),
+            GizmoKind::HoleDiameter => "Hole Bore Diameter Ø (Drag radially)".into(),
         }
     }
 }
@@ -636,7 +645,10 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
             GizmoKind::TranslateAxis
             | GizmoKind::ScaleAxis
             | GizmoKind::PushPullFace
-            | GizmoKind::EdgeBevel { .. } => {
+            | GizmoKind::EdgeBevel { .. }
+            | GizmoKind::ExtrudeCurve
+            | GizmoKind::HoleDepth
+            | GizmoKind::HoleDiameter => {
                 if let (Some((pa, _)), Some((pb, _))) = (
                     project_to_screen(h.origin, vp, rect),
                     project_to_screen(h.tip, vp, rect),

@@ -15,7 +15,8 @@ use crate::camera::{
 use crate::document::{BodyKind, StudioDoc};
 use crate::measure::{
     MeasurePoint, MeasureToolState, SnapSettings, paint_live_viewport_hud,
-    select_bodies_in_marquee, snap_3d_object_point, snap_measure_point,
+    select_bodies_in_marquee, select_cvs_in_marquee, select_edges_in_marquee,
+    select_faces_in_marquee, snap_3d_object_point, snap_measure_point,
 };
 use crate::project_io::NamedCameraView;
 use crate::ribbon::RibbonTab;
@@ -93,6 +94,7 @@ pub enum CreateTool {
     Array,
     PlaneCut,
     Thicken,
+    HoleWizard,
 }
 
 #[derive(Debug, Clone)]
@@ -109,12 +111,103 @@ pub struct PickedCv {
     pub body_id: u64,
     pub cv_index: usize,
     pub pt: DVec3,
+    pub extra_cvs: Vec<(usize, DVec3)>,
+}
+
+impl PickedCv {
+    pub fn single(body_id: u64, cv_index: usize, pt: DVec3) -> Self {
+        Self {
+            body_id,
+            cv_index,
+            pt,
+            extra_cvs: Vec::new(),
+        }
+    }
+
+    pub fn from_list(body_id: u64, list: Vec<(usize, DVec3)>) -> Option<Self> {
+        let mut iter = list.into_iter();
+        let (first_idx, first_pt) = iter.next()?;
+        let mut extra = Vec::new();
+        for (i, p) in iter {
+            if i != first_idx && !extra.iter().any(|(ei, _)| *ei == i) {
+                extra.push((i, p));
+            }
+        }
+        Some(Self {
+            body_id,
+            cv_index: first_idx,
+            pt: first_pt,
+            extra_cvs: extra,
+        })
+    }
+
+    pub fn all_indices(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(1 + self.extra_cvs.len());
+        out.push(self.cv_index);
+        for &(i, _) in &self.extra_cvs {
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    pub fn all_points(&self) -> Vec<DVec3> {
+        let mut out = Vec::with_capacity(1 + self.extra_cvs.len());
+        out.push(self.pt);
+        for &(_, p) in &self.extra_cvs {
+            out.push(p);
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        1 + self.extra_cvs.len()
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct PickedFace {
     pub body_id: u64,
     pub face_index: usize,
+    pub extra_faces: Vec<usize>,
+}
+
+impl PickedFace {
+    pub fn single(body_id: u64, face_index: usize) -> Self {
+        Self {
+            body_id,
+            face_index,
+            extra_faces: Vec::new(),
+        }
+    }
+
+    pub fn from_indices(body_id: u64, mut indices: Vec<usize>) -> Option<Self> {
+        indices.sort_unstable();
+        indices.dedup();
+        let first = indices.first().copied()?;
+        let extra_faces = indices.into_iter().skip(1).collect();
+        Some(Self {
+            body_id,
+            face_index: first,
+            extra_faces,
+        })
+    }
+
+    pub fn all_indices(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(1 + self.extra_faces.len());
+        out.push(self.face_index);
+        for &fi in &self.extra_faces {
+            if !out.contains(&fi) {
+                out.push(fi);
+            }
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        1 + self.extra_faces.len()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -161,12 +254,13 @@ impl ModalAxis {
 #[derive(Debug, Clone)]
 pub enum ModalKind {
     Move { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, vec: DVec3, value: f64 },
-    MoveCv { body_id: u64, cv_index: usize, pivot: DVec3, axis: ModalAxis, vec: DVec3, value: f64 },
+    MoveCv { body_id: u64, cv_index: usize, extra_indices: Vec<usize>, pivot: DVec3, axis: ModalAxis, vec: DVec3, value: f64 },
     Rotate { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, deg: f64 },
     Scale { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, factor: f64 },
     Bevel { body_id: u64, edges: Vec<usize>, value: f64, segments: usize },
     PushPull { body_id: u64, face_index: usize, normal: DVec3, value: f64 },
-    Shell { body_id: u64, face_index: usize, thickness: f64 },
+    Shell { body_id: u64, face_indices: Vec<usize>, thickness: f64 },
+    Draft { body_id: u64, face_index: usize, pull_axis: ModalAxis, angle_deg: f64 },
     ExtrudeCurve { body_id: u64, depth: f64, draft_deg: f64 },
     Pipe { body_id: u64, radius: f64 },
     OffsetCurve { body_id: u64, distance: f64 },
@@ -185,6 +279,7 @@ pub struct GizmoDrag {
     pub start_pos: Pos2,
     pub screen_axis: Vec2,
     pub start_angle_rad: f64,
+    pub start_value: f64,
     pub value: f64,
     pub delta_vec: DVec3,
     pub snap_hit: Option<MeasurePoint>,
@@ -244,6 +339,16 @@ pub struct ToolParams {
     pub curve_array_count: usize,
     pub ms_bubble: f64,
     pub ms_fullness: f64,
+    pub hole_type: String,
+    pub hole_diameter: f64,
+    pub hole_depth: f64,
+    pub hole_through_all: bool,
+    pub hole_cbore_d: f64,
+    pub hole_cbore_depth: f64,
+    pub hole_csink_d: f64,
+    pub hole_csink_angle: f64,
+    pub hole_offset_u: f64,
+    pub hole_offset_v: f64,
 }
 
 impl Default for ToolParams {
@@ -300,6 +405,16 @@ impl Default for ToolParams {
             curve_array_count: 5,
             ms_bubble: 0.50,
             ms_fullness: 0.50,
+            hole_type: "simple".into(),
+            hole_diameter: 0.60,
+            hole_depth: 1.40,
+            hole_through_all: false,
+            hole_cbore_d: 1.05,
+            hole_cbore_depth: 0.35,
+            hole_csink_d: 1.10,
+            hole_csink_angle: 90.0,
+            hole_offset_u: 0.0,
+            hole_offset_v: 0.0,
         }
     }
 }
@@ -896,6 +1011,14 @@ impl StudioApp {
                 && let Some(&pt) = body.cache.cv_points.get(cv.cv_index)
             {
                 cv.pt = pt;
+                cv.extra_cvs.retain_mut(|(idx, p)| {
+                    if let Some(&np) = body.cache.cv_points.get(*idx) {
+                        *p = np;
+                        true
+                    } else {
+                        false
+                    }
+                });
             } else {
                 self.picked_cv = None;
             }
@@ -1100,6 +1223,58 @@ impl StudioApp {
         self.modal = None;
         self.create_tool = Some(tool);
         self.insp_collapsed = false;
+        if tool == CreateTool::HoleWizard {
+            self.params.hole_offset_u = 0.0;
+            self.params.hole_offset_v = 0.0;
+            if self.picked_face.is_none()
+                && let Some((bid, fidx, _, _, _, _, _)) = self.active_hole_frame()
+            {
+                self.selected_ids = vec![bid];
+                self.picked_face = Some(PickedFace::single(bid, fidx));
+            }
+            self.select_mode = SelectMode::Face;
+        }
+    }
+
+    /// Resolves the active planar face coordinate frame for the Parametric Hole Wizard:
+    /// `(body_id, face_index, hole_origin, u_axis, v_axis, face_normal, through_depth)`.
+    pub fn active_hole_frame(&self) -> Option<(u64, usize, DVec3, DVec3, DVec3, DVec3, f64)> {
+        let (bid, fidx) = if let Some(pf) = &self.picked_face {
+            (pf.body_id, pf.face_index)
+        } else {
+            let pref = self.selected_ids.first().copied();
+            let body = pref
+                .and_then(|id| self.doc.bodies.iter().find(|b| b.id == id && !b.cache.faces_meta.is_empty()))
+                .or_else(|| self.doc.bodies.iter().find(|b| b.visible && !b.locked && !b.cache.faces_meta.is_empty()))?;
+            let top = body
+                .cache
+                .faces_meta
+                .iter()
+                .max_by(|a, b| {
+                    let a_up = a.normal.z > 0.9;
+                    let b_up = b.normal.z > 0.9;
+                    a_up.cmp(&b_up)
+                        .then_with(|| a.centroid.z.total_cmp(&b.centroid.z))
+                        .then_with(|| a.normal.z.total_cmp(&b.normal.z))
+                })?;
+            (body.id, top.face_index)
+        };
+        let b = self.doc.bodies.iter().find(|x| x.id == bid)?;
+        let fm = b.cache.faces_meta.iter().find(|f| f.face_index == fidx)?;
+        let n = fm.normal.normalize();
+        let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+        let u_ax = ref_v.cross(n).normalize();
+        let v_ax = n.cross(u_ax);
+        let hole_origin = fm.centroid + u_ax * self.params.hole_offset_u + v_ax * self.params.hole_offset_v;
+        let drill_dir = -n;
+        let mut max_proj = 0.25_f64;
+        for &pt in &b.cache.positions {
+            let p = (pt - hole_origin).dot(drill_dir);
+            if p > max_proj {
+                max_proj = p;
+            }
+        }
+        Some((bid, fidx, hole_origin, u_ax, v_ax, n, max_proj + 0.14))
     }
 
     // ===================== Modal Command Lifecycle =====================
@@ -1122,11 +1297,15 @@ impl StudioApp {
         if let Some(cv) = self.picked_cv.clone() {
             self.create_tool = None;
             self.insp_collapsed = false;
+            let pts = cv.all_points();
+            let pivot = pts.iter().copied().fold(DVec3::ZERO, |a, b| a + b) / (pts.len() as f64);
+            let extra_indices: Vec<usize> = cv.extra_cvs.iter().map(|&(i, _)| i).collect();
             self.modal = Some(ModalOp {
                 kind: ModalKind::MoveCv {
                     body_id: cv.body_id,
                     cv_index: cv.cv_index,
-                    pivot: cv.pt,
+                    extra_indices,
+                    pivot,
                     axis: ModalAxis::Free,
                     vec: DVec3::ZERO,
                     value: 0.0,
@@ -1244,8 +1423,41 @@ impl StudioApp {
         self.modal = Some(ModalOp {
             kind: ModalKind::Shell {
                 body_id: pf.body_id,
-                face_index: pf.face_index,
+                face_indices: pf.all_indices(),
                 thickness: 0.30,
+            },
+            start_pos: self.last_pointer,
+            focus_num: false,
+        });
+    }
+
+    pub fn start_modal_draft(&mut self) {
+        let Some(pf) = self.picked_face.clone() else {
+            self.set_toast("Pick a side planar face in Face Mode (3) first", true);
+            return;
+        };
+        let pull_axis = self
+            .doc
+            .bodies
+            .iter()
+            .find(|b| b.id == pf.body_id)
+            .and_then(|b| b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index))
+            .map(|fm| {
+                if fm.normal.z.abs() > 0.85 {
+                    ModalAxis::X
+                } else {
+                    ModalAxis::Z
+                }
+            })
+            .unwrap_or(ModalAxis::Z);
+        self.create_tool = None;
+        self.insp_collapsed = false;
+        self.modal = Some(ModalOp {
+            kind: ModalKind::Draft {
+                body_id: pf.body_id,
+                face_index: pf.face_index,
+                pull_axis,
+                angle_deg: 5.0,
             },
             start_pos: self.last_pointer,
             focus_num: false,
@@ -1309,12 +1521,21 @@ impl StudioApp {
                     );
                 }
             }
-            ModalKind::MoveCv { body_id, cv_index, vec, .. } => {
+            ModalKind::MoveCv { body_id, cv_index, extra_indices, vec, .. } => {
                 if vec.length() >= 1e-4 {
+                    let mut all_cvs = vec![cv_index];
+                    for idx in extra_indices {
+                        if !all_cvs.contains(&idx) {
+                            all_cvs.push(idx);
+                        }
+                    }
                     self.exec_cmd(
                         &format!(
-                            r#"{{"op":"move_cv","id":{body_id},"cv_index":{cv_index},"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
-                            vec.x, vec.y, vec.z
+                            r#"{{"op":"move_cv","id":{body_id},"cv_index":{cv_index},"cv_indices":{},"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
+                            Self::usize_json(&all_cvs),
+                            vec.x,
+                            vec.y,
+                            vec.z
                         ),
                         false,
                     );
@@ -1389,16 +1610,36 @@ impl StudioApp {
                     self.picked_face = None;
                 }
             }
-            ModalKind::Shell { body_id, face_index, thickness } => {
+            ModalKind::Shell { body_id, face_indices, thickness } => {
                 if thickness >= 0.05
+                    && !face_indices.is_empty()
                     && self.exec_cmd(
                         &format!(
-                            r#"{{"op":"shell","id":{body_id},"face_index":{face_index},"thickness":{thickness:.4}}}"#
+                            r#"{{"op":"shell","id":{body_id},"face_index":{},"face_indices":{},"thickness":{thickness:.4}}}"#,
+                            face_indices[0],
+                            Self::usize_json(&face_indices)
                         ),
                         false,
                     )
                 {
                     self.picked_face = None;
+                }
+            }
+            ModalKind::Draft { body_id, face_index, pull_axis, angle_deg } => {
+                if angle_deg.abs() >= 0.1 {
+                    let ax = match pull_axis {
+                        ModalAxis::X => "x",
+                        ModalAxis::Y => "y",
+                        _ => "z",
+                    };
+                    if self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"draft_face","id":{body_id},"face_index":{face_index},"angle_deg":{angle_deg:.3},"axis":"{ax}"}}"#
+                        ),
+                        false,
+                    ) {
+                        self.picked_face = None;
+                    }
                 }
             }
             ModalKind::ExtrudeCurve { body_id, depth, draft_deg } => {
@@ -1643,6 +1884,44 @@ impl StudioApp {
         }
         let vp_h = self.last_viewport_rect.height().max(240.0);
 
+        // 0. Parametric Hole Wizard active -> Interactive 3D Depth Arrow & Radial Bore Ø Handle!
+        if self.create_tool == Some(CreateTool::HoleWizard)
+            && let Some((bid, fidx, hole_origin, u_ax, _v_ax, normal, through_d)) = self.active_hole_frame()
+        {
+            let drill_dir = -normal;
+            let cur_depth = if self.params.hole_through_all {
+                through_d
+            } else {
+                self.params.hole_depth
+            };
+            let min_d = self.cam.world_length_for_px(hole_origin, 42.0, vp_h);
+            let r_bore = (self.params.hole_diameter * 0.5).max(0.05);
+            let rim_pt = hole_origin + u_ax * r_bore;
+            let diam_len = self.cam.world_length_for_px(rim_pt, 32.0, vp_h);
+            return vec![
+                GizmoHandle {
+                    kind: GizmoKind::HoleDepth,
+                    body_id: bid,
+                    face_index: fidx,
+                    axis_name: "Depth",
+                    origin: hole_origin,
+                    axis: drill_dir,
+                    tip: hole_origin + drill_dir * cur_depth.max(min_d),
+                    color: [1.0, 0.54, 0.17, 1.0],
+                },
+                GizmoHandle {
+                    kind: GizmoKind::HoleDiameter,
+                    body_id: bid,
+                    face_index: fidx,
+                    axis_name: "Hole Ø",
+                    origin: rim_pt,
+                    axis: u_ax,
+                    tip: rim_pt + u_ax * diam_len,
+                    color: [0.97, 0.78, 0.19, 1.0],
+                },
+            ];
+        }
+
         // 1. Face picked -> Compact Modern Push/Pull Normal Arrow (~50 px)
         if let Some(pf) = &self.picked_face
             && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
@@ -1820,6 +2099,27 @@ impl StudioApp {
                     color: [0.97, 0.78, 0.19, 1.0],
                 });
             }
+
+            // On a selected 3D Curve, also expose an intuitive orange Extrude drag arrow on the curve rim!
+            if matches!(b.kind, BodyKind::Curve3D { .. }) {
+                let anchor = b
+                    .cache
+                    .edge_lines
+                    .first()
+                    .map(|[a, _]| *a)
+                    .unwrap_or_else(|| c + DVec3::new(len * 0.55, 0.0, 0.0));
+                let ext_len = self.cam.world_length_for_px(anchor, 46.0, vp_h);
+                out.push(GizmoHandle {
+                    kind: GizmoKind::ExtrudeCurve,
+                    body_id: b.id,
+                    face_index: 0,
+                    axis_name: "Extrude",
+                    origin: anchor,
+                    axis: DVec3::Z,
+                    tip: anchor + DVec3::Z * ext_len,
+                    color: [1.0, 0.54, 0.17, 1.0],
+                });
+            }
             return out;
         }
         Vec::new()
@@ -1849,7 +2149,11 @@ impl StudioApp {
                     let s = gd.value.clamp(0.1, 10.0);
                     return mat4_scale_pivot(gd.handle.origin, DVec3::splat(s));
                 }
-                GizmoKind::PushPullFace | GizmoKind::EdgeBevel { .. } => {}
+                GizmoKind::PushPullFace
+                | GizmoKind::EdgeBevel { .. }
+                | GizmoKind::ExtrudeCurve
+                | GizmoKind::HoleDepth
+                | GizmoKind::HoleDiameter => {}
             }
         }
         if let Some(m) = &self.modal {
@@ -2009,40 +2313,227 @@ impl StudioApp {
                 cv_size: if self.select_mode == SelectMode::Cv { 9.0 } else { 6.5 },
             });
 
-            // Picked face boundary + live Push/Pull ghost loop
+            // Picked face boundary (primary + extra multi-selected faces) + live Push/Pull ghost loop
             if let Some(pf) = &self.picked_face
                 && pf.body_id == b.id
-                && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
             {
+                for &fi in &pf.all_indices() {
+                    if let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == fi) {
+                        let is_primary = fi == pf.face_index;
+                        dyn_lines.push(DynamicLineBatch {
+                            segments: fm.boundary_segments.clone(),
+                            model,
+                            color: if is_primary {
+                                [1.0, 0.56, 0.16, 1.0]
+                            } else {
+                                [1.0, 0.74, 0.24, 0.94]
+                            },
+                            width_px: if is_primary { 2.7 } else { 2.3 },
+                            depth_test: false,
+                        });
+                    }
+                }
+                if let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index) {
+                    let ghost = if let Some(gd) = &self.gizmo_drag
+                        && gd.handle.is_push_pull()
+                        && gd.handle.body_id == b.id
+                    {
+                        Some(gd.handle.axis * gd.value)
+                    } else if let Some(m) = &self.modal
+                        && let ModalKind::PushPull { body_id, normal, value, .. } = &m.kind
+                        && *body_id == b.id
+                    {
+                        Some(*normal * *value)
+                    } else {
+                        None
+                    };
+                    if let Some(shift) = ghost {
+                        dyn_lines.push(DynamicLineBatch {
+                            segments: fm.boundary_segments.clone(),
+                            model: mat4_translate(shift),
+                            color: [0.22, 0.92, 0.99, 1.0],
+                            width_px: 2.4,
+                            depth_test: false,
+                        });
+                        // Connecting extrusion side-rails between original face and ghost cap
+                        let mut rails = Vec::new();
+                        for (k, &[s0, _]) in fm.boundary_segments.iter().enumerate() {
+                            if fm.boundary_segments.len() <= 16 || k % 2 == 0 {
+                                rails.push([s0, s0 + shift]);
+                            }
+                        }
+                        if !rails.is_empty() {
+                            dyn_lines.push(DynamicLineBatch {
+                                segments: rails,
+                                model: MAT4_IDENTITY,
+                                color: [0.22, 0.92, 0.99, 0.62],
+                                width_px: 1.5,
+                                depth_test: false,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Live 3D Ghost Preview for Active Shell, Draft, ExtrudeCurve, and Pipe Modals / Drags!
+            if let Some(m) = &self.modal {
+                match &m.kind {
+                    ModalKind::Shell { body_id, face_indices, thickness } if *body_id == b.id => {
+                        let mut inset_segs = Vec::new();
+                        for &fi in face_indices {
+                            if let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == fi) {
+                                let c = fm.centroid;
+                                let avg_r = fm
+                                    .boundary_segments
+                                    .iter()
+                                    .map(|[a, _]| (*a - c).length())
+                                    .sum::<f64>()
+                                    / (fm.boundary_segments.len().max(1) as f64);
+                                let frac = if avg_r > 1e-4 {
+                                    ((avg_r - *thickness) / avg_r).clamp(0.08, 0.95)
+                                } else {
+                                    0.75
+                                };
+                                for &[s0, s1] in &fm.boundary_segments {
+                                    inset_segs.push([c + (s0 - c) * frac, c + (s1 - c) * frac]);
+                                }
+                            }
+                        }
+                        if !inset_segs.is_empty() {
+                            dyn_lines.push(DynamicLineBatch {
+                                segments: inset_segs,
+                                model,
+                                color: [0.16, 0.90, 0.88, 1.0],
+                                width_px: 2.5,
+                                depth_test: false,
+                            });
+                        }
+                    }
+                    ModalKind::Draft { body_id, face_index, pull_axis, angle_deg } if *body_id == b.id => {
+                        if let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == *face_index) {
+                            let pull = match pull_axis {
+                                ModalAxis::X => DVec3::X,
+                                ModalAxis::Y => DVec3::Y,
+                                _ => DVec3::Z,
+                            };
+                            let min_h = fm
+                                .boundary_segments
+                                .iter()
+                                .flat_map(|s| s.iter())
+                                .map(|p| p.dot(pull))
+                                .fold(f64::INFINITY, f64::min);
+                            let tan_a = angle_deg.to_radians().tan();
+                            let tilt = |p: DVec3| {
+                                let h = (p.dot(pull) - min_h).max(0.0);
+                                p + fm.normal * (h * tan_a)
+                            };
+                            let tilted: Vec<[DVec3; 2]> = fm
+                                .boundary_segments
+                                .iter()
+                                .map(|&[a, b]| [tilt(a), tilt(b)])
+                                .collect();
+                            if !tilted.is_empty() {
+                                dyn_lines.push(DynamicLineBatch {
+                                    segments: tilted,
+                                    model,
+                                    color: [1.0, 0.82, 0.20, 1.0],
+                                    width_px: 2.6,
+                                    depth_test: false,
+                                });
+                            }
+                        }
+                    }
+                    ModalKind::ExtrudeCurve { body_id, depth, draft_deg } if *body_id == b.id => {
+                        let shift = DVec3::Z * *depth;
+                        let cen = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
+                        let shrink = (1.0 - depth * draft_deg.to_radians().tan() * 0.25).clamp(0.25, 1.0);
+                        let cap_pt = |p: DVec3| {
+                            DVec3::new(
+                                cen.x + (p.x - cen.x) * shrink,
+                                cen.y + (p.y - cen.y) * shrink,
+                                p.z + shift.z,
+                            )
+                        };
+                        let mut cap_segs: Vec<[DVec3; 2]> =
+                            b.cache.edge_lines.iter().map(|&[p0, p1]| [cap_pt(p0), cap_pt(p1)]).collect();
+                        let stride = (b.cache.edge_lines.len() / 8).max(1);
+                        for (k, &[p0, _]) in b.cache.edge_lines.iter().enumerate() {
+                            if k % stride == 0 {
+                                cap_segs.push([p0, cap_pt(p0)]);
+                            }
+                        }
+                        if !cap_segs.is_empty() {
+                            dyn_lines.push(DynamicLineBatch {
+                                segments: cap_segs,
+                                model: MAT4_IDENTITY,
+                                color: [0.20, 0.92, 0.98, 0.95],
+                                width_px: 2.2,
+                                depth_test: false,
+                            });
+                        }
+                    }
+                    ModalKind::Pipe { body_id, radius } if *body_id == b.id => {
+                        if let BodyKind::Curve3D { curve, .. } = &b.kind {
+                            let (u0, u1) = curve.domain();
+                            let mut ring_segs = Vec::new();
+                            let safe_norm = |v: DVec3| {
+                                if v.length_squared() > 1e-12 { v.normalize() } else { DVec3::ZERO }
+                            };
+                            for st in 0..=4 {
+                                let u = u0 + (u1 - u0) * (st as f64) / 4.0;
+                                let ev = curve.evaluate(u);
+                                let p = ev.point;
+                                let t = safe_norm(ev.d1);
+                                let ref_v = if t.z.abs() < 0.85 { DVec3::Z } else { DVec3::X };
+                                let bx = safe_norm(t.cross(ref_v));
+                                let by = safe_norm(t.cross(bx));
+                                let n = 16usize;
+                                for k in 0..n {
+                                    let a0 = std::f64::consts::TAU * (k as f64) / (n as f64);
+                                    let a1 = std::f64::consts::TAU * ((k + 1) as f64) / (n as f64);
+                                    ring_segs.push([
+                                        p + (bx * a0.cos() + by * a0.sin()) * *radius,
+                                        p + (bx * a1.cos() + by * a1.sin()) * *radius,
+                                    ]);
+                                }
+                            }
+                            if !ring_segs.is_empty() {
+                                dyn_lines.push(DynamicLineBatch {
+                                    segments: ring_segs,
+                                    model: MAT4_IDENTITY,
+                                    color: [0.18, 0.90, 0.94, 0.92],
+                                    width_px: 1.9,
+                                    depth_test: false,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Live 3D Ghost Preview while dragging ExtrudeCurve gizmo arrow!
+            if let Some(gd) = &self.gizmo_drag
+                && matches!(gd.handle.kind, GizmoKind::ExtrudeCurve)
+                && gd.handle.body_id == b.id
+                && gd.value > 0.05
+            {
+                let shift = DVec3::Z * gd.value;
+                let mut segs: Vec<[DVec3; 2]> =
+                    b.cache.edge_lines.iter().map(|&[p0, p1]| [p0 + shift, p1 + shift]).collect();
+                let stride = (b.cache.edge_lines.len() / 8).max(1);
+                for (k, &[p0, _]) in b.cache.edge_lines.iter().enumerate() {
+                    if k % stride == 0 {
+                        segs.push([p0, p0 + shift]);
+                    }
+                }
                 dyn_lines.push(DynamicLineBatch {
-                    segments: fm.boundary_segments.clone(),
-                    model,
-                    color: [1.0, 0.56, 0.16, 1.0],
-                    width_px: 2.6,
+                    segments: segs,
+                    model: MAT4_IDENTITY,
+                    color: [0.20, 0.92, 0.98, 0.95],
+                    width_px: 2.2,
                     depth_test: false,
                 });
-                let ghost = if let Some(gd) = &self.gizmo_drag
-                    && gd.handle.is_push_pull()
-                    && gd.handle.body_id == b.id
-                {
-                    Some(gd.handle.axis * gd.value)
-                } else if let Some(m) = &self.modal
-                    && let ModalKind::PushPull { body_id, normal, value, .. } = &m.kind
-                    && *body_id == b.id
-                {
-                    Some(*normal * *value)
-                } else {
-                    None
-                };
-                if let Some(shift) = ghost {
-                    dyn_lines.push(DynamicLineBatch {
-                        segments: fm.boundary_segments.clone(),
-                        model: mat4_translate(shift),
-                        color: [0.22, 0.92, 0.99, 1.0],
-                        width_px: 2.4,
-                        depth_test: false,
-                    });
-                }
             }
 
             // Picked edge chain highlight
@@ -2056,10 +2547,20 @@ impl StudioApp {
                         segs.push([em.start, em.end]);
                     }
                 }
-                let col = if let Some(m) = &self.modal
+                let bevel_val = if let Some(m) = &self.modal
                     && let ModalKind::Bevel { value, .. } = &m.kind
                 {
-                    if *value >= 0.0 { [0.22, 0.90, 1.0, 1.0] } else { [1.0, 0.62, 0.16, 1.0] }
+                    Some(*value)
+                } else if let Some(gd) = &self.gizmo_drag
+                    && matches!(gd.handle.kind, GizmoKind::EdgeBevel { .. })
+                    && gd.value.abs() >= 0.02
+                {
+                    Some(gd.value)
+                } else {
+                    None
+                };
+                let col = if let Some(v) = bevel_val {
+                    if v >= 0.0 { [0.22, 0.90, 1.0, 1.0] } else { [1.0, 0.62, 0.16, 1.0] }
                 } else {
                     [1.0, 0.82, 0.20, 1.0]
                 };
@@ -2070,6 +2571,41 @@ impl StudioApp {
                     width_px: 3.0,
                     depth_test: false,
                 });
+                // Live dual tangent-offset rails during active Fillet/Chamfer preview!
+                if let Some(v) = bevel_val
+                    && v.abs() >= 0.02
+                {
+                    let r_vis = v.abs().min(1.2);
+                    let body_c = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
+                    let mut rail_segs = Vec::with_capacity(pe.edge_indices.len() * 2);
+                    let safe_norm = |v: DVec3| {
+                        if v.length_squared() > 1e-12 { v.normalize() } else { DVec3::ZERO }
+                    };
+                    for &ei in &pe.edge_indices {
+                        if let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == ei) {
+                            let ed = safe_norm(em.end - em.start);
+                            let mid = (em.start + em.end) * 0.5;
+                            let rad = mid - body_c;
+                            let out = safe_norm(rad - ed * rad.dot(ed));
+                            let side = safe_norm(ed.cross(out));
+                            if out.length_squared() > 0.5 && side.length_squared() > 0.5 {
+                                let off_a = (-out * 0.65 + side * 0.65) * r_vis;
+                                let off_b = (-out * 0.65 - side * 0.65) * r_vis;
+                                rail_segs.push([em.start + off_a, em.end + off_a]);
+                                rail_segs.push([em.start + off_b, em.end + off_b]);
+                            }
+                        }
+                    }
+                    if !rail_segs.is_empty() {
+                        dyn_lines.push(DynamicLineBatch {
+                            segments: rail_segs,
+                            model,
+                            color: [col[0], col[1], col[2], 0.72],
+                            width_px: 1.8,
+                            depth_test: false,
+                        });
+                    }
+                }
             }
 
             // Pulsing red visual failure highlight
@@ -2143,17 +2679,18 @@ impl StudioApp {
             }
         }
 
-        // Picked CV glowing golden dot
+        // Picked CV(s) glowing golden dots
         if let Some(cv) = &self.picked_cv {
-            let pt = if let Some(m) = &self.modal
+            let shift = if let Some(m) = &self.modal
                 && let ModalKind::MoveCv { vec, .. } = &m.kind
             {
-                cv.pt + *vec
+                *vec
             } else {
-                cv.pt
+                DVec3::ZERO
             };
+            let pts: Vec<DVec3> = cv.all_points().into_iter().map(|p| p + shift).collect();
             dyn_points.push(DynamicPointBatch {
-                points: vec![pt],
+                points: pts,
                 color: [1.0, 0.85, 0.22, 1.0],
                 size_px: 13.5,
             });
@@ -2509,6 +3046,81 @@ impl StudioApp {
                     }
                 }
             }
+            CreateTool::HoleWizard => {
+                if let Some((_bid, _fidx, origin, u_ax, v_ax, normal, through_d)) = self.active_hole_frame() {
+                    let drill_dir = -normal;
+                    let eff_d = if self.params.hole_through_all {
+                        through_d
+                    } else {
+                        self.params.hole_depth.clamp(0.05, 50.0)
+                    };
+                    let r_bore = (self.params.hole_diameter * 0.5).max(0.04);
+                    let mut segs: Vec<[DVec3; 2]> = Vec::with_capacity(96);
+                    let push_ring = |segs: &mut Vec<[DVec3; 2]>, center: DVec3, r: f64| {
+                        let n = 28usize;
+                        for k in 0..n {
+                            let a0 = std::f64::consts::TAU * (k as f64) / (n as f64);
+                            let a1 = std::f64::consts::TAU * ((k + 1) as f64) / (n as f64);
+                            segs.push([
+                                center + (u_ax * a0.cos() + v_ax * a0.sin()) * r,
+                                center + (u_ax * a1.cos() + v_ax * a1.sin()) * r,
+                            ]);
+                        }
+                    };
+                    let top_off = origin + normal * 0.004;
+                    let bot_c = origin + drill_dir * eff_d;
+                    push_ring(&mut segs, bot_c, r_bore);
+                    match self.params.hole_type.as_str() {
+                        "counterbore" => {
+                            let r_cb = (self.params.hole_cbore_d * 0.5).max(r_bore + 0.04);
+                            let d_cb = self.params.hole_cbore_depth.clamp(0.03, (eff_d - 0.03).max(0.04));
+                            let step_c = origin + drill_dir * d_cb;
+                            push_ring(&mut segs, top_off, r_cb);
+                            push_ring(&mut segs, step_c, r_cb);
+                            push_ring(&mut segs, step_c, r_bore);
+                            for k in 0..4 {
+                                let ang = std::f64::consts::FRAC_PI_2 * (k as f64);
+                                let dir_r = u_ax * ang.cos() + v_ax * ang.sin();
+                                segs.push([top_off + dir_r * r_cb, step_c + dir_r * r_cb]);
+                                segs.push([step_c + dir_r * r_bore, bot_c + dir_r * r_bore]);
+                            }
+                        }
+                        "countersink" => {
+                            let r_cs = (self.params.hole_csink_d * 0.5).max(r_bore + 0.04);
+                            let half_rad = (self.params.hole_csink_angle.clamp(30.0, 150.0) * 0.5).to_radians();
+                            let d_cone = ((r_cs - r_bore) / half_rad.tan()).clamp(0.02, (eff_d - 0.03).max(0.03));
+                            let cone_c = origin + drill_dir * d_cone;
+                            push_ring(&mut segs, top_off, r_cs);
+                            push_ring(&mut segs, cone_c, r_bore);
+                            for k in 0..6 {
+                                let ang = std::f64::consts::TAU * (k as f64) / 6.0;
+                                let dir_r = u_ax * ang.cos() + v_ax * ang.sin();
+                                segs.push([top_off + dir_r * r_cs, cone_c + dir_r * r_bore]);
+                                segs.push([cone_c + dir_r * r_bore, bot_c + dir_r * r_bore]);
+                            }
+                        }
+                        _ => {
+                            push_ring(&mut segs, top_off, r_bore);
+                            for k in 0..4 {
+                                let ang = std::f64::consts::FRAC_PI_2 * (k as f64);
+                                let dir_r = u_ax * ang.cos() + v_ax * ang.sin();
+                                segs.push([top_off + dir_r * r_bore, bot_c + dir_r * r_bore]);
+                            }
+                        }
+                    }
+                    let ch = (r_bore * 1.45).max(0.25);
+                    segs.push([top_off - u_ax * ch, top_off + u_ax * ch]);
+                    segs.push([top_off - v_ax * ch, top_off + v_ax * ch]);
+                    segs.push([origin + normal * 0.18, bot_c + drill_dir * 0.10]);
+                    dyn_lines.push(DynamicLineBatch {
+                        segments: segs,
+                        model: MAT4_IDENTITY,
+                        color: ghost_orange,
+                        width_px: 2.2,
+                        depth_test: false,
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -2734,6 +3346,8 @@ impl StudioApp {
                 let start_angle_rad = f64::from((pos.y - p0.y).atan2(pos.x - p0.x));
                 let init_val = match gh.kind {
                     GizmoKind::ScaleAxis | GizmoKind::ScaleUniform { .. } => 1.0,
+                    GizmoKind::HoleDepth => self.params.hole_depth,
+                    GizmoKind::HoleDiameter => self.params.hole_diameter,
                     _ => 0.0,
                 };
                 self.gizmo_drag = Some(GizmoDrag {
@@ -2741,6 +3355,7 @@ impl StudioApp {
                     start_pos: pos,
                     screen_axis,
                     start_angle_rad,
+                    start_value: init_val,
                     value: init_val,
                     delta_vec: DVec3::ZERO,
                     snap_hit: None,
@@ -2768,24 +3383,7 @@ impl StudioApp {
             if resp.drag_stopped() {
                 let (a, b) = self.marquee_drag.take().unwrap();
                 if (b - a).length() >= 4.0 {
-                    let hits = select_bodies_in_marquee(&self.doc, &self.last_vp, rect, a, b);
-                    let mode_name = if b.x < a.x { "Crossing" } else { "Window" };
-                    if mods.shift {
-                        for id in hits {
-                            if !self.selected_ids.contains(&id) {
-                                self.selected_ids.push(id);
-                            }
-                        }
-                    } else {
-                        self.selected_ids = hits;
-                    }
-                    self.picked_face = None;
-                    self.picked_edges = None;
-                    self.picked_cv = None;
-                    self.set_toast(
-                        format!("{mode_name} selected {} body(s)", self.selected_ids.len()),
-                        false,
-                    );
+                    self.apply_3d_marquee_selection(rect, a, b, mods.shift);
                     return;
                 } else if !resp.clicked_by(egui::PointerButton::Primary) {
                     self.handle_viewport_click(rect, b, mods.shift);
@@ -2949,6 +3547,44 @@ impl StudioApp {
                                 gd.value.abs() * u_scale
                             ));
                         }
+                        GizmoKind::ExtrudeCurve => {
+                            let raw = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
+                            let step = if mods.shift { 0.05 } else { 0.10 };
+                            gd.value = ((raw / step).round() * step).clamp(0.10, 20.0);
+                            live_msg = Some(format!(
+                                "Drag Extrude Curve: {:.2} {u_lbl}",
+                                gd.value * u_scale
+                            ));
+                        }
+                        GizmoKind::HoleDepth => {
+                            let delta_d = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
+                            let step = if mods.shift { 0.02 } else { 0.05 };
+                            let next_d = (((gd.start_value + delta_d) / step).round() * step).clamp(0.08, 30.0);
+                            gd.value = next_d;
+                            self.params.hole_through_all = false;
+                            self.params.hole_depth = next_d;
+                            live_msg = Some(format!(
+                                "Hole Depth: {:.2} {u_lbl}",
+                                next_d * u_scale
+                            ));
+                        }
+                        GizmoKind::HoleDiameter => {
+                            let delta_r = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
+                            let step = if mods.shift { 0.02 } else { 0.05 };
+                            let next_d = (((gd.start_value + delta_r * 2.0) / step).round() * step).clamp(0.10, 12.0);
+                            gd.value = next_d;
+                            self.params.hole_diameter = next_d;
+                            if self.params.hole_cbore_d < next_d + 0.14 {
+                                self.params.hole_cbore_d = next_d + 0.35;
+                            }
+                            if self.params.hole_csink_d < next_d + 0.14 {
+                                self.params.hole_csink_d = next_d + 0.40;
+                            }
+                            live_msg = Some(format!(
+                                "Hole Bore Ø: {:.2} {u_lbl}",
+                                next_d * u_scale
+                            ));
+                        }
                     }
                 }
             }
@@ -3055,6 +3691,23 @@ impl StudioApp {
                                 self.picked_edges = None;
                             }
                         }
+                    }
+                    GizmoKind::ExtrudeCurve => {
+                        if gd.value >= 0.08
+                            && self.exec_cmd(
+                                &format!(
+                                    r#"{{"op":"extrude_curve","id":{},"depth":{:.4},"draft_deg":0.0}}"#,
+                                    gd.handle.body_id, gd.value
+                                ),
+                                false,
+                            )
+                            && let Some(last) = self.doc.bodies.last()
+                        {
+                            self.select_body(last.id, false);
+                        }
+                    }
+                    GizmoKind::HoleDepth | GizmoKind::HoleDiameter => {
+                        // Parameters already updated live on self.params; keep Hole Wizard ready to commit!
                     }
                 }
             }
@@ -3214,6 +3867,15 @@ impl StudioApp {
                     m.focus_num = true;
                 }
             }
+            GizmoKind::ExtrudeCurve => {
+                self.start_modal_extrude_curve(gh.body_id);
+                if let Some(m) = &mut self.modal {
+                    m.focus_num = true;
+                }
+            }
+            GizmoKind::HoleDepth | GizmoKind::HoleDiameter => {
+                self.insp_collapsed = false;
+            }
         }
     }
 
@@ -3239,7 +3901,7 @@ impl StudioApp {
                 self.selected_ids = vec![bid];
                 self.picked_edges = None;
                 self.picked_cv = None;
-                self.picked_face = Some(PickedFace { body_id: bid, face_index: fidx as usize });
+                self.picked_face = Some(PickedFace::single(bid, fidx as usize));
                 self.start_modal_push_pull();
             } else {
                 self.select_body(bid, false);
@@ -3317,6 +3979,32 @@ impl StudioApp {
                     ),
                     false,
                 );
+            }
+            CreateTool::HoleWizard => {
+                if let Some((bid, fidx, _, _, _, _, _)) = self.active_hole_frame() {
+                    let ok = self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"hole_wizard","id":{bid},"face_index":{fidx},"hole_type":"{}","diameter":{:.4},"depth":{:.4},"through_all":{},"cbore_diameter":{:.4},"cbore_depth":{:.4},"csink_diameter":{:.4},"csink_angle_deg":{:.2},"offset_u":{:.4},"offset_v":{:.4}}}"#,
+                            p.hole_type,
+                            p.hole_diameter,
+                            p.hole_depth,
+                            p.hole_through_all,
+                            p.hole_cbore_d,
+                            p.hole_cbore_depth,
+                            p.hole_csink_d,
+                            p.hole_csink_angle,
+                            p.hole_offset_u,
+                            p.hole_offset_v
+                        ),
+                        false,
+                    );
+                    if ok {
+                        self.create_tool = None;
+                        self.picked_face = None;
+                    }
+                } else {
+                    self.set_toast("Pick a planar face on a solid body for Hole Wizard", true);
+                }
             }
             _ => {}
         }
@@ -3460,6 +4148,10 @@ impl StudioApp {
                 let step = if fine { 0.01 } else { 0.02 };
                 *thickness = (((0.30 + dx * 0.003) / step).round() * step).clamp(0.06, 1.2);
             }
+            ModalKind::Draft { angle_deg, .. } => {
+                let step = if fine { 0.5 } else { 1.0 };
+                *angle_deg = (((5.0 + dx * 0.12) / step).round() * step).clamp(-35.0, 35.0);
+            }
             ModalKind::ExtrudeCurve { depth, .. } => {
                 let step = if fine { 0.05 } else { 0.1 };
                 *depth = (((2.0 - dy * 0.012 + dx * 0.006) / step).round() * step).clamp(0.15, 12.0);
@@ -3475,12 +4167,204 @@ impl StudioApp {
         }
     }
 
+    /// Evaluates 3D Marquee Box Selection (`L->R` Window / `R->L` Crossing) according to the active
+    /// `SelectMode`: Edges (`2`), Faces (`3`), CVs (`1`), or Bodies (`4`/`5`), supporting `Shift` add.
+    pub fn apply_3d_marquee_selection(&mut self, rect: Rect, a: Pos2, b: Pos2, additive: bool) {
+        let mode_name = if b.x < a.x { "Crossing" } else { "Window" };
+        match self.select_mode {
+            SelectMode::Edge => {
+                let pref = self
+                    .picked_edges
+                    .as_ref()
+                    .map(|p| p.body_id)
+                    .or_else(|| self.selected_ids.first().copied());
+                if let Some((bid, mut edges)) =
+                    select_edges_in_marquee(&self.doc, &self.last_vp, rect, a, b, pref)
+                {
+                    if additive
+                        && let Some(pe) = &self.picked_edges
+                        && pe.body_id == bid
+                    {
+                        for &ei in &pe.edge_indices {
+                            if !edges.contains(&ei) {
+                                edges.push(ei);
+                            }
+                        }
+                        edges.sort_unstable();
+                    }
+                    let count = edges.len();
+                    self.selected_ids = vec![bid];
+                    self.picked_face = None;
+                    self.picked_cv = None;
+                    self.picked_edges = Some(PickedEdges {
+                        body_id: bid,
+                        edge_indices: edges,
+                    });
+                    self.set_toast(
+                        format!("{mode_name} selected {count} edge(s) on #{bid} — drag bevel handle or press B"),
+                        false,
+                    );
+                } else if !additive {
+                    self.picked_edges = None;
+                    self.set_toast(format!("{mode_name} selected 0 edges"), false);
+                }
+            }
+            SelectMode::Face => {
+                let pref = self
+                    .picked_face
+                    .as_ref()
+                    .map(|p| p.body_id)
+                    .or_else(|| self.selected_ids.first().copied());
+                if let Some((bid, mut faces)) =
+                    select_faces_in_marquee(&self.doc, &self.last_vp, rect, a, b, pref)
+                {
+                    if additive
+                        && let Some(pf) = &self.picked_face
+                        && pf.body_id == bid
+                    {
+                        for fi in pf.all_indices() {
+                            if !faces.contains(&fi) {
+                                faces.push(fi);
+                            }
+                        }
+                    }
+                    if let Some(pf) = PickedFace::from_indices(bid, faces) {
+                        let count = pf.len();
+                        self.selected_ids = vec![bid];
+                        self.picked_edges = None;
+                        self.picked_cv = None;
+                        self.picked_face = Some(pf);
+                        self.set_toast(
+                            format!("{mode_name} selected {count} face(s) on #{bid}"),
+                            false,
+                        );
+                    }
+                } else if !additive {
+                    self.picked_face = None;
+                    self.set_toast(format!("{mode_name} selected 0 faces"), false);
+                }
+            }
+            SelectMode::Cv => {
+                let pref = self
+                    .picked_cv
+                    .as_ref()
+                    .map(|c| c.body_id)
+                    .or_else(|| self.selected_ids.first().copied());
+                if let Some((bid, mut cvs)) =
+                    select_cvs_in_marquee(&self.doc, &self.last_vp, rect, a, b, pref)
+                {
+                    if additive
+                        && let Some(prev) = &self.picked_cv
+                        && prev.body_id == bid
+                    {
+                        let mut merged = vec![(prev.cv_index, prev.pt)];
+                        merged.extend(prev.extra_cvs.iter().copied());
+                        for item in cvs {
+                            if !merged.iter().any(|(i, _)| *i == item.0) {
+                                merged.push(item);
+                            }
+                        }
+                        cvs = merged;
+                    }
+                    if let Some(pcv) = PickedCv::from_list(bid, cvs) {
+                        let count = pcv.len();
+                        self.selected_ids = vec![bid];
+                        self.picked_face = None;
+                        self.picked_edges = None;
+                        self.picked_cv = Some(pcv);
+                        self.set_toast(
+                            format!("{mode_name} selected {count} CV(s) on #{bid} — press G to drag"),
+                            false,
+                        );
+                    }
+                } else if !additive {
+                    self.picked_cv = None;
+                    self.set_toast(format!("{mode_name} selected 0 CVs"), false);
+                }
+            }
+            SelectMode::Body | SelectMode::All => {
+                let hits = select_bodies_in_marquee(&self.doc, &self.last_vp, rect, a, b);
+                if additive {
+                    for id in hits {
+                        if !self.selected_ids.contains(&id) {
+                            self.selected_ids.push(id);
+                        }
+                    }
+                } else {
+                    self.selected_ids = hits;
+                }
+                self.picked_face = None;
+                self.picked_edges = None;
+                self.picked_cv = None;
+                self.set_toast(
+                    format!("{mode_name} selected {} body(s)", self.selected_ids.len()),
+                    false,
+                );
+            }
+        }
+    }
+
     fn handle_viewport_click(&mut self, rect: Rect, pos: Pos2, shift: bool) {
+        // Click-on-Face interactive hole placement when Hole Wizard is open!
+        if self.create_tool == Some(CreateTool::HoleWizard) {
+            if let Some((bid, fidx)) = pick_surface(&self.doc, &self.cam, rect, pos)
+                && fidx >= 0
+                && let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid)
+                && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == fidx as usize)
+            {
+                let n = fm.normal.normalize();
+                let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+                let u_ax = ref_v.cross(n).normalize();
+                let v_ax = n.cross(u_ax);
+                let (ro, rd) = self.cam.ray(rect, pos);
+                let denom = rd.dot(n);
+                if denom.abs() > 1e-6 {
+                    let t = (fm.centroid - ro).dot(n) / denom;
+                    if t > 0.0 && t < 1e4 {
+                        let hit = ro + rd * t;
+                        let rel = hit - fm.centroid;
+                        self.params.hole_offset_u = self.snap.quantize_linear(rel.dot(u_ax), shift);
+                        self.params.hole_offset_v = self.snap.quantize_linear(rel.dot(v_ax), shift);
+                    }
+                }
+                self.selected_ids = vec![bid];
+                self.picked_face = Some(PickedFace::single(bid, fidx as usize));
+                self.picked_edges = None;
+                self.picked_cv = None;
+                self.set_toast(
+                    format!(
+                        "Hole positioned on #{bid} Face #{fidx} at ({:+.2}, {:+.2})",
+                        self.params.hole_offset_u, self.params.hole_offset_v
+                    ),
+                    false,
+                );
+            }
+            return;
+        }
         if self.select_mode == SelectMode::Cv {
             if let Some((bid, idx, pt)) = pick_cv(&self.doc, &self.last_vp, rect, pos) {
-                self.picked_cv = Some(PickedCv { body_id: bid, cv_index: idx, pt });
+                if shift
+                    && let Some(prev) = &mut self.picked_cv
+                    && prev.body_id == bid
+                {
+                    if prev.cv_index == idx {
+                        if let Some((ni, np)) = prev.extra_cvs.first().copied() {
+                            prev.cv_index = ni;
+                            prev.pt = np;
+                            prev.extra_cvs.remove(0);
+                        } else {
+                            self.picked_cv = None;
+                        }
+                    } else if let Some(p_idx) = prev.extra_cvs.iter().position(|(i, _)| *i == idx) {
+                        prev.extra_cvs.remove(p_idx);
+                    } else {
+                        prev.extra_cvs.push((idx, pt));
+                    }
+                } else {
+                    self.picked_cv = Some(PickedCv::single(bid, idx, pt));
+                }
                 self.selected_ids = vec![bid];
-            } else {
+            } else if !shift {
                 self.picked_cv = None;
             }
             return;
@@ -3529,10 +4413,30 @@ impl StudioApp {
             if (self.select_mode == SelectMode::Face || (self.select_mode == SelectMode::All && fidx >= 0))
                 && fidx >= 0
             {
+                let fi = fidx as usize;
                 self.selected_ids = vec![bid];
                 self.picked_edges = None;
                 self.picked_cv = None;
-                self.picked_face = Some(PickedFace { body_id: bid, face_index: fidx as usize });
+                if shift
+                    && let Some(prev) = &mut self.picked_face
+                    && prev.body_id == bid
+                {
+                    if prev.face_index == fi {
+                        if let Some(next_fi) = prev.extra_faces.first().copied() {
+                            prev.face_index = next_fi;
+                            prev.extra_faces.remove(0);
+                        } else {
+                            self.picked_face = None;
+                        }
+                    } else if let Some(pos_e) = prev.extra_faces.iter().position(|&x| x == fi) {
+                        prev.extra_faces.remove(pos_e);
+                    } else {
+                        prev.extra_faces.push(fi);
+                        prev.extra_faces.sort_unstable();
+                    }
+                } else {
+                    self.picked_face = Some(PickedFace::single(bid, fi));
+                }
             } else {
                 self.select_body(bid, shift);
             }
@@ -3592,6 +4496,7 @@ impl StudioApp {
                         match &mut m.kind {
                             ModalKind::Move { axis, .. } | ModalKind::MoveCv { axis, .. } => *axis = new_ax,
                             ModalKind::Rotate { axis, .. } | ModalKind::Scale { axis, .. } if !mods.shift => *axis = new_ax,
+                            ModalKind::Draft { pull_axis, .. } if !mods.shift => *pull_axis = new_ax,
                             _ => {}
                         }
                         return;
@@ -6727,7 +7632,7 @@ mod tests {
         app.cancel_modal(true);
 
         // 3. Picked Face -> PushPullFace handle; Picked Edge -> EdgeBevel direct drag handle
-        app.picked_face = Some(PickedFace { body_id, face_index: 0 });
+        app.picked_face = Some(PickedFace::single(body_id, 0));
         let f_handles = app.active_gizmo_handles();
         assert_eq!(f_handles.len(), 1);
         assert!(f_handles[0].is_push_pull());
@@ -6794,6 +7699,7 @@ mod tests {
             start_pos: Pos2::new(640.0, 400.0),
             screen_axis: Vec2::new(1.0, 0.0),
             start_angle_rad: 0.0,
+            start_value: 0.0,
             value: 45.0,
             delta_vec: DVec3::ZERO,
             snap_hit: Some(snapped),
@@ -6964,5 +7870,374 @@ mod tests {
             (app.cam.yaw - yaw_before).abs() > 0.05,
             "MMB drag must orbit the 3D camera directly"
         );
+    }
+
+    #[test]
+    fn milestone16_3d_subelement_marquee_edges_faces_and_cvs() {
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":2.0,"x":0,"y":0,"z":0}"#, true));
+        let box_id = app.doc.bodies.last().unwrap().id;
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        app.last_viewport_rect = rect;
+        app.cam.frame_scene(&app.doc, &[box_id]);
+        app.cam.dist = 14.0;
+        app.last_vp = app.cam.view_proj(rect.width() / rect.height());
+
+        // 1. Edge Mode (2): Full Window Marquee selects all 12 sharp edges -> batch Fillet succeeds!
+        app.select_mode = SelectMode::Edge;
+        app.apply_3d_marquee_selection(rect, Pos2::new(20.0, 20.0), Pos2::new(1260.0, 780.0), false);
+        let pe = app.picked_edges.clone().expect("Window marquee must select edges in Edge mode");
+        assert_eq!(pe.body_id, box_id);
+        assert_eq!(pe.edge_indices.len(), 12, "Full window marquee over box must pick all 12 sharp edges");
+
+        // Tight Crossing (R->L) marquee over one specific edge midpoint selects >= 1 edge
+        let edge0 = app.doc.bodies[0].cache.edges_meta[0].clone();
+        let (mid_sp, _) = project_to_screen((edge0.start + edge0.end) * 0.5, &app.last_vp, rect).unwrap();
+        app.apply_3d_marquee_selection(
+            rect,
+            Pos2::new(mid_sp.x + 12.0, mid_sp.y - 12.0),
+            Pos2::new(mid_sp.x - 12.0, mid_sp.y + 12.0),
+            false,
+        );
+        let pe_cross = app.picked_edges.clone().expect("Crossing marquee over edge midpoint must match");
+        assert!(pe_cross.edge_indices.contains(&edge0.edge_index));
+
+        // Shift additive marquee merges additional edge(s)
+        let edge1 = app.doc.bodies[0].cache.edges_meta[1].clone();
+        let (mid1, _) = project_to_screen((edge1.start + edge1.end) * 0.5, &app.last_vp, rect).unwrap();
+        app.apply_3d_marquee_selection(
+            rect,
+            Pos2::new(mid1.x + 12.0, mid1.y - 12.0),
+            Pos2::new(mid1.x - 12.0, mid1.y + 12.0),
+            true,
+        );
+        let pe_merged = app.picked_edges.clone().unwrap();
+        assert!(pe_merged.edge_indices.contains(&edge0.edge_index));
+        assert!(pe_merged.edge_indices.contains(&edge1.edge_index));
+
+        // Batch fillet the marquee-selected edges via ModalKind::Bevel
+        app.start_modal_bevel();
+        if let Some(m) = &mut app.modal
+            && let ModalKind::Bevel { value, .. } = &mut m.kind
+        {
+            *value = 0.20;
+        }
+        app.confirm_modal();
+        assert!(!app.toast_err, "Batch fillet of marquee-selected edges failed: {}", app.toast);
+
+        // 2. Face Mode (3): Window marquee selects multiple faces into PickedFace + multi-face Shell!
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":3.0,"x":0,"y":0,"z":0}"#, true));
+        let box2_id = app.doc.bodies.last().unwrap().id;
+        app.cam.frame_scene(&app.doc, &[box2_id]);
+        app.cam.dist = 14.0;
+        app.last_vp = app.cam.view_proj(rect.width() / rect.height());
+        app.select_mode = SelectMode::Face;
+        app.apply_3d_marquee_selection(rect, Pos2::new(20.0, 20.0), Pos2::new(1260.0, 780.0), false);
+        let pf = app.picked_face.clone().expect("Window marquee must select faces in Face mode");
+        assert_eq!(pf.body_id, box2_id);
+        assert_eq!(pf.len(), 6, "Full window marquee over box must capture all 6 planar faces");
+
+        // Keep 2 faces (top + side) and run multi-face Shell via ModalKind::Shell!
+        app.picked_face = PickedFace::from_indices(box2_id, vec![1, 2]);
+        app.start_modal_shell();
+        assert!(matches!(
+            app.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::Shell { face_indices, .. }) if face_indices.len() == 2
+        ));
+        app.confirm_modal();
+        assert!(!app.toast_err, "Multi-face shell failed: {}", app.toast);
+
+        // 3. CV Mode (1): Marquee selects multiple NURBS Curve CVs + moves all of them together!
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_curve","kind":"spline","len":5.0,"amp":1.0}"#, true));
+        let cv_body_id = app.doc.bodies.last().unwrap().id;
+        let orig_cvs = app.doc.bodies.last().unwrap().cache.cv_points.clone();
+        assert!(orig_cvs.len() >= 3);
+        app.cam.frame_scene(&app.doc, &[cv_body_id]);
+        app.last_vp = app.cam.view_proj(rect.width() / rect.height());
+        app.select_mode = SelectMode::Cv;
+        app.apply_3d_marquee_selection(rect, Pos2::new(20.0, 20.0), Pos2::new(1260.0, 780.0), false);
+        let pcv = app.picked_cv.clone().expect("Window marquee must select CVs in CV mode");
+        assert_eq!(pcv.body_id, cv_body_id);
+        assert_eq!(pcv.len(), orig_cvs.len(), "Window marquee must select all curve CVs");
+
+        app.start_modal_move();
+        if let Some(m) = &mut app.modal
+            && let ModalKind::MoveCv { vec, .. } = &mut m.kind
+        {
+            *vec = DVec3::new(0.0, 0.0, 0.75);
+        }
+        app.confirm_modal();
+        assert!(!app.toast_err, "Multi-CV move failed: {}", app.toast);
+        let moved_cvs = &app.doc.bodies.last().unwrap().cache.cv_points;
+        for (a, b) in orig_cvs.iter().zip(moved_cvs.iter()) {
+            assert!(
+                ((b.z - a.z) - 0.75).abs() < 1e-4,
+                "Every marquee-selected CV must translate by +0.75 Z (got Δz={:.4})",
+                b.z - a.z
+            );
+        }
+    }
+
+    #[test]
+    fn milestone16_parametric_hole_wizard_tnp_fx_and_project_roundtrip() {
+        use crate::features::FeatureRecipe;
+        use crate::project_io::{decode_project_bytes, encode_project_bytes};
+
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":5.0,"d":5.0,"h":2.0,"x":0,"y":0,"z":0}"#, true));
+        let box_id = app.doc.bodies.last().unwrap().id;
+
+        let solid_vol = |app: &StudioApp, id: u64| -> (f64, bool) {
+            let b = app.doc.bodies.iter().find(|x| x.id == id).unwrap();
+            let BodyKind::SolidBRep { brep, solid } = &b.kind else {
+                panic!("expected SolidBRep");
+            };
+            let rep = brep.validate_solid(*solid);
+            let vol: f64 = b
+                .cache
+                .triangles
+                .iter()
+                .map(|&[i0, i1, i2]| {
+                    let a = b.cache.positions[i0 as usize];
+                    let b_pt = b.cache.positions[i1 as usize];
+                    let c = b.cache.positions[i2 as usize];
+                    a.dot(b_pt.cross(c)) / 6.0
+                })
+                .sum::<f64>()
+                .abs();
+            (vol, rep.is_closed_manifold)
+        };
+
+        let (v0, closed0) = solid_vol(&app, box_id);
+        assert!(closed0 && (v0 - 50.0).abs() < 1e-3, "Initial box volume expected 50.0, got {v0}");
+
+        // Helper: pick the outer top (+Z, max centroid.z) planar face deterministically
+        let find_outer_top_face = |app: &StudioApp, id: u64| -> usize {
+            app.doc
+                .bodies
+                .iter()
+                .find(|x| x.id == id)
+                .unwrap()
+                .cache
+                .faces_meta
+                .iter()
+                .filter(|f| f.normal.z > 0.9)
+                .max_by(|a, b| a.centroid.z.total_cmp(&b.centroid.z))
+                .unwrap()
+                .face_index
+        };
+
+        // 1. Simple Blind Hole at center (u=0, v=0)
+        let top_fi = find_outer_top_face(&app, box_id);
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"hole_wizard","id":{box_id},"face_index":{top_fi},"hole_type":"simple","diameter":0.8,"depth":1.2,"through_all":false,"offset_u":0.0,"offset_v":0.0}}"#),
+            false,
+        ));
+        let (v1, closed1) = solid_vol(&app, box_id);
+        assert!(closed1, "Simple blind hole must leave a watertight closed manifold");
+        assert!(v1 < v0 - 0.4, "Simple blind hole must remove volume (v0={v0:.3}, v1={v1:.3})");
+
+        // 2. Counterbore Blind Hole at u=+1.4
+        let top_fi2 = find_outer_top_face(&app, box_id);
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"hole_wizard","id":{box_id},"face_index":{top_fi2},"hole_type":"counterbore","diameter":0.6,"depth":1.5,"through_all":false,"cbore_diameter":1.15,"cbore_depth":0.4,"offset_u":1.4,"offset_v":0.0}}"#),
+            false,
+        ));
+        let (v2, closed2) = solid_vol(&app, box_id);
+        assert!(closed2, "Counterbore hole must leave a watertight closed manifold");
+        assert!(v2 < v1 - 0.3, "Counterbore hole must remove volume (v1={v1:.3}, v2={v2:.3})");
+
+        // 3. Countersink Through-All Hole at u=-1.4
+        let top_fi3 = find_outer_top_face(&app, box_id);
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"hole_wizard","id":{box_id},"face_index":{top_fi3},"hole_type":"countersink","diameter":0.6,"depth":1.0,"through_all":true,"csink_diameter":1.2,"csink_angle_deg":90.0,"offset_u":-1.4,"offset_v":0.0}}"#),
+            false,
+        ));
+        let (v3, closed3) = solid_vol(&app, box_id);
+        assert!(closed3, "Through-all countersink hole must leave a watertight closed manifold");
+        assert!(v3 < v2 - 0.4, "Through-all countersink hole must remove volume (v2={v2:.3}, v3={v3:.3})");
+
+        // 4. Parametric fx Formula binding + Upstream Box Resize TNP Survival!
+        app.eng.formulas.rows.push(crate::workbenches::FormulaRow {
+            name: "hole_d".into(),
+            expr: "0.95".into(),
+        });
+        app.eng.formulas.recompute();
+        // Resize upstream box height 2.0 -> 2.8 and bind `diameter = hole_d` on first HoleWizard feature
+        for feat in &mut app.doc.features {
+            if let FeatureRecipe::CreateBox { h, .. } = &mut feat.recipe {
+                *h = 2.8;
+            }
+            if matches!(feat.recipe, FeatureRecipe::HoleWizard { ref hole_type, .. } if hole_type == "simple") {
+                assert!(!feat.face_refs.is_empty(), "HoleWizard must capture PersistentFaceRef TNP");
+                feat.bindings.insert("diameter".into(), "hole_d".into());
+            }
+        }
+        let (ok_cnt, err_cnt) = app.rebuild_parametric_features();
+        assert_eq!(err_cnt, 0, "All 3 HoleWizard features must survive upstream resize via TNP (ok={ok_cnt}, err={err_cnt})");
+        let (v_rebuilt, closed_rebuilt) = solid_vol(&app, box_id);
+        assert!(closed_rebuilt && v_rebuilt > v3, "Resized 2.8-tall block with 3 holes must rebuild watertight");
+
+        // 5. `.aetherproj` Binary Round-Trip preserves FeatureRecipe::HoleWizard losslessly!
+        let bytes = encode_project_bytes(&app.doc, &app.cam, &app.named_views, &app.eng.formulas.rows)
+            .expect("encode .aetherproj with HoleWizard features");
+        let loaded = decode_project_bytes(&bytes).expect("decode .aetherproj with HoleWizard features");
+        let hole_feats: Vec<&FeatureRecipe> = loaded
+            .features
+            .iter()
+            .map(|f| &f.recipe)
+            .filter(|r| matches!(r, FeatureRecipe::HoleWizard { .. }))
+            .collect();
+        assert_eq!(hole_feats.len(), 3, "All 3 HoleWizard features must round-trip in .aetherproj");
+        assert!(matches!(
+            hole_feats[0],
+            FeatureRecipe::HoleWizard { diameter, .. } if (diameter - 0.95).abs() < 1e-6
+        ));
+    }
+
+    #[test]
+    fn milestone16_interactive_3d_feature_handles_draft_modal_and_ui_render() {
+        let mut app = StudioApp::new_headless();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        app.last_viewport_rect = rect;
+        app.last_vp = app.cam.view_proj(rect.width() / rect.height());
+
+        // 1. Hole Wizard exposes interactive 3D Depth & Diameter handles + live 3D wireframe preview!
+        app.open_tool(CreateTool::HoleWizard);
+        let h_handles = app.active_gizmo_handles();
+        assert_eq!(h_handles.len(), 2, "Hole Wizard must expose Depth + Bore Ø 3D handles");
+        assert!(h_handles.iter().any(|h| matches!(h.kind, GizmoKind::HoleDepth)));
+        assert!(h_handles.iter().any(|h| matches!(h.kind, GizmoKind::HoleDiameter)));
+        let f_hole = app.build_viewport_frame(rect);
+        assert!(!f_hole.dyn_lines.is_empty(), "Hole Wizard must emit live 3D wireframe preview lines");
+        app.params.hole_type = "counterbore".into();
+        app.apply_quick_create_tool();
+        assert!(!app.toast_err, "Hole Wizard quick commit failed: {}", app.toast);
+        assert!(app.create_tool.is_none());
+
+        // 2. Selected 3D Curve exposes direct interactive ExtrudeCurve drag handle!
+        assert!(app.exec_cmd(r#"{"op":"create_curve","kind":"circle","r":1.2}"#, false));
+        let curve_id = app.doc.bodies.last().unwrap().id;
+        app.select_mode = SelectMode::Body;
+        app.select_body(curve_id, false);
+        let c_handles = app.active_gizmo_handles();
+        let ext_h = c_handles
+            .iter()
+            .find(|h| matches!(h.kind, GizmoKind::ExtrudeCurve))
+            .expect("Selected 3D Curve must expose an interactive ExtrudeCurve 3D handle")
+            .clone();
+        app.start_modal_from_gizmo_handle(&ext_h);
+        assert!(matches!(
+            app.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::ExtrudeCurve { body_id, .. }) if *body_id == curve_id
+        ));
+        let f_ext = app.build_viewport_frame(rect);
+        assert!(!f_ext.dyn_lines.is_empty(), "Active ExtrudeCurve modal must emit live 3D cap preview");
+        app.confirm_modal();
+        assert!(!app.toast_err, "ExtrudeCurve modal confirm failed: {}", app.toast);
+
+        // 3. Interactive Draft Modal (upgraded from hardcoded +5°) with live tilted face preview!
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":3.0,"d":3.0,"h":2.5,"x":5.0,"y":0,"z":0}"#, false));
+        let dbox_id = app.doc.bodies.last().unwrap().id;
+        let side_fi = app
+            .doc
+            .bodies
+            .last()
+            .unwrap()
+            .cache
+            .faces_meta
+            .iter()
+            .find(|f| f.normal.z.abs() < 0.2)
+            .unwrap()
+            .face_index;
+        app.picked_face = Some(PickedFace::single(dbox_id, side_fi));
+        app.run_action("draft_face");
+        assert!(
+            matches!(app.modal.as_ref().map(|m| &m.kind), Some(ModalKind::Draft { .. })),
+            "draft_face action must launch interactive ModalKind::Draft"
+        );
+        let f_draft = app.build_viewport_frame(rect);
+        assert!(!f_draft.dyn_lines.is_empty(), "Active Draft modal must emit live tilted face preview");
+
+        // 4. Headless egui rendering across Dark Slate & Daylight Studio covering Draft Modal,
+        // Hole Wizard Inspector + Gizmo HUD, and HoleWizard Edit Feature Inspector!
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        for preset in [ThemePreset::DarkSlate, ThemePreset::DaylightStudio] {
+            app.set_theme_preset(preset);
+            apply_studio_preset(&ctx, preset);
+
+            // Pass A: Interactive Draft Modal + Live 3D Handle HUD + Command Assist
+            let mut out_a = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    let c = ui.ctx().clone();
+                    let t = app.theme();
+                    app.show_solidcraft_ribbon(&c);
+                    app.show_command_assist_bar(&c);
+                    app.show_inspector(&c);
+                    app.show_viewport_nav_bar(&c);
+                    paint_live_viewport_hud(&app, &c.layer_painter(egui::LayerId::background()), &app.last_vp, rect, &t);
+                },
+            );
+            assert!(!out_a.shapes.is_empty());
+            out_a.textures_delta.clear();
+        }
+
+        // Commit Draft modal and verify watertight drafted B-Rep!
+        if let Some(m) = &mut app.modal
+            && let ModalKind::Draft { angle_deg, .. } = &mut m.kind
+        {
+            *angle_deg = 6.0;
+        }
+        app.confirm_modal();
+        assert!(!app.toast_err, "Interactive Draft modal commit failed: {}", app.toast);
+
+        // Pass B: Open Hole Wizard + Edit Hole Feature Inspector headless render
+        app.open_tool(CreateTool::HoleWizard);
+        let mut out_b = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                let c = ui.ctx().clone();
+                let t = app.theme();
+                app.show_command_assist_bar(&c);
+                app.show_inspector(&c);
+                paint_live_viewport_hud(&app, &c.layer_painter(egui::LayerId::background()), &app.last_vp, rect, &t);
+            },
+        );
+        assert!(!out_b.shapes.is_empty());
+        out_b.textures_delta.clear();
+
+        if let Some(hf_id) = app
+            .doc
+            .features
+            .iter()
+            .find(|f| matches!(f.recipe, crate::features::FeatureRecipe::HoleWizard { .. }))
+            .map(|f| f.id)
+        {
+            app.open_feature_editor(hf_id);
+            let mut out_c = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    let c = ui.ctx().clone();
+                    app.show_inspector(&c);
+                },
+            );
+            assert!(!out_c.shapes.is_empty());
+            out_c.textures_delta.clear();
+        }
     }
 }

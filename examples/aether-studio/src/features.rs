@@ -96,6 +96,20 @@ pub enum FeatureRecipe {
         angle_deg: f64,
         axis: String,
     },
+    HoleWizard {
+        body_id: u64,
+        face_index: usize,
+        hole_type: String,
+        diameter: f64,
+        depth: f64,
+        through_all: bool,
+        cbore_diameter: f64,
+        cbore_depth: f64,
+        csink_diameter: f64,
+        csink_angle_deg: f64,
+        offset_u: f64,
+        offset_v: f64,
+    },
     Boolean {
         target_id: u64,
         tool_id: u64,
@@ -395,6 +409,35 @@ impl ParametricFeature {
                 angle_deg,
                 axis,
             } => format!("#{body_id} F#{face_index} · {angle_deg:+.1}° ({})", axis.to_uppercase()),
+            FeatureRecipe::HoleWizard {
+                body_id,
+                face_index,
+                hole_type,
+                diameter,
+                depth,
+                through_all,
+                cbore_diameter,
+                csink_diameter,
+                csink_angle_deg,
+                ..
+            } => {
+                let d_txt = if *through_all {
+                    "Thru".to_string()
+                } else {
+                    format!("d={depth:.2}")
+                };
+                match hole_type.as_str() {
+                    "counterbore" => {
+                        format!("#{body_id} F#{face_index} · CBore Ø{diameter:.2}/{cbore_diameter:.2} · {d_txt}")
+                    }
+                    "countersink" => {
+                        format!(
+                            "#{body_id} F#{face_index} · CSink Ø{diameter:.2}/{csink_diameter:.2} {csink_angle_deg:.0}° · {d_txt}"
+                        )
+                    }
+                    _ => format!("#{body_id} F#{face_index} · Hole Ø{diameter:.2} · {d_txt}"),
+                }
+            }
             FeatureRecipe::Boolean {
                 target_id,
                 tool_id,
@@ -561,6 +604,20 @@ impl FeatureRecipe {
                 angle_deg: json_f64(json, "angle_deg", 6.0).clamp(-45.0, 45.0),
                 axis: json_str(json, "axis", "z"),
             },
+            "hole_wizard" => Self::HoleWizard {
+                body_id: json_u64(json, "id", 0),
+                face_index: json_usize(json, "face_index", 1),
+                hole_type: json_str(json, "hole_type", "simple"),
+                diameter: json_f64(json, "diameter", 0.60).clamp(0.08, 20.0),
+                depth: json_f64(json, "depth", 1.40).clamp(0.05, 50.0),
+                through_all: json_bool(json, "through_all", false),
+                cbore_diameter: json_f64(json, "cbore_diameter", 1.05).clamp(0.12, 24.0),
+                cbore_depth: json_f64(json, "cbore_depth", 0.35).clamp(0.03, 20.0),
+                csink_diameter: json_f64(json, "csink_diameter", 1.10).clamp(0.12, 24.0),
+                csink_angle_deg: json_f64(json, "csink_angle_deg", 90.0).clamp(30.0, 150.0),
+                offset_u: json_f64(json, "offset_u", 0.0),
+                offset_v: json_f64(json, "offset_v", 0.0),
+            },
             "boolean" => Self::Boolean {
                 target_id: json_u64(json, "target_id", 0),
                 tool_id: json_u64(json, "tool_id", 0),
@@ -706,6 +763,27 @@ impl FeatureRecipe {
                     *angle_deg = val.clamp(-45.0, 45.0);
                 }
             }
+            Self::HoleWizard {
+                diameter,
+                depth,
+                cbore_diameter,
+                cbore_depth,
+                csink_diameter,
+                csink_angle_deg,
+                offset_u,
+                offset_v,
+                ..
+            } => match param {
+                "diameter" => *diameter = val.clamp(0.08, 20.0),
+                "depth" => *depth = val.clamp(0.05, 50.0),
+                "cbore_diameter" => *cbore_diameter = val.clamp(0.12, 24.0),
+                "cbore_depth" => *cbore_depth = val.clamp(0.03, 20.0),
+                "csink_diameter" => *csink_diameter = val.clamp(0.12, 24.0),
+                "csink_angle_deg" => *csink_angle_deg = val.clamp(30.0, 150.0),
+                "offset_u" => *offset_u = val,
+                "offset_v" => *offset_v = val,
+                _ => {}
+            },
             Self::PlaneCut { pos, .. } => {
                 if param == "pos" {
                     *pos = Some(val);
@@ -844,6 +922,22 @@ impl FeatureRecipe {
             } => Some(format!(
                 r#"{{"op":"draft_face","id":{body_id},"face_index":{face_index},"angle_deg":{angle_deg:.6},"axis":"{axis}"}}"#
             )),
+            Self::HoleWizard {
+                body_id,
+                face_index,
+                hole_type,
+                diameter,
+                depth,
+                through_all,
+                cbore_diameter,
+                cbore_depth,
+                csink_diameter,
+                csink_angle_deg,
+                offset_u,
+                offset_v,
+            } => Some(format!(
+                r#"{{"op":"hole_wizard","id":{body_id},"face_index":{face_index},"hole_type":"{hole_type}","diameter":{diameter:.6},"depth":{depth:.6},"through_all":{through_all},"cbore_diameter":{cbore_diameter:.6},"cbore_depth":{cbore_depth:.6},"csink_diameter":{csink_diameter:.6},"csink_angle_deg":{csink_angle_deg:.6},"offset_u":{offset_u:.6},"offset_v":{offset_v:.6}}}"#
+            )),
             Self::Boolean {
                 target_id,
                 tool_id,
@@ -964,6 +1058,7 @@ impl FeatureRecipe {
             Self::PushPull { .. } => "Push / Pull Face",
             Self::Shell { .. } => "Hollow Shell Feature",
             Self::DraftFace { .. } => "Mold Draft Face",
+            Self::HoleWizard { .. } => "Parametric Hole Wizard",
             Self::Boolean { .. } => "Boolean Operation",
             Self::PlaneCut { .. } => "Plane Split / Cut",
             Self::Mirror { .. } => "Mirror Feature",

@@ -88,6 +88,7 @@ pub enum StudioIcon {
     Shell,
     PushPull,
     Draft,
+    Hole,
     BooleanCut,
     BooleanUnion,
     PlaneCut,
@@ -1332,6 +1333,20 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             let v_top = (b_corner.0, b_corner.1 - 24.0);
             c.dashed(b_corner, v_top, Role::Guide, 1.9);
             c.line(p(7.5, -7.5, 11.0), b_corner, Role::AccentStroke, 2.8);
+        }
+        StudioIcon::Hole => {
+            // Isometric CAD block with stepped counterbore/countersink hole & dashed drill centerline
+            c.ground_shadow(32.0, 54.0, 20.0, 5.5);
+            c.iso_box(-13.0, 13.0, -11.0, 11.0, -9.0, 7.0, 0.96, 32.0, 36.0, false);
+            // Outer counterbore recess ellipse on top face
+            let outer = IconCanvas::ellipse_pts(32.0, 26.5, 10.2, 5.6, 28);
+            c.fill_stroke_poly(&outer, Role::A1, Role::SolidInk, 1.8);
+            // Inner drilled bore depth ellipse
+            let inner = IconCanvas::ellipse_pts(32.0, 28.0, 5.8, 3.2, 24);
+            c.fill_stroke_poly(&inner, Role::A3, Role::SolidInk, 1.8);
+            // Vertical drill axis centerline + inward depth arrow
+            c.dashed((32.0, 7.0), (32.0, 22.0), Role::AccentStroke, 2.4);
+            c.arrow((32.0, 8.0), (32.0, 23.0), Role::AccentStroke, 2.6, 6.0);
         }
         StudioIcon::BooleanCut => {
             // Solid target grey block + translucent dashed tool block subtracting top-right corner

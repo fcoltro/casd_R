@@ -82,6 +82,7 @@ const FT_SKETCH_CURVES: u8 = 23;
 const FT_SNAPSHOT_BODIES: u8 = 24;
 const FT_REPLACE_BODY: u8 = 25;
 const FT_RAW_CMD: u8 = 26;
+const FT_HOLE_WIZARD: u8 = 27;
 
 /// Saved camera orientation bookmark shown in the left Browser's `Views` section.
 #[derive(Debug, Clone)]
@@ -1774,6 +1775,34 @@ fn write_parametric_feature(w: &mut BinWriter, feat: &ParametricFeature) -> Resu
             w.str(op);
             w.str(json);
         }
+        FeatureRecipe::HoleWizard {
+            body_id,
+            face_index,
+            hole_type,
+            diameter,
+            depth,
+            through_all,
+            cbore_diameter,
+            cbore_depth,
+            csink_diameter,
+            csink_angle_deg,
+            offset_u,
+            offset_v,
+        } => {
+            w.u8(FT_HOLE_WIZARD);
+            w.u64(*body_id);
+            w.u32(*face_index as u32);
+            w.str(hole_type);
+            w.f64(*diameter);
+            w.f64(*depth);
+            w.bool(*through_all);
+            w.f64(*cbore_diameter);
+            w.f64(*cbore_depth);
+            w.f64(*csink_diameter);
+            w.f64(*csink_angle_deg);
+            w.f64(*offset_u);
+            w.f64(*offset_v);
+        }
     }
     Ok(())
 }
@@ -1995,6 +2024,20 @@ fn read_parametric_feature(r: &mut BinReader<'_>, ver: u32) -> Result<Parametric
         FT_RAW_CMD => FeatureRecipe::RawCommand {
             op: r.str()?,
             json: r.str()?,
+        },
+        FT_HOLE_WIZARD => FeatureRecipe::HoleWizard {
+            body_id: r.u64()?,
+            face_index: r.u32()? as usize,
+            hole_type: r.str()?,
+            diameter: r.f64()?,
+            depth: r.f64()?,
+            through_all: r.bool()?,
+            cbore_diameter: r.f64()?,
+            cbore_depth: r.f64()?,
+            csink_diameter: r.f64()?,
+            csink_angle_deg: r.f64()?,
+            offset_u: r.f64()?,
+            offset_v: r.f64()?,
         },
         other => return Err(format!("Unknown feature recipe tag {other} in .aetherproj")),
     };

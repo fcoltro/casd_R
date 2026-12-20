@@ -670,6 +670,11 @@ impl StudioDoc {
                 face_index,
                 ..
             }
+            | FeatureRecipe::HoleWizard {
+                body_id,
+                face_index,
+                ..
+            }
             | FeatureRecipe::SketchOnFace {
                 body_id,
                 face_index,
@@ -797,6 +802,11 @@ impl StudioDoc {
                 ..
             }
             | FeatureRecipe::DraftFace {
+                body_id,
+                face_index,
+                ..
+            }
+            | FeatureRecipe::HoleWizard {
                 body_id,
                 face_index,
                 ..
@@ -944,6 +954,7 @@ impl StudioDoc {
             }
             FeatureRecipe::PushPull { body_id, face_index, .. }
             | FeatureRecipe::DraftFace { body_id, face_index, .. }
+            | FeatureRecipe::HoleWizard { body_id, face_index, .. }
             | FeatureRecipe::SketchOnFace { body_id, face_index, .. } => {
                 let Some(&fi) = face_indices.first() else {
                     return Err("Select a face on the target body to rebind".into());
@@ -2387,6 +2398,141 @@ impl StudioDoc {
                     rep.is_closed_manifold
                 )
             }
+            "hole_wizard" => {
+                let id = json_u64(json, "id", 0);
+                let face_index = json_usize(json, "face_index", 1);
+                let hole_type = json_str(json, "hole_type", "simple");
+                let diameter = json_f64(json, "diameter", 0.60).clamp(0.08, 20.0);
+                let depth = json_f64(json, "depth", 1.40).clamp(0.05, 50.0);
+                let through_all = json_bool(json, "through_all", false);
+                let cbore_diameter = json_f64(json, "cbore_diameter", 1.05).clamp(0.12, 24.0);
+                let cbore_depth = json_f64(json, "cbore_depth", 0.35).clamp(0.03, 20.0);
+                let csink_diameter = json_f64(json, "csink_diameter", 1.10).clamp(0.12, 24.0);
+                let csink_angle_deg = json_f64(json, "csink_angle_deg", 90.0).clamp(30.0, 150.0);
+                let offset_u = json_f64(json, "offset_u", 0.0);
+                let offset_v = json_f64(json, "offset_v", 0.0);
+
+                let idx = self.find_idx(id)?;
+                let f0 = self.alloc_feature();
+                let f1 = self.alloc_feature();
+                let f2 = self.alloc_feature();
+                let (mut brep_new, cur_solid) = promote_body_to_brep(&self.bodies[idx].kind, f0)?;
+                let faces = brep_new
+                    .solids
+                    .get(cur_solid)
+                    .ok_or("Solid missing")?
+                    .faces
+                    .clone();
+                if faces.is_empty() {
+                    return Err("Target solid has no planar faces for Hole Wizard".into());
+                }
+                let f_idx = face_index.min(faces.len().saturating_sub(1));
+                let fid = faces[f_idx];
+                let face = brep_new.faces.get(fid).ok_or("Face missing")?.clone();
+                let n = face.normal.normalize();
+                let centroid = brep_new.face_centroid(fid);
+                let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+                let u_ax = ref_v.cross(n).normalize();
+                let v_ax = n.cross(u_ax);
+                let hole_origin = centroid + u_ax * offset_u + v_ax * offset_v;
+                let drill_dir = -n;
+
+                let eff_depth = if through_all {
+                    let mut max_proj = 0.25_f64;
+                    for &sfid in &faces {
+                        if let Some(sf) = brep_new.faces.get(sfid) {
+                            for &vid in &sf.vertices {
+                                if let Some(v) = brep_new.vertices.get(vid) {
+                                    let p = (v.point - hole_origin).dot(drill_dir);
+                                    if p > max_proj {
+                                        max_proj = p;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    max_proj + 0.14
+                } else {
+                    depth
+                };
+
+                let r_bore = (diameter * 0.5).max(0.04);
+                let z_top = -0.05;
+                let profile_rz: Vec<DVec2> = match hole_type.as_str() {
+                    "counterbore" => {
+                        let r_cb = (cbore_diameter * 0.5).max(r_bore + 0.04);
+                        let d_cb = cbore_depth.clamp(0.03, (eff_depth - 0.03).max(0.04));
+                        vec![
+                            DVec2::new(0.0, z_top),
+                            DVec2::new(r_cb, z_top),
+                            DVec2::new(r_cb, d_cb),
+                            DVec2::new(r_bore, d_cb),
+                            DVec2::new(r_bore, eff_depth),
+                            DVec2::new(0.0, eff_depth),
+                        ]
+                    }
+                    "countersink" => {
+                        let r_cs = (csink_diameter * 0.5).max(r_bore + 0.04);
+                        let half_rad = (csink_angle_deg * 0.5).to_radians();
+                        let d_cone = ((r_cs - r_bore) / half_rad.tan())
+                            .clamp(0.02, (eff_depth - 0.03).max(0.03));
+                        vec![
+                            DVec2::new(0.0, z_top),
+                            DVec2::new(r_cs, z_top),
+                            DVec2::new(r_cs, 0.0),
+                            DVec2::new(r_bore, d_cone),
+                            DVec2::new(r_bore, eff_depth),
+                            DVec2::new(0.0, eff_depth),
+                        ]
+                    }
+                    _ => vec![
+                        DVec2::new(0.0, z_top),
+                        DVec2::new(r_bore, z_top),
+                        DVec2::new(r_bore, eff_depth),
+                        DVec2::new(0.0, eff_depth),
+                    ],
+                };
+
+                let y_drill = drill_dir.cross(u_ax).normalize();
+                let axis_frame = Axis3 {
+                    origin: hole_origin,
+                    x_axis: u_ax,
+                    y_axis: y_drill,
+                    z_axis: drill_dir,
+                };
+                let tool_solid =
+                    revolve_profile_brep(&mut brep_new, &profile_rz, axis_frame, TAU, 24, f1)
+                        .map_err(|e| format!("Hole tool revolve failed: {e:?}"))?;
+                let new_solid = boolean_op(
+                    &mut brep_new,
+                    cur_solid,
+                    tool_solid,
+                    BooleanOp::Difference,
+                    f2,
+                )
+                .ok_or("Hole cut failed (check hole size vs target solid)")?;
+                let rep = brep_new.validate_solid(new_solid);
+                self.push_undo();
+                self.bodies[idx].kind = BodyKind::SolidBRep {
+                    brep: brep_new,
+                    solid: new_solid,
+                };
+                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                let kind_lbl = match hole_type.as_str() {
+                    "counterbore" => format!("Counterbore Ø{diameter:.2}/{cbore_diameter:.2}"),
+                    "countersink" => format!("Countersink Ø{diameter:.2}/{csink_diameter:.2} {csink_angle_deg:.0}°"),
+                    _ => format!("Simple Hole Ø{diameter:.2}"),
+                };
+                let depth_lbl = if through_all {
+                    "Thru-All".to_string()
+                } else {
+                    format!("d={depth:.2}")
+                };
+                format!(
+                    "{kind_lbl} ({depth_lbl}) on #{id} F#{f_idx} -> {} faces, χ={}, closed={}",
+                    rep.face_count, rep.euler_characteristic, rep.is_closed_manifold
+                )
+            }
             "chamfer_edges" => {
                 let id = json_u64(json, "id", 0);
                 let edges = json_usize_array(json, "edges");
@@ -3233,7 +3379,13 @@ impl StudioDoc {
             }
             "move_cv" => {
                 let id = json_u64(json, "id", 0);
-                let cv_index = json_usize(json, "cv_index", 0);
+                let mut cv_indices = json_usize_array(json, "cv_indices");
+                if cv_indices.is_empty() {
+                    cv_indices.push(json_usize(json, "cv_index", 0));
+                } else {
+                    cv_indices.sort_unstable();
+                    cv_indices.dedup();
+                }
                 let delta = DVec3::new(
                     json_f64(json, "dx", 0.0),
                     json_f64(json, "dy", 0.0),
@@ -3241,17 +3393,33 @@ impl StudioDoc {
                 );
                 let idx = self.find_idx(id)?;
                 self.push_undo();
-                let res = move_body_cv(&mut self.bodies[idx].kind, cv_index, delta);
-                match res {
-                    Ok(desc) => {
-                        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                        format!("Moved CV #{cv_index} on #{id} ({desc}) by ({:.2}, {:.2}, {:.2})", delta.x, delta.y, delta.z)
+                let mut last_desc = String::new();
+                let mut moved = 0usize;
+                for &ci in &cv_indices {
+                    match move_body_cv(&mut self.bodies[idx].kind, ci, delta) {
+                        Ok(desc) => {
+                            last_desc = desc.to_string();
+                            moved += 1;
+                        }
+                        Err(e) if moved == 0 => {
+                            self.undo_stack.pop();
+                            self.undo_ops.pop();
+                            return Err(e);
+                        }
+                        Err(_) => {}
                     }
-                    Err(e) => {
-                        self.undo_stack.pop();
-                        self.undo_ops.pop();
-                        return Err(e);
-                    }
+                }
+                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                if moved == 1 {
+                    format!(
+                        "Moved CV #{} on #{id} ({last_desc}) by ({:.2}, {:.2}, {:.2})",
+                        cv_indices[0], delta.x, delta.y, delta.z
+                    )
+                } else {
+                    format!(
+                        "Moved {moved} CVs on #{id} ({last_desc}) by ({:.2}, {:.2}, {:.2})",
+                        delta.x, delta.y, delta.z
+                    )
                 }
             }
             "mirror" => {

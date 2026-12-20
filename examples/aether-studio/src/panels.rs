@@ -68,7 +68,8 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Surfacing", name: "Unjoin Multi-Surface Body", kbd: "", action: "unjoin" },
     PaletteCmd { cat: "Solid", name: "Fillet / Bevel Edges (Interactive Drag)", kbd: "B", action: "bevel" },
     PaletteCmd { cat: "Solid", name: "Push / Pull Face", kbd: "E", action: "push_pull" },
-    PaletteCmd { cat: "Solid", name: "Draft / Taper Selected Planar Face (+5°)", kbd: "", action: "draft_face" },
+    PaletteCmd { cat: "Solid", name: "Draft / Taper Selected Face (Interactive)", kbd: "", action: "draft_face" },
+    PaletteCmd { cat: "Solid", name: "Parametric Hole Wizard (Simple / CBore / CSink)", kbd: "", action: "tool_hole" },
     PaletteCmd { cat: "Solid", name: "Shell / Hollow Solid (Convex & Non-Convex)", kbd: "O", action: "shell" },
     PaletteCmd { cat: "Solid", name: "Plane Cut / Split Solid (B-Rep, Cylinder, Sphere)", kbd: "C", action: "tool_cut" },
     PaletteCmd { cat: "Solid", name: "Convert Curved / SDF Solid -> Editable B-Rep", kbd: "", action: "convert_to_brep" },
@@ -226,18 +227,7 @@ impl StudioApp {
                     self.set_toast("Pick one or more sharp edges (Mode 2) first", true);
                 }
             }
-            "draft_face" => {
-                if let Some(pf) = self.picked_face.clone() {
-                    if self.exec_cmd(
-                        &format!(r#"{{"op":"draft_face","id":{},"face_index":{},"angle_deg":5.0,"axis":"z"}}"#, pf.body_id, pf.face_index),
-                        false,
-                    ) {
-                        self.picked_face = None;
-                    }
-                } else {
-                    self.set_toast("Pick a side planar face (Mode 3) first", true);
-                }
-            }
+            "draft_face" => self.start_modal_draft(),
             "convert_to_brep" => {
                 self.exec_cmd(&format!(r#"{{"op":"convert_to_brep","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
             }
@@ -314,6 +304,7 @@ impl StudioApp {
             "tool_array" => self.open_tool(CreateTool::Array),
             "tool_cut" => self.open_tool(CreateTool::PlaneCut),
             "tool_thicken" => self.open_tool(CreateTool::Thicken),
+            "tool_hole" => self.open_tool(CreateTool::HoleWizard),
             "save_asset" => self.save_selected_asset(),
             "mode_cv" => self.set_select_mode(SelectMode::Cv),
             "mode_edge" => self.set_select_mode(SelectMode::Edge),
@@ -2564,6 +2555,52 @@ impl StudioApp {
                     });
                 });
             }
+            FeatureRecipe::HoleWizard {
+                body_id,
+                face_index,
+                hole_type,
+                diameter,
+                depth,
+                through_all,
+                cbore_diameter,
+                cbore_depth,
+                csink_diameter,
+                csink_angle_deg,
+                offset_u,
+                offset_v,
+            } => {
+                prop_row(ui, theme, "Target", |ui| {
+                    ui.label(RichText::new(format!("Body #{body_id} · Face #{face_index}")).monospace().size(10.2));
+                });
+                prop_row(ui, theme, "Hole Type", |ui| {
+                    ui.columns(3, |c| {
+                        for (i, (k, l)) in [("simple", "Simple"), ("counterbore", "CBore"), ("countersink", "CSink")].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, l, hole_type == k, ORANGE).clicked() {
+                                *hole_type = k.to_string();
+                                commit_rebuild = true;
+                            }
+                        }
+                    });
+                });
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Bore Ø", "diameter", diameter, 0.08..=20.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                prop_row(ui, theme, "Depth Mode", |ui| {
+                    if ui.checkbox(through_all, "Through All").changed() {
+                        commit_rebuild = true;
+                    }
+                });
+                if !*through_all {
+                    commit_rebuild |= feature_len_fx_row(ui, theme, "Depth", "depth", depth, 0.05..=50.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                }
+                if hole_type == "counterbore" {
+                    commit_rebuild |= feature_len_fx_row(ui, theme, "CBore Ø", "cbore_diameter", cbore_diameter, 0.12..=24.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                    commit_rebuild |= feature_len_fx_row(ui, theme, "CBore Depth", "cbore_depth", cbore_depth, 0.03..=20.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                } else if hole_type == "countersink" {
+                    commit_rebuild |= feature_len_fx_row(ui, theme, "CSink Ø", "csink_diameter", csink_diameter, 0.12..=24.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                    commit_rebuild |= feature_deg_fx_row(ui, theme, "CSink Angle", "csink_angle_deg", csink_angle_deg, 30.0..=150.0, &formulas, &mut draft.bindings, &salt_base);
+                }
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Offset U", "offset_u", offset_u, -20.0..=20.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(ui, theme, "Offset V", "offset_v", offset_v, -20.0..=20.0, unit, &formulas, &mut draft.bindings, &salt_base);
+            }
             FeatureRecipe::Boolean {
                 target_id,
                 tool_id,
@@ -2984,7 +3021,7 @@ impl StudioApp {
             let (new_bid, f_idxs, e_idxs) = if let Some(pe) = &self.picked_edges {
                 (Some(pe.body_id), Vec::new(), pe.edge_indices.clone())
             } else if let Some(pf) = &self.picked_face {
-                (Some(pf.body_id), vec![pf.face_index], Vec::new())
+                (Some(pf.body_id), pf.all_indices(), Vec::new())
             } else {
                 (None, Vec::new(), Vec::new())
             };
@@ -3126,10 +3163,34 @@ impl StudioApp {
                     let resp = unit_drag(ui, value, 0.05, None, "Offset: ", unit, true);
                     if focus { resp.request_focus(); }
                 }
-                ModalKind::Shell { face_index, thickness, .. } => {
-                    card_header_band(ui, theme, &format!("Shell Hollow Face #{face_index} (O)"), Some(("TNP", ORANGE)));
+                ModalKind::Shell { face_indices, thickness, .. } => {
+                    let hdr = if face_indices.len() > 1 {
+                        format!("Shell Hollow ({} Open Faces) (O)", face_indices.len())
+                    } else {
+                        format!("Shell Hollow Face #{} (O)", face_indices.first().copied().unwrap_or(0))
+                    };
+                    card_header_band(ui, theme, &hdr, Some(("TNP", ORANGE)));
                     let resp = unit_drag(ui, thickness, 0.02, Some(0.05..=2.0), "Wall: ", unit, true);
                     if focus { resp.request_focus(); }
+                }
+                ModalKind::Draft { face_index, pull_axis, angle_deg, .. } => {
+                    card_header_band(ui, theme, &format!("Mold Draft Face #{face_index}"), Some((pull_axis.label(), GOLD)));
+                    ui.columns(3, |c| {
+                        for (i, ax) in [ModalAxis::X, ModalAxis::Y, ModalAxis::Z].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, ax.label(), *pull_axis == ax, GOLD).clicked() {
+                                *pull_axis = ax;
+                            }
+                        }
+                    });
+                    let resp = ui.add(egui::DragValue::new(angle_deg).speed(0.5).range(-35.0..=35.0).suffix("°"));
+                    if focus { resp.request_focus(); }
+                    ui.columns(4, |c| {
+                        for (i, a) in [-5.0_f64, 2.0, 5.0, 10.0].into_iter().enumerate() {
+                            if c[i].button(format!("{a:+.0}°")).clicked() {
+                                *angle_deg = a;
+                            }
+                        }
+                    });
                 }
                 ModalKind::ExtrudeCurve { depth, draft_deg, .. } => {
                     card_header_band(ui, theme, "Extrude Closed Curve (E)", Some(("B-Rep", TEAL)));
@@ -3665,6 +3726,107 @@ impl StudioApp {
                     submit_json = Some((format!(r#"{{"op":"thicken","id":{id},"thickness":{:.3}}}"#, self.params.thicken_val), true));
                 }
             }
+            CreateTool::HoleWizard => {
+                card_header_band(ui, theme, "Parametric Hole Wizard", Some(("Live 3D · TNP", ORANGE)));
+                let target_info = self.active_hole_frame().map(|(bid, fidx, _, _, _, _, _)| (bid, fidx));
+                if let Some((bid, fidx)) = target_info {
+                    ui.label(
+                        RichText::new(format!("Target: Body #{bid} · Face #{fidx} (click any face to position)"))
+                            .size(9.8)
+                            .color(TEAL),
+                    );
+                } else {
+                    ui.label(RichText::new("Select or click a planar B-Rep face in the 3D viewport").size(9.8).color(GOLD));
+                }
+                prop_row(ui, theme, "Hole Type", |ui| {
+                    ui.columns(3, |c| {
+                        for (i, (k, l)) in [("simple", "Simple"), ("counterbore", "CBore"), ("countersink", "CSink")].into_iter().enumerate() {
+                            if toggle_button(&mut c[i], theme, l, self.params.hole_type == k, ORANGE).clicked() {
+                                self.params.hole_type = k.into();
+                            }
+                        }
+                    });
+                });
+                prop_row(ui, theme, "ISO Preset", |ui| {
+                    ui.columns(4, |c| {
+                        for (i, (lbl, d, cb_d, cb_h, cs_d)) in [
+                            ("M4", 0.45_f64, 0.80_f64, 0.30_f64, 0.84_f64),
+                            ("M6", 0.65, 1.10, 0.42, 1.20),
+                            ("M8", 0.90, 1.45, 0.56, 1.60),
+                            ("M10", 1.10, 1.75, 0.68, 1.95),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if c[i].button(lbl).clicked() {
+                                self.params.hole_diameter = d;
+                                self.params.hole_cbore_d = cb_d;
+                                self.params.hole_cbore_depth = cb_h;
+                                self.params.hole_csink_d = cs_d;
+                            }
+                        }
+                    });
+                });
+                prop_row(ui, theme, "Bore Ø", |ui| unit_slider_fx(ui, &mut self.params.hole_diameter, 0.12..=6.0, unit, formulas, "hole_d"));
+                ui.checkbox(&mut self.params.hole_through_all, "Through All (auto-span entire solid)");
+                if !self.params.hole_through_all {
+                    prop_row(ui, theme, "Blind Depth", |ui| unit_slider_fx(ui, &mut self.params.hole_depth, 0.10..=12.0, unit, formulas, "hole_depth"));
+                }
+                if self.params.hole_type == "counterbore" {
+                    let min_cb = (self.params.hole_diameter + 0.12).min(9.5);
+                    if self.params.hole_cbore_d < min_cb {
+                        self.params.hole_cbore_d = min_cb;
+                    }
+                    prop_row(ui, theme, "CBore Ø", |ui| unit_slider_fx(ui, &mut self.params.hole_cbore_d, min_cb..=10.0, unit, formulas, "cbore_d"));
+                    prop_row(ui, theme, "CBore Depth", |ui| unit_slider_fx(ui, &mut self.params.hole_cbore_depth, 0.05..=5.0, unit, formulas, "cbore_h"));
+                } else if self.params.hole_type == "countersink" {
+                    let min_cs = (self.params.hole_diameter + 0.12).min(9.5);
+                    if self.params.hole_csink_d < min_cs {
+                        self.params.hole_csink_d = min_cs;
+                    }
+                    prop_row(ui, theme, "CSink Ø", |ui| unit_slider_fx(ui, &mut self.params.hole_csink_d, min_cs..=10.0, unit, formulas, "csink_d"));
+                    prop_row(ui, theme, "CSink Angle", |ui| {
+                        ui.columns(3, |c| {
+                            for (i, (lbl, ang)) in [("82°", 82.0_f64), ("90°", 90.0), ("100°", 100.0)].into_iter().enumerate() {
+                                if toggle_button(&mut c[i], theme, lbl, (self.params.hole_csink_angle - ang).abs() < 0.5, GOLD).clicked() {
+                                    self.params.hole_csink_angle = ang;
+                                }
+                            }
+                        });
+                    });
+                }
+                prop_row(ui, theme, "Face UV", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        unit_drag(ui, &mut self.params.hole_offset_u, 0.05, None, "U:", unit, false);
+                        unit_drag(ui, &mut self.params.hole_offset_v, 0.05, None, "V:", unit, false);
+                        if ui.small_button("0").on_hover_text("Center on face centroid").clicked() {
+                            self.params.hole_offset_u = 0.0;
+                            self.params.hole_offset_v = 0.0;
+                        }
+                    });
+                });
+                let (c, ok) = dialog_footer(ui, theme, "Drill Hole", ORANGE);
+                cancel_tool = c;
+                if ok && let Some((bid, fidx)) = target_info {
+                    submit_json = Some((
+                        format!(
+                            r#"{{"op":"hole_wizard","id":{bid},"face_index":{fidx},"hole_type":"{}","diameter":{:.4},"depth":{:.4},"through_all":{},"cbore_diameter":{:.4},"cbore_depth":{:.4},"csink_diameter":{:.4},"csink_angle_deg":{:.2},"offset_u":{:.4},"offset_v":{:.4}}}"#,
+                            self.params.hole_type,
+                            self.params.hole_diameter,
+                            self.params.hole_depth,
+                            self.params.hole_through_all,
+                            self.params.hole_cbore_d,
+                            self.params.hole_cbore_depth,
+                            self.params.hole_csink_d,
+                            self.params.hole_csink_angle,
+                            self.params.hole_offset_u,
+                            self.params.hole_offset_v
+                        ),
+                        false,
+                    ));
+                }
+            }
         }
 
         if cancel_tool {
@@ -3832,7 +3994,12 @@ impl StudioApp {
         {
             let rep = b.kind.rep_info();
             let editable = matches!(rep.category, "curve" | "nurbs" | "subd");
-            if selection_banner(ui, theme, &format!("Control Vertex #{}", cv.cv_index), VIOLET) {
+            let cv_title = if cv.len() == 1 {
+                format!("Control Vertex #{}", cv.cv_index)
+            } else {
+                format!("{} Control Vertices Selected", cv.len())
+            };
+            if selection_banner(ui, theme, &cv_title, VIOLET) {
                 self.picked_cv = None;
                 return;
             }
@@ -3849,15 +4016,16 @@ impl StudioApp {
                 );
             });
             if editable {
-                if accent_button(ui, "Drag CV Live in 3D (G)", theme.accent, theme.accent_ink).clicked() {
+                let all_cv_json = Self::usize_json(&cv.all_indices());
+                if accent_button(ui, "Drag CV(s) Live in 3D (G)", theme.accent, theme.accent_ink).clicked() {
                     self.start_modal_move();
                 }
                 ui.columns(3, |c| {
                     if c[0].button("+Z 0.35").clicked() {
-                        self.exec_cmd(&format!(r#"{{"op":"move_cv","id":{},"cv_index":{},"dx":0,"dy":0,"dz":0.35}}"#, b.id, cv.cv_index), false);
+                        self.exec_cmd(&format!(r#"{{"op":"move_cv","id":{},"cv_index":{},"cv_indices":{all_cv_json},"dx":0,"dy":0,"dz":0.35}}"#, b.id, cv.cv_index), false);
                     }
                     if c[1].button("−Z 0.35").clicked() {
-                        self.exec_cmd(&format!(r#"{{"op":"move_cv","id":{},"cv_index":{},"dx":0,"dy":0,"dz":-0.35}}"#, b.id, cv.cv_index), false);
+                        self.exec_cmd(&format!(r#"{{"op":"move_cv","id":{},"cv_index":{},"cv_indices":{all_cv_json},"dx":0,"dy":0,"dz":-0.35}}"#, b.id, cv.cv_index), false);
                     }
                     if soft_button(&mut c[2], "Combs", TEAL).clicked() {
                         self.show_combs = !self.show_combs;
@@ -3958,7 +4126,12 @@ impl StudioApp {
             && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id).cloned()
             && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index).cloned()
         {
-            if selection_banner(ui, theme, &format!("Face #{} (TNP #{})", fm.face_index, fm.tag_id), ORANGE) {
+            let face_banner = if pf.len() == 1 {
+                format!("Face #{} (TNP #{})", fm.face_index, fm.tag_id)
+            } else {
+                format!("{} Faces Selected (Primary #{})", pf.len(), fm.face_index)
+            };
+            if selection_banner(ui, theme, &face_banner, ORANGE) {
                 self.picked_face = None;
                 return;
             }
@@ -3983,17 +4156,36 @@ impl StudioApp {
                 self.picked_face = None;
             }
             prop_row(ui, theme, "Shell Wall", |ui| unit_slider(ui, &mut self.params.quick_shell_t, 0.08..=1.0, unit));
-            if accent_button(ui, "Shell Hollow (O)", ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked()
+            let shell_lbl = if pf.len() > 1 {
+                format!("Shell Hollow ({} Open) (O)", pf.len())
+            } else {
+                "Shell Hollow (O)".to_string()
+            };
+            if accent_button(ui, &shell_lbl, ORANGE, StudioTheme::contrast_ink(ORANGE)).clicked()
                 && self.exec_cmd(
-                    &format!(r#"{{"op":"shell","id":{},"face_index":{},"thickness":{:.4}}}"#, b.id, fm.face_index, self.params.quick_shell_t),
+                    &format!(
+                        r#"{{"op":"shell","id":{},"face_index":{},"face_indices":{},"thickness":{:.4}}}"#,
+                        b.id,
+                        fm.face_index,
+                        Self::usize_json(&pf.all_indices()),
+                        self.params.quick_shell_t
+                    ),
                     false,
                 )
             {
                 self.picked_face = None;
             }
-            section_header(ui, "Face Draft / Taper", None);
+            section_header(ui, "Face Hole & Draft", None);
             ui.columns(2, |c| {
-                if c[0].button("Taper +5°").clicked()
+                if accent_button(&mut c[0], "Hole Wizard", TEAL, StudioTheme::contrast_ink(TEAL)).clicked() {
+                    self.open_tool(CreateTool::HoleWizard);
+                }
+                if accent_button(&mut c[1], "Interactive Draft", GOLD, StudioTheme::contrast_ink(GOLD)).clicked() {
+                    self.start_modal_draft();
+                }
+            });
+            ui.columns(2, |c| {
+                if c[0].button("Quick +5°").clicked()
                     && self.exec_cmd(
                         &format!(r#"{{"op":"draft_face","id":{},"face_index":{},"angle_deg":5.0,"axis":"z"}}"#, b.id, fm.face_index),
                         false,
@@ -4001,7 +4193,7 @@ impl StudioApp {
                 {
                     self.picked_face = None;
                 }
-                if c[1].button("Flare −5°").clicked()
+                if c[1].button("Quick −5°").clicked()
                     && self.exec_cmd(
                         &format!(r#"{{"op":"draft_face","id":{},"face_index":{},"angle_deg":-5.0,"axis":"z"}}"#, b.id, fm.face_index),
                         false,
