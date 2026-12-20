@@ -7,7 +7,7 @@ use kernel_brep::{
 use kernel_geom::{Axis3, NurbsSurface, Plane};
 use kernel_math::{DVec2, DVec3};
 
-use crate::rolling_ball::FilletError;
+use crate::rolling_ball::{FilletError, FilletRadius};
 
 /// Result of applying an exact bevel chamfer along one or more B-Rep solid edges.
 #[derive(Debug, Clone)]
@@ -598,22 +598,31 @@ pub fn chamfer_brep_edges_asymmetric(
     })
 }
 
-/// Builds the exact rational quadratic `NurbsSurface` of a rolling-ball fillet of radius `radius`
-/// along `edge` (exact circular cross-section with middle weight `cos(θ / 2)`, exact G1 tangency).
-fn build_exact_edge_fillet_nurbs(edge: &SolidEdge, g: &EdgeLocalGeometry, radius: f64) -> Result<NurbsSurface, FilletError> {
-    let leg = radius * (0.5 * g.theta).tan();
-    let q1_2d = g.u1 * leg;
-    let q2_2d = g.u2 * leg;
+/// Builds the exact rational quadratic `NurbsSurface` of a rolling-ball fillet (constant or
+/// linear variable radius `r_start -> r_end`) along `edge` with exact G1 circular cross-sections.
+fn build_exact_edge_fillet_nurbs_variable(
+    edge: &SolidEdge,
+    g: &EdgeLocalGeometry,
+    r_start: f64,
+    r_end: f64,
+) -> Result<NurbsSurface, FilletError> {
+    let tan_half = (0.5 * g.theta).tan();
+    let leg0 = r_start * tan_half;
+    let leg1 = r_end * tan_half;
+    let q1_0 = g.u1 * leg0;
+    let q1_1 = g.u1 * leg1;
+    let q2_0 = g.u2 * leg0;
+    let q2_1 = g.u2 * leg1;
     let w_mid = (0.5 * g.theta).cos().max(1e-4);
 
     let to_3d = |p2: DVec2, z: f64| g.frame.to_world_point(DVec3::new(p2.x, p2.y, z));
     let pts = vec![
-        to_3d(q1_2d, 0.0),
-        to_3d(q1_2d, edge.length),
+        to_3d(q1_0, 0.0),
+        to_3d(q1_1, edge.length),
         to_3d(DVec2::ZERO, 0.0),
         to_3d(DVec2::ZERO, edge.length),
-        to_3d(q2_2d, 0.0),
-        to_3d(q2_2d, edge.length),
+        to_3d(q2_0, 0.0),
+        to_3d(q2_1, edge.length),
     ];
     let wts = vec![1.0, 1.0, w_mid, w_mid, 1.0, 1.0];
 
@@ -628,6 +637,326 @@ fn build_exact_edge_fillet_nurbs(edge: &SolidEdge, g: &EdgeLocalGeometry, radius
         &wts,
     )
     .map_err(|_| FilletError::InvalidParameter("failed to construct rational edge fillet NURBS"))
+}
+
+fn build_exact_edge_fillet_nurbs(edge: &SolidEdge, g: &EdgeLocalGeometry, radius: f64) -> Result<NurbsSurface, FilletError> {
+    build_exact_edge_fillet_nurbs_variable(edge, g, radius, radius)
+}
+
+/// Samples a single cross-section polygon for an edge fillet at radius `r`, holding outer clearance
+/// (`delta` for convex) or back tuck (`tuck` for concave) fixed to `fixed_clearance` so multi-station
+/// variable-radius lofts stay strictly planar and watertight.
+#[allow(clippy::too_many_arguments)]
+fn sample_edge_fillet_cross_section_2d(
+    g: &EdgeLocalGeometry,
+    is_convex: bool,
+    r: f64,
+    n_seg: usize,
+    fixed_clearance: f64,
+) -> Result<Vec<DVec2>, FilletError> {
+    let leg = r * (0.5 * g.theta).tan();
+    let q1 = g.u1 * leg;
+    let q2 = g.u2 * leg;
+    let (center, r_start, r_end) = if is_convex {
+        (q1 - g.n1 * r, g.n1, g.n2)
+    } else {
+        (q1 + g.n1 * r, -g.n1, -g.n2)
+    };
+    let ang_start = r_start.y.atan2(r_start.x);
+    let ang_end = r_end.y.atan2(r_end.x);
+    let mut da = ang_end - ang_start;
+    if da > std::f64::consts::PI {
+        da -= std::f64::consts::TAU;
+    } else if da < -std::f64::consts::PI {
+        da += std::f64::consts::TAU;
+    }
+    let mut arc_pts = Vec::with_capacity(n_seg + 1);
+    for k in 0..=n_seg {
+        let ang = ang_start + da * (k as f64) / (n_seg as f64);
+        arc_pts.push(center + DVec2::new(ang.cos(), ang.sin()) * r);
+    }
+    arc_pts[0] = q1;
+    arc_pts[n_seg] = q2;
+
+    if is_convex {
+        let delta = fixed_clearance;
+        let p1_out = q1 + g.n1 * delta;
+        let p2_out = q2 + g.n2 * delta;
+        let apex = intersect_lines_2d(g.n1, delta, g.n2, delta)
+            .ok_or(FilletError::InvalidParameter("degenerate fillet cutter apex"))?;
+        let mut poly = Vec::with_capacity(n_seg + 4);
+        poly.push(p1_out);
+        poly.push(apex);
+        poly.push(p2_out);
+        for &pt in arc_pts.iter().rev() {
+            poly.push(pt);
+        }
+        Ok(poly)
+    } else {
+        let tuck = fixed_clearance;
+        let p1_in = q1 - g.n1 * tuck;
+        let p2_in = q2 - g.n2 * tuck;
+        let apex = intersect_lines_2d(g.n1, -tuck, g.n2, -tuck)
+            .ok_or(FilletError::InvalidParameter("degenerate concave fillet apex"))?;
+        let mut poly = Vec::with_capacity(n_seg + 4);
+        poly.push(p1_in);
+        poly.push(apex);
+        poly.push(p2_in);
+        for &pt in arc_pts.iter().rev() {
+            poly.push(pt);
+        }
+        Ok(poly)
+    }
+}
+
+/// Applies an exact constant OR linearly-varying rolling-ball **Fillet** (`FilletRadius`) along
+/// a single `SolidEdge` of a closed `BRep` solid (both convex outer and concave inner edges!).
+///
+/// For linear `FilletRadius::Variable { start, end }`, every longitudinal rolling-ball arc strip
+/// is mathematically an exact planar ruled trapezoid (`P(α, v) = r(v) * V(α) + z(v) * e_axis`),
+/// yielding a watertight closed 2-manifold solid plus an exact rational `Deg 2 × Deg 1` NURBS surface.
+pub fn fillet_brep_edge_variable(
+    brep: &mut BRep,
+    solid_id: SolidId,
+    edge: &SolidEdge,
+    radius: FilletRadius,
+    arc_segments: usize,
+    feature: FeatureId,
+) -> Result<EdgeFilletResult, FilletError> {
+    let r0 = radius.eval(0.0);
+    let r1 = radius.eval(1.0);
+    if !r0.is_finite() || !r1.is_finite() || r0 <= 1e-7 || r1 <= 1e-7 {
+        return Err(FilletError::InvalidRadius);
+    }
+    if (r0 - r1).abs() <= 1e-9 {
+        return fillet_brep_edge(brep, solid_id, edge, r0, arc_segments, feature);
+    }
+
+    let n_seg = arc_segments.clamp(6, 24);
+    let max_r = r0.max(r1);
+    let theta_est = edge
+        .normal_a
+        .normalize()
+        .dot(edge.normal_b.normalize())
+        .clamp(-1.0, 1.0)
+        .acos();
+    let max_leg_est = max_r * (0.5 * theta_est).tan();
+    let g = compute_edge_local_geometry(brep, solid_id, edge, max_leg_est)?;
+    let max_leg = max_r * (0.5 * g.theta).tan();
+
+    let exact_nurbs = build_exact_edge_fillet_nurbs_variable(edge, &g, r0, r1)?;
+    let fixed_clearance = if edge.is_convex {
+        (max_leg * 0.25 + 0.02).clamp(0.02, 0.12)
+    } else {
+        (max_leg * 0.06).clamp(1e-3, 0.04)
+    };
+
+    // Build `(z, radius)` stations holding `r0` / `r1` constant past open-corner extensions
+    let mut z_rad_stations: Vec<(f64, f64)> = Vec::with_capacity(4);
+    if g.z_start < -1e-7 {
+        z_rad_stations.push((g.z_start, r0));
+    }
+    z_rad_stations.push((0.0, r0));
+    z_rad_stations.push((edge.length, r1));
+    if g.z_end > edge.length + 1e-7 {
+        z_rad_stations.push((g.z_end, r1));
+    }
+
+    let (start_cap, end_cap) = if edge.is_convex {
+        (None, None)
+    } else {
+        let e_axis = g.frame.z_axis;
+        let n1_3 = edge.normal_a.normalize();
+        let n2_3 = edge.normal_b.normalize();
+        let u1_3 = n1_3.cross(e_axis).normalize();
+        let u2_3 = e_axis.cross(n2_3).normalize();
+        (
+            resolve_concave_end_cap_plane(
+                brep, solid_id, edge.start, -e_axis, n1_3, n2_3, u1_3, u2_3, edge.length, max_leg,
+            ),
+            resolve_concave_end_cap_plane(
+                brep, solid_id, edge.end, e_axis, n1_3, n2_3, u1_3, u2_3, edge.length, max_leg,
+            ),
+        )
+    };
+
+    let mut stations_2d: Vec<Vec<DVec2>> = Vec::with_capacity(z_rad_stations.len());
+    for &(_z, rv) in &z_rad_stations {
+        stations_2d.push(sample_edge_fillet_cross_section_2d(
+            &g,
+            edge.is_convex,
+            rv,
+            n_seg,
+            fixed_clearance,
+        )?);
+    }
+    let m = stations_2d[0].len();
+    // Ensure strictly CCW winding across all stations (consistent sign across all radii)
+    let mut area2 = 0.0;
+    for i in 0..m {
+        let a = stations_2d[0][i];
+        let b = stations_2d[0][(i + 1) % m];
+        area2 += a.x * b.y - b.x * a.y;
+    }
+    let fillet_group = brep.alloc_surface_group();
+    let mut side_groups = vec![0u64; m];
+    for grp in side_groups.iter_mut().skip(3).take(n_seg) {
+        *grp = fillet_group;
+    }
+    if area2 < 0.0 {
+        for poly in &mut stations_2d {
+            poly.reverse();
+        }
+        let orig = side_groups.clone();
+        for k in 0..m {
+            side_groups[k] = orig[(2 * m - 2 - k) % m];
+        }
+    }
+
+    let max_cap_shift = max_leg * 2.5 + 0.05;
+    let n_st = z_rad_stations.len();
+    let mut stations_3d: Vec<Vec<DVec3>> = Vec::with_capacity(n_st);
+    for (si, &(zv, _)) in z_rad_stations.iter().enumerate() {
+        let cap = if si == 0 {
+            start_cap
+        } else if si + 1 == n_st {
+            end_cap
+        } else {
+            None
+        };
+        let row: Vec<DVec3> = stations_2d[si]
+            .iter()
+            .map(|p| {
+                let base = g.frame.to_world_point(DVec3::new(p.x, p.y, zv));
+                if let Some((cp, cn)) = cap {
+                    project_to_cap_plane(base, g.frame.z_axis, cp, cn, max_cap_shift)
+                } else {
+                    base
+                }
+            })
+            .collect();
+        stations_3d.push(row);
+    }
+
+    // Guard against cap inversion on ultra-short concave edges
+    if n_st == 2
+        && (0..m).any(|i| (stations_3d[1][i] - stations_3d[0][i]).dot(g.frame.z_axis) <= 1e-5)
+    {
+        for (si, &(zv, _)) in z_rad_stations.iter().enumerate() {
+            stations_3d[si] = stations_2d[si]
+                .iter()
+                .map(|p| g.frame.to_world_point(DVec3::new(p.x, p.y, zv)))
+                .collect();
+        }
+    }
+
+    let grid: Vec<Vec<VertexId>> = stations_3d
+        .iter()
+        .map(|row| row.iter().map(|&p| brep.add_vertex(p)).collect())
+        .collect();
+
+    let mut face_ids = Vec::with_capacity((n_st - 1) * m + 2);
+    let mut add_face = |brep: &mut BRep, verts: Vec<VertexId>, tag_label: &'static str, sgroup: u64| {
+        if verts.len() < 3 {
+            return;
+        }
+        let pts: Vec<DVec3> = verts
+            .iter()
+            .map(|&vid| brep.vertices.get(vid).unwrap().point)
+            .collect();
+        let mut newell = DVec3::ZERO;
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            newell.x += (a.y - b.y) * (a.z + b.z);
+            newell.y += (a.z - b.z) * (a.x + b.x);
+            newell.z += (a.x - b.x) * (a.y + b.y);
+        }
+        if newell.length() < 1e-11 {
+            return;
+        }
+        let n = newell.normalize();
+        let centroid = pts.iter().copied().fold(DVec3::ZERO, |a, b| a + b) / (pts.len() as f64);
+        let Ok(pl) = Plane::from_origin_normal(centroid, n) else {
+            return;
+        };
+        let tag = brep.provenance.record(
+            feature,
+            ProvenanceOp::Created,
+            Vec::new(),
+            None,
+            tag_label,
+            centroid,
+            n,
+        );
+        let fid = brep.faces.insert(Face {
+            vertices: verts,
+            normal: n,
+            surface: SurfaceGeom::Plane(pl),
+            tag,
+            surface_group: sgroup,
+        });
+        brep.provenance.bind_face(tag, fid);
+        face_ids.push(fid);
+    };
+
+    // Start cap (reversed winding -> outward -e_axis) & end cap (CCW -> outward +e_axis)
+    let mut bot_loop = grid[0].clone();
+    bot_loop.reverse();
+    add_face(brep, bot_loop, "edge_op_cap_bot", 0);
+    add_face(brep, grid[n_st - 1].clone(), "edge_op_cap_top", 0);
+
+    // Side loft strips between consecutive stations (planarity-checked auto-triangulation)
+    for si in 0..(n_st - 1) {
+        for i in 0..m {
+            let j = (i + 1) % m;
+            let v0 = grid[si][i];
+            let v1 = grid[si][j];
+            let v2 = grid[si + 1][j];
+            let v3 = grid[si + 1][i];
+            let p0 = brep.vertices.get(v0).unwrap().point;
+            let p1 = brep.vertices.get(v1).unwrap().point;
+            let p2 = brep.vertices.get(v2).unwrap().point;
+            let p3 = brep.vertices.get(v3).unwrap().point;
+            let c1 = (p1 - p0).cross(p2 - p0);
+            let c2 = (p2 - p0).cross(p3 - p0);
+            let planar = if c1.length_squared() > 1e-18 {
+                let n1 = c1.normalize();
+                (p3 - p0).dot(n1).abs() < 1e-8 && c2.dot(n1) > 0.0
+            } else {
+                false
+            };
+            if planar {
+                add_face(brep, vec![v0, v1, v2, v3], "fillet_face", side_groups[i]);
+            } else {
+                add_face(brep, vec![v0, v1, v2], "fillet_face", side_groups[i]);
+                add_face(brep, vec![v0, v2, v3], "fillet_face", side_groups[i]);
+            }
+        }
+    }
+
+    let tool = brep.solids.insert(Solid { faces: face_ids });
+    let tool_rep = brep.validate_solid(tool);
+    if !tool_rep.is_closed_manifold || tool_rep.face_count < 4 {
+        return Err(FilletError::InvalidParameter(
+            "variable-radius fillet tool solid invalid — try smaller start/end radii",
+        ));
+    }
+    let bool_op = if edge.is_convex {
+        BooleanOp::Difference
+    } else {
+        BooleanOp::Union
+    };
+    let new_solid = boolean_op(brep, solid_id, tool, bool_op, feature)
+        .ok_or(FilletError::InvalidParameter("variable fillet Boolean produced empty solid"))?;
+    let manifold = brep.validate_solid(new_solid);
+
+    Ok(EdgeFilletResult {
+        solid: new_solid,
+        manifold,
+        exact_nurbs_fillets: vec![exact_nurbs],
+        applied_edges: 1,
+    })
 }
 
 /// Applies an exact rolling-ball **Fillet** of radius `radius` along a single `SolidEdge` of a
@@ -781,8 +1110,36 @@ pub fn fillet_brep_edges(
     arc_segments: usize,
     feature_base: FeatureId,
 ) -> Result<EdgeFilletResult, FilletError> {
-    if radius <= 1e-7 {
-        return Err(FilletError::InvalidParameter("fillet radius must be positive"));
+    fillet_brep_edges_variable(
+        brep,
+        solid_id,
+        edge_indices,
+        FilletRadius::Constant(radius),
+        arc_segments,
+        feature_base,
+    )
+}
+
+/// Applies a constant OR variable-radius rolling-ball **Fillet** (`FilletRadius`) to a batch of
+/// edge indices on a `BRep` solid.
+///
+/// Smoothly-connected chains (including curved loops, cylinder rims, and drilled hole rims) are
+/// swept in a single watertight mitered Boolean operation:
+/// - Open chains interpolate radius linearly by arc-length from `start` to `end`.
+/// - Closed periodic loops apply a smooth `C^∞` cosine radius wave (`start -> end -> start`)
+///   so the wrap-around seam has zero step discontinuity.
+pub fn fillet_brep_edges_variable(
+    brep: &mut BRep,
+    solid_id: SolidId,
+    edge_indices: &[usize],
+    radius: FilletRadius,
+    arc_segments: usize,
+    feature_base: FeatureId,
+) -> Result<EdgeFilletResult, FilletError> {
+    let r0 = radius.eval(0.0);
+    let r1 = radius.eval(1.0);
+    if !r0.is_finite() || !r1.is_finite() || r0 <= 1e-7 || r1 <= 1e-7 {
+        return Err(FilletError::InvalidRadius);
     }
     let n_seg = arc_segments.clamp(6, 24);
     let initial_edges = brep.extract_edges(solid_id);
@@ -812,7 +1169,7 @@ pub fn fillet_brep_edges(
         }
         let mut trial_brep = brep.clone();
         let (new_solid, manifold, step_nurbs, step_applied) = if live_edges.len() == 1 {
-            let res = fillet_brep_edge(
+            let res = fillet_brep_edge_variable(
                 &mut trial_brep,
                 cur_solid,
                 &live_edges[0],
@@ -883,7 +1240,7 @@ pub fn expand_tangent_edge_chain(edges: &[SolidEdge], seed_index: usize) -> Vec<
 #[derive(Debug, Clone, Copy)]
 enum SweepProfileSpec {
     Chamfer { d1: f64, d2: f64 },
-    Fillet { radius: f64, n_seg: usize },
+    Fillet { radius: FilletRadius, n_seg: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -1047,21 +1404,76 @@ fn extract_smooth_chains(targets: &[SolidEdge], min_cos: f64) -> Vec<EdgeChain> 
     chains
 }
 
-/// Segment cross-section metadata for continuous mitered sweeping.
+/// Estimates the minimum local turning radius across all joints in `chain` so tight curved
+/// loops (e.g. small drilled hole rims or narrow rounded slots) adaptively cap outer air clearance
+/// and concave back-tuck without self-intersecting across the curve center.
+fn estimate_chain_min_radius(chain: &EdgeChain) -> Option<f64> {
+    let k = chain.edges.len();
+    if k < 2 {
+        return None;
+    }
+    let joint_count = if chain.is_closed { k } else { k - 1 };
+    let mut min_r = f64::INFINITY;
+    for j in 0..joint_count {
+        let e0 = &chain.edges[j];
+        let e1 = &chain.edges[(j + 1) % k];
+        if e0.length < 1e-7 || e1.length < 1e-7 {
+            continue;
+        }
+        let t0 = (e0.end - e0.start) / e0.length;
+        let t1 = (e1.end - e1.start) / e1.length;
+        let turn = t0.dot(t1).clamp(-1.0, 1.0).acos();
+        if turn > 1e-3 {
+            let avg_len = 0.5 * (e0.length + e1.length);
+            let r_est = avg_len / (2.0 * (0.5 * turn).sin());
+            if r_est.is_finite() && r_est > 1e-5 {
+                min_r = min_r.min(r_est);
+            }
+        }
+    }
+    min_r.is_finite().then_some(min_r)
+}
+
+/// Evaluates the local chain fillet radius at normalized arc-length `u in [0, 1]`.
+/// Open chains interpolate linearly `start -> end`; closed periodic loops use a `C^∞` cosine wave
+/// peaking at `end` halfway around the loop and returning seamlessly to `start` at the seam.
+fn eval_chain_radius(spec: FilletRadius, u: f64, is_closed: bool) -> f64 {
+    match spec {
+        FilletRadius::Constant(r) => r,
+        FilletRadius::Variable { start, end } => {
+            if is_closed {
+                let w = 0.5 * (1.0 - (std::f64::consts::TAU * u.clamp(0.0, 1.0)).cos());
+                start + (end - start) * w
+            } else {
+                start + (end - start) * u.clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
+/// Segment cross-section metadata for continuous mitered sweeping (supports constant & variable R).
 struct SegmentProfile {
     tangent: DVec3,
     u1_3: DVec3,
     u2_3: DVec3,
     leg: f64,
-    /// Strictly CCW 3D offset vectors relative to the edge spine (perpendicular to `tangent`).
-    offsets_3d: Vec<DVec3>,
+    /// Strictly CCW 3D offset vectors at the segment's START station (`u = u_start`).
+    offsets_start: Vec<DVec3>,
+    /// Strictly CCW 3D offset vectors at the segment's END station (`u = u_end`).
+    offsets_end: Vec<DVec3>,
     /// Marks which profile edges `m -> (m + 1) % m_pts` belong to the rolling-ball fillet arc
     /// (as opposed to buried back/tuck walls or flat chamfers).
     is_fillet_strip: Vec<bool>,
     exact_nurbs: Option<NurbsSurface>,
 }
 
-fn build_segment_profile(edge: &SolidEdge, spec: SweepProfileSpec) -> Result<SegmentProfile, FilletError> {
+fn build_segment_profile_endpoints(
+    edge: &SolidEdge,
+    spec: SweepProfileSpec,
+    r_start: f64,
+    r_end: f64,
+    min_curve_radius: Option<f64>,
+) -> Result<SegmentProfile, FilletError> {
     if edge.length < 1e-7 {
         return Err(FilletError::InvalidParameter("degenerate chain edge length"));
     }
@@ -1092,16 +1504,116 @@ fn build_segment_profile(edge: &SolidEdge, spec: SweepProfileSpec) -> Result<Seg
         ));
     }
 
-    let (leg, q1, q2, arc_pts, exact_nurbs) = match spec {
-        SweepProfileSpec::Chamfer { d1, d2 } => {
-            let q1 = u1 * d1;
-            let q2 = u2 * d2;
-            (d1.max(d2), q1, q2, vec![q1, q2], None)
-        }
-        SweepProfileSpec::Fillet { radius, n_seg } => {
-            let leg = radius * (0.5 * theta).tan();
-            let q1 = u1 * leg;
-            let q2 = u2 * leg;
+    let max_leg = match spec {
+        SweepProfileSpec::Chamfer { d1, d2 } => d1.max(d2),
+        SweepProfileSpec::Fillet { .. } => r_start.max(r_end) * (0.5 * theta).tan(),
+    };
+    let ext_raw = (max_leg * 0.015).clamp(4e-4, 3e-3);
+    let ext = match min_curve_radius {
+        Some(mr) => ext_raw.min(mr * 0.06).max(2e-4),
+        None => ext_raw,
+    };
+    let delta_raw = (max_leg * 0.25 + 0.02).clamp(0.02, 0.12);
+    let delta = match min_curve_radius {
+        Some(mr) => delta_raw.min(mr * 0.40).max(0.004),
+        None => delta_raw,
+    };
+    let tuck_raw = (max_leg * 0.08).clamp(3e-3, 0.03);
+    let tuck = match min_curve_radius {
+        Some(mr) => tuck_raw.min(mr * 0.30).max(1e-3),
+        None => tuck_raw,
+    };
+
+    let build_offsets_for = |r_here: f64| -> Result<Vec<DVec3>, FilletError> {
+        let (q1, q2, arc_pts) = match spec {
+            SweepProfileSpec::Chamfer { d1, d2 } => {
+                let q1 = u1 * d1;
+                let q2 = u2 * d2;
+                (q1, q2, vec![q1, q2])
+            }
+            SweepProfileSpec::Fillet { n_seg, .. } => {
+                let leg = r_here * (0.5 * theta).tan();
+                let q1 = u1 * leg;
+                let q2 = u2 * leg;
+                let (center, rs, re) = if edge.is_convex {
+                    (q1 - n1 * r_here, n1, n2)
+                } else {
+                    (q1 + n1 * r_here, -n1, -n2)
+                };
+                let ang_start = rs.y.atan2(rs.x);
+                let ang_end = re.y.atan2(re.x);
+                let mut da = ang_end - ang_start;
+                if da > std::f64::consts::PI {
+                    da -= std::f64::consts::TAU;
+                } else if da < -std::f64::consts::PI {
+                    da += std::f64::consts::TAU;
+                }
+                let mut pts = Vec::with_capacity(n_seg + 1);
+                for k in 0..=n_seg {
+                    let ang = ang_start + da * (k as f64) / (n_seg as f64);
+                    pts.push(center + DVec2::new(ang.cos(), ang.sin()) * r_here);
+                }
+                pts[0] = q1;
+                pts[n_seg] = q2;
+                (q1, q2, pts)
+            }
+        };
+
+        let mut cross_pts = arc_pts;
+        let poly_2d = if edge.is_convex {
+            let p_ext1 = q1 + u1 * ext + n1 * ext;
+            let p_ext2 = q2 + u2 * ext + n2 * ext;
+            let last_i = cross_pts.len() - 1;
+            cross_pts[0] = p_ext1;
+            cross_pts[last_i] = p_ext2;
+
+            let p1_out = p_ext1 + n1 * delta;
+            let p2_out = p_ext2 + n2 * delta;
+            let apex = intersect_lines_2d(n1, delta + ext, n2, delta + ext)
+                .ok_or(FilletError::InvalidParameter("degenerate chain convex apex"))?;
+            let mut poly = Vec::with_capacity(cross_pts.len() + 3);
+            poly.push(p1_out);
+            poly.push(apex);
+            poly.push(p2_out);
+            for &pt in cross_pts.iter().rev() {
+                poly.push(pt);
+            }
+            poly
+        } else {
+            let p_ext1 = q1 + u1 * ext - n1 * ext;
+            let p_ext2 = q2 + u2 * ext - n2 * ext;
+            let last_i = cross_pts.len() - 1;
+            cross_pts[0] = p_ext1;
+            cross_pts[last_i] = p_ext2;
+
+            let p1_in = p_ext1 - n1 * tuck;
+            let p2_in = p_ext2 - n2 * tuck;
+            let apex = intersect_lines_2d(n1, -(tuck + ext), n2, -(tuck + ext))
+                .ok_or(FilletError::InvalidParameter("degenerate chain concave apex"))?;
+            let mut poly = Vec::with_capacity(cross_pts.len() + 3);
+            for &pt in &cross_pts {
+                poly.push(pt);
+            }
+            poly.push(p2_in);
+            poly.push(apex);
+            poly.push(p1_in);
+            poly
+        };
+        Ok(poly_2d
+            .iter()
+            .map(|p| x_ax * p.x + y_ax * p.y)
+            .collect())
+    };
+
+    let offsets_start = build_offsets_for(r_start)?;
+    let offsets_end = if (r_end - r_start).abs() <= 1e-9 {
+        offsets_start.clone()
+    } else {
+        build_offsets_for(r_end)?
+    };
+
+    let exact_nurbs = match spec {
+        SweepProfileSpec::Fillet { .. } => {
             let g_tmp = EdgeLocalGeometry {
                 frame,
                 n1,
@@ -1112,85 +1624,12 @@ fn build_segment_profile(edge: &SolidEdge, spec: SweepProfileSpec) -> Result<Seg
                 z_start: 0.0,
                 z_end: edge.length,
             };
-            let nurbs = build_exact_edge_fillet_nurbs(edge, &g_tmp, radius)?;
-            let (center, r_start, r_end) = if edge.is_convex {
-                (q1 - n1 * radius, n1, n2)
-            } else {
-                (q1 + n1 * radius, -n1, -n2)
-            };
-            let ang_start = r_start.y.atan2(r_start.x);
-            let ang_end = r_end.y.atan2(r_end.x);
-            let mut da = ang_end - ang_start;
-            if da > std::f64::consts::PI {
-                da -= std::f64::consts::TAU;
-            } else if da < -std::f64::consts::PI {
-                da += std::f64::consts::TAU;
-            }
-            let mut pts = Vec::with_capacity(n_seg + 1);
-            for k in 0..=n_seg {
-                let ang = ang_start + da * (k as f64) / (n_seg as f64);
-                pts.push(center + DVec2::new(ang.cos(), ang.sin()) * radius);
-            }
-            pts[0] = q1;
-            pts[n_seg] = q2;
-            (leg, q1, q2, pts, Some(nurbs))
+            Some(build_exact_edge_fillet_nurbs_variable(edge, &g_tmp, r_start, r_end)?)
         }
+        SweepProfileSpec::Chamfer { .. } => None,
     };
 
-    // Build strictly CCW cross-section loop in `(x_ax = u1, y_ax = n1)` with strictly transverse
-    // wall crossings so shallow-drafted walls never suffer coplanar vertex grazing in BSP!
-    let ext = (leg * 0.015).clamp(4e-4, 3e-3);
-    let ext_u = ext;
-    let ext_n = ext;
-    let mut cross_pts = arc_pts;
-    let poly_2d = if edge.is_convex {
-        let p_ext1 = q1 + u1 * ext_u + n1 * ext_n;
-        let p_ext2 = q2 + u2 * ext_u + n2 * ext_n;
-        let last_i = cross_pts.len() - 1;
-        cross_pts[0] = p_ext1;
-        cross_pts[last_i] = p_ext2;
-
-        let delta = (leg * 0.25 + 0.02).clamp(0.02, 0.12);
-        let p1_out = p_ext1 + n1 * delta;
-        let p2_out = p_ext2 + n2 * delta;
-        let apex = intersect_lines_2d(n1, delta + ext_n, n2, delta + ext_n)
-            .ok_or(FilletError::InvalidParameter("degenerate chain convex apex"))?;
-        let mut poly = Vec::with_capacity(cross_pts.len() + 3);
-        poly.push(p1_out);
-        poly.push(apex);
-        poly.push(p2_out);
-        for &pt in cross_pts.iter().rev() {
-            poly.push(pt);
-        }
-        poly
-    } else {
-        let p_ext1 = q1 + u1 * ext_u - n1 * ext_n;
-        let p_ext2 = q2 + u2 * ext_u - n2 * ext_n;
-        let last_i = cross_pts.len() - 1;
-        cross_pts[0] = p_ext1;
-        cross_pts[last_i] = p_ext2;
-
-        let tuck = (leg * 0.08).clamp(3e-3, 0.03);
-        let p1_in = p_ext1 - n1 * tuck;
-        let p2_in = p_ext2 - n2 * tuck;
-        let apex = intersect_lines_2d(n1, -(tuck + ext_n), n2, -(tuck + ext_n))
-            .ok_or(FilletError::InvalidParameter("degenerate chain concave apex"))?;
-        let mut poly = Vec::with_capacity(cross_pts.len() + 3);
-        for &pt in &cross_pts {
-            poly.push(pt);
-        }
-        poly.push(p2_in);
-        poly.push(apex);
-        poly.push(p1_in);
-        poly
-    };
-
-    let offsets_3d: Vec<DVec3> = poly_2d
-        .iter()
-        .map(|p| x_ax * p.x + y_ax * p.y)
-        .collect();
-
-    let mut is_fillet_strip = vec![false; poly_2d.len()];
+    let mut is_fillet_strip = vec![false; offsets_start.len()];
     if let SweepProfileSpec::Fillet { n_seg, .. } = spec {
         if edge.is_convex {
             for flag in is_fillet_strip.iter_mut().skip(3).take(n_seg) {
@@ -1207,8 +1646,9 @@ fn build_segment_profile(edge: &SolidEdge, spec: SweepProfileSpec) -> Result<Seg
         tangent: e_axis,
         u1_3,
         u2_3,
-        leg,
-        offsets_3d,
+        leg: max_leg,
+        offsets_start,
+        offsets_end,
         is_fillet_strip,
         exact_nurbs,
     })
@@ -1250,16 +1690,34 @@ fn sweep_chain_op(
     let is_convex = chain.edges[0].is_convex;
     let is_closed = chain.is_closed;
 
+    // Cumulative arc-length parameterization along chain for variable-radius interpolation
+    let mut s_cum = Vec::with_capacity(k + 1);
+    s_cum.push(0.0_f64);
+    for e in &chain.edges {
+        s_cum.push(*s_cum.last().unwrap() + e.length.max(1e-7));
+    }
+    let total_len = (*s_cum.last().unwrap()).max(1e-7);
+    let min_curve_r = estimate_chain_min_radius(chain);
+
     let mut segs = Vec::with_capacity(k);
     let mut exact_nurbs = Vec::new();
-    for e in &chain.edges {
-        let prof = build_segment_profile(e, spec)?;
+    for (i, e) in chain.edges.iter().enumerate() {
+        let u0 = s_cum[i] / total_len;
+        let u1 = s_cum[i + 1] / total_len;
+        let (r0, r1) = match spec {
+            SweepProfileSpec::Chamfer { d1, d2 } => (d1.max(d2), d1.max(d2)),
+            SweepProfileSpec::Fillet { radius, .. } => (
+                eval_chain_radius(radius, u0, is_closed),
+                eval_chain_radius(radius, u1, is_closed),
+            ),
+        };
+        let prof = build_segment_profile_endpoints(e, spec, r0, r1, min_curve_r)?;
         if let Some(n) = &prof.exact_nurbs {
             exact_nurbs.push(n.clone());
         }
         segs.push(prof);
     }
-    let m_pts = segs[0].offsets_3d.len();
+    let m_pts = segs[0].offsets_start.len();
     let num_stations = if is_closed { k } else { k + 1 };
 
     // Step 1: Compute exact mitered station coordinates `stations[station_idx][ring_idx]`
@@ -1309,8 +1767,8 @@ fn sweep_chain_op(
         }
         let mut row = Vec::with_capacity(m_pts);
         for m in 0..m_pts {
-            let off_p = segs[s_prev].offsets_3d[m];
-            let off_n = segs[s_next].offsets_3d[m];
+            let off_p = segs[s_prev].offsets_end[m];
+            let off_n = segs[s_next].offsets_start[m];
             let xp = joint_p + off_p - t_prev * (off_p.dot(n_miter) / denom_prev);
             let xn = joint_p + off_n - t_next * (off_n.dot(n_miter) / denom_next);
             row.push((xp + xn) * 0.5);
@@ -1336,7 +1794,7 @@ fn sweep_chain_op(
             let start_open = !brep.contains_point(solid_id, e0.start - s0.tangent * probe_eps + probe_in);
             let z0_shift = if start_open { -(s0.leg * 1.20 + 0.05) } else { 0.0 };
             for m in 0..m_pts {
-                stations[0][m] = e0.start + s0.tangent * z0_shift + s0.offsets_3d[m];
+                stations[0][m] = e0.start + s0.tangent * z0_shift + s0.offsets_start[m];
             }
         } else {
             let start_cap = resolve_concave_end_cap_plane(
@@ -1354,7 +1812,7 @@ fn sweep_chain_op(
             let max_shift = s0.leg * 2.5 + 0.05;
             let projected: Vec<DVec3> = (0..m_pts)
                 .map(|m| {
-                    let base = e0.start + s0.offsets_3d[m];
+                    let base = e0.start + s0.offsets_start[m];
                     if let Some((cp, cn)) = start_cap {
                         project_to_cap_plane(base, s0.tangent, cp, cn, max_shift)
                     } else {
@@ -1364,7 +1822,7 @@ fn sweep_chain_op(
                 .collect();
             let valid = (0..m_pts).all(|m| (stations[1][m] - projected[m]).dot(s0.tangent) > 1e-5);
             for m in 0..m_pts {
-                stations[0][m] = if valid { projected[m] } else { e0.start + s0.offsets_3d[m] };
+                stations[0][m] = if valid { projected[m] } else { e0.start + s0.offsets_start[m] };
             }
         }
 
@@ -1377,7 +1835,7 @@ fn sweep_chain_op(
             let end_open = !brep.contains_point(solid_id, ek.end + sk.tangent * probe_eps + probe_in);
             let zk_shift = if end_open { sk.leg * 1.20 + 0.05 } else { 0.0 };
             for m in 0..m_pts {
-                stations[k][m] = ek.end + sk.tangent * zk_shift + sk.offsets_3d[m];
+                stations[k][m] = ek.end + sk.tangent * zk_shift + sk.offsets_end[m];
             }
         } else {
             let end_cap = resolve_concave_end_cap_plane(
@@ -1395,7 +1853,7 @@ fn sweep_chain_op(
             let max_shift = sk.leg * 2.5 + 0.05;
             let projected: Vec<DVec3> = (0..m_pts)
                 .map(|m| {
-                    let base = ek.end + sk.offsets_3d[m];
+                    let base = ek.end + sk.offsets_end[m];
                     if let Some((cp, cn)) = end_cap {
                         project_to_cap_plane(base, sk.tangent, cp, cn, max_shift)
                     } else {
@@ -1405,7 +1863,7 @@ fn sweep_chain_op(
                 .collect();
             let valid = (0..m_pts).all(|m| (projected[m] - stations[k - 1][m]).dot(sk.tangent) > 1e-5);
             for m in 0..m_pts {
-                stations[k][m] = if valid { projected[m] } else { ek.end + sk.offsets_3d[m] };
+                stations[k][m] = if valid { projected[m] } else { ek.end + sk.offsets_end[m] };
             }
         }
     }
@@ -1486,8 +1944,8 @@ fn sweep_chain_op(
 
                 let lead_in = (s0 + k - 1) % k;
                 let lead_out = (run_end + 1) % k;
-                let a_org = chain.edges[lead_in].start + segs[lead_in].offsets_3d[m];
-                let b_org = chain.edges[lead_out].start + segs[lead_out].offsets_3d[m];
+                let a_org = chain.edges[lead_in].start + segs[lead_in].offsets_start[m];
+                let b_org = chain.edges[lead_out].start + segs[lead_out].offsets_start[m];
                 let Some(p_star) = intersect_lines_3d(
                     a_org,
                     segs[lead_in].tangent,
@@ -2134,5 +2592,225 @@ mod tests {
         );
         assert_eq!(filleted_cyl.manifold.euler_characteristic, 2);
         assert!(brep_cyl.solid_volume(filleted_cyl.solid) < vol_cyl - 0.1);
+    }
+
+    #[test]
+    fn variable_radius_fillet_convex_concave_and_open_chain_exact_volume_and_nurbs() {
+        // 1. Single convex box edge variable rolling-ball fillet R: 0.20 -> 0.70
+        let mut brep = BRep::new();
+        let bx = brep.create_box(DVec3::ZERO, DVec3::new(5.0, 3.0, 2.5), FeatureId(1));
+        let edges = brep.extract_edges(bx);
+        let top_edge = edges
+            .iter()
+            .find(|e| (e.length - 5.0).abs() < 1e-6 && e.start.z > 2.0)
+            .expect("top length-5 edge")
+            .clone();
+        let r0 = 0.20;
+        let r1 = 0.70;
+        let res = fillet_brep_edge_variable(
+            &mut brep,
+            bx,
+            &top_edge,
+            FilletRadius::Variable { start: r0, end: r1 },
+            12,
+            FeatureId(2),
+        )
+        .expect("convex variable-radius fillet succeeds");
+        assert!(res.manifold.is_closed_manifold && res.manifold.unmatched_half_edges == 0);
+        assert_eq!(res.manifold.euler_characteristic, 2);
+
+        // Verify analytical frustum rolling-ball removed volume:
+        // ∫_0^L (1 - π/4) r(z)^2 dz = (1 - π/4) * L * (r0^2 + r0*r1 + r1^2) / 3
+        let vol = brep.solid_volume(res.solid);
+        let expected_removed =
+            (1.0 - std::f64::consts::FRAC_PI_4) * 5.0 * (r0 * r0 + r0 * r1 + r1 * r1) / 3.0;
+        let expected_vol = 5.0 * 3.0 * 2.5 - expected_removed;
+        assert!(
+            (vol - expected_vol).abs() < 1.5e-2,
+            "variable fillet volume {vol:.5} vs exact {expected_vol:.5}"
+        );
+
+        // Verify exact rational quadratic NURBS surface radius r(v) = r0*(1-v) + r1*v to machine precision!
+        let nurbs = &res.exact_nurbs_fillets[0];
+        let y_is_low = top_edge.start.y < 1.5;
+        for iv in 0..=4 {
+            let v = iv as f64 / 4.0;
+            let rv = r0 * (1.0 - v) + r1 * v;
+            let cy = if y_is_low { rv } else { 3.0 - rv };
+            let cz = 2.5 - rv;
+            for iu in 0..=6 {
+                let u = iu as f64 / 6.0;
+                let p = nurbs.evaluate(u, v).point;
+                let dist = ((p.y - cy).powi(2) + (p.z - cz).powi(2)).sqrt();
+                assert!(
+                    (dist - rv).abs() < 1e-12,
+                    "NURBS variable radius mismatch at (u={u}, v={v}): got {dist}, expected {rv}"
+                );
+            }
+        }
+
+        // 2. Single concave L-bracket inner edge variable fillet R: 0.15 -> 0.55
+        let mut brep_l = BRep::new();
+        let base = brep_l.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 3.0), FeatureId(10));
+        let cut = brep_l.create_box(DVec3::new(2.0, 2.0, -0.5), DVec3::new(5.0, 5.0, 3.5), FeatureId(11));
+        let l_solid = boolean_op(&mut brep_l, base, cut, BooleanOp::Difference, FeatureId(12)).unwrap();
+        let vol_l = brep_l.solid_volume(l_solid);
+        let concave_idx = brep_l
+            .extract_edges(l_solid)
+            .into_iter()
+            .find(|e| !e.is_convex && (e.length - 3.0).abs() < 1e-4)
+            .expect("concave vertical edge")
+            .edge_index;
+        let res_lc = fillet_brep_edges_variable(
+            &mut brep_l,
+            l_solid,
+            &[concave_idx],
+            FilletRadius::Variable { start: 0.15, end: 0.55 },
+            10,
+            FeatureId(13),
+        )
+        .expect("concave variable-radius fillet succeeds");
+        assert!(res_lc.manifold.is_closed_manifold && res_lc.manifold.unmatched_half_edges == 0);
+        assert_eq!(res_lc.manifold.euler_characteristic, 2);
+        assert!(brep_l.solid_volume(res_lc.solid) > vol_l + 0.04);
+
+        // 3. Open multi-edge smooth chain across a premade corner fillet with variable R: 0.10 -> 0.32
+        let mut brep_ch = BRep::new();
+        let bx2 = brep_ch.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 2.5), FeatureId(20));
+        let v_edge = brep_ch
+            .extract_edges(bx2)
+            .into_iter()
+            .find(|e| {
+                (e.end - e.start).normalize().z.abs() > 0.99
+                    && (e.start.x - 4.0).abs() < 1e-4
+                    && (e.start.y - 4.0).abs() < 1e-4
+            })
+            .unwrap()
+            .edge_index;
+        let r_corner = fillet_brep_edges(&mut brep_ch, bx2, &[v_edge], 0.50, 8, FeatureId(21)).unwrap();
+        let edges_c = brep_ch.extract_edges(r_corner.solid);
+        let seed_top = edges_c
+            .iter()
+            .find(|e| (e.start.z - 2.5).abs() < 1e-4 && (e.end.z - 2.5).abs() < 1e-4 && (e.start.x - 4.0).abs() < 1e-4)
+            .unwrap()
+            .edge_index;
+        let open_chain = expand_tangent_edge_chain(&edges_c, seed_top);
+        assert_eq!(open_chain.len(), 10, "open smooth chain must span 1 + 8 arc + 1 = 10 edges");
+        let res_var_ch = fillet_brep_edges_variable(
+            &mut brep_ch,
+            r_corner.solid,
+            &open_chain,
+            FilletRadius::Variable { start: 0.10, end: 0.32 },
+            8,
+            FeatureId(22),
+        )
+        .expect("variable-radius fillet across open smooth chain succeeds");
+        assert!(res_var_ch.manifold.is_closed_manifold && res_var_ch.manifold.unmatched_half_edges == 0);
+        assert_eq!(res_var_ch.manifold.euler_characteristic, 2);
+    }
+
+    #[test]
+    fn curved_360_variable_cylinder_rim_and_small_drilled_hole_rim_fillet_chamfer() {
+        // 1. 360° Cylinder top rim periodic variable-radius fillet (0.14 <-> 0.42) + bottom asymmetric chamfer!
+        let mut brep = BRep::new();
+        let cyl = brep
+            .create_cylinder(DVec3::ZERO, DVec3::Z, 2.0, 3.5, 24, FeatureId(1))
+            .expect("create_cylinder succeeds");
+        let c_edges = brep.extract_edges(cyl);
+        let top_seed = c_edges
+            .iter()
+            .find(|e| (e.start.z - 3.5).abs() < 1e-4 && (e.end.z - 3.5).abs() < 1e-4)
+            .unwrap()
+            .edge_index;
+        let top_loop = expand_tangent_edge_chain(&c_edges, top_seed);
+        assert_eq!(top_loop.len(), 24);
+
+        let r_top = fillet_brep_edges_variable(
+            &mut brep,
+            cyl,
+            &top_loop,
+            FilletRadius::Variable { start: 0.14, end: 0.42 },
+            8,
+            FeatureId(2),
+        )
+        .expect("360° periodic variable-radius cylinder rim fillet succeeds");
+        assert!(r_top.manifold.is_closed_manifold && r_top.manifold.unmatched_half_edges == 0);
+        assert_eq!(r_top.manifold.euler_characteristic, 2);
+
+        let c_edges2 = brep.extract_edges(r_top.solid);
+        let bot_seed = c_edges2
+            .iter()
+            .find(|e| e.start.z.abs() < 1e-4 && e.end.z.abs() < 1e-4)
+            .unwrap()
+            .edge_index;
+        let bot_loop = expand_tangent_edge_chain(&c_edges2, bot_seed);
+        let r_bot = chamfer_brep_edges_asymmetric(&mut brep, r_top.solid, &bot_loop, 0.35, 0.18, FeatureId(3))
+            .expect("360° asymmetric chamfer on cylinder bottom rim succeeds");
+        assert!(r_bot.manifold.is_closed_manifold && r_bot.manifold.unmatched_half_edges == 0);
+        assert_eq!(r_bot.manifold.euler_characteristic, 2);
+
+        // 2. Small through-hole (Ø=0.36, R=0.18) drilled through 3x3x1.5 block -> fillet top rim & chamfer bottom rim!
+        let mut brep_h = BRep::new();
+        let blk = brep_h.create_box(DVec3::new(-1.5, -1.5, 0.0), DVec3::new(1.5, 1.5, 1.5), FeatureId(10));
+        let bore = brep_h
+            .create_cylinder(DVec3::new(0.0, 0.0, -0.2), DVec3::Z, 0.18, 1.9, 24, FeatureId(11))
+            .unwrap();
+        let drilled = boolean_op(&mut brep_h, blk, bore, BooleanOp::Difference, FeatureId(12)).unwrap();
+        let dr_edges = brep_h.extract_edges(drilled);
+        let hole_top_seed = dr_edges
+            .iter()
+            .find(|e| (e.start.z - 1.5).abs() < 1e-4 && (e.end.z - 1.5).abs() < 1e-4 && e.start.x.hypot(e.start.y) < 0.25)
+            .expect("small hole top rim edge")
+            .edge_index;
+        let hole_top_loop = expand_tangent_edge_chain(&dr_edges, hole_top_seed);
+        assert_eq!(hole_top_loop.len(), 24, "small hole top rim must chain into 24-edge closed loop");
+        let fh_top = fillet_brep_edges(&mut brep_h, drilled, &hole_top_loop, 0.08, 8, FeatureId(13))
+            .expect("small hole rim fillet succeeds without air-clearance folding");
+        assert!(fh_top.manifold.is_closed_manifold && fh_top.manifold.unmatched_half_edges == 0);
+        assert_eq!(fh_top.manifold.euler_characteristic, 0, "through-hole solid has genus 1 (χ = 0)");
+
+        let dr_edges2 = brep_h.extract_edges(fh_top.solid);
+        let hole_bot_seed = dr_edges2
+            .iter()
+            .find(|e| e.start.z.abs() < 1e-4 && e.end.z.abs() < 1e-4 && e.start.x.hypot(e.start.y) < 0.25)
+            .expect("small hole bottom rim edge")
+            .edge_index;
+        let hole_bot_loop = expand_tangent_edge_chain(&dr_edges2, hole_bot_seed);
+        let ch_bot = chamfer_brep_edges(&mut brep_h, fh_top.solid, &hole_bot_loop, 0.06, FeatureId(14))
+            .expect("small hole bottom rim chamfer succeeds");
+        assert!(ch_bot.manifold.is_closed_manifold && ch_bot.manifold.unmatched_half_edges == 0);
+        assert_eq!(ch_bot.manifold.euler_characteristic, 0);
+
+        // 3. Blind hole (Ø=0.80, depth=1.2) -> fillet concave circular floor loop AND convex top rim!
+        let mut brep_b = BRep::new();
+        let blk2 = brep_b.create_box(DVec3::new(-2.0, -2.0, 0.0), DVec3::new(2.0, 2.0, 2.0), FeatureId(20));
+        let blind = brep_b
+            .create_cylinder(DVec3::new(0.0, 0.0, 0.8), DVec3::Z, 0.40, 1.4, 24, FeatureId(21))
+            .unwrap();
+        let pocket_h = boolean_op(&mut brep_b, blk2, blind, BooleanOp::Difference, FeatureId(22)).unwrap();
+        let bh_edges = brep_b.extract_edges(pocket_h);
+        let floor_seed = bh_edges
+            .iter()
+            .find(|e| !e.is_convex && (e.start.z - 0.8).abs() < 1e-4 && (e.end.z - 0.8).abs() < 1e-4)
+            .expect("blind hole concave circular floor edge")
+            .edge_index;
+        let floor_loop = expand_tangent_edge_chain(&bh_edges, floor_seed);
+        assert_eq!(floor_loop.len(), 24);
+        let fh_floor = fillet_brep_edges(&mut brep_b, pocket_h, &floor_loop, 0.15, 8, FeatureId(23))
+            .expect("blind hole concave circular floor fillet succeeds");
+        assert!(fh_floor.manifold.is_closed_manifold && fh_floor.manifold.unmatched_half_edges == 0);
+        assert_eq!(fh_floor.manifold.euler_characteristic, 2);
+
+        let bh_edges2 = brep_b.extract_edges(fh_floor.solid);
+        let rim_seed = bh_edges2
+            .iter()
+            .find(|e| e.is_convex && (e.start.z - 2.0).abs() < 1e-4 && (e.end.z - 2.0).abs() < 1e-4 && e.start.x.hypot(e.start.y) < 0.5)
+            .expect("blind hole top rim edge")
+            .edge_index;
+        let rim_loop2 = expand_tangent_edge_chain(&bh_edges2, rim_seed);
+        let fh_rim = fillet_brep_edges(&mut brep_b, fh_floor.solid, &rim_loop2, 0.12, 8, FeatureId(24))
+            .expect("blind hole top rim fillet after concave floor fillet succeeds");
+        assert!(fh_rim.manifold.is_closed_manifold && fh_rim.manifold.unmatched_half_edges == 0);
+        assert_eq!(fh_rim.manifold.euler_characteristic, 2);
     }
 }

@@ -302,19 +302,31 @@ impl BRep {
             DVec3::Z
         };
 
-        // Tier 1: Exact PersistentTag match
+        // Tier 1: Exact PersistentTag match (guarded against sequential tag collisions across
+        // fresh B-Rep rebuilds by requiring hemisphere-consistent normal and semantic label).
         if pref.origin_tag.0 != 0 {
             for (idx, &fid) in solid.faces.iter().enumerate() {
                 if let Some(f) = self.faces.get(fid)
                     && f.tag == pref.origin_tag
                 {
-                    return FaceResolution {
-                        face_index: Some(idx),
-                        face_id: Some(fid),
-                        method: ResolutionMethod::ExactTag,
-                        confidence: 1.0,
-                        split_indices: vec![idx],
+                    let fn_unit = if f.normal.length() > 1e-12 {
+                        f.normal.normalize()
+                    } else {
+                        DVec3::Z
                     };
+                    let lbl_ok = pref.semantic_label.is_empty()
+                        || self.provenance.get(f.tag).is_none_or(|r| {
+                            r.semantic_label.is_empty() || r.semantic_label == pref.semantic_label
+                        });
+                    if fn_unit.dot(pref_n) >= 0.35 && lbl_ok {
+                        return FaceResolution {
+                            face_index: Some(idx),
+                            face_id: Some(fid),
+                            method: ResolutionMethod::ExactTag,
+                            confidence: 1.0,
+                            split_indices: vec![idx],
+                        };
+                    }
                 }
             }
 
@@ -330,7 +342,6 @@ impl BRep {
                     if !desc_set.contains(&fid) {
                         continue;
                     }
-                    split_indices.push(idx);
                     if let Some(f) = self.faces.get(fid) {
                         let fn_unit = if f.normal.length() > 1e-12 {
                             f.normal.normalize()
@@ -338,6 +349,10 @@ impl BRep {
                             DVec3::Z
                         };
                         let ndot = fn_unit.dot(pref_n).clamp(-1.0, 1.0);
+                        if ndot < 0.35 {
+                            continue;
+                        }
+                        split_indices.push(idx);
                         let rel = normalize_in_bbox(self.face_centroid(fid), bbox);
                         let rel_d = (rel - pref.rel_centroid).length();
                         let score = 0.6 * (ndot * 0.5 + 0.5) + 0.4 * (1.0 / (1.0 + rel_d));
@@ -498,16 +513,39 @@ impl BRep {
             0.55 * (1.0 / (1.0 + rel_d)) + 0.35 * dir_dot + if e.is_convex == pref.is_convex { 0.10 } else { 0.0 }
         };
 
+        let na_ref = if pref.face_a.normal.length() > 1e-12 {
+            pref.face_a.normal.normalize()
+        } else {
+            DVec3::Z
+        };
+        let nb_ref = if pref.face_b.normal.length() > 1e-12 {
+            pref.face_b.normal.normalize()
+        } else {
+            DVec3::X
+        };
+        let edge_consistent = |e: &crate::SolidEdge| -> bool {
+            if e.is_convex != pref.is_convex {
+                return false;
+            }
+            let ea = if e.normal_a.length() > 1e-12 { e.normal_a.normalize() } else { DVec3::Z };
+            let eb = if e.normal_b.length() > 1e-12 { e.normal_b.normalize() } else { DVec3::X };
+            let direct = ea.dot(na_ref).min(eb.dot(nb_ref));
+            let swapped = ea.dot(nb_ref).min(eb.dot(na_ref));
+            direct.max(swapped) >= 0.35
+        };
+
         let tag_a = pref.face_a.origin_tag;
         let tag_b = pref.face_b.origin_tag;
 
-        // Tier 1: Exact unordered adjacent-face PersistentTag pair
+        // Tier 1: Exact unordered adjacent-face PersistentTag pair (guarded against sequential tag collisions)
         if tag_a.0 != 0 && tag_b.0 != 0 {
             let mut exact_matches = Vec::new();
             for (idx, e) in edges.iter().enumerate() {
                 let ta = self.faces.get(e.face_a_id).map(|f| f.tag);
                 let tb = self.faces.get(e.face_b_id).map(|f| f.tag);
-                if matches!((ta, tb), (Some(a), Some(b)) if (a == tag_a && b == tag_b) || (a == tag_b && b == tag_a)) {
+                if matches!((ta, tb), (Some(a), Some(b)) if (a == tag_a && b == tag_b) || (a == tag_b && b == tag_a))
+                    && edge_consistent(e)
+                {
                     exact_matches.push(idx);
                 }
             }
@@ -545,7 +583,7 @@ impl BRep {
                 for (idx, e) in edges.iter().enumerate() {
                     let hit = (desc_a.contains(&e.face_a_id) && desc_b.contains(&e.face_b_id))
                         || (desc_b.contains(&e.face_a_id) && desc_a.contains(&e.face_b_id));
-                    if hit {
+                    if hit && edge_consistent(e) {
                         dag_matches.push(idx);
                     }
                 }
@@ -570,16 +608,6 @@ impl BRep {
         }
 
         // Tier 3: Semantic adjacent-face normal pair + convexity + direction + normalized midpoint
-        let na_ref = if pref.face_a.normal.length() > 1e-12 {
-            pref.face_a.normal.normalize()
-        } else {
-            DVec3::Z
-        };
-        let nb_ref = if pref.face_b.normal.length() > 1e-12 {
-            pref.face_b.normal.normalize()
-        } else {
-            DVec3::X
-        };
         let lbl_a_ref = pref.face_a.semantic_label.as_str();
         let lbl_b_ref = pref.face_b.semantic_label.as_str();
 

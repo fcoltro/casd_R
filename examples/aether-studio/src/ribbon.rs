@@ -1919,7 +1919,7 @@ impl StudioApp {
                                     kbd_badge(ui, &theme, "X/Y/Z", Some(theme.accent));
                                     ui.label(RichText::new("axis · Enter apply").size(9.4).color(theme.muted));
                                 }
-                                ModalKind::Bevel { value, segments, .. } => {
+                                ModalKind::Bevel { value, end_value, segments, .. } => {
                                     ui.label(
                                         RichText::new("PRESETS")
                                             .size(9.2)
@@ -1928,14 +1928,33 @@ impl StudioApp {
                                     );
                                     for r in [0.10_f64, 0.25, 0.50, 1.00] {
                                         let lbl = format!("R{:.2}", r * u_scale);
-                                        if preset_chip(ui, &lbl, (*value - r).abs() < 0.01, theme.accent) {
+                                        if preset_chip(ui, &lbl, (*value - r).abs() < 0.01 && end_value.is_none(), theme.accent) {
                                             *value = r;
+                                            *end_value = None;
                                         }
                                     }
-                                    for c in [-0.20_f64, -0.40] {
-                                        let lbl = format!("Chm {:.2}", c.abs() * u_scale);
-                                        if preset_chip(ui, &lbl, (*value - c).abs() < 0.01, GOLD) {
-                                            *value = c;
+                                    if preset_chip(ui, "Var R", end_value.is_some(), TEAL) {
+                                        if end_value.is_some() {
+                                            *end_value = None;
+                                        } else {
+                                            *value = value.abs().max(0.15);
+                                            *end_value = Some((*value * 2.2).clamp(0.10, 1.50));
+                                        }
+                                    }
+                                    if end_value.is_some() {
+                                        for (r0, r1) in [(0.10_f64, 0.40_f64), (0.15, 0.55)] {
+                                            let lbl = format!("{:.2}→{:.2}", r0 * u_scale, r1 * u_scale);
+                                            if preset_chip(ui, &lbl, false, TEAL) {
+                                                *value = r0;
+                                                *end_value = Some(r1);
+                                            }
+                                        }
+                                    } else {
+                                        for c in [-0.20_f64, -0.40] {
+                                            let lbl = format!("Chm {:.2}", c.abs() * u_scale);
+                                            if preset_chip(ui, &lbl, (*value - c).abs() < 0.01, GOLD) {
+                                                *value = c;
+                                            }
                                         }
                                     }
                                     for s in [8usize, 14, 24] {
@@ -2682,12 +2701,18 @@ impl StudioApp {
                                     }
                                     ui.add(egui::DragValue::new(factor).speed(0.02).range(0.05..=20.0).suffix("×"));
                                 }
-                                ModalKind::Bevel { value, segments, .. } => {
+                                ModalKind::Bevel { value, end_value, segments, .. } => {
                                     let is_fil = *value >= 0.0;
                                     ui.label(
-                                        RichText::new(if is_fil { "FILLET" } else { "CHAMFER" })
-                                            .strong()
-                                            .color(if is_fil { theme.accent } else { GOLD }),
+                                        RichText::new(if is_fil && end_value.is_some() {
+                                            "VAR FILLET"
+                                        } else if is_fil {
+                                            "FILLET"
+                                        } else {
+                                            "CHAMFER"
+                                        })
+                                        .strong()
+                                        .color(if is_fil { theme.accent } else { GOLD }),
                                     );
                                     if ui
                                         .selectable_label(is_fil, "+Fil")
@@ -2702,8 +2727,40 @@ impl StudioApp {
                                         .clicked()
                                     {
                                         *value = -(value.abs().max(0.20));
+                                        *end_value = None;
                                     }
-                                    unit_drag(ui, value, 0.01, Some(-1.5..=1.5), if is_fil { "R " } else { "d " }, unit, true);
+                                    if is_fil
+                                        && ui
+                                            .selectable_label(end_value.is_some(), "Var")
+                                            .on_hover_text("Toggle Variable-Radius Fillet (R0 → R1)")
+                                            .clicked()
+                                    {
+                                        *end_value = if end_value.is_some() {
+                                            None
+                                        } else {
+                                            Some((*value * 1.8).clamp(0.05, 1.5))
+                                        };
+                                    }
+                                    unit_drag(
+                                        ui,
+                                        value,
+                                        0.01,
+                                        Some(-1.5..=1.5),
+                                        if is_fil && end_value.is_some() {
+                                            "R0 "
+                                        } else if is_fil {
+                                            "R "
+                                        } else {
+                                            "d "
+                                        },
+                                        unit,
+                                        true,
+                                    );
+                                    if is_fil
+                                        && let Some(r1) = end_value
+                                    {
+                                        unit_drag(ui, r1, 0.01, Some(0.02..=1.5), "→ ", unit, true);
+                                    }
                                     ui.label(RichText::new(format!("{segments}s")).monospace().size(9.6).color(theme.muted));
                                 }
                                 ModalKind::PushPull { face_index, value, .. } => {

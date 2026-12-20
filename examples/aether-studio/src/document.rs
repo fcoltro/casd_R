@@ -25,7 +25,7 @@ use kernel_diag::{ZebraConfig, tessellate_surface};
 use kernel_fillet::{
     FilletRadius, chamfer_brep_edges_asymmetric, create_box_corner_setback_blend,
     create_curved_rolling_ball_fillet, create_g2_class_a_fillet, expand_tangent_edge_chain,
-    fillet_brep_edges,
+    fillet_brep_edges, fillet_brep_edges_variable,
 };
 use kernel_geom::{
     Axis3, BezierCurve, BezierSurface, Cylinder, EdgeSide, NurbsCurve, NurbsSurface,
@@ -1449,6 +1449,7 @@ impl StudioDoc {
         let t0 = Instant::now();
         self.push_undo();
         self.bodies.clear();
+        self.next_feature = 10;
         match preset {
             "empty" => {
                 self.last_message = "Cleared scene".into();
@@ -2576,6 +2577,8 @@ impl StudioDoc {
                 let id = json_u64(json, "id", 0);
                 let edges = json_usize_array(json, "edges");
                 let radius = json_f64(json, "radius", 0.30).clamp(0.02, 5.0);
+                let radius_end = json_find_val(json, "radius_end")
+                    .map(|_| json_f64(json, "radius_end", radius).clamp(0.02, 5.0));
                 let segments = json_usize(json, "segments", 8).clamp(6, 24);
                 if edges.is_empty() {
                     return Err("Select one or more sharp edges to fillet".into());
@@ -2584,22 +2587,49 @@ impl StudioDoc {
                 let f0 = self.alloc_feature();
                 let feat = self.alloc_feature();
                 let (mut brep_new, solid_id) = promote_body_to_brep(&self.bodies[idx].kind, f0)?;
-                let res = fillet_brep_edges(&mut brep_new, solid_id, &edges, radius, segments, feat)
-                    .map_err(|e| format!("Fillet failed: {e}"))?;
+                let is_var = radius_end.is_some_and(|r1| (r1 - radius).abs() > 1e-4);
+                let res = if let Some(r1) = radius_end
+                    && is_var
+                {
+                    fillet_brep_edges_variable(
+                        &mut brep_new,
+                        solid_id,
+                        &edges,
+                        FilletRadius::Variable { start: radius, end: r1 },
+                        segments,
+                        feat,
+                    )
+                    .map_err(|e| format!("Variable Fillet failed: {e}"))?
+                } else {
+                    fillet_brep_edges(&mut brep_new, solid_id, &edges, radius, segments, feat)
+                        .map_err(|e| format!("Fillet failed: {e}"))?
+                };
                 self.push_undo();
                 self.bodies[idx].kind = BodyKind::SolidBRep {
                     brep: brep_new,
                     solid: res.solid,
                 };
                 self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                format!(
-                    "Filleted {} edge(s) on #{id} (R={radius:.2}, {} segs) -> {} faces, χ={}, closed={}",
-                    res.applied_edges,
-                    segments,
-                    res.manifold.face_count,
-                    res.manifold.euler_characteristic,
-                    res.manifold.is_closed_manifold
-                )
+                if let Some(r1) = radius_end
+                    && is_var
+                {
+                    format!(
+                        "Variable Fillet on {} edge(s) of #{id} (R={radius:.2}→{r1:.2}, {segments} segs) -> {} faces, χ={}, closed={}",
+                        res.applied_edges,
+                        res.manifold.face_count,
+                        res.manifold.euler_characteristic,
+                        res.manifold.is_closed_manifold
+                    )
+                } else {
+                    format!(
+                        "Filleted {} edge(s) on #{id} (R={radius:.2}, {} segs) -> {} faces, χ={}, closed={}",
+                        res.applied_edges,
+                        segments,
+                        res.manifold.face_count,
+                        res.manifold.euler_characteristic,
+                        res.manifold.is_closed_manifold
+                    )
+                }
             }
             "sketch_on_face" => {
                 let id = json_u64(json, "id", 0);
@@ -5457,7 +5487,57 @@ fn build_trimmed_cache(tbrep: &TrimmedBRep, solid: &TrimmedSolid) -> DisplayCach
     }
     let (aabb_min, aabb_max) = compute_aabb(&mesh.positions);
     let curvatures_kh = vec![(0.0, 0.0); mesh.positions.len()];
-    let tri_face_idx = vec![-1; mesh.triangles.len()];
+    let mut tri_face_idx = vec![-1; mesh.triangles.len()];
+    // For analytic Cylinders & Boxes, expose deterministic pickable sharp rim edges (with full 360°
+    // tangent chains) & planar cap faces so users can fillet/chamfer/hole/shell immediately without
+    // manually running "Convert to B-Rep" first!
+    let mut faces_meta = Vec::new();
+    let mut edges_meta = Vec::new();
+    let mut cv_points = Vec::new();
+    if matches!(solid.oracle, SolidOracle::Cylinder { .. } | SolidOracle::Box { .. }) {
+        let mut pbrep = BRep::new();
+        let psid_opt = match &solid.oracle {
+            SolidOracle::Cylinder { frame, radius, height } => {
+                pbrep.create_cylinder(frame.origin, frame.z_axis, *radius, *height, 36, FeatureId(0))
+            }
+            SolidOracle::Box { min, max } => Some(pbrep.create_box(*min, *max, FeatureId(0))),
+            _ => None,
+        };
+        if let Some(psid) = psid_opt {
+            let pc = build_brep_cache(&pbrep, psid);
+            faces_meta = pc.faces_meta;
+            edges_meta = pc.edges_meta;
+            cv_points = pc.cv_points;
+            // Bind planar cap triangles to their corresponding FaceMeta index for 1-click Face picking!
+            let planar_caps: Vec<(usize, DVec3, DVec3)> = faces_meta
+                .iter()
+                .filter(|fm| {
+                    match &solid.oracle {
+                        SolidOracle::Cylinder { frame, .. } => fm.normal.dot(frame.z_axis).abs() > 0.95,
+                        _ => true,
+                    }
+                })
+                .map(|fm| (fm.face_index, fm.centroid, fm.normal.normalize()))
+                .collect();
+            for (ti, &[i0, i1, i2]) in mesh.triangles.iter().enumerate() {
+                let p0 = mesh.positions[i0 as usize];
+                let p1 = mesh.positions[i1 as usize];
+                let p2 = mesh.positions[i2 as usize];
+                let cr = (p1 - p0).cross(p2 - p0);
+                if cr.length_squared() < 1e-18 {
+                    continue;
+                }
+                let tn = cr.normalize();
+                let tc = (p0 + p1 + p2) / 3.0;
+                for &(fi, fc, fnrm) in &planar_caps {
+                    if tn.dot(fnrm) > 0.97 && (tc - fc).dot(fnrm).abs() < 2.5e-2 {
+                        tri_face_idx[ti] = fi as i32;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let metrics = vec![
         ("Trimmed Faces".into(), format!("{}", solid.faces.len())),
         ("Signed Vol".into(), format!("{vol:.3}")),
@@ -5474,9 +5554,9 @@ fn build_trimmed_cache(tbrep: &TrimmedBRep, solid: &TrimmedSolid) -> DisplayCach
         tangent_edge_lines: Vec::new(),
         cage_lines: Vec::new(),
         comb_lines: Vec::new(),
-        cv_points: Vec::new(),
-        faces_meta: Vec::new(),
-        edges_meta: Vec::new(),
+        cv_points,
+        faces_meta,
+        edges_meta,
         aabb_min,
         aabb_max,
         metrics,

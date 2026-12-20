@@ -83,6 +83,7 @@ const FT_SNAPSHOT_BODIES: u8 = 24;
 const FT_REPLACE_BODY: u8 = 25;
 const FT_RAW_CMD: u8 = 26;
 const FT_HOLE_WIZARD: u8 = 27;
+const FT_FILLET_VAR: u8 = 28;
 
 /// Saved camera orientation bookmark shown in the left Browser's `Views` section.
 #[derive(Debug, Clone)]
@@ -1518,13 +1519,23 @@ fn write_parametric_feature(w: &mut BinWriter, feat: &ParametricFeature) -> Resu
             body_id,
             edges,
             radius,
+            radius_end,
             segments,
         } => {
-            w.u8(FT_FILLET);
-            w.u64(*body_id);
-            w.usize_slice(edges);
-            w.f64(*radius);
-            w.u32(*segments as u32);
+            if let Some(r1) = radius_end {
+                w.u8(FT_FILLET_VAR);
+                w.u64(*body_id);
+                w.usize_slice(edges);
+                w.f64(*radius);
+                w.f64(*r1);
+                w.u32(*segments as u32);
+            } else {
+                w.u8(FT_FILLET);
+                w.u64(*body_id);
+                w.usize_slice(edges);
+                w.f64(*radius);
+                w.u32(*segments as u32);
+            }
         }
         FeatureRecipe::ChamferEdges { body_id, edges, d1, d2 } => {
             w.u8(FT_CHAMFER);
@@ -1846,6 +1857,14 @@ fn read_parametric_feature(r: &mut BinReader<'_>, ver: u32) -> Result<Parametric
             body_id: r.u64()?,
             edges: r.usize_vec()?,
             radius: r.f64()?,
+            radius_end: None,
+            segments: r.u32()? as usize,
+        },
+        FT_FILLET_VAR => FeatureRecipe::FilletEdges {
+            body_id: r.u64()?,
+            edges: r.usize_vec()?,
+            radius: r.f64()?,
+            radius_end: Some(r.f64()?),
             segments: r.u32()? as usize,
         },
         FT_CHAMFER => FeatureRecipe::ChamferEdges {

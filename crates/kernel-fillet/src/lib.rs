@@ -17,7 +17,7 @@ pub use curved_fillet::{
 pub use edge_ops::{
     EdgeChamferResult, EdgeFilletResult, chamfer_brep_edge, chamfer_brep_edge_asymmetric,
     chamfer_brep_edges, chamfer_brep_edges_asymmetric, expand_tangent_edge_chain,
-    fillet_brep_edge, fillet_brep_edges,
+    fillet_brep_edge, fillet_brep_edge_variable, fillet_brep_edges, fillet_brep_edges_variable,
 };
 pub use network::{
     CornerEdgeSpec, CurvedChainFilletSpec, CurvedFilletChainResult, GeneralSetbackBlendResult,

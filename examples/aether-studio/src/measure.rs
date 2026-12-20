@@ -1167,7 +1167,7 @@ pub fn paint_live_viewport_hud(
             ModalKind::Scale { pivot, axis, factor, .. } => {
                 Some((*pivot, format!("{} {:.2}×", axis.label(), factor), theme.accent))
             }
-            ModalKind::Bevel { body_id, edges, value, .. } => app
+            ModalKind::Bevel { body_id, edges, value, end_value, .. } => app
                 .doc
                 .bodies
                 .iter()
@@ -1177,12 +1177,22 @@ pub fn paint_live_viewport_hud(
                         .first()
                         .and_then(|&ei| b.cache.edges_meta.iter().find(|e| e.edge_index == ei))
                         .map(|em| {
-                            let tag = if *value >= 0.0 { "Fillet R" } else { "Chamfer" };
-                            (
-                                (em.start + em.end) * 0.5,
-                                format!("{tag} {:.2} {u_lbl}", value.abs() * u_scale),
-                                GOLD,
-                            )
+                            let lbl = if *value >= 0.0 {
+                                if let Some(r1) = end_value
+                                    && (r1.abs() - *value).abs() > 1e-4
+                                {
+                                    format!(
+                                        "Var Fillet R {:.2}→{:.2} {u_lbl}",
+                                        value * u_scale,
+                                        r1.abs() * u_scale
+                                    )
+                                } else {
+                                    format!("Fillet R {:.2} {u_lbl}", value * u_scale)
+                                }
+                            } else {
+                                format!("Chamfer {:.2} {u_lbl}", value.abs() * u_scale)
+                            };
+                            ((em.start + em.end) * 0.5, lbl, GOLD)
                         })
                 }),
             ModalKind::PushPull { body_id, face_index, normal, value } => app

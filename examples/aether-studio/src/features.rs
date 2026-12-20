@@ -72,6 +72,7 @@ pub enum FeatureRecipe {
         body_id: u64,
         edges: Vec<usize>,
         radius: f64,
+        radius_end: Option<f64>,
         segments: usize,
     },
     ChamferEdges {
@@ -379,8 +380,17 @@ impl ParametricFeature {
                 body_id,
                 edges,
                 radius,
+                radius_end,
                 ..
-            } => format!("#{body_id} · {} edge(s) · R={radius:.2}", edges.len()),
+            } => {
+                if let Some(r1) = radius_end
+                    && (r1 - radius).abs() > 1e-4
+                {
+                    format!("#{body_id} · {} edge(s) · R={radius:.2}→{r1:.2}", edges.len())
+                } else {
+                    format!("#{body_id} · {} edge(s) · R={radius:.2}", edges.len())
+                }
+            }
             FeatureRecipe::ChamferEdges {
                 body_id,
                 edges,
@@ -569,6 +579,8 @@ impl FeatureRecipe {
                 body_id: json_u64(json, "id", 0),
                 edges: json_usize_array(json, "edges"),
                 radius: json_f64(json, "radius", 0.30).clamp(0.02, 5.0),
+                radius_end: json_find_val(json, "radius_end")
+                    .map(|_| json_f64(json, "radius_end", 0.30).clamp(0.02, 5.0)),
                 segments: json_usize(json, "segments", 8).clamp(6, 24),
             },
             "chamfer_edges" => {
@@ -738,8 +750,9 @@ impl FeatureRecipe {
                 "z" => *z = val,
                 _ => {}
             },
-            Self::FilletEdges { radius, segments, .. } => match param {
+            Self::FilletEdges { radius, radius_end, segments, .. } => match param {
                 "radius" => *radius = val.clamp(0.02, 5.0),
+                "radius_end" => *radius_end = Some(val.clamp(0.02, 5.0)),
                 "segments" => *segments = (val.round() as isize).clamp(6, 24) as usize,
                 _ => {}
             },
@@ -885,11 +898,23 @@ impl FeatureRecipe {
                 body_id,
                 edges,
                 radius,
+                radius_end,
                 segments,
-            } => Some(format!(
-                r#"{{"op":"fillet_edges","id":{body_id},"edges":[{}],"radius":{radius:.6},"segments":{segments}}}"#,
-                join_usize(edges)
-            )),
+            } => {
+                if let Some(r1) = radius_end
+                    && (r1 - radius).abs() > 1e-4
+                {
+                    Some(format!(
+                        r#"{{"op":"fillet_edges","id":{body_id},"edges":[{}],"radius":{radius:.6},"radius_end":{r1:.6},"segments":{segments}}}"#,
+                        join_usize(edges)
+                    ))
+                } else {
+                    Some(format!(
+                        r#"{{"op":"fillet_edges","id":{body_id},"edges":[{}],"radius":{radius:.6},"segments":{segments}}}"#,
+                        join_usize(edges)
+                    ))
+                }
+            }
             Self::ChamferEdges {
                 body_id,
                 edges,

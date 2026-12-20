@@ -2489,12 +2489,38 @@ impl StudioApp {
                 body_id,
                 edges,
                 radius,
+                radius_end,
                 segments,
             } => {
                 prop_row(ui, theme, "Target", |ui| {
                     ui.label(RichText::new(format!("Body #{body_id} · {} edge(s)", edges.len())).monospace().size(10.2));
                 });
-                commit_rebuild |= feature_len_fx_row(ui, theme, "Radius", "radius", radius, 0.02..=5.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                commit_rebuild |= feature_len_fx_row(
+                    ui,
+                    theme,
+                    if radius_end.is_some() { "Radius Start" } else { "Radius" },
+                    "radius",
+                    radius,
+                    0.02..=5.0,
+                    unit,
+                    &formulas,
+                    &mut draft.bindings,
+                    &salt_base,
+                );
+                let mut is_var = radius_end.is_some();
+                prop_row(ui, theme, "Variable R", |ui| {
+                    if ui.checkbox(&mut is_var, "Taper Start → End").changed() {
+                        *radius_end = if is_var {
+                            Some((*radius * 1.8).clamp(0.04, 5.0))
+                        } else {
+                            None
+                        };
+                        commit_rebuild = true;
+                    }
+                });
+                if let Some(r1) = radius_end {
+                    commit_rebuild |= feature_len_fx_row(ui, theme, "Radius End", "radius_end", r1, 0.02..=5.0, unit, &formulas, &mut draft.bindings, &salt_base);
+                }
                 prop_row(ui, theme, "Segments", |ui| {
                     let r = ui.add(egui::Slider::new(segments, 6..=24));
                     if r.drag_stopped() || (r.changed() && !r.dragged()) {
@@ -3138,16 +3164,59 @@ impl StudioApp {
                     let resp = ui.add(egui::DragValue::new(factor).speed(0.02).range(0.05..=20.0).suffix("×"));
                     if focus { resp.request_focus(); }
                 }
-                ModalKind::Bevel { edges, value, segments, .. } => {
+                ModalKind::Bevel { edges, value, end_value, segments, .. } => {
                     let is_fil = *value >= 0.0;
+                    let is_var = is_fil && end_value.is_some();
                     card_header_band(
                         ui,
                         theme,
-                        if is_fil { "Rolling-Ball Fillet (B+)" } else { "Bevel Chamfer (B−)" },
+                        if is_var {
+                            "Variable-Radius Fillet (B+)"
+                        } else if is_fil {
+                            "Rolling-Ball Fillet (B+)"
+                        } else {
+                            "Bevel Chamfer (B−)"
+                        },
                         Some((&format!("{} edge(s)", edges.len()), GOLD)),
                     );
-                    let resp = unit_drag(ui, value, 0.01, Some(-1.5..=1.5), if is_fil { "R = " } else { "d = " }, unit, true);
+                    let resp = unit_drag(
+                        ui,
+                        value,
+                        0.01,
+                        Some(-1.5..=1.5),
+                        if is_var {
+                            "R0 = "
+                        } else if is_fil {
+                            "R = "
+                        } else {
+                            "d = "
+                        },
+                        unit,
+                        true,
+                    );
                     if focus { resp.request_focus(); }
+                    if is_fil {
+                        let mut var_on = end_value.is_some();
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut var_on, "Variable Radius (R0 → R1)").changed() {
+                                *end_value = if var_on {
+                                    Some((*value * 1.8).clamp(0.05, 1.5))
+                                } else {
+                                    None
+                                };
+                            }
+                        });
+                        if let Some(r1) = end_value {
+                            ui.horizontal(|ui| {
+                                unit_drag(ui, r1, 0.01, Some(0.02..=1.5), "R1 = ", unit, true);
+                                if ui.small_button("⇄").on_hover_text("Swap R0 ↔ R1").clicked() {
+                                    let tmp = *value;
+                                    *value = *r1;
+                                    *r1 = tmp.max(0.02);
+                                }
+                            });
+                        }
+                    }
                     ui.add(egui::Slider::new(segments, 8..=24).step_by(2.0).text("Arc Segs (D)"));
                     ui.columns(2, |c| {
                         if toggle_button(&mut c[0], theme, "Fillet (+)", is_fil, theme.accent).clicked() {
@@ -3155,6 +3224,7 @@ impl StudioApp {
                         }
                         if toggle_button(&mut c[1], theme, "Chamfer (−)", !is_fil, GOLD).clicked() {
                             *value = -(value.abs().max(0.20));
+                            *end_value = None;
                         }
                     });
                 }

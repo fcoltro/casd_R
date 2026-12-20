@@ -257,7 +257,7 @@ pub enum ModalKind {
     MoveCv { body_id: u64, cv_index: usize, extra_indices: Vec<usize>, pivot: DVec3, axis: ModalAxis, vec: DVec3, value: f64 },
     Rotate { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, deg: f64 },
     Scale { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, factor: f64 },
-    Bevel { body_id: u64, edges: Vec<usize>, value: f64, segments: usize },
+    Bevel { body_id: u64, edges: Vec<usize>, value: f64, end_value: Option<f64>, segments: usize },
     PushPull { body_id: u64, face_index: usize, normal: DVec3, value: f64 },
     Shell { body_id: u64, face_indices: Vec<usize>, thickness: f64 },
     Draft { body_id: u64, face_index: usize, pull_axis: ModalAxis, angle_deg: f64 },
@@ -1377,6 +1377,7 @@ impl StudioApp {
                 body_id: pe.body_id,
                 edges: pe.edge_indices,
                 value: 0.25,
+                end_value: None,
                 segments: self.params.quick_fillet_segs.clamp(8, 24),
             },
             start_pos: self.last_pointer,
@@ -1573,17 +1574,25 @@ impl StudioApp {
                     );
                 }
             }
-            ModalKind::Bevel { body_id, edges, value, segments } => {
+            ModalKind::Bevel { body_id, edges, value, end_value, segments } => {
                 let mag = value.abs();
                 if mag >= 0.02 {
                     let ok = if value >= 0.0 {
-                        self.exec_cmd(
-                            &format!(
+                        let cmd = if let Some(r_end) = end_value
+                            && (r_end.abs() - mag).abs() > 1e-4
+                        {
+                            format!(
+                                r#"{{"op":"fillet_edges","id":{body_id},"edges":{},"radius":{mag:.4},"radius_end":{:.4},"segments":{segments}}}"#,
+                                Self::usize_json(&edges),
+                                r_end.abs().clamp(0.02, 5.0)
+                            )
+                        } else {
+                            format!(
                                 r#"{{"op":"fillet_edges","id":{body_id},"edges":{},"radius":{mag:.4},"segments":{segments}}}"#,
                                 Self::usize_json(&edges)
-                            ),
-                            false,
-                        )
+                            )
+                        };
+                        self.exec_cmd(&cmd, false)
                     } else {
                         self.exec_cmd(
                             &format!(
@@ -2547,19 +2556,19 @@ impl StudioApp {
                         segs.push([em.start, em.end]);
                     }
                 }
-                let bevel_val = if let Some(m) = &self.modal
-                    && let ModalKind::Bevel { value, .. } = &m.kind
+                let bevel_preview = if let Some(m) = &self.modal
+                    && let ModalKind::Bevel { value, end_value, .. } = &m.kind
                 {
-                    Some(*value)
+                    Some((*value, *end_value))
                 } else if let Some(gd) = &self.gizmo_drag
                     && matches!(gd.handle.kind, GizmoKind::EdgeBevel { .. })
                     && gd.value.abs() >= 0.02
                 {
-                    Some(gd.value)
+                    Some((gd.value, None))
                 } else {
                     None
                 };
-                let col = if let Some(v) = bevel_val {
+                let col = if let Some((v, _)) = bevel_preview {
                     if v >= 0.0 { [0.22, 0.90, 1.0, 1.0] } else { [1.0, 0.62, 0.16, 1.0] }
                 } else {
                     [1.0, 0.82, 0.20, 1.0]
@@ -2571,28 +2580,75 @@ impl StudioApp {
                     width_px: 3.0,
                     depth_test: false,
                 });
-                // Live dual tangent-offset rails during active Fillet/Chamfer preview!
-                if let Some(v) = bevel_val
+                // Live tapered dual tangent rails + circular rolling-ball cross-section ribs during Fillet/Chamfer!
+                if let Some((v, end_opt)) = bevel_preview
                     && v.abs() >= 0.02
                 {
-                    let r_vis = v.abs().min(1.2);
-                    let body_c = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
-                    let mut rail_segs = Vec::with_capacity(pe.edge_indices.len() * 2);
-                    let safe_norm = |v: DVec3| {
-                        if v.length_squared() > 1e-12 { v.normalize() } else { DVec3::ZERO }
+                    let is_fillet = v >= 0.0;
+                    let r0 = v.abs().min(1.8);
+                    let r1 = if is_fillet {
+                        end_opt.map(|e| e.abs().clamp(0.02, 1.8)).unwrap_or(r0)
+                    } else {
+                        r0
                     };
-                    for &ei in &pe.edge_indices {
-                        if let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == ei) {
-                            let ed = safe_norm(em.end - em.start);
-                            let mid = (em.start + em.end) * 0.5;
-                            let rad = mid - body_c;
-                            let out = safe_norm(rad - ed * rad.dot(ed));
-                            let side = safe_norm(ed.cross(out));
-                            if out.length_squared() > 0.5 && side.length_squared() > 0.5 {
-                                let off_a = (-out * 0.65 + side * 0.65) * r_vis;
-                                let off_b = (-out * 0.65 - side * 0.65) * r_vis;
-                                rail_segs.push([em.start + off_a, em.end + off_a]);
-                                rail_segs.push([em.start + off_b, em.end + off_b]);
+                    let body_c = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
+                    let metas: Vec<_> = pe
+                        .edge_indices
+                        .iter()
+                        .filter_map(|&ei| b.cache.edges_meta.iter().find(|e| e.edge_index == ei))
+                        .collect();
+                    let total_l: f64 = metas.iter().map(|e| e.length.max(1e-5)).sum::<f64>().max(1e-5);
+                    let is_closed_loop = metas.len() >= 3
+                        && (metas.last().unwrap().end - metas[0].start).length() < 1e-2;
+                    let eval_r = |u: f64| -> f64 {
+                        if (r1 - r0).abs() <= 1e-4 {
+                            r0
+                        } else if is_closed_loop {
+                            let w = 0.5 * (1.0 - (std::f64::consts::TAU * u.clamp(0.0, 1.0)).cos());
+                            r0 + (r1 - r0) * w
+                        } else {
+                            r0 + (r1 - r0) * u.clamp(0.0, 1.0)
+                        }
+                    };
+                    let mut rail_segs = Vec::with_capacity(metas.len() * 10);
+                    let safe_norm = |vec: DVec3| {
+                        if vec.length_squared() > 1e-12 { vec.normalize() } else { DVec3::ZERO }
+                    };
+                    let mut acc_l = 0.0_f64;
+                    for em in metas {
+                        let u0 = acc_l / total_l;
+                        acc_l += em.length.max(1e-5);
+                        let u1 = acc_l / total_l;
+                        let rs = eval_r(u0);
+                        let re = eval_r(u1);
+                        let ed = safe_norm(em.end - em.start);
+                        let mid = (em.start + em.end) * 0.5;
+                        let rad = mid - body_c;
+                        let out = safe_norm(rad - ed * rad.dot(ed));
+                        let side = safe_norm(ed.cross(out));
+                        if out.length_squared() > 0.5 && side.length_squared() > 0.5 {
+                            let dir_a = -out * 0.707 + side * 0.707;
+                            let dir_b = -out * 0.707 - side * 0.707;
+                            rail_segs.push([em.start + dir_a * rs, em.end + dir_a * re]);
+                            rail_segs.push([em.start + dir_b * rs, em.end + dir_b * re]);
+                            // Intermediate circular arc / chamfer bevel cross-section ribs
+                            let rib_ts: &[f64] = if em.length > 0.8 { &[0.2, 0.5, 0.8] } else { &[0.5] };
+                            for &t in rib_ts {
+                                let p_edge = em.start + (em.end - em.start) * t;
+                                let rt = rs + (re - rs) * t;
+                                let pa = p_edge + dir_a * rt;
+                                let pb = p_edge + dir_b * rt;
+                                if is_fillet {
+                                    let p_mid = p_edge - out * (rt * 0.414);
+                                    let p_q1 = (pa + p_mid) * 0.5 + out * (rt * 0.05);
+                                    let p_q2 = (pb + p_mid) * 0.5 + out * (rt * 0.05);
+                                    rail_segs.push([pa, p_q1]);
+                                    rail_segs.push([p_q1, p_mid]);
+                                    rail_segs.push([p_mid, p_q2]);
+                                    rail_segs.push([p_q2, pb]);
+                                } else {
+                                    rail_segs.push([pa, pb]);
+                                }
                             }
                         }
                     }
@@ -2600,8 +2656,8 @@ impl StudioApp {
                         dyn_lines.push(DynamicLineBatch {
                             segments: rail_segs,
                             model,
-                            color: [col[0], col[1], col[2], 0.72],
-                            width_px: 1.8,
+                            color: [col[0], col[1], col[2], 0.84],
+                            width_px: 1.9,
                             depth_test: false,
                         });
                     }
@@ -6279,6 +6335,7 @@ mod tests {
                 body_id: 99999,
                 edges: vec![0],
                 radius: 0.25,
+                radius_end: None,
                 segments: 8,
             },
             bindings: std::collections::BTreeMap::new(),
@@ -8239,5 +8296,307 @@ mod tests {
             assert!(!out_c.shapes.is_empty());
             out_c.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn milestone17_multistep_brep_boolean_shell_fillet_draft_and_variable_fillet() {
+        use crate::features::FeatureRecipe;
+        use crate::project_io::{decode_project_bytes, encode_project_bytes};
+
+        let assert_watertight = |app: &StudioApp, id: u64, stage: &str| -> (f64, isize) {
+            let b = app.doc.bodies.iter().find(|x| x.id == id).expect(stage);
+            let BodyKind::SolidBRep { brep, solid } = &b.kind else {
+                panic!("{stage}: expected SolidBRep");
+            };
+            let rep = brep.validate_solid(*solid);
+            assert!(
+                rep.is_closed_manifold && rep.unmatched_half_edges == 0,
+                "{stage}: solid must be watertight closed manifold, got {rep:?}"
+            );
+            let vol = brep.solid_volume(*solid);
+            assert!(vol > 0.1, "{stage}: expected positive volume, got {vol}");
+            (vol, rep.euler_characteristic)
+        };
+
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        let mut app = StudioApp::new_headless();
+        app.last_viewport_rect = rect;
+
+        // ===== Chain A: Analytic Cylinder (NO manual convert!) -> 360° Variable Fillet + Hole Wizard =====
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_cylinder","r":1.8,"h":3.2,"x":0,"y":0,"z":0}"#, true));
+        let cyl_id = app.doc.bodies.last().unwrap().id;
+        app.last_vp = app.cam.view_proj(rect.width() / rect.height());
+        {
+            let cyl_b = app.doc.bodies.iter().find(|b| b.id == cyl_id).unwrap();
+            assert_eq!(
+                cyl_b.cache.edges_meta.len(),
+                72,
+                "Analytic Cylinder must immediately expose 36 top + 36 bottom pickable rim edges"
+            );
+            assert!(
+                cyl_b.cache.faces_meta.len() >= 2,
+                "Analytic Cylinder must immediately expose pickable top/bottom planar cap faces"
+            );
+        }
+        // Select ONE top rim edge -> tangent chain grabs all 36 edges -> variable-radius fillet!
+        let top_rim_chain = {
+            let cyl_b = app.doc.bodies.iter().find(|b| b.id == cyl_id).unwrap();
+            let seed = cyl_b
+                .cache
+                .edges_meta
+                .iter()
+                .find(|e| (e.start.z - 3.2).abs() < 1e-4 && (e.end.z - 3.2).abs() < 1e-4)
+                .unwrap();
+            assert_eq!(seed.tangent_chain.len(), 36);
+            seed.tangent_chain.clone()
+        };
+        app.picked_edges = Some(PickedEdges {
+            body_id: cyl_id,
+            edge_indices: top_rim_chain,
+        });
+        app.start_modal_bevel();
+        if let Some(m) = &mut app.modal
+            && let ModalKind::Bevel { value, end_value, segments, .. } = &mut m.kind
+        {
+            *value = 0.14;
+            *end_value = Some(0.38);
+            *segments = 8;
+        }
+        // Live pre-commit variable-radius preview rails & circular ribs must emit!
+        let f_var_prev = app.build_viewport_frame(rect);
+        assert!(
+            f_var_prev.dyn_lines.len() >= 2,
+            "Active variable-radius bevel modal must emit edge highlights + live tapered preview ribs"
+        );
+        // Headless UI pass for Variable-Radius Modal (Dark Slate & Daylight Studio)
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        for preset in [ThemePreset::DarkSlate, ThemePreset::DaylightStudio] {
+            app.set_theme_preset(preset);
+            apply_studio_preset(&ctx, preset);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    let c = ui.ctx().clone();
+                    let t = app.theme();
+                    app.show_command_assist_bar(&c);
+                    app.show_inspector(&c);
+                    app.show_viewport_nav_bar(&c);
+                    paint_live_viewport_hud(&app, &c.layer_painter(egui::LayerId::background()), &app.last_vp, rect, &t);
+                },
+            );
+            assert!(!out.shapes.is_empty());
+            out.textures_delta.clear();
+        }
+        app.confirm_modal();
+        assert!(!app.toast_err, "Direct Cylinder 360° variable fillet failed: {}", app.toast);
+        let (_, chi_cyl) = assert_watertight(&app, cyl_id, "Cylinder 360° variable fillet");
+        assert_eq!(chi_cyl, 2);
+
+        // Drill a Counterbore Hole right into the filleted Cylinder's top cap!
+        let cyl_top_fi = app
+            .doc
+            .bodies
+            .iter()
+            .find(|b| b.id == cyl_id)
+            .unwrap()
+            .cache
+            .faces_meta
+            .iter()
+            .filter(|f| f.normal.z > 0.9)
+            .max_by(|a, b| a.centroid.z.total_cmp(&b.centroid.z))
+            .unwrap()
+            .face_index;
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"hole_wizard","id":{cyl_id},"face_index":{cyl_top_fi},"hole_type":"counterbore","diameter":0.7,"depth":1.8,"through_all":false,"cbore_diameter":1.3,"cbore_depth":0.45}}"#),
+            false,
+        ));
+        assert_watertight(&app, cyl_id, "Cylinder 360° variable fillet -> Counterbore Hole");
+
+        // ===== Chain B: Multi-Step Boolean -> Shell -> Draft -> Variable-Radius Fillet + fx + .aetherproj =====
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":5.0,"d":4.0,"h":2.4,"x":0,"y":0,"z":0}"#, false));
+        let base_id = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":2.2,"d":2.2,"h":1.0,"x":0,"y":0,"z":2.2}"#, false));
+        let boss_id = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"boolean","target_id":{base_id},"tool_id":{boss_id},"bool_op":"union","keep_tool":false}}"#),
+            false,
+        ));
+        assert_watertight(&app, base_id, "Chain B step 1: Boolean Union");
+
+        // Shell removing bottom -Z face to create an open housing!
+        let bot_fi = app
+            .doc
+            .bodies
+            .iter()
+            .find(|b| b.id == base_id)
+            .unwrap()
+            .cache
+            .faces_meta
+            .iter()
+            .min_by(|a, b| a.normal.z.total_cmp(&b.normal.z))
+            .unwrap()
+            .face_index;
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"shell","id":{base_id},"face_index":{bot_fi},"thickness":0.28}}"#),
+            false,
+        ));
+        assert_watertight(&app, base_id, "Chain B step 2: Boolean -> Shell");
+
+        // Draft an outer +X side face by +4° (pull Z)
+        let outer_side_fi = app
+            .doc
+            .bodies
+            .iter()
+            .find(|b| b.id == base_id)
+            .unwrap()
+            .cache
+            .faces_meta
+            .iter()
+            .filter(|f| f.normal.x > 0.9)
+            .max_by(|a, b| a.centroid.x.total_cmp(&b.centroid.x))
+            .unwrap()
+            .face_index;
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"draft_face","id":{base_id},"face_index":{outer_side_fi},"angle_deg":4.0,"axis":"z"}}"#),
+            false,
+        ));
+        assert_watertight(&app, base_id, "Chain B step 3: Boolean -> Shell -> Draft");
+
+        // Variable-Radius Fillet along an outer horizontal top edge of the base housing!
+        let outer_edge_idx = app
+            .doc
+            .bodies
+            .iter()
+            .find(|b| b.id == base_id)
+            .unwrap()
+            .cache
+            .edges_meta
+            .iter()
+            .find(|e| {
+                e.is_convex
+                    && e.length > 3.5
+                    && (e.start.z - 2.4).abs() < 0.05
+                    && (e.end.z - 2.4).abs() < 0.05
+            })
+            .expect("outer top edge on drafted housing")
+            .edge_index;
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"fillet_edges","id":{base_id},"edges":[{outer_edge_idx}],"radius":0.12,"radius_end":0.30,"segments":8}}"#),
+            false,
+        ));
+        assert_watertight(&app, base_id, "Chain B step 4: Boolean -> Shell -> Draft -> Variable Fillet");
+
+        // Bind fx formula `var_r_end = 0.34` to `radius_end` -> rebuild full parametric Feature Tree!
+        app.eng.formulas.rows.push(crate::workbenches::FormulaRow {
+            name: "var_r_end".into(),
+            expr: "0.34".into(),
+        });
+        app.eng.formulas.recompute();
+        let var_feat_id = {
+            let f = app
+                .doc
+                .features
+                .iter_mut()
+                .find(|f| matches!(f.recipe, FeatureRecipe::FilletEdges { radius_end: Some(_), .. }))
+                .expect("Variable FilletEdges feature recorded");
+            f.bindings.insert("radius_end".into(), "var_r_end".into());
+            f.id
+        };
+        let (ok_cnt, err_cnt) = app.rebuild_parametric_features();
+        let errs: Vec<String> = app
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| f.status.error_msg().map(|m| format!("{}: {m}", f.name)))
+            .collect();
+        assert_eq!(err_cnt, 0, "Multi-step Boolean->Shell->Draft->VarFillet rebuild failed (ok={ok_cnt}, err={err_cnt}): {errs:?}");
+        assert_watertight(&app, base_id, "Chain B step 5: fx Parametric Rebuild");
+
+        // Render Variable Fillet Edit Feature Inspector headlessly
+        app.open_feature_editor(var_feat_id);
+        let mut out_edit = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                let c = ui.ctx().clone();
+                app.show_inspector(&c);
+            },
+        );
+        assert!(!out_edit.shapes.is_empty());
+        out_edit.textures_delta.clear();
+
+        // `.aetherproj` round-trip preserves `FeatureRecipe::FilletEdges { radius_end: Some(0.34) }`!
+        let proj_bytes = encode_project_bytes(&app.doc, &app.cam, &app.named_views, &app.eng.formulas.rows)
+            .expect("encode .aetherproj with Variable Fillet");
+        let loaded = decode_project_bytes(&proj_bytes).expect("decode .aetherproj with Variable Fillet");
+        assert!(
+            loaded.features.iter().any(|f| matches!(
+                f.recipe,
+                FeatureRecipe::FilletEdges { radius_end: Some(r1), .. } if (r1 - 0.34).abs() < 1e-6
+            )),
+            "Variable-radius fillet must round-trip losslessly via FT_FILLET_VAR"
+        );
+
+        // ===== Chain C: Box -> Hole Wizard (Through-All) -> Fillet Circular Hole Rim -> Chamfer Outer Edge =====
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":2.0,"x":0,"y":0,"z":0}"#, false));
+        let plate_id = app.doc.bodies.last().unwrap().id;
+        let plate_top = app
+            .doc
+            .bodies
+            .last()
+            .unwrap()
+            .cache
+            .faces_meta
+            .iter()
+            .max_by(|a, b| a.normal.z.total_cmp(&b.normal.z))
+            .unwrap()
+            .face_index;
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"hole_wizard","id":{plate_id},"face_index":{plate_top},"hole_type":"simple","diameter":0.90,"depth":2.0,"through_all":true}}"#),
+            false,
+        ));
+        let hole_rim_chain = {
+            let pb = app.doc.bodies.iter().find(|b| b.id == plate_id).unwrap();
+            let seed = pb
+                .cache
+                .edges_meta
+                .iter()
+                .find(|e| (e.start.z - 2.0).abs() < 1e-4 && (e.end.z - 2.0).abs() < 1e-4 && e.start.x.hypot(e.start.y) < 0.6)
+                .expect("through-hole circular top rim")
+                .edge_index;
+            pb.cache.edges_meta[seed].tangent_chain.clone()
+        };
+        assert_eq!(hole_rim_chain.len(), 24);
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"fillet_edges","id":{plate_id},"edges":{},"radius":0.14,"segments":8}}"#, StudioApp::usize_json(&hole_rim_chain)),
+            false,
+        ));
+        let outer_top_edge = app
+            .doc
+            .bodies
+            .iter()
+            .find(|b| b.id == plate_id)
+            .unwrap()
+            .cache
+            .edges_meta
+            .iter()
+            .find(|e| e.length > 3.5 && (e.start.z - 2.0).abs() < 1e-4 && (e.end.z - 2.0).abs() < 1e-4)
+            .expect("plate outer top edge")
+            .edge_index;
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"chamfer_edges","id":{plate_id},"edges":[{outer_top_edge}],"distance":0.25}}"#),
+            false,
+        ));
+        let (_, chi_plate) = assert_watertight(&app, plate_id, "Chain C: Box -> Thru Hole -> Hole Rim Fillet -> Outer Chamfer");
+        assert_eq!(chi_plate, 0, "Through-hole plate with filleted rim & chamfered edge must keep genus 1 (χ = 0)");
     }
 }
