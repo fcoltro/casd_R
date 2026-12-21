@@ -543,34 +543,47 @@ impl TrimmedBRep {
         let nv = nv_steps.max(4);
         let (u0, u1) = face.surface.domain_u();
         let (v0, v1) = face.surface.domain_v();
-        let du = (u1 - u0) / ((nu - 1) as f64);
-        let dv = (v1 - v0) / ((nv - 1) as f64);
-        let max_outer_seg = du.max(dv) * 1.25;
+        let su = (u1 - u0).abs().max(1e-9);
+        let sv = (v1 - v0).abs().max(1e-9);
+        let to_norm = |p: DVec2| DVec2::new((p.x - u0) / su, (p.y - v0) / sv);
+        let from_norm = |p: DVec2| DVec2::new(u0 + p.x * su, v0 + p.y * sv);
+        let du_n = 1.0 / ((nu - 1) as f64);
+        let dv_n = 1.0 / ((nv - 1) as f64);
 
-        let raw_outer = self.loop_uv_polygon(face.outer_loop);
-        let outer = subdivide_loop_max_edge(&raw_outer, max_outer_seg);
+        let raw_outer_n: Vec<DVec2> = self
+            .loop_uv_polygon(face.outer_loop)
+            .into_iter()
+            .map(to_norm)
+            .collect();
+        let outer = subdivide_loop_max_edge_uv(&raw_outer_n, du_n * 1.25, dv_n * 1.25);
         let holes: Vec<Vec<DVec2>> = face
             .inner_loops
             .iter()
-            .map(|&lid| self.loop_uv_polygon(lid))
+            .map(|&lid| {
+                self.loop_uv_polygon(lid)
+                    .into_iter()
+                    .map(to_norm)
+                    .collect()
+            })
             .collect();
 
         let mut steiner = Vec::with_capacity((nu - 2) * (nv - 2));
         for i in 1..(nu - 1) {
-            let u = u0 + (i as f64) * du;
+            let un = (i as f64) * du_n;
             for j in 1..(nv - 1) {
-                let v = v0 + (j as f64) * dv;
-                steiner.push(DVec2::new(u, v));
+                let vn = (j as f64) * dv_n;
+                steiner.push(DVec2::new(un, vn));
             }
         }
 
-        let clearance = 0.25 * du.min(dv);
+        let clearance = 0.25 * du_n.min(dv_n);
         let cdt = constrained_delaunay_2d(&outer, &holes, &steiner, clearance);
 
         let mut positions = Vec::with_capacity(cdt.vertices.len());
         let mut normals = Vec::with_capacity(cdt.vertices.len());
         let n_sign = if face.orientation { 1.0 } else { -1.0 };
-        for uv in &cdt.vertices {
+        for uv_n in &cdt.vertices {
+            let uv = from_norm(*uv_n);
             let e = face.surface.eval(uv.x, uv.y);
             positions.push(e.point);
             normals.push(e.normal().unwrap_or(DVec3::Z) * n_sign);
@@ -873,8 +886,9 @@ fn polyline_hausdorff_3d(a: &[DVec3], a_closed: bool, b: &[DVec3], b_closed: boo
     one_way(a, b, b_closed).max(one_way(b, a, a_closed))
 }
 
-/// Subdivides any segment of a closed 2D polygon longer than `max_seg` for clean CDT aspect ratios.
-fn subdivide_loop_max_edge(poly: &[DVec2], max_seg: f64) -> Vec<DVec2> {
+/// Subdivides any segment of a closed 2D UV polygon longer than `(max_du, max_dv)` in
+/// anisotropic parametric space so tall cylinders/cones in millimeters stay circular along `u`.
+fn subdivide_loop_max_edge_uv(poly: &[DVec2], max_du: f64, max_dv: f64) -> Vec<DVec2> {
     let mut clean: Vec<DVec2> = Vec::with_capacity(poly.len());
     for &p in poly {
         if clean.last().is_none_or(|&q| (p - q).length_squared() > 1e-18) {
@@ -885,18 +899,19 @@ fn subdivide_loop_max_edge(poly: &[DVec2], max_seg: f64) -> Vec<DVec2> {
         clean.pop();
     }
     let n = clean.len();
-    if n < 3 || max_seg <= 1e-12 {
+    if n < 3 || max_du <= 1e-12 || max_dv <= 1e-12 {
         return clean;
     }
     let mut out = Vec::with_capacity(n * 2);
     for i in 0..n {
         let a = clean[i];
         let b = clean[(i + 1) % n];
-        let len = (b - a).length();
-        let steps = ((len / max_seg).ceil() as usize).max(1);
+        let d = b - a;
+        let metric = (d.x / max_du).hypot(d.y / max_dv);
+        let steps = (metric.ceil() as usize).clamp(1, 256);
         for s in 0..steps {
             let t = (s as f64) / (steps as f64);
-            out.push(a + t * (b - a));
+            out.push(a + t * d);
         }
     }
     out

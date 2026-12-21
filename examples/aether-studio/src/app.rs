@@ -1887,10 +1887,95 @@ impl StudioApp {
 
     // ===================== Active 3D Gizmos & Live Preview Matrix =====================
 
+    /// Computes the world-space frame `(center, normal, u_axis, v_axis, half_u, half_v)` for the
+    /// active 3D Section Cutaway Plane sized comfortably around visible scene bodies.
+    pub fn section_plane_frame(&self) -> Option<(DVec3, DVec3, DVec3, DVec3, f64, f64)> {
+        if self.section_axis == 0 {
+            return None;
+        }
+        let mut mn = DVec3::splat(f64::INFINITY);
+        let mut mx = DVec3::splat(f64::NEG_INFINITY);
+        let mut any = false;
+        for b in &self.doc.bodies {
+            if b.visible && (!b.cache.positions.is_empty() || !b.cache.edge_lines.is_empty()) {
+                any = true;
+                mn = mn.min(b.cache.aabb_min);
+                mx = mx.max(b.cache.aabb_max);
+            }
+        }
+        if !any {
+            mn = DVec3::splat(-2.0);
+            mx = DVec3::splat(2.0);
+        }
+        let mid = (mn + mx) * 0.5;
+        let ext = (mx - mn) * 0.5;
+        let pos = f64::from(self.section_pos);
+        let (center, normal, u_ax, v_ax, hu, hv) = match self.section_axis {
+            1 => (
+                DVec3::new(pos, mid.y, mid.z),
+                DVec3::X,
+                DVec3::Y,
+                DVec3::Z,
+                (ext.y + 0.85).max(1.8),
+                (ext.z + 0.85).max(1.8),
+            ),
+            2 => (
+                DVec3::new(mid.x, pos, mid.z),
+                DVec3::Y,
+                DVec3::X,
+                DVec3::Z,
+                (ext.x + 0.85).max(1.8),
+                (ext.z + 0.85).max(1.8),
+            ),
+            _ => (
+                DVec3::new(mid.x, mid.y, pos),
+                DVec3::Z,
+                DVec3::X,
+                DVec3::Y,
+                (ext.x + 0.85).max(1.8),
+                (ext.y + 0.85).max(1.8),
+            ),
+        };
+        Some((center, normal, u_ax, v_ax, hu, hv))
+    }
+
     pub fn active_gizmo_handles(&self) -> Vec<GizmoHandle> {
         if self.modal.is_some() {
             return Vec::new();
         }
+        let mut handles = self.active_selection_gizmo_handles();
+        if let Some((center, normal, u_ax, v_ax, half_u, half_v)) = self.section_plane_frame() {
+            let vp_h = self.last_viewport_rect.height().max(240.0);
+            let dir = normal * if self.section_sign >= 0.0 { 1.0 } else { -1.0 };
+            let anchor = center + u_ax * half_u;
+            let arrow_len = self.cam.world_length_for_px(anchor, 52.0, vp_h);
+            let axis_name = match self.section_axis {
+                1 => "Sec X",
+                2 => "Sec Y",
+                _ => "Sec Z",
+            };
+            handles.push(GizmoHandle {
+                kind: GizmoKind::SectionPlane {
+                    axis: self.section_axis,
+                    center,
+                    u_axis: u_ax,
+                    v_axis: v_ax,
+                    half_u,
+                    half_v,
+                },
+                body_id: 0,
+                face_index: 0,
+                axis_name,
+                origin: anchor,
+                axis: dir,
+                tip: anchor + dir * arrow_len,
+                color: [1.0, 0.56, 0.16, 1.0],
+            });
+        }
+        handles
+    }
+
+    fn active_selection_gizmo_handles(&self) -> Vec<GizmoHandle> {
         let vp_h = self.last_viewport_rect.height().max(240.0);
 
         // 0. Parametric Hole Wizard active -> Interactive 3D Depth Arrow & Radial Bore Ø Handle!
@@ -2162,7 +2247,8 @@ impl StudioApp {
                 | GizmoKind::EdgeBevel { .. }
                 | GizmoKind::ExtrudeCurve
                 | GizmoKind::HoleDepth
-                | GizmoKind::HoleDiameter => {}
+                | GizmoKind::HoleDiameter
+                | GizmoKind::SectionPlane { .. } => {}
             }
         }
         if let Some(m) = &self.modal {
@@ -2265,8 +2351,15 @@ impl StudioApp {
             };
             let alpha = if is_curve {
                 if s_idx.is_some() { 0.30 } else { 0.16 }
-            } else {
+            } else if rep_mode {
                 1.0
+            } else {
+                b.material.alpha()
+            };
+            let pbr_params = if rep_mode || is_curve {
+                crate::document::PbrMaterialPreset::Default.pbr_params()
+            } else {
+                b.material.pbr_params()
             };
             let is_asm_colliding = self.eng.workbench == ActiveWorkbench::Assembly
                 && self.eng.assembly.is_body_colliding(b.id);
@@ -2306,6 +2399,7 @@ impl StudioApp {
                 model,
                 color,
                 alpha,
+                pbr_params,
                 sel_state,
                 is_curve,
                 is_polygon: is_poly,
@@ -2793,21 +2887,47 @@ impl StudioApp {
             elapsed,
         );
 
-        // Live 3D Section Cutaway Plane Contour Highlight & Cross-Section Area Computation
+        // Live 3D Section Cutaway Plane: Solid Cross-Section Caps, 45° ANSI Hatching, Contour Rim & 3D Frame
         if self.section_axis != 0 {
-            let (sec_segs, sec_area) = crate::workbenches::compute_live_section_contours(
+            let sec = crate::workbenches::compute_live_section_data(
                 &self.doc,
                 self.section_axis,
                 f64::from(self.section_pos),
+                self.section_sign,
             );
-            self.live_section_area = sec_area;
-            if !sec_segs.is_empty() {
+            self.live_section_area = sec.total_area;
+            if !sec.cap_tris.is_empty() {
+                dyn_color_tris.extend(sec.cap_tris);
+            }
+            if !sec.hatch_segs.is_empty() {
                 dyn_lines.push(DynamicLineBatch {
-                    segments: sec_segs,
+                    segments: sec.hatch_segs,
+                    model: MAT4_IDENTITY,
+                    color: [0.24, 0.10, 0.02, 0.58],
+                    width_px: 1.15,
+                    depth_test: true,
+                });
+            }
+            if !sec.contour_segs.is_empty() {
+                dyn_lines.push(DynamicLineBatch {
+                    segments: sec.contour_segs,
                     model: MAT4_IDENTITY,
                     color: [1.0, 0.56, 0.16, 1.0],
-                    width_px: 2.6,
+                    width_px: 2.5,
                     depth_test: false,
+                });
+            }
+            if let Some((center, _normal, u_ax, v_ax, hu, hv)) = self.section_plane_frame() {
+                let c0 = center - u_ax * hu - v_ax * hv;
+                let c1 = center + u_ax * hu - v_ax * hv;
+                let c2 = center + u_ax * hu + v_ax * hv;
+                let c3 = center - u_ax * hu + v_ax * hv;
+                dyn_lines.push(DynamicLineBatch {
+                    segments: vec![[c0, c1], [c1, c2], [c2, c3], [c3, c0]],
+                    model: MAT4_IDENTITY,
+                    color: [1.0, 0.58, 0.18, 0.52],
+                    width_px: 1.4,
+                    depth_test: true,
                 });
             }
         } else {
@@ -3404,6 +3524,7 @@ impl StudioApp {
                     GizmoKind::ScaleAxis | GizmoKind::ScaleUniform { .. } => 1.0,
                     GizmoKind::HoleDepth => self.params.hole_depth,
                     GizmoKind::HoleDiameter => self.params.hole_diameter,
+                    GizmoKind::SectionPlane { .. } => f64::from(self.section_pos),
                     _ => 0.0,
                 };
                 self.gizmo_drag = Some(GizmoDrag {
@@ -3641,6 +3762,25 @@ impl StudioApp {
                                 next_d * u_scale
                             ));
                         }
+                        GizmoKind::SectionPlane { axis, .. } => {
+                            let delta_along = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
+                            let sign_f = if self.section_sign >= 0.0 { 1.0 } else { -1.0 };
+                            let step = if mods.shift { 0.02 } else { 0.05 };
+                            let next_pos = (((gd.start_value + delta_along * sign_f) / step).round() * step)
+                                .clamp(-40.0, 40.0);
+                            gd.value = next_pos;
+                            self.section_pos = next_pos as f32;
+                            let ax = match axis {
+                                1 => "X",
+                                2 => "Y",
+                                _ => "Z",
+                            };
+                            live_msg = Some(format!(
+                                "Section {ax}: {:.2} {u_lbl} (Area {:.2} {u_lbl}²)",
+                                next_pos * u_scale,
+                                self.live_section_area * u_scale * u_scale
+                            ));
+                        }
                     }
                 }
             }
@@ -3762,8 +3902,8 @@ impl StudioApp {
                             self.select_body(last.id, false);
                         }
                     }
-                    GizmoKind::HoleDepth | GizmoKind::HoleDiameter => {
-                        // Parameters already updated live on self.params; keep Hole Wizard ready to commit!
+                    GizmoKind::HoleDepth | GizmoKind::HoleDiameter | GizmoKind::SectionPlane { .. } => {
+                        // Parameters / section position already updated live during drag!
                     }
                 }
             }
@@ -3931,6 +4071,15 @@ impl StudioApp {
             }
             GizmoKind::HoleDepth | GizmoKind::HoleDiameter => {
                 self.insp_collapsed = false;
+            }
+            GizmoKind::SectionPlane { axis, .. } => {
+                self.section_sign *= -1.0;
+                let ax = match axis {
+                    1 => "X",
+                    2 => "Y",
+                    _ => "Z",
+                };
+                self.set_toast(format!("Flipped Section {ax} cutaway direction"), false);
             }
         }
     }
@@ -8598,5 +8747,175 @@ mod tests {
         ));
         let (_, chi_plate) = assert_watertight(&app, plate_id, "Chain C: Box -> Thru Hole -> Hole Rim Fillet -> Outer Chamfer");
         assert_eq!(chi_plate, 0, "Through-hole plate with filleted rim & chamfered edge must keep genus 1 (χ = 0)");
+    }
+
+    #[test]
+    fn milestone_18_pbr_materials_draggable_section_caps_and_real_world_step() {
+        use crate::document::PbrMaterialPreset;
+        use crate::project_io::encode_project_v4_bytes;
+        use crate::workbenches::compute_live_section_data;
+
+        let mut app = StudioApp::new_headless();
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":4.0,"x":0,"y":0,"z":0}"#, false));
+        let box_id = app.doc.bodies.last().unwrap().id;
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":2.0,"d":2.0,"h":2.0,"x":6,"y":0,"z":0}"#, false));
+        let glass_id = app.doc.bodies.last().unwrap().id;
+
+        // 1. Per-Body PBR Material Library + Command Palette + Viewport Draw Params + .aetherproj v4 Round-Trip
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"set_material","id":{box_id},"material":"polished_brass"}}"#),
+            false,
+        ));
+        app.select_body(glass_id, false);
+        app.run_action("mat_clear_glass");
+        assert_eq!(
+            app.doc.bodies.iter().find(|b| b.id == box_id).unwrap().material,
+            PbrMaterialPreset::PolishedBrass
+        );
+        assert_eq!(
+            app.doc.bodies.iter().find(|b| b.id == glass_id).unwrap().material,
+            PbrMaterialPreset::ClearGlass
+        );
+
+        let test_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let frame_pbr = app.build_viewport_frame(test_rect);
+        let cmd_brass = frame_pbr.bodies.iter().find(|b| b.id == box_id).unwrap();
+        let cmd_glass = frame_pbr.bodies.iter().find(|b| b.id == glass_id).unwrap();
+        assert!(cmd_brass.pbr_params[0] > 0.90, "Polished Brass must have metallic > 0.90");
+        assert!(cmd_glass.alpha < 0.50, "Optical Glass must route to translucent alpha blend pass");
+
+        let proj_bytes = encode_project_v4_bytes(
+            &app.doc,
+            &app.cam,
+            &app.named_views,
+            &app.eng.formulas.rows,
+            Some(&app.eng),
+        )
+        .expect("encode v4 project with PBR materials");
+        let mut reloaded = StudioApp::new_headless();
+        reloaded
+            .load_project_bytes("pbr_test", &proj_bytes)
+            .expect("reload v4 project with PBR materials");
+        assert_eq!(
+            reloaded.doc.bodies.iter().find(|b| b.id == box_id).unwrap().material,
+            PbrMaterialPreset::PolishedBrass
+        );
+        assert_eq!(
+            reloaded.doc.bodies.iter().find(|b| b.id == glass_id).unwrap().material,
+            PbrMaterialPreset::ClearGlass
+        );
+
+        // 2. Solid Cross-Section Caps (with True Hollow Shell Cavity Cutout!) + Draggable Section Plane Handle
+        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":4.0,"x":0,"y":0,"z":0}"#, false));
+        let shell_id = app.doc.bodies.last().unwrap().id;
+        let top_face = app
+            .doc
+            .bodies
+            .last()
+            .unwrap()
+            .cache
+            .faces_meta
+            .iter()
+            .max_by(|a, b| a.normal.z.total_cmp(&b.normal.z))
+            .unwrap()
+            .face_index;
+        // Shell 4x4x4 box with wall thickness 0.5 -> hollow square ring of outer 4x4 (16.0) minus inner 3x3 (9.0) = 7.0!
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"shell","id":{shell_id},"face_index":{top_face},"thickness":0.5}}"#),
+            false,
+        ));
+
+        let sec = compute_live_section_data(&app.doc, 3, 2.0, 1.0);
+        assert!(!sec.contour_segs.is_empty(), "Section must produce contour segments");
+        assert!(!sec.cap_tris.is_empty(), "Section must triangulate solid cross-section caps");
+        assert!(!sec.hatch_segs.is_empty(), "Section must emit 45° ANSI hatch segments");
+        let cap_tri_area: f64 = sec
+            .cap_tris
+            .iter()
+            .map(|t| 0.5 * (t.positions[1] - t.positions[0]).cross(t.positions[2] - t.positions[0]).length())
+            .sum();
+        assert!(
+            (cap_tri_area - 7.0).abs() < 0.25,
+            "Shelled hollow cross-section cap area must equal ring area 4² - 3² = 7.0 (hole preserved!), got {cap_tri_area:.3}"
+        );
+
+        app.section_axis = 3;
+        app.section_pos = 2.0;
+        app.section_sign = 1.0;
+        let sec_handles = app.active_gizmo_handles();
+        let sec_h = sec_handles
+            .iter()
+            .find(|h| matches!(h.kind, GizmoKind::SectionPlane { axis: 3, .. }))
+            .expect("Active section cutaway must expose draggable GizmoKind::SectionPlane handle")
+            .clone();
+        // Single-clicking the Section Plane handle flips cutaway direction cleanly
+        app.start_modal_from_gizmo_handle(&sec_h);
+        assert_eq!(app.section_sign, -1.0);
+        let frame_sec = app.build_viewport_frame(test_rect);
+        assert!(!frame_sec.dyn_color_tris.is_empty(), "ViewportFrame must contain solid cross-section cap triangles");
+
+        // 3. Real-World STEP AP242 Import in StudioDoc (Inch 2-Cap Curved Cylinder + Multi-Instance Assembly)
+        let inch_cyl_step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Inch curved cylinder'),'2;1');
+FILE_NAME('bushing.step','2026-12-20',(''),(''),'','','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#2 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1);
+#3 = ( CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(*) );
+#10 = CARTESIAN_POINT('',(0.,0.,0.));
+#11 = CARTESIAN_POINT('',(0.,0.,2.0));
+#12 = CARTESIAN_POINT('',(.5,0.,0.));
+#13 = CARTESIAN_POINT('',(.5,0.,2.0));
+#14 = DIRECTION('',(0.,0.,1.));
+#15 = DIRECTION('',(1.,0.,0.));
+#16 = AXIS2_PLACEMENT_3D('',#10,#14,#15);
+#17 = AXIS2_PLACEMENT_3D('',#11,#14,#15);
+#18 = CYLINDRICAL_SURFACE('',#16,.5);
+#19 = PLANE('',#16);
+#20 = PLANE('',#17);
+#21 = CIRCLE('',#16,.5);
+#22 = CIRCLE('',#17,.5);
+#23 = VERTEX_POINT('',#12);
+#24 = VERTEX_POINT('',#13);
+#25 = EDGE_CURVE('',#23,#23,#21,.T.);
+#26 = EDGE_CURVE('',#24,#24,#22,.T.);
+#27 = ORIENTED_EDGE('',*,*,#25,.T.);
+#28 = ORIENTED_EDGE('',*,*,#26,.T.);
+#29 = ORIENTED_EDGE('',*,*,#25,.F.);
+#30 = EDGE_LOOP('',(#27));
+#31 = EDGE_LOOP('',(#28));
+#32 = EDGE_LOOP('',(#29));
+#33 = FACE_BOUND('',#30,.T.);
+#34 = FACE_BOUND('',#31,.T.);
+#35 = ADVANCED_FACE('',(#33,#34),#18,.T.);
+#36 = FACE_OUTER_BOUND('',#32,.T.);
+#37 = ADVANCED_FACE('',(#36),#19,.F.);
+#38 = FACE_OUTER_BOUND('',#31,.T.);
+#39 = ADVANCED_FACE('',(#38),#20,.T.);
+#40 = CLOSED_SHELL('',(#35,#37,#39));
+#41 = MANIFOLD_SOLID_BREP('Bushing',#40);
+ENDSEC;
+END-ISO-10303-21;"#;
+
+        let msg = app
+            .doc
+            .import_step("bushing.step", inch_cyl_step)
+            .expect("StudioDoc imports inch curved STEP cleanly");
+        assert!(msg.contains("in→mm"), "Status message must note unit conversion: {msg}");
+        let imported = app.doc.bodies.last().unwrap();
+        assert!(
+            matches!(imported.kind, BodyKind::CurvedTrimmed { .. }),
+            "Curved STEP solid must import as exact BodyKind::CurvedTrimmed"
+        );
+        let dims = imported.cache.aabb_max - imported.cache.aabb_min;
+        assert!(
+            (dims.x - 25.4).abs() < 0.5 && (dims.z - 50.8).abs() < 0.5,
+            "Inch cylinder must import at 25.4 x 25.4 x 50.8 mm, got {dims:?}"
+        );
     }
 }

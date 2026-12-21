@@ -522,6 +522,15 @@ pub enum GizmoKind {
     HoleDepth,
     /// Interactive Hole Wizard radial bore diameter drag handle.
     HoleDiameter,
+    /// Interactive draggable 3D Section Cutaway Plane frame & directional slider arrow.
+    SectionPlane {
+        axis: i32,
+        center: DVec3,
+        u_axis: DVec3,
+        v_axis: DVec3,
+        half_u: f64,
+        half_v: f64,
+    },
 }
 
 /// Interactive 3D gizmo handle in world space.
@@ -560,6 +569,14 @@ impl GizmoHandle {
             GizmoKind::ExtrudeCurve => "Extrude Curve (Drag · Click to type)".into(),
             GizmoKind::HoleDepth => "Hole Depth (Drag inward/outward)".into(),
             GizmoKind::HoleDiameter => "Hole Bore Diameter Ø (Drag radially)".into(),
+            GizmoKind::SectionPlane { axis, .. } => {
+                let ax = match axis {
+                    1 => "X",
+                    2 => "Y",
+                    _ => "Z",
+                };
+                format!("Slide Section {ax} Cutaway (Drag · Click to flip)")
+            }
         }
     }
 }
@@ -648,7 +665,8 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
             | GizmoKind::EdgeBevel { .. }
             | GizmoKind::ExtrudeCurve
             | GizmoKind::HoleDepth
-            | GizmoKind::HoleDiameter => {
+            | GizmoKind::HoleDiameter
+            | GizmoKind::SectionPlane { .. } => {
                 if let (Some((pa, _)), Some((pb, _))) = (
                     project_to_screen(h.origin, vp, rect),
                     project_to_screen(h.tip, vp, rect),

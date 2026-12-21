@@ -332,6 +332,179 @@ pub struct SavedAsset {
     pub kind: BodyKind,
 }
 
+/// Physically-based Cook-Torrance GGX material preset assigned per body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PbrMaterialPreset {
+    #[default]
+    Default,
+    BrushedAluminum,
+    AnodizedBlue,
+    MachinedSteel,
+    PolishedBrass,
+    Copper,
+    Titanium,
+    AbsPlastic,
+    GlossyAcrylic,
+    CarbonFiber,
+    CastIron,
+    ClearGlass,
+}
+
+impl PbrMaterialPreset {
+    pub const ALL: [Self; 12] = [
+        Self::Default,
+        Self::BrushedAluminum,
+        Self::AnodizedBlue,
+        Self::MachinedSteel,
+        Self::PolishedBrass,
+        Self::Copper,
+        Self::Titanium,
+        Self::AbsPlastic,
+        Self::GlossyAcrylic,
+        Self::CarbonFiber,
+        Self::CastIron,
+        Self::ClearGlass,
+    ];
+
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::BrushedAluminum => 1,
+            Self::AnodizedBlue => 2,
+            Self::MachinedSteel => 3,
+            Self::PolishedBrass => 4,
+            Self::Copper => 5,
+            Self::Titanium => 6,
+            Self::AbsPlastic => 7,
+            Self::GlossyAcrylic => 8,
+            Self::CarbonFiber => 9,
+            Self::CastIron => 10,
+            Self::ClearGlass => 11,
+        }
+    }
+
+    pub const fn from_id(id: u8) -> Self {
+        match id {
+            1 => Self::BrushedAluminum,
+            2 => Self::AnodizedBlue,
+            3 => Self::MachinedSteel,
+            4 => Self::PolishedBrass,
+            5 => Self::Copper,
+            6 => Self::Titanium,
+            7 => Self::AbsPlastic,
+            8 => Self::GlossyAcrylic,
+            9 => Self::CarbonFiber,
+            10 => Self::CastIron,
+            11 => Self::ClearGlass,
+            _ => Self::Default,
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "default" | "studio" | "satin" => Some(Self::Default),
+            "brushed_aluminum" | "aluminum" | "alu" => Some(Self::BrushedAluminum),
+            "anodized_blue" | "anodized" | "cobalt" => Some(Self::AnodizedBlue),
+            "machined_steel" | "steel" => Some(Self::MachinedSteel),
+            "polished_brass" | "brass" => Some(Self::PolishedBrass),
+            "copper" => Some(Self::Copper),
+            "titanium" | "ti" => Some(Self::Titanium),
+            "abs_plastic" | "abs" | "plastic" => Some(Self::AbsPlastic),
+            "glossy_acrylic" | "acrylic" => Some(Self::GlossyAcrylic),
+            "carbon_fiber" | "carbon" => Some(Self::CarbonFiber),
+            "cast_iron" | "iron" => Some(Self::CastIron),
+            "clear_glass" | "glass" => Some(Self::ClearGlass),
+            _ => None,
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::BrushedAluminum => "brushed_aluminum",
+            Self::AnodizedBlue => "anodized_blue",
+            Self::MachinedSteel => "machined_steel",
+            Self::PolishedBrass => "polished_brass",
+            Self::Copper => "copper",
+            Self::Titanium => "titanium",
+            Self::AbsPlastic => "abs_plastic",
+            Self::GlossyAcrylic => "glossy_acrylic",
+            Self::CarbonFiber => "carbon_fiber",
+            Self::CastIron => "cast_iron",
+            Self::ClearGlass => "clear_glass",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Studio Satin",
+            Self::BrushedAluminum => "Brushed Aluminum",
+            Self::AnodizedBlue => "Anodized Cobalt",
+            Self::MachinedSteel => "Machined Steel",
+            Self::PolishedBrass => "Polished Brass",
+            Self::Copper => "Satin Copper",
+            Self::Titanium => "Bead Titanium",
+            Self::AbsPlastic => "Matte ABS",
+            Self::GlossyAcrylic => "Glossy Acrylic",
+            Self::CarbonFiber => "Carbon Composite",
+            Self::CastIron => "Cast Iron",
+            Self::ClearGlass => "Optical Glass",
+        }
+    }
+
+    /// Signature base albedo color for this material (`None` for `Default`, which uses body color).
+    pub const fn default_rgb(self) -> Option<[f32; 3]> {
+        match self {
+            Self::Default => None,
+            Self::BrushedAluminum => Some([0.78, 0.81, 0.85]),
+            Self::AnodizedBlue => Some([0.24, 0.50, 0.86]),
+            Self::MachinedSteel => Some([0.64, 0.67, 0.72]),
+            Self::PolishedBrass => Some([0.88, 0.71, 0.34]),
+            Self::Copper => Some([0.86, 0.48, 0.34]),
+            Self::Titanium => Some([0.58, 0.60, 0.64]),
+            Self::AbsPlastic => Some([0.34, 0.38, 0.44]),
+            Self::GlossyAcrylic => Some([0.82, 0.20, 0.22]),
+            Self::CarbonFiber => Some([0.16, 0.18, 0.22]),
+            Self::CastIron => Some([0.28, 0.30, 0.33]),
+            Self::ClearGlass => Some([0.76, 0.90, 0.96]),
+        }
+    }
+
+    /// Swatch preview RGB color shown in UI chips.
+    pub const fn swatch_rgb(self) -> [f32; 3] {
+        match self.default_rgb() {
+            Some(rgb) => rgb,
+            None => [0.54, 0.62, 0.72],
+        }
+    }
+
+    /// Physically-based Cook-Torrance GGX shading vector `[metallic, roughness, clearcoat, env_strength]`.
+    pub const fn pbr_params(self) -> [f32; 4] {
+        match self {
+            Self::Default => [0.16, 0.42, 0.14, 0.70],
+            Self::BrushedAluminum => [0.88, 0.28, 0.08, 1.05],
+            Self::AnodizedBlue => [0.74, 0.32, 0.28, 1.00],
+            Self::MachinedSteel => [0.92, 0.22, 0.12, 1.12],
+            Self::PolishedBrass => [0.94, 0.17, 0.15, 1.18],
+            Self::Copper => [0.92, 0.24, 0.10, 1.12],
+            Self::Titanium => [0.80, 0.40, 0.06, 0.95],
+            Self::AbsPlastic => [0.02, 0.62, 0.05, 0.45],
+            Self::GlossyAcrylic => [0.04, 0.16, 0.88, 0.95],
+            Self::CarbonFiber => [0.28, 0.32, 0.76, 0.92],
+            Self::CastIron => [0.74, 0.58, 0.00, 0.68],
+            Self::ClearGlass => [0.05, 0.07, 1.00, 1.25],
+        }
+    }
+
+    /// Surface opacity (`< 1.0` triggers alpha-blended translucent glass rendering).
+    pub const fn alpha(self) -> f32 {
+        match self {
+            Self::ClearGlass => 0.36,
+            _ => 1.0,
+        }
+    }
+}
+
 /// A live scene object in the Aether Studio document.
 #[derive(Debug, Clone)]
 pub struct SceneBody {
@@ -341,6 +514,7 @@ pub struct SceneBody {
     pub locked: bool,
     pub group: Option<String>,
     pub color: [f32; 3],
+    pub material: PbrMaterialPreset,
     pub kind: BodyKind,
     pub cache: DisplayCache,
 }
@@ -465,6 +639,7 @@ impl StudioDoc {
                 locked,
                 group,
                 color,
+                material: PbrMaterialPreset::Default,
                 kind,
                 cache,
             });
@@ -1259,6 +1434,7 @@ impl StudioDoc {
             locked: false,
             group: None,
             color,
+            material: PbrMaterialPreset::Default,
             kind,
             cache,
         });
@@ -1304,6 +1480,7 @@ impl StudioDoc {
             locked: false,
             group: None,
             color,
+            material: PbrMaterialPreset::Default,
             kind,
             cache,
         });
@@ -1438,6 +1615,7 @@ impl StudioDoc {
             locked: false,
             group: None,
             color,
+            material: PbrMaterialPreset::Default,
             kind,
             cache,
         });
@@ -2963,6 +3141,52 @@ impl StudioDoc {
                 self.bodies[idx].color = [r, g, b];
                 format!("Updated appearance color of '{}'", self.bodies[idx].name)
             }
+            "set_material" => {
+                let mut ids = json_u64_array(json, "ids");
+                if ids.is_empty() {
+                    let single = json_u64(json, "id", 0);
+                    if single != 0 {
+                        ids.push(single);
+                    }
+                }
+                if ids.is_empty() {
+                    return Err("set_material requires 'id' or 'ids'".into());
+                }
+                let mat_key = json_str(json, "material", "");
+                let preset = if !mat_key.is_empty() {
+                    PbrMaterialPreset::from_key(&mat_key)
+                        .ok_or_else(|| format!("Unknown PBR material preset '{mat_key}'"))?
+                } else {
+                    PbrMaterialPreset::from_id(json_u64(json, "material_id", 0) as u8)
+                };
+                let keep_color = json_bool(json, "keep_color", false);
+                let mut indices = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    indices.push(self.find_idx(*id)?);
+                }
+                self.push_undo();
+                for idx in &indices {
+                    self.bodies[*idx].material = preset;
+                    if !keep_color
+                        && let Some(rgb) = preset.default_rgb()
+                    {
+                        self.bodies[*idx].color = rgb;
+                    }
+                }
+                if indices.len() == 1 {
+                    format!(
+                        "Applied PBR material '{}' to '{}'",
+                        preset.label(),
+                        self.bodies[indices[0]].name
+                    )
+                } else {
+                    format!(
+                        "Applied PBR material '{}' to {} bodies",
+                        preset.label(),
+                        indices.len()
+                    )
+                }
+            }
             // ======================== Phase 2: First-Class 3D Curves & Direct Modeling ========================
             "create_curve" => {
                 let kind = json_str(json, "kind", "spline");
@@ -4309,24 +4533,65 @@ impl StudioDoc {
     pub fn import_step(&mut self, filename: &str, step_text: &str) -> Result<String, String> {
         let t0 = Instant::now();
         let imp = import_step_ap242(step_text).map_err(|e| format!("STEP parse error: {e:?}"))?;
+        let has_curved_trimmed = !imp.trimmed_faces.is_empty()
+            && imp.trimmed_faces.iter().any(|&fid| {
+                imp.trimmed_brep
+                    .faces
+                    .get(fid)
+                    .is_some_and(|f| !matches!(f.surface, SurfaceGeom::Plane(_)))
+            });
+        let unit_note = if (imp.length_scale_to_mm - 1.0).abs() > 1e-6 {
+            format!(" · units {}→mm", imp.unit_name)
+        } else {
+            String::new()
+        };
+        let asm_note = if imp.assembly_instances > 1 {
+            format!(" · {} assembly instances", imp.assembly_instances)
+        } else {
+            String::new()
+        };
         let mut added = 0usize;
         self.push_undo();
-        for (i, solid) in imp.solids.into_iter().enumerate() {
-            let label = if i == 0 {
-                format!("{filename} (B-Rep)")
-            } else {
-                format!("{filename} Solid #{}", i + 1)
+        if has_curved_trimmed && imp.assembly_instances <= 1 {
+            let trimmed_solid = TrimmedSolid {
+                faces: imp.trimmed_faces.clone(),
+                oracle: SolidOracle::Box {
+                    min: DVec3::ZERO,
+                    max: DVec3::splat(1.0),
+                },
             };
+            let label = imp
+                .product_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|p| format!("{p} (STEP Curved)"))
+                .unwrap_or_else(|| format!("{filename} (STEP Curved)"));
             self.add_body(
                 label,
-                BodyKind::SolidBRep {
-                    brep: imp.brep.clone(),
-                    solid,
+                BodyKind::CurvedTrimmed {
+                    tbrep: imp.trimmed_brep.clone(),
+                    solid: trimmed_solid,
                 },
             );
             added += 1;
+        } else {
+            for (i, solid) in imp.solids.into_iter().enumerate() {
+                let label = if i == 0 {
+                    format!("{filename} (B-Rep)")
+                } else {
+                    format!("{filename} Solid #{}", i + 1)
+                };
+                self.add_body(
+                    label,
+                    BodyKind::SolidBRep {
+                        brep: imp.brep.clone(),
+                        solid,
+                    },
+                );
+                added += 1;
+            }
         }
-        if !imp.nurbs_surfaces.is_empty() {
+        if !imp.nurbs_surfaces.is_empty() && !has_curved_trimmed {
             let n = imp.nurbs_surfaces.len();
             self.add_body(
                 format!("{filename} ({n} NURBS)"),
@@ -4370,7 +4635,9 @@ impl StudioDoc {
             return Err("No supported B-Rep solids, B-Spline surfaces, or analytic primitives found in STEP file".into());
         }
         let added_snaps: Vec<SceneBody> = self.bodies[self.bodies.len() - added..].to_vec();
-        let msg = format!("Imported STEP '{filename}' -> {added} live kernel object(s)");
+        let msg = format!(
+            "Imported STEP '{filename}' -> {added} live kernel object(s){unit_note}{asm_note}"
+        );
         self.stamp_last_op("import_step", format!("STEP: {filename}"));
         self.record_parametric_feature(
             "import_step",
@@ -4779,6 +5046,7 @@ impl StudioDoc {
                 locked: false,
                 group: None,
                 color,
+                material: PbrMaterialPreset::Default,
                 kind,
                 cache,
             });
@@ -4812,6 +5080,7 @@ impl StudioDoc {
                 locked: false,
                 group: None,
                 color,
+                material: PbrMaterialPreset::Default,
                 kind,
                 cache,
             });
@@ -4830,6 +5099,7 @@ impl StudioDoc {
                 locked: false,
                 group: None,
                 color,
+                material: PbrMaterialPreset::Default,
                 kind,
                 cache,
             });

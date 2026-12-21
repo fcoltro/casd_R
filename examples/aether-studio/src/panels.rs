@@ -150,6 +150,18 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Params", name: "Generate 3-Size Part Family (Compact / Default / Heavy-Duty)", kbd: "", action: "gen_3size_family" },
     PaletteCmd { cat: "Params", name: "Evaluate All Design Configurations (Mass & Build Health)", kbd: "", action: "eval_all_configs" },
     PaletteCmd { cat: "Params", name: "Export Part Family Design Table (.csv)", kbd: "", action: "export_configs_csv" },
+    PaletteCmd { cat: "Material", name: "PBR Material: Brushed Aluminum", kbd: "", action: "mat_brushed_aluminum" },
+    PaletteCmd { cat: "Material", name: "PBR Material: Anodized Cobalt Blue", kbd: "", action: "mat_anodized_blue" },
+    PaletteCmd { cat: "Material", name: "PBR Material: Machined Steel", kbd: "", action: "mat_machined_steel" },
+    PaletteCmd { cat: "Material", name: "PBR Material: Polished Brass", kbd: "", action: "mat_polished_brass" },
+    PaletteCmd { cat: "Material", name: "PBR Material: Satin Copper", kbd: "", action: "mat_copper" },
+    PaletteCmd { cat: "Material", name: "PBR Material: Bead Titanium", kbd: "", action: "mat_titanium" },
+    PaletteCmd { cat: "Material", name: "PBR Material: Matte ABS Polymer", kbd: "", action: "mat_abs_plastic" },
+    PaletteCmd { cat: "Material", name: "PBR Material: Glossy Acrylic", kbd: "", action: "mat_glossy_acrylic" },
+    PaletteCmd { cat: "Material", name: "PBR Material: Carbon Composite", kbd: "", action: "mat_carbon_fiber" },
+    PaletteCmd { cat: "Material", name: "PBR Material: Cast Iron", kbd: "", action: "mat_cast_iron" },
+    PaletteCmd { cat: "Material", name: "PBR Material: Optical Clear Glass", kbd: "", action: "mat_clear_glass" },
+    PaletteCmd { cat: "Material", name: "PBR Material: Reset to Studio Satin", kbd: "", action: "mat_default" },
     PaletteCmd { cat: "Help", name: "Show Keyboard Shortcuts Cheat-Sheet", kbd: "F1", action: "show_shortcuts" },
     PaletteCmd { cat: "Edit", name: "Undo", kbd: "^Z", action: "undo" },
     PaletteCmd { cat: "Edit", name: "Redo", kbd: "^Y", action: "redo" },
@@ -343,6 +355,21 @@ impl StudioApp {
                 self.set_toast(if self.show_combs { "Auto-Scale 3D Curvature Combs ON" } else { "Curvature Combs OFF" }, false);
             }
             "sh_0" => self.shader_mode = 0,
+            a if a.starts_with("mat_") => {
+                let key = &a[4..];
+                if self.selected_ids.is_empty() {
+                    self.set_toast("Select one or more bodies to assign a PBR material", true);
+                } else {
+                    self.shader_mode = 0;
+                    self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"set_material","ids":{},"material":"{key}"}}"#,
+                            Self::ids_json(&self.selected_ids)
+                        ),
+                        false,
+                    );
+                }
+            }
             "sh_1" => self.shader_mode = 1,
             "sh_3" => self.shader_mode = 3,
             "sh_7" => self.shader_mode = 7,
@@ -1934,9 +1961,9 @@ impl StudioApp {
                         });
                         hairline(ui, &theme);
 
-                        section_header(ui, "Shading & MatCaps", None);
+                        section_header(ui, "Shading & PBR MatCaps", None);
                         ui.columns(3, |c| {
-                            for (idx, (mode, lbl)) in [(0, "Studio"), (7, "Ceramic"), (8, "Chrome")].into_iter().enumerate() {
+                            for (idx, (mode, lbl)) in [(0, "Studio PBR"), (7, "Ceramic"), (8, "Chrome")].into_iter().enumerate() {
                                 if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode, theme.accent).clicked() {
                                     self.shader_mode = mode;
                                 }
@@ -1949,6 +1976,68 @@ impl StudioApp {
                                 }
                             }
                         });
+
+                        if !self.selected_ids.is_empty() {
+                            section_header(ui, "Quick PBR Material (Selection)", None);
+                            let cur_mat = self
+                                .doc
+                                .bodies
+                                .iter()
+                                .find(|x| x.id == self.selected_ids[0])
+                                .map(|x| x.material);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                for preset in crate::document::PbrMaterialPreset::ALL {
+                                    let is_cur = cur_mat == Some(preset);
+                                    let rgb = preset.swatch_rgb();
+                                    let col = Color32::from_rgb(
+                                        (rgb[0] * 255.0) as u8,
+                                        (rgb[1] * 255.0) as u8,
+                                        (rgb[2] * 255.0) as u8,
+                                    );
+                                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(17.5), egui::Sense::click());
+                                    ui.painter().circle(
+                                        r.center(),
+                                        7.2,
+                                        col,
+                                        Stroke::new(
+                                            if is_cur { 2.0 } else { 1.0 },
+                                            if is_cur { theme.accent } else { theme.border },
+                                        ),
+                                    );
+                                    // Crisp specular pip for metallic/clearcoat materials
+                                    let pbr = preset.pbr_params();
+                                    if pbr[0] > 0.5 || pbr[2] > 0.5 {
+                                        ui.painter().circle_filled(
+                                            r.center() + Vec2::new(-2.2, -2.2),
+                                            2.0,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 175),
+                                        );
+                                    }
+                                    if resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!(
+                                            "{} (M={:.0}% R={:.0}%{})",
+                                            preset.label(),
+                                            pbr[0] * 100.0,
+                                            pbr[1] * 100.0,
+                                            if preset.alpha() < 0.99 { " · Glass" } else { "" }
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.shader_mode = 0;
+                                        self.exec_cmd(
+                                            &format!(
+                                                r#"{{"op":"set_material","ids":{},"material":"{}"}}"#,
+                                                Self::ids_json(&self.selected_ids),
+                                                preset.key()
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                }
+                            });
+                        }
 
                         section_header(ui, "MatCap Tint", None);
                         ui.horizontal(|ui| {
@@ -2064,16 +2153,47 @@ impl StudioApp {
                             for (ax, lbl) in [(0, "Off"), (1, "X"), (2, "Y"), (3, "Z")] {
                                 let col = if ax == 0 { theme.accent } else { ORANGE };
                                 if toggle_button(&mut c[ax as usize], &theme, lbl, self.section_axis == ax, col).clicked() {
+                                    let switched = self.section_axis != ax;
                                     self.section_axis = ax;
+                                    if switched && ax != 0 {
+                                        let mut mn = DVec3::splat(f64::INFINITY);
+                                        let mut mx = DVec3::splat(f64::NEG_INFINITY);
+                                        for b in &self.doc.bodies {
+                                            if b.visible && !b.cache.positions.is_empty() {
+                                                mn = mn.min(b.cache.aabb_min);
+                                                mx = mx.max(b.cache.aabb_max);
+                                            }
+                                        }
+                                        if mn.x.is_finite() {
+                                            let mid = (mn + mx) * 0.5;
+                                            let lo = match ax { 1 => mn.x, 2 => mn.y, _ => mn.z };
+                                            let hi = match ax { 1 => mx.x, 2 => mx.y, _ => mx.z };
+                                            let cur = f64::from(self.section_pos);
+                                            if cur < lo || cur > hi {
+                                                self.section_pos = match ax {
+                                                    1 => mid.x as f32,
+                                                    2 => mid.y as f32,
+                                                    _ => mid.z as f32,
+                                                };
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.add(egui::Slider::new(&mut self.section_pos, -8.0..=8.0).show_value(false));
+                            ui.add(egui::Slider::new(&mut self.section_pos, -12.0..=12.0).show_value(false));
                             if icon_label_button(ui, &theme, CadIcon::Swap, "Flip", false, None).clicked() {
                                 self.section_sign *= -1.0;
                             }
                         });
+                        if self.section_axis != 0 {
+                            ui.label(
+                                RichText::new("Tip: Drag the 3D orange arrow on canvas to slide · Click arrow to flip")
+                                    .size(9.0)
+                                    .color(theme.muted),
+                            );
+                        }
                     }
                     TopPopover::File => {
                         ui.set_width(252.0);
@@ -4311,9 +4431,62 @@ impl StudioApp {
                 }
             });
 
-            // Appearance Finish & Inline Rename Row
+            // Physically-Based Material Preset Library Row
+            section_header(ui, "PBR Material", Some((b.material.label(), theme.accent)));
+            let mut apply_mat: Option<&'static str> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                for preset in crate::document::PbrMaterialPreset::ALL {
+                    let is_cur = b.material == preset;
+                    let rgb = preset.swatch_rgb();
+                    let col = Color32::from_rgb(
+                        (rgb[0] * 255.0) as u8,
+                        (rgb[1] * 255.0) as u8,
+                        (rgb[2] * 255.0) as u8,
+                    );
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+                    ui.painter().circle(
+                        r.center(),
+                        7.4,
+                        col,
+                        Stroke::new(
+                            if is_cur { 2.1 } else { 1.0 },
+                            if is_cur { theme.accent } else { theme.border },
+                        ),
+                    );
+                    let pbr = preset.pbr_params();
+                    if pbr[0] > 0.5 || pbr[2] > 0.5 {
+                        ui.painter().circle_filled(
+                            r.center() + Vec2::new(-2.2, -2.2),
+                            2.1,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 180),
+                        );
+                    }
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!(
+                            "{} · Metallic {:.0}% · Roughness {:.0}%",
+                            preset.label(),
+                            pbr[0] * 100.0,
+                            pbr[1] * 100.0
+                        ))
+                        .clicked()
+                    {
+                        apply_mat = Some(preset.key());
+                    }
+                }
+            });
+            if let Some(mkey) = apply_mat {
+                self.shader_mode = 0;
+                self.exec_cmd(
+                    &format!(r#"{{"op":"set_material","id":{},"material":"{mkey}"}}"#, b.id),
+                    false,
+                );
+            }
+
+            // Appearance Color Tint & Inline Rename Row
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Finish:").size(9.6).color(theme.muted));
+                ui.label(RichText::new("Tint:").size(9.6).color(theme.muted));
                 let finishes: [([f32; 3], &str); 8] = [
                     ([0.54, 0.62, 0.72], "Titanium Steel"),
                     ([0.42, 0.68, 0.78], "Arctic Cyan"),

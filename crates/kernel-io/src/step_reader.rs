@@ -35,6 +35,14 @@ impl std::error::Error for StepImportError {}
 #[derive(Debug, Clone)]
 pub struct StepImportResult {
     pub product_name: Option<String>,
+    /// Detected source length unit label (`"mm"`, `"in"`, `"m"`, `"cm"`, `"ft"`, `"um"`).
+    pub unit_name: String,
+    /// Multiplicative scale factor applied to convert source coordinates into millimeters.
+    pub length_scale_to_mm: f64,
+    /// Number of transformed assembly instances reconstructed (via `ITEM_DEFINED_TRANSFORMATION` / `MAPPED_ITEM`).
+    pub assembly_instances: usize,
+    /// Number of non-fatal vendor metadata/PMI entities skipped gracefully during parsing.
+    pub skipped_entities: usize,
     pub entity_count: usize,
     pub nurbs_surfaces: Vec<NurbsSurface>,
     pub planes: Vec<Plane>,
@@ -48,6 +56,91 @@ pub struct StepImportResult {
     pub trimmed_brep: TrimmedBRep,
     /// All reconstructed hybrid `TrimmedFaceId`s from `CLOSED_SHELL` and `OPEN_SHELL` entities.
     pub trimmed_faces: Vec<TrimmedFaceId>,
+}
+
+/// Rigid SE(3) placement transform used to position STEP assembly occurrences (`from_axis -> to_axis`).
+#[derive(Debug, Clone, Copy)]
+struct RigidTf {
+    /// Columns of the 3x3 orthogonal rotation matrix.
+    rot: [DVec3; 3],
+    trans: DVec3,
+}
+
+impl RigidTf {
+    const IDENTITY: Self = Self {
+        rot: [DVec3::X, DVec3::Y, DVec3::Z],
+        trans: DVec3::ZERO,
+    };
+
+    fn is_identity(&self) -> bool {
+        (self.rot[0] - DVec3::X).length_squared() < 1e-12
+            && (self.rot[1] - DVec3::Y).length_squared() < 1e-12
+            && (self.rot[2] - DVec3::Z).length_squared() < 1e-12
+            && self.trans.length_squared() < 1e-12
+    }
+
+    fn from_axis_to_axis(from: Axis3, to: Axis3) -> Self {
+        // World(p) = to.origin + [to.x to.y to.z] * [from.x from.y from.z]^T * (p - from.origin)
+        let apply_r = |v: DVec3| {
+            to.x_axis * v.dot(from.x_axis)
+                + to.y_axis * v.dot(from.y_axis)
+                + to.z_axis * v.dot(from.z_axis)
+        };
+        let r0 = apply_r(DVec3::X);
+        let r1 = apply_r(DVec3::Y);
+        let r2 = apply_r(DVec3::Z);
+        let trans = to.origin - apply_r(from.origin);
+        Self {
+            rot: [r0, r1, r2],
+            trans,
+        }
+    }
+
+    fn apply_vec(&self, v: DVec3) -> DVec3 {
+        self.rot[0] * v.x + self.rot[1] * v.y + self.rot[2] * v.z
+    }
+
+    fn apply_point(&self, p: DVec3) -> DVec3 {
+        self.apply_vec(p) + self.trans
+    }
+
+    fn apply_axis(&self, ax: Axis3) -> Axis3 {
+        Axis3 {
+            origin: self.apply_point(ax.origin),
+            x_axis: self.apply_vec(ax.x_axis).normalize(),
+            y_axis: self.apply_vec(ax.y_axis).normalize(),
+            z_axis: self.apply_vec(ax.z_axis).normalize(),
+        }
+    }
+
+    fn compose(self, child: Self) -> Self {
+        Self {
+            rot: [
+                self.apply_vec(child.rot[0]),
+                self.apply_vec(child.rot[1]),
+                self.apply_vec(child.rot[2]),
+            ],
+            trans: self.apply_point(child.trans),
+        }
+    }
+}
+
+/// Unit conversion parameters detected from STEP `LENGTH_UNIT` / `PLANE_ANGLE_UNIT` entities.
+#[derive(Debug, Clone)]
+struct StepUnits {
+    length_scale_to_mm: f64,
+    unit_name: String,
+    angle_to_rad: f64,
+}
+
+impl Default for StepUnits {
+    fn default() -> Self {
+        Self {
+            length_scale_to_mm: 1.0,
+            unit_name: "mm".to_string(),
+            angle_to_rad: 1.0,
+        }
+    }
 }
 
 /// Recursive STEP Part 21 argument value.
@@ -245,6 +338,33 @@ impl<'a> Parser<'a> {
                 }
                 Ok(StepVal::Str(out))
             }
+            b'.' if self
+                .bytes
+                .get(self.pos + 1)
+                .is_some_and(u8::is_ascii_digit) =>
+            {
+                let start = self.pos;
+                self.pos += 1;
+                while self.pos < self.bytes.len() {
+                    let ch = self.bytes[self.pos];
+                    if ch.is_ascii_digit()
+                        || ch == b'E'
+                        || ch == b'e'
+                        || ((ch == b'+' || ch == b'-')
+                            && self.pos > start
+                            && matches!(self.bytes[self.pos - 1], b'E' | b'e'))
+                    {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let s = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
+                let v = s
+                    .parse::<f64>()
+                    .map_err(|_| StepImportError::ParseError(format!("invalid number '{s}'")))?;
+                Ok(StepVal::Num(v))
+            }
             b'.' => {
                 self.pos += 1;
                 let start = self.pos;
@@ -361,83 +481,344 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
-    fn parse_data_entities(&mut self) -> Result<HashMap<usize, StepEntity>, StepImportError> {
+    fn skip_to_semicolon(&mut self) {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'\'' {
+                self.pos += 1;
+                while self.pos < self.bytes.len() {
+                    let c = self.bytes[self.pos];
+                    self.pos += 1;
+                    if c == b'\'' {
+                        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\'' {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            } else if b == b'/' && self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'*' {
+                self.skip_ws_and_comments();
+            } else if b == b';' {
+                self.pos += 1;
+                break;
+            } else {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn parse_entity_body(&mut self) -> Result<StepEntity, StepImportError> {
+        if self.eat(b'(') {
+            let mut parts = Vec::new();
+            while let Some(ch) = self.peek() {
+                if ch == b')' {
+                    break;
+                }
+                if ch == b',' {
+                    self.pos += 1;
+                    continue;
+                }
+                let name = self.parse_ident()?;
+                let args = self.parse_arg_list()?;
+                parts.push((name, args));
+            }
+            if !self.eat(b')') {
+                return Err(StepImportError::ParseError(format!(
+                    "expected ')' closing complex entity at byte {}",
+                    self.pos
+                )));
+            }
+            Ok(StepEntity::Complex(parts))
+        } else {
+            let name = self.parse_ident()?;
+            let args = self.parse_arg_list()?;
+            Ok(StepEntity::Simple { name, args })
+        }
+    }
+
+    fn parse_data_entities(&mut self) -> Result<(HashMap<usize, StepEntity>, usize), StepImportError> {
         let mut map = HashMap::new();
+        let mut skipped = 0usize;
         while let Some(b) = self.peek() {
             if b == b'#' {
                 self.pos += 1;
-                let id = self.parse_uint()?;
-                if !self.eat(b'=') {
-                    return Err(StepImportError::ParseError(format!(
-                        "expected '=' after #{id}"
-                    )));
-                }
-                let entity = if self.eat(b'(') {
-                    let mut parts = Vec::new();
-                    while self.peek() != Some(b')') {
-                        let name = self.parse_ident()?;
-                        let args = self.parse_arg_list()?;
-                        parts.push((name, args));
-                    }
-                    self.eat(b')');
-                    StepEntity::Complex(parts)
-                } else {
-                    let name = self.parse_ident()?;
-                    let args = self.parse_arg_list()?;
-                    StepEntity::Simple { name, args }
+                let Ok(id) = self.parse_uint() else {
+                    skipped += 1;
+                    self.skip_to_semicolon();
+                    continue;
                 };
-                if !self.eat(b';') {
-                    return Err(StepImportError::ParseError(format!(
-                        "expected ';' ending #{id}"
-                    )));
+                if !self.eat(b'=') {
+                    skipped += 1;
+                    self.skip_to_semicolon();
+                    continue;
                 }
-                map.insert(id, entity);
+                match self.parse_entity_body() {
+                    Ok(entity) => {
+                        if !self.eat(b';') {
+                            self.skip_to_semicolon();
+                        }
+                        map.insert(id, entity);
+                    }
+                    Err(_) => {
+                        // Gracefully skip non-fatal vendor metadata/PMI records instead of aborting the solid
+                        skipped += 1;
+                        self.skip_to_semicolon();
+                    }
+                }
             } else {
-                let ident = self.parse_ident()?;
+                let Ok(ident) = self.parse_ident() else {
+                    skipped += 1;
+                    self.skip_to_semicolon();
+                    continue;
+                };
                 if ident == "ENDSEC" {
                     let _ = self.eat(b';');
                     break;
                 }
-                // Skip unexpected token up to ';'
-                while self.pos < self.bytes.len() && self.bytes[self.pos] != b';' {
-                    self.pos += 1;
-                }
-                let _ = self.eat(b';');
+                self.skip_to_semicolon();
             }
         }
-        Ok(map)
+        Ok((map, skipped))
     }
 }
 
-fn resolve_point(entities: &HashMap<usize, StepEntity>, id: usize) -> Option<DVec3> {
-    let args = entities.get(&id)?.find_part("CARTESIAN_POINT")?;
-    let coords = args.get(1)?.as_list()?;
-    if coords.len() < 3 {
+/// Locates the byte offset immediately after the ISO 10303-21 `DATA;` section marker,
+/// safely ignoring `DATA;` strings inside `HEADER;` comments or filenames.
+fn find_data_section(step_text: &str) -> Option<&str> {
+    let bytes = step_text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if (b == b'D' || b == b'd')
+            && i + 4 <= bytes.len()
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"DATA")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + 4;
+            while j < bytes.len() {
+                if bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                } else if bytes[j] == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'*' {
+                    j += 2;
+                    while j + 1 < bytes.len() {
+                        if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if j < bytes.len() && bytes[j] == b';' {
+                return Some(&step_text[j + 1..]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn si_metre_scale_mm(prefix: Option<&str>) -> (f64, &'static str) {
+    match prefix {
+        Some("MILLI") => (1.0, "mm"),
+        Some("CENTI") => (10.0, "cm"),
+        Some("DECI") => (100.0, "dm"),
+        Some("MICRO") => (0.001, "um"),
+        Some("NANO") => (1e-6, "nm"),
+        Some("KILO") => (1_000_000.0, "km"),
+        _ => (1000.0, "m"),
+    }
+}
+
+fn resolve_si_unit_mm(entities: &HashMap<usize, StepEntity>, id: usize) -> Option<(f64, &'static str)> {
+    let ent = entities.get(&id)?;
+    let args = ent.find_part("SI_UNIT")?;
+    let unit_name = match args.get(1) {
+        Some(StepVal::Enum(s)) => s.as_str(),
+        _ => return None,
+    };
+    if unit_name != "METRE" {
         return None;
     }
+    let prefix = match args.first() {
+        Some(StepVal::Enum(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    Some(si_metre_scale_mm(prefix))
+}
+
+fn detect_step_units(entities: &HashMap<usize, StepEntity>, sorted_ids: &[usize]) -> StepUnits {
+    let mut units = StepUnits::default();
+    let mut found_length = false;
+
+    // 1. Check CONVERSION_BASED_UNIT first (e.g., INCH, FOOT, DEGREE)
+    for &id in sorted_ids {
+        let ent = &entities[&id];
+        if let Some(cbu) = ent.find_part("CONVERSION_BASED_UNIT") {
+            let name_up = cbu
+                .first()
+                .and_then(StepVal::as_str)
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let measure_ref = cbu.get(1).and_then(StepVal::as_ref);
+            let is_len_ent = ent.find_part("LENGTH_UNIT").is_some();
+            let is_ang_ent = ent.find_part("PLANE_ANGLE_UNIT").is_some();
+
+            if !found_length
+                && (is_len_ent
+                    || name_up.contains("INCH")
+                    || name_up == "IN"
+                    || name_up.contains("FOOT")
+                    || name_up == "FT"
+                    || name_up.contains("MIL"))
+            {
+                let mut resolved_scale: Option<f64> = None;
+                if let Some(mref) = measure_ref
+                    && let Some(lm) = entities
+                        .get(&mref)
+                        .and_then(|e| e.find_part("LENGTH_MEASURE_WITH_UNIT"))
+                    && let Some(val) = lm.first().and_then(StepVal::as_f64)
+                    && val > 0.0
+                {
+                    let base_mm = lm
+                        .get(1)
+                        .and_then(StepVal::as_ref)
+                        .and_then(|u| resolve_si_unit_mm(entities, u))
+                        .map_or(1.0, |(s, _)| s);
+                    resolved_scale = Some(val * base_mm);
+                }
+                let (scale, label) = if let Some(s) = resolved_scale {
+                    let lbl = if (s - 25.4).abs() < 1e-3 {
+                        "in"
+                    } else if (s - 304.8).abs() < 1e-2 {
+                        "ft"
+                    } else if (s - 10.0).abs() < 1e-3 {
+                        "cm"
+                    } else if (s - 1000.0).abs() < 1e-2 {
+                        "m"
+                    } else {
+                        "custom"
+                    };
+                    (s, lbl)
+                } else if name_up.contains("INCH") || name_up == "IN" {
+                    (25.4, "in")
+                } else if name_up.contains("FOOT") || name_up == "FT" {
+                    (304.8, "ft")
+                } else {
+                    (1.0, "mm")
+                };
+                units.length_scale_to_mm = scale;
+                units.unit_name = label.to_string();
+                found_length = true;
+            } else if is_ang_ent && name_up.contains("DEGREE") {
+                units.angle_to_rad = std::f64::consts::PI / 180.0;
+            }
+        }
+    }
+
+    // 2. Otherwise inspect SI_UNIT(.MILLI.|.CENTI.|$ , .METRE.) on LENGTH_UNIT or standalone SI_UNIT
+    if !found_length {
+        for &id in sorted_ids {
+            let ent = &entities[&id];
+            if ent.find_part("LENGTH_UNIT").is_some()
+                && let Some((scale, lbl)) = resolve_si_unit_mm(entities, id)
+            {
+                units.length_scale_to_mm = scale;
+                units.unit_name = lbl.to_string();
+                found_length = true;
+                break;
+            }
+        }
+    }
+    if !found_length {
+        for &id in sorted_ids {
+            if let Some((scale, lbl)) = resolve_si_unit_mm(entities, id) {
+                units.length_scale_to_mm = scale;
+                units.unit_name = lbl.to_string();
+                break;
+            }
+        }
+    }
+
+    units
+}
+
+fn resolve_point(entities: &HashMap<usize, StepEntity>, id: usize, scale: f64) -> Option<DVec3> {
+    let args = entities.get(&id)?.find_part("CARTESIAN_POINT")?;
+    let coords = args.get(1)?.as_list()?;
+    if coords.len() < 2 {
+        return None;
+    }
+    let z = coords.get(2).and_then(StepVal::as_f64).unwrap_or(0.0);
     Some(DVec3::new(
-        coords[0].as_f64()?,
-        coords[1].as_f64()?,
-        coords[2].as_f64()?,
+        coords[0].as_f64()? * scale,
+        coords[1].as_f64()? * scale,
+        z * scale,
     ))
 }
 
 fn resolve_direction(entities: &HashMap<usize, StepEntity>, id: usize) -> Option<DVec3> {
     let args = entities.get(&id)?.find_part("DIRECTION")?;
     let coords = args.get(1)?.as_list()?;
-    if coords.len() < 3 {
+    if coords.len() < 2 {
         return None;
     }
-    Some(DVec3::new(
-        coords[0].as_f64()?,
-        coords[1].as_f64()?,
-        coords[2].as_f64()?,
-    ))
+    let z = coords.get(2).and_then(StepVal::as_f64).unwrap_or(0.0);
+    Some(DVec3::new(coords[0].as_f64()?, coords[1].as_f64()?, z))
 }
 
-fn resolve_axis3(entities: &HashMap<usize, StepEntity>, id: usize) -> Option<Axis3> {
+fn resolve_vector(entities: &HashMap<usize, StepEntity>, id: usize, scale: f64) -> Option<DVec3> {
+    let args = entities.get(&id)?.find_part("VECTOR")?;
+    let dir = resolve_direction(entities, args.get(1)?.as_ref()?)?.normalize();
+    let mag = args.get(2).and_then(StepVal::as_f64).unwrap_or(1.0) * scale;
+    Some(dir * mag)
+}
+
+fn resolve_axis1(entities: &HashMap<usize, StepEntity>, id: usize, scale: f64) -> Option<(DVec3, DVec3)> {
+    let args = entities.get(&id)?.find_part("AXIS1_PLACEMENT")?;
+    let origin = resolve_point(entities, args.get(1)?.as_ref()?, scale)?;
+    let dir = args
+        .get(2)
+        .and_then(StepVal::as_ref)
+        .and_then(|r| resolve_direction(entities, r))
+        .unwrap_or(DVec3::Z)
+        .normalize();
+    Some((origin, dir))
+}
+
+fn resolve_axis3(entities: &HashMap<usize, StepEntity>, id: usize, scale: f64) -> Option<Axis3> {
     let args = entities.get(&id)?.find_part("AXIS2_PLACEMENT_3D")?;
-    let origin = resolve_point(entities, args.get(1)?.as_ref()?)?;
+    let origin = resolve_point(entities, args.get(1)?.as_ref()?, scale)?;
     let z = args
         .get(2)
         .and_then(StepVal::as_ref)
@@ -449,8 +830,9 @@ fn resolve_axis3(entities: &HashMap<usize, StepEntity>, id: usize) -> Option<Axi
         .and_then(StepVal::as_ref)
         .and_then(|r| resolve_direction(entities, r));
     if let Some(xr) = x_raw {
-        let x = (xr - xr.dot(z) * z).normalize();
-        if x.length_squared() > 0.5 {
+        let proj = xr - xr.dot(z) * z;
+        if proj.length_squared() > 1e-12 {
+            let x = proj.normalize();
             let y = z.cross(x).normalize();
             return Some(Axis3 {
                 origin,
@@ -478,45 +860,152 @@ fn expand_knots(mults_val: &StepVal, knots_val: &StepVal) -> Option<Vec<f64>> {
     Some(out)
 }
 
+fn synthesize_clamped_knots(n_ctrl: usize, deg: usize, uniform_unclamped: bool) -> Option<Vec<f64>> {
+    if n_ctrl <= deg {
+        return None;
+    }
+    let m = n_ctrl + deg + 1;
+    if uniform_unclamped {
+        return Some((0..m).map(|i| i as f64 / (m - 1) as f64).collect());
+    }
+    let n_internal = n_ctrl - deg - 1;
+    let mut knots = Vec::with_capacity(m);
+    knots.extend(std::iter::repeat_n(0.0, deg + 1));
+    for i in 1..=n_internal {
+        knots.push(i as f64 / (n_internal + 1) as f64);
+    }
+    knots.extend(std::iter::repeat_n(1.0, deg + 1));
+    Some(knots)
+}
+
 fn resolve_bspline_surface(
     entities: &HashMap<usize, StepEntity>,
     entity: &StepEntity,
+    scale: f64,
+    tf: RigidTf,
 ) -> Option<NurbsSurface> {
+    let extract_grid = |rows: &[StepVal]| -> Option<(usize, usize, Vec<DVec3>)> {
+        let nu = rows.len();
+        let nv = rows.first()?.as_list()?.len();
+        if nu < 2 || nv < 2 {
+            return None;
+        }
+        let mut pts = Vec::with_capacity(nu * nv);
+        for row in rows {
+            for cell in row.as_list()? {
+                pts.push(tf.apply_point(resolve_point(entities, cell.as_ref()?, scale)?));
+            }
+        }
+        Some((nu, nv, pts))
+    };
+
     match entity {
         StepEntity::Simple { name, args } if name == "B_SPLINE_SURFACE_WITH_KNOTS" => {
             // (name, deg_u, deg_v, cp_rows, form, u_closed, v_closed, self_int, u_mults, v_mults, u_knots, v_knots, knot_spec)
             let deg_u = args.get(1)?.as_usize()?;
             let deg_v = args.get(2)?.as_usize()?;
-            let rows = args.get(3)?.as_list()?;
-            let nu = rows.len();
-            let nv = rows.first()?.as_list()?.len();
-            let mut pts = Vec::with_capacity(nu * nv);
-            for row in rows {
-                for cell in row.as_list()? {
-                    pts.push(resolve_point(entities, cell.as_ref()?)?);
-                }
-            }
+            let (nu, nv, pts) = extract_grid(args.get(3)?.as_list()?)?;
             let knots_u = expand_knots(args.get(8)?, args.get(10)?)?;
             let knots_v = expand_knots(args.get(9)?, args.get(11)?)?;
             let weights = vec![1.0; nu * nv];
             NurbsSurface::new(deg_u, deg_v, knots_u, knots_v, nu, nv, &pts, &weights).ok()
         }
-        StepEntity::Complex(_) => {
-            let bss = entity.find_part("B_SPLINE_SURFACE")?;
-            let bssk = entity.find_part("B_SPLINE_SURFACE_WITH_KNOTS")?;
-            let deg_u = bss.first()?.as_usize()?;
-            let deg_v = bss.get(1)?.as_usize()?;
-            let rows = bss.get(2)?.as_list()?;
-            let nu = rows.len();
-            let nv = rows.first()?.as_list()?.len();
+        StepEntity::Simple { name, args }
+            if matches!(
+                name.as_str(),
+                "BEZIER_SURFACE" | "QUASI_UNIFORM_SURFACE" | "UNIFORM_SURFACE"
+            ) =>
+        {
+            let deg_u = args.get(1)?.as_usize()?;
+            let deg_v = args.get(2)?.as_usize()?;
+            let (nu, nv, pts) = extract_grid(args.get(3)?.as_list()?)?;
+            let unclamped = name == "UNIFORM_SURFACE";
+            let knots_u = synthesize_clamped_knots(nu, deg_u, unclamped)?;
+            let knots_v = synthesize_clamped_knots(nv, deg_v, unclamped)?;
+            let weights = vec![1.0; nu * nv];
+            NurbsSurface::new(deg_u, deg_v, knots_u, knots_v, nu, nv, &pts, &weights).ok()
+        }
+        StepEntity::Simple { name, args } if name == "SURFACE_OF_LINEAR_EXTRUSION" => {
+            // (name, swept_curve_ref, extrusion_axis_vector_ref)
+            let curve_id = args.get(1)?.as_ref()?;
+            let vec_id = args.get(2)?.as_ref()?;
+            let ext_vec = tf.apply_vec(resolve_vector(entities, vec_id, scale)?);
+            let prof_pts = sample_standalone_curve_points(entities, curve_id, scale, tf)?;
+            if prof_pts.len() < 2 {
+                return None;
+            }
+            let nu = prof_pts.len();
+            let mut pts = Vec::with_capacity(nu * 2);
+            for p in &prof_pts {
+                pts.push(*p);
+                pts.push(*p + ext_vec);
+            }
+            let ku = synthesize_clamped_knots(nu, 1, false)?;
+            let kv = vec![0.0, 0.0, 1.0, 1.0];
+            let weights = vec![1.0; nu * 2];
+            NurbsSurface::new(1, 1, ku, kv, nu, 2, &pts, &weights).ok()
+        }
+        StepEntity::Simple { name, args } if name == "SURFACE_OF_REVOLUTION" => {
+            // (name, swept_curve_ref, axis1_placement_ref)
+            let curve_id = args.get(1)?.as_ref()?;
+            let ax1_id = args.get(2)?.as_ref()?;
+            let (ax_o_raw, ax_d_raw) = resolve_axis1(entities, ax1_id, scale)?;
+            let ax_o = tf.apply_point(ax_o_raw);
+            let ax_d = tf.apply_vec(ax_d_raw).normalize();
+            let prof_pts = sample_standalone_curve_points(entities, curve_id, scale, tf)?;
+            if prof_pts.len() < 2 {
+                return None;
+            }
+            let ax = Axis3::from_origin_z(ax_o, ax_d).ok()?;
+            // Exact rational 9-point periodic Deg-2 NURBS circle sweep around `ax`
+            let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+            let ring_cos = [1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0, 1.0, 1.0];
+            let ring_sin = [0.0, 1.0, 1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0];
+            let ring_w = [1.0, w_mid, 1.0, w_mid, 1.0, w_mid, 1.0, w_mid, 1.0];
+            let nu = 9usize;
+            let nv = prof_pts.len();
             let mut pts = Vec::with_capacity(nu * nv);
-            for row in rows {
-                for cell in row.as_list()? {
-                    pts.push(resolve_point(entities, cell.as_ref()?)?);
+            let mut weights = Vec::with_capacity(nu * nv);
+            for iu in 0..nu {
+                for &p in &prof_pts {
+                    let rel = p - ax.origin;
+                    let z = rel.dot(ax.z_axis);
+                    let rx = rel.dot(ax.x_axis);
+                    let ry = rel.dot(ax.y_axis);
+                    let r = rx.hypot(ry);
+                    let a0 = ry.atan2(rx);
+                    let u_dir = ax.x_axis * a0.cos() + ax.y_axis * a0.sin();
+                    let v_dir = ax.z_axis.cross(u_dir);
+                    let q = ax.origin
+                        + ax.z_axis * z
+                        + (u_dir * ring_cos[iu] + v_dir * ring_sin[iu]) * r;
+                    pts.push(q);
+                    weights.push(ring_w[iu]);
                 }
             }
-            let knots_u = expand_knots(bssk.first()?, bssk.get(2)?)?;
-            let knots_v = expand_knots(bssk.get(1)?, bssk.get(3)?)?;
+            let ku = vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ];
+            let kv = synthesize_clamped_knots(nv, 1, false)?;
+            NurbsSurface::new(2, 1, ku, kv, nu, nv, &pts, &weights).ok()
+        }
+        StepEntity::Complex(_) => {
+            let bss = entity.find_part("B_SPLINE_SURFACE")?;
+            let deg_u = bss.first()?.as_usize()?;
+            let deg_v = bss.get(1)?.as_usize()?;
+            let (nu, nv, pts) = extract_grid(bss.get(2)?.as_list()?)?;
+            let (knots_u, knots_v) = if let Some(bssk) = entity.find_part("B_SPLINE_SURFACE_WITH_KNOTS") {
+                (
+                    expand_knots(bssk.first()?, bssk.get(2)?)?,
+                    expand_knots(bssk.get(1)?, bssk.get(3)?)?,
+                )
+            } else {
+                let unclamped = entity.find_part("UNIFORM_SURFACE").is_some();
+                (
+                    synthesize_clamped_knots(nu, deg_u, unclamped)?,
+                    synthesize_clamped_knots(nv, deg_v, unclamped)?,
+                )
+            };
 
             let mut weights = Vec::with_capacity(nu * nv);
             if let Some(rat) = entity.find_part("RATIONAL_B_SPLINE_SURFACE") {
@@ -535,15 +1024,94 @@ fn resolve_bspline_surface(
     }
 }
 
-fn resolve_vertex_point(entities: &HashMap<usize, StepEntity>, id: usize) -> Option<DVec3> {
+fn resolve_vertex_point(
+    entities: &HashMap<usize, StepEntity>,
+    id: usize,
+    scale: f64,
+    tf: RigidTf,
+) -> Option<DVec3> {
     let args = entities.get(&id)?.find_part("VERTEX_POINT")?;
-    resolve_point(entities, args.get(1)?.as_ref()?)
+    Some(tf.apply_point(resolve_point(entities, args.get(1)?.as_ref()?, scale)?))
 }
 
-/// Resolves a STEP `B_SPLINE_CURVE_WITH_KNOTS` (or complex rational B-spline curve) into sampled 3D points.
+/// Samples a standalone STEP curve (`LINE`, `CIRCLE`, `ELLIPSE`, `POLYLINE`, `B_SPLINE_CURVE*`, `TRIMMED_CURVE`)
+/// into 3D points for swept/revolved surfaces.
+fn sample_standalone_curve_points(
+    entities: &HashMap<usize, StepEntity>,
+    curve_id: usize,
+    scale: f64,
+    tf: RigidTf,
+) -> Option<Vec<DVec3>> {
+    let ent = entities.get(&curve_id)?;
+    if let Some(tc) = ent.find_part("TRIMMED_CURVE")
+        && let Some(basis_id) = tc.get(1).and_then(StepVal::as_ref)
+    {
+        return sample_standalone_curve_points(entities, basis_id, scale, tf);
+    }
+    if let Some(pts) = resolve_bspline_curve_points(entities, ent, scale, tf) {
+        return Some(pts);
+    }
+    if let Some(pl) = ent.find_part("POLYLINE")
+        && let Some(list) = pl.get(1).and_then(StepVal::as_list)
+    {
+        let pts: Option<Vec<DVec3>> = list
+            .iter()
+            .map(|v| Some(tf.apply_point(resolve_point(entities, v.as_ref()?, scale)?)))
+            .collect();
+        return pts.filter(|v| v.len() >= 2);
+    }
+    if let Some(line) = ent.find_part("LINE")
+        && let Some(pt_id) = line.get(1).and_then(StepVal::as_ref)
+        && let Some(vec_id) = line.get(2).and_then(StepVal::as_ref)
+    {
+        let p0 = tf.apply_point(resolve_point(entities, pt_id, scale)?);
+        let dir = tf.apply_vec(resolve_vector(entities, vec_id, scale)?);
+        return Some(vec![p0, p0 + dir]);
+    }
+    if let Some(circ) = ent.find_part("CIRCLE")
+        && let Some(ax_id) = circ.get(1).and_then(StepVal::as_ref)
+        && let Some(r) = circ.get(2).and_then(StepVal::as_f64)
+        && let Some(ax) = resolve_axis3(entities, ax_id, scale).map(|a| tf.apply_axis(a))
+    {
+        let rad = r * scale;
+        let n = 24usize;
+        return Some(
+            (0..=n)
+                .map(|k| {
+                    let ang = std::f64::consts::TAU * (k as f64) / (n as f64);
+                    ax.origin + (ax.x_axis * ang.cos() + ax.y_axis * ang.sin()) * rad
+                })
+                .collect(),
+        );
+    }
+    if let Some(ell) = ent.find_part("ELLIPSE")
+        && let Some(ax_id) = ell.get(1).and_then(StepVal::as_ref)
+        && let Some(rx) = ell.get(2).and_then(StepVal::as_f64)
+        && let Some(ry) = ell.get(3).and_then(StepVal::as_f64)
+        && let Some(ax) = resolve_axis3(entities, ax_id, scale).map(|a| tf.apply_axis(a))
+    {
+        let a = rx * scale;
+        let b = ry * scale;
+        let n = 24usize;
+        return Some(
+            (0..=n)
+                .map(|k| {
+                    let ang = std::f64::consts::TAU * (k as f64) / (n as f64);
+                    ax.origin + ax.x_axis * (a * ang.cos()) + ax.y_axis * (b * ang.sin())
+                })
+                .collect(),
+        );
+    }
+    None
+}
+
+/// Resolves a STEP `B_SPLINE_CURVE_WITH_KNOTS`, `BEZIER_CURVE`, `QUASI_UNIFORM_CURVE`,
+/// `UNIFORM_CURVE`, or complex rational B-spline curve into sampled 3D points.
 fn resolve_bspline_curve_points(
     entities: &HashMap<usize, StepEntity>,
     entity: &StepEntity,
+    scale: f64,
+    tf: RigidTf,
 ) -> Option<Vec<DVec3>> {
     let (deg, cp_list, knots, weights_opt) = match entity {
         StepEntity::Simple { name, args } if name == "B_SPLINE_CURVE_WITH_KNOTS" => {
@@ -553,12 +1121,27 @@ fn resolve_bspline_curve_points(
             let knots = expand_knots(args.get(6)?, args.get(7)?)?;
             (deg, cps, knots, None)
         }
+        StepEntity::Simple { name, args }
+            if matches!(
+                name.as_str(),
+                "BEZIER_CURVE" | "QUASI_UNIFORM_CURVE" | "UNIFORM_CURVE"
+            ) =>
+        {
+            let deg = args.get(1)?.as_usize()?;
+            let cps = args.get(2)?.as_list()?;
+            let knots = synthesize_clamped_knots(cps.len(), deg, name == "UNIFORM_CURVE")?;
+            (deg, cps, knots, None)
+        }
         StepEntity::Complex(_) => {
             let bsc = entity.find_part("B_SPLINE_CURVE")?;
-            let bsck = entity.find_part("B_SPLINE_CURVE_WITH_KNOTS")?;
             let deg = bsc.first()?.as_usize()?;
             let cps = bsc.get(1)?.as_list()?;
-            let knots = expand_knots(bsck.first()?, bsck.get(1)?)?;
+            let knots = if let Some(bsck) = entity.find_part("B_SPLINE_CURVE_WITH_KNOTS") {
+                expand_knots(bsck.first()?, bsck.get(1)?)?
+            } else {
+                let unclamped = entity.find_part("UNIFORM_CURVE").is_some();
+                synthesize_clamped_knots(cps.len(), deg, unclamped)?
+            };
             let wts = entity.find_part("RATIONAL_B_SPLINE_CURVE").and_then(|rat| {
                 rat.first()?
                     .as_list()?
@@ -573,7 +1156,7 @@ fn resolve_bspline_curve_points(
 
     let mut pts = Vec::with_capacity(cp_list.len());
     for v in cp_list {
-        pts.push(resolve_point(entities, v.as_ref()?)?);
+        pts.push(tf.apply_point(resolve_point(entities, v.as_ref()?, scale)?));
     }
     if pts.len() < 2 {
         return None;
@@ -597,16 +1180,156 @@ fn resolve_bspline_curve_points(
     }
 }
 
+/// Samples a curved `EDGE_CURVE` geometry (`B_SPLINE_CURVE*`, `CIRCLE`, `ELLIPSE`, `POLYLINE`, `TRIMMED_CURVE`)
+/// into ordered 3D points oriented along `ec_same_sense` (before `oe_sense` reversal).
+fn sample_edge_curve_geom_3d(
+    entities: &HashMap<usize, StepEntity>,
+    geom_id: usize,
+    start_vp: Option<usize>,
+    end_vp: Option<usize>,
+    ec_same_sense: bool,
+    scale: f64,
+    tf: RigidTf,
+) -> Option<Vec<DVec3>> {
+    let g_ent = entities.get(&geom_id)?;
+    if let Some(tc) = g_ent.find_part("TRIMMED_CURVE")
+        && let Some(basis_id) = tc.get(1).and_then(StepVal::as_ref)
+    {
+        return sample_edge_curve_geom_3d(
+            entities,
+            basis_id,
+            start_vp,
+            end_vp,
+            ec_same_sense,
+            scale,
+            tf,
+        );
+    }
+    if let Some(mut bsp_pts) = resolve_bspline_curve_points(entities, g_ent, scale, tf) {
+        if !ec_same_sense {
+            bsp_pts.reverse();
+        }
+        return Some(bsp_pts);
+    }
+    if let Some(pl) = g_ent.find_part("POLYLINE")
+        && let Some(list) = pl.get(1).and_then(StepVal::as_list)
+    {
+        let mut pts: Vec<DVec3> = list
+            .iter()
+            .filter_map(|v| Some(tf.apply_point(resolve_point(entities, v.as_ref()?, scale)?)))
+            .collect();
+        if pts.len() >= 2 {
+            if !ec_same_sense {
+                pts.reverse();
+            }
+            return Some(pts);
+        }
+    }
+    if let Some(circ_args) = g_ent.find_part("CIRCLE")
+        && let Some(ax_id) = circ_args.get(1).and_then(StepVal::as_ref)
+        && let Some(raw_r) = circ_args.get(2).and_then(StepVal::as_f64)
+        && let radius = raw_r * scale
+        && radius > 1e-7
+        && let Some(ax) = resolve_axis3(entities, ax_id, scale).map(|a| tf.apply_axis(a))
+    {
+        let p_s = start_vp
+            .and_then(|vp| resolve_vertex_point(entities, vp, scale, tf))
+            .unwrap_or(ax.origin + ax.x_axis * radius);
+        let p_e = end_vp
+            .and_then(|vp| resolve_vertex_point(entities, vp, scale, tf))
+            .unwrap_or(p_s);
+        let ds = p_s - ax.origin;
+        let a0 = ds.dot(ax.y_axis).atan2(ds.dot(ax.x_axis));
+        let sweep = if start_vp == end_vp || (p_s - p_e).length() < 1e-6 {
+            if ec_same_sense {
+                std::f64::consts::TAU
+            } else {
+                -std::f64::consts::TAU
+            }
+        } else {
+            let de = p_e - ax.origin;
+            let a1 = de.dot(ax.y_axis).atan2(de.dot(ax.x_axis));
+            let mut d = a1 - a0;
+            if ec_same_sense {
+                while d <= 1e-6 {
+                    d += std::f64::consts::TAU;
+                }
+            } else {
+                while d >= -1e-6 {
+                    d -= std::f64::consts::TAU;
+                }
+            }
+            d
+        };
+        let n_div = ((sweep.abs() / std::f64::consts::TAU * 24.0).round() as usize).clamp(4, 32);
+        let mut cpts = Vec::with_capacity(n_div + 1);
+        for k in 0..=n_div {
+            let ang = a0 + sweep * (k as f64) / (n_div as f64);
+            cpts.push(ax.origin + (ax.x_axis * ang.cos() + ax.y_axis * ang.sin()) * radius);
+        }
+        return Some(cpts);
+    }
+    if let Some(ell_args) = g_ent.find_part("ELLIPSE")
+        && let Some(ax_id) = ell_args.get(1).and_then(StepVal::as_ref)
+        && let Some(raw_a) = ell_args.get(2).and_then(StepVal::as_f64)
+        && let Some(raw_b) = ell_args.get(3).and_then(StepVal::as_f64)
+        && let (sa, sb) = (raw_a * scale, raw_b * scale)
+        && sa > 1e-7
+        && sb > 1e-7
+        && let Some(ax) = resolve_axis3(entities, ax_id, scale).map(|a| tf.apply_axis(a))
+    {
+        let p_s = start_vp
+            .and_then(|vp| resolve_vertex_point(entities, vp, scale, tf))
+            .unwrap_or(ax.origin + ax.x_axis * sa);
+        let p_e = end_vp
+            .and_then(|vp| resolve_vertex_point(entities, vp, scale, tf))
+            .unwrap_or(p_s);
+        let ds = p_s - ax.origin;
+        let a0 = (ds.dot(ax.y_axis) / sb).atan2(ds.dot(ax.x_axis) / sa);
+        let sweep = if start_vp == end_vp || (p_s - p_e).length() < 1e-6 {
+            if ec_same_sense {
+                std::f64::consts::TAU
+            } else {
+                -std::f64::consts::TAU
+            }
+        } else {
+            let de = p_e - ax.origin;
+            let a1 = (de.dot(ax.y_axis) / sb).atan2(de.dot(ax.x_axis) / sa);
+            let mut d = a1 - a0;
+            if ec_same_sense {
+                while d <= 1e-6 {
+                    d += std::f64::consts::TAU;
+                }
+            } else {
+                while d >= -1e-6 {
+                    d -= std::f64::consts::TAU;
+                }
+            }
+            d
+        };
+        let n_div = ((sweep.abs() / std::f64::consts::TAU * 28.0).round() as usize).clamp(4, 32);
+        let mut epts = Vec::with_capacity(n_div + 1);
+        for k in 0..=n_div {
+            let ang = a0 + sweep * (k as f64) / (n_div as f64);
+            epts.push(ax.origin + ax.x_axis * (sa * ang.cos()) + ax.y_axis * (sb * ang.sin()));
+        }
+        return Some(epts);
+    }
+    None
+}
+
 /// Resolves a STEP `CONICAL_SURFACE` (shifting apex cleanly when ISO `radius_at_origin > 0`).
 fn resolve_conical_surface(
     entities: &HashMap<usize, StepEntity>,
     entity: &StepEntity,
+    units: &StepUnits,
+    tf: RigidTf,
 ) -> Option<Cone> {
     let args = entity.find_part("CONICAL_SURFACE")?;
     let ax_id = args.get(1)?.as_ref()?;
-    let r0 = args.get(2)?.as_f64()?;
-    let half_angle = args.get(3)?.as_f64()?;
-    let mut ax = resolve_axis3(entities, ax_id)?;
+    let r0 = args.get(2)?.as_f64()? * units.length_scale_to_mm;
+    let half_angle = args.get(3)?.as_f64()? * units.angle_to_rad;
+    let mut ax = tf.apply_axis(resolve_axis3(entities, ax_id, units.length_scale_to_mm)?);
     if r0 > 0.0 && half_angle.tan().abs() > 1e-9 {
         ax.origin -= ax.z_axis * (r0 / half_angle.tan());
     }
@@ -617,21 +1340,25 @@ fn resolve_conical_surface(
 fn resolve_toroidal_surface(
     entities: &HashMap<usize, StepEntity>,
     entity: &StepEntity,
+    scale: f64,
+    tf: RigidTf,
 ) -> Option<Torus> {
     let args = entity.find_part("TOROIDAL_SURFACE")?;
     let ax_id = args.get(1)?.as_ref()?;
-    let major_r = args.get(2)?.as_f64()?;
-    let minor_r = args.get(3)?.as_f64()?;
-    let ax = resolve_axis3(entities, ax_id)?;
+    let major_r = args.get(2)?.as_f64()? * scale;
+    let minor_r = args.get(3)?.as_f64()? * scale;
+    let ax = tf.apply_axis(resolve_axis3(entities, ax_id, scale)?);
     Torus::with_frame(ax, major_r, minor_r).ok()
 }
 
 /// Extracts ordered 3D boundary points of an `EDGE_LOOP` (supporting `LINE`, `CIRCLE`,
-/// `B_SPLINE_CURVE_WITH_KNOTS`, and `POLYLINE`).
+/// `ELLIPSE`, `B_SPLINE_CURVE*`, `TRIMMED_CURVE`, and `POLYLINE`).
 fn extract_edge_loop_3d(
     entities: &HashMap<usize, StepEntity>,
     loop_id: usize,
     bound_sense: bool,
+    scale: f64,
+    tf: RigidTf,
 ) -> Option<Vec<DVec3>> {
     let el_args = entities.get(&loop_id)?.find_part("EDGE_LOOP")?;
     let oe_list = el_args.get(1)?.as_list()?;
@@ -656,66 +1383,21 @@ fn extract_edge_loop_3d(
         let geom_id = ec_args.get(3).and_then(StepVal::as_ref);
         let ec_same_sense = ec_args.get(4).and_then(StepVal::as_bool).unwrap_or(true);
 
-        // Try curve geometry first (`B_SPLINE_CURVE_WITH_KNOTS`, `CIRCLE`, `POLYLINE`)
-        let mut edge_pts: Option<Vec<DVec3>> = None;
-        if let Some(gid) = geom_id
-            && let Some(g_ent) = entities.get(&gid)
-        {
-            if let Some(mut bsp_pts) = resolve_bspline_curve_points(entities, g_ent) {
-                if !ec_same_sense {
-                    bsp_pts.reverse();
-                }
-                if !oe_sense {
-                    bsp_pts.reverse();
-                }
-                edge_pts = Some(bsp_pts);
-            } else if let Some(circ_args) = g_ent.find_part("CIRCLE")
-                && let Some(ax_id) = circ_args.get(1).and_then(StepVal::as_ref)
-                && let Some(radius) = circ_args.get(2).and_then(StepVal::as_f64)
-                && radius > 1e-7
-                && let Some(ax) = resolve_axis3(entities, ax_id)
-            {
-                let p_s = start_vp
-                    .and_then(|vp| resolve_vertex_point(entities, vp))
-                    .unwrap_or(ax.origin + ax.x_axis * radius);
-                let p_e = end_vp
-                    .and_then(|vp| resolve_vertex_point(entities, vp))
-                    .unwrap_or(p_s);
-                let ds = p_s - ax.origin;
-                let a0 = ds.dot(ax.y_axis).atan2(ds.dot(ax.x_axis));
-                let sweep = if start_vp == end_vp || (p_s - p_e).length() < 1e-6 {
-                    if ec_same_sense {
-                        std::f64::consts::TAU
-                    } else {
-                        -std::f64::consts::TAU
-                    }
-                } else {
-                    let de = p_e - ax.origin;
-                    let a1 = de.dot(ax.y_axis).atan2(de.dot(ax.x_axis));
-                    let mut d = a1 - a0;
-                    if ec_same_sense {
-                        while d <= 1e-6 {
-                            d += std::f64::consts::TAU;
-                        }
-                    } else {
-                        while d >= -1e-6 {
-                            d -= std::f64::consts::TAU;
-                        }
-                    }
-                    d
-                };
-                let n_div = ((sweep.abs() / std::f64::consts::TAU * 24.0).round() as usize).clamp(4, 32);
-                let mut cpts = Vec::with_capacity(n_div + 1);
-                for k in 0..=n_div {
-                    let ang = a0 + sweep * (k as f64) / (n_div as f64);
-                    cpts.push(ax.origin + (ax.x_axis * ang.cos() + ax.y_axis * ang.sin()) * radius);
-                }
-                if !oe_sense {
-                    cpts.reverse();
-                }
-                edge_pts = Some(cpts);
+        let edge_pts = geom_id.and_then(|gid| {
+            let mut ep = sample_edge_curve_geom_3d(
+                entities,
+                gid,
+                start_vp,
+                end_vp,
+                ec_same_sense,
+                scale,
+                tf,
+            )?;
+            if !oe_sense {
+                ep.reverse();
             }
-        }
+            Some(ep)
+        });
 
         if let Some(ep) = edge_pts {
             for p in ep {
@@ -725,7 +1407,7 @@ fn extract_edge_loop_3d(
             }
         } else {
             let chosen_vp = if oe_sense { start_vp } else { end_vp };
-            if let Some(pt) = chosen_vp.and_then(|vp| resolve_vertex_point(entities, vp))
+            if let Some(pt) = chosen_vp.and_then(|vp| resolve_vertex_point(entities, vp, scale, tf))
                 && pts.last().is_none_or(|&q| (pt - q).length() > 1e-9)
             {
                 pts.push(pt);
@@ -812,20 +1494,27 @@ fn project_point_onto_nurbs(nurbs: &NurbsSurface, target: DVec3, hint: Option<DV
     newton_from(best_uv.x, best_uv.y).0
 }
 
-/// Reconstructs a single STEP `ADVANCED_FACE` (planar, analytic curved, or rational NURBS,
-/// with outer AND inner hole loops) into `TrimmedBRep`.
+/// Reconstructs a single STEP `ADVANCED_FACE` or `FACE_SURFACE` (planar, analytic curved, or
+/// rational NURBS, with outer AND inner hole loops, plus seamless 2-cap-loop cylinders/cones)
+/// into `TrimmedBRep`.
 fn reconstruct_trimmed_face(
     entities: &HashMap<usize, StepEntity>,
     af_id: usize,
+    units: &StepUnits,
+    tf: RigidTf,
     tbrep: &mut TrimmedBRep,
 ) -> Option<TrimmedFaceId> {
-    let af_args = entities.get(&af_id)?.find_part("ADVANCED_FACE")?;
+    let ent = entities.get(&af_id)?;
+    let af_args = ent
+        .find_part("ADVANCED_FACE")
+        .or_else(|| ent.find_part("FACE_SURFACE"))?;
     let bounds = af_args.get(1)?.as_list()?;
     let surf_id = af_args.get(2)?.as_ref()?;
     let same_sense = af_args.get(3).and_then(StepVal::as_bool).unwrap_or(true);
     let surf_ent = entities.get(&surf_id)?;
+    let scale = units.length_scale_to_mm;
 
-    // Extract outer and inner 3D loops
+    // Extract outer and inner 3D loops (skipping pole VERTEX_LOOP bounds gracefully)
     let mut explicit_outer: Option<Vec<DVec3>> = None;
     let mut other_loops: Vec<Vec<DVec3>> = Vec::new();
     for b_ref in bounds {
@@ -846,7 +1535,7 @@ fn reconstruct_trimmed_face(
             continue;
         };
         let bound_sense = b_args.get(2).and_then(StepVal::as_bool).unwrap_or(true);
-        if let Some(pts) = extract_edge_loop_3d(entities, loop_id, bound_sense) {
+        if let Some(pts) = extract_edge_loop_3d(entities, loop_id, bound_sense, scale, tf) {
             if is_outer && explicit_outer.is_none() {
                 explicit_outer = Some(pts);
             } else {
@@ -892,7 +1581,7 @@ fn reconstruct_trimmed_face(
     // Match underlying surface geometry and project 3D loops cleanly into surface UV space
     let (surf_geom, outer_uv, inners_uv) = if let Some(p_args) = surf_ent.find_part("PLANE") {
         let ax_id = p_args.get(1)?.as_ref()?;
-        let ax = resolve_axis3(entities, ax_id)?;
+        let ax = tf.apply_axis(resolve_axis3(entities, ax_id, scale)?);
         let proj = |pts: &[DVec3]| -> Vec<DVec2> {
             pts.iter()
                 .map(|&p| {
@@ -917,105 +1606,209 @@ fn reconstruct_trimmed_face(
         (SurfaceGeom::Plane(plane), o_uv, i_uvs)
     } else if let Some(c_args) = surf_ent.find_part("CYLINDRICAL_SURFACE") {
         let ax_id = c_args.get(1)?.as_ref()?;
-        let radius = c_args.get(2)?.as_f64()?;
-        let ax0 = resolve_axis3(entities, ax_id)?;
-        let mut us: Vec<f64> = outer_3d
-            .iter()
-            .map(|&p| {
-                let d = p - ax0.origin;
-                d.dot(ax0.y_axis)
-                    .atan2(d.dot(ax0.x_axis))
-                    .rem_euclid(std::f64::consts::TAU)
-            })
-            .collect();
-        unwrap_angles(&mut us);
-        let u_min = us.iter().copied().fold(f64::INFINITY, f64::min);
+        let radius = c_args.get(2)?.as_f64()? * scale;
+        let ax0 = tf.apply_axis(resolve_axis3(entities, ax_id, scale)?);
         let vs: Vec<f64> = outer_3d
             .iter()
             .map(|&p| (p - ax0.origin).dot(ax0.z_axis))
             .collect();
-        let v_min = vs.iter().copied().fold(f64::INFINITY, f64::min);
-        let v_max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let ov_min = vs.iter().copied().fold(f64::INFINITY, f64::min);
+        let ov_max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
 
-        let mut ax = rotate_axis_xy(ax0, u_min);
-        ax.origin += ax.z_axis * v_min;
-        let height = (v_max - v_min).max(1e-3);
-        let cyl = Cylinder::with_frame(ax, radius, height).ok()?;
-
-        let o_uv: Vec<DVec2> = us
-            .iter()
-            .zip(vs.iter())
-            .map(|(&u, &v)| DVec2::new(u - u_min, v - v_min))
-            .collect();
-        let i_uvs: Vec<Vec<DVec2>> = inners_3d
-            .iter()
-            .map(|lp| {
-                let mut iu: Vec<f64> = lp
-                    .iter()
-                    .map(|&p| {
-                        let d = p - ax.origin;
-                        d.dot(ax.y_axis)
-                            .atan2(d.dot(ax.x_axis))
-                            .rem_euclid(std::f64::consts::TAU)
-                    })
-                    .collect();
-                unwrap_angles(&mut iu);
-                lp.iter()
-                    .enumerate()
-                    .map(|(k, &p)| DVec2::new(iu[k], (p - ax.origin).dot(ax.z_axis)))
-                    .collect()
+        // Detect SolidWorks / OpenCASCADE seam-less 2-cap-loop full-360° cylinder faces
+        // (two horizontal circular loops at z=v0 and z=v1 with no vertical seam edge).
+        let cap_band = if (ov_max - ov_min).abs() < 1e-4 && !inners_3d.is_empty() {
+            inners_3d.iter().enumerate().find_map(|(idx, lp)| {
+                let lvs: Vec<f64> = lp.iter().map(|&p| (p - ax0.origin).dot(ax0.z_axis)).collect();
+                let lv_min = lvs.iter().copied().fold(f64::INFINITY, f64::min);
+                let lv_max = lvs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                if (lv_max - lv_min).abs() < 1e-4 && (lv_min - ov_min).abs() > 1e-4 {
+                    Some((idx, ov_min.min(lv_min), ov_max.max(lv_max)))
+                } else {
+                    None
+                }
             })
-            .collect();
-        (SurfaceGeom::Cylinder(cyl), o_uv, i_uvs)
-    } else if let Some(cone0) = resolve_conical_surface(entities, surf_ent) {
+        } else {
+            None
+        };
+
+        if let Some((cap_idx, v_lo, v_hi)) = cap_band {
+            let mut ax = ax0;
+            ax.origin += ax.z_axis * v_lo;
+            let height = (v_hi - v_lo).max(1e-3);
+            let cyl = Cylinder::with_frame(ax, radius, height).ok()?;
+            let o_uv = vec![
+                DVec2::new(0.0, 0.0),
+                DVec2::new(std::f64::consts::TAU, 0.0),
+                DVec2::new(std::f64::consts::TAU, height),
+                DVec2::new(0.0, height),
+            ];
+            let i_uvs: Vec<Vec<DVec2>> = inners_3d
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| k != cap_idx)
+                .map(|(_, lp)| {
+                    let mut iu: Vec<f64> = lp
+                        .iter()
+                        .map(|&p| {
+                            let d = p - ax.origin;
+                            d.dot(ax.y_axis)
+                                .atan2(d.dot(ax.x_axis))
+                                .rem_euclid(std::f64::consts::TAU)
+                        })
+                        .collect();
+                    unwrap_angles(&mut iu);
+                    lp.iter()
+                        .enumerate()
+                        .map(|(k, &p)| DVec2::new(iu[k], (p - ax.origin).dot(ax.z_axis)))
+                        .collect()
+                })
+                .collect();
+            (SurfaceGeom::Cylinder(cyl), o_uv, i_uvs)
+        } else {
+            let mut us: Vec<f64> = outer_3d
+                .iter()
+                .map(|&p| {
+                    let d = p - ax0.origin;
+                    d.dot(ax0.y_axis)
+                        .atan2(d.dot(ax0.x_axis))
+                        .rem_euclid(std::f64::consts::TAU)
+                })
+                .collect();
+            unwrap_angles(&mut us);
+            let u_min = us.iter().copied().fold(f64::INFINITY, f64::min);
+
+            let mut ax = rotate_axis_xy(ax0, u_min);
+            ax.origin += ax.z_axis * ov_min;
+            let height = (ov_max - ov_min).max(1e-3);
+            let cyl = Cylinder::with_frame(ax, radius, height).ok()?;
+
+            let o_uv: Vec<DVec2> = us
+                .iter()
+                .zip(vs.iter())
+                .map(|(&u, &v)| DVec2::new(u - u_min, v - ov_min))
+                .collect();
+            let i_uvs: Vec<Vec<DVec2>> = inners_3d
+                .iter()
+                .map(|lp| {
+                    let mut iu: Vec<f64> = lp
+                        .iter()
+                        .map(|&p| {
+                            let d = p - ax.origin;
+                            d.dot(ax.y_axis)
+                                .atan2(d.dot(ax.x_axis))
+                                .rem_euclid(std::f64::consts::TAU)
+                        })
+                        .collect();
+                    unwrap_angles(&mut iu);
+                    lp.iter()
+                        .enumerate()
+                        .map(|(k, &p)| DVec2::new(iu[k], (p - ax.origin).dot(ax.z_axis)))
+                        .collect()
+                })
+                .collect();
+            (SurfaceGeom::Cylinder(cyl), o_uv, i_uvs)
+        }
+    } else if let Some(cone0) = resolve_conical_surface(entities, surf_ent, units, tf) {
         let ax0 = cone0.frame;
-        let mut us: Vec<f64> = outer_3d
-            .iter()
-            .map(|&p| {
-                let d = p - ax0.origin;
-                d.dot(ax0.y_axis)
-                    .atan2(d.dot(ax0.x_axis))
-                    .rem_euclid(std::f64::consts::TAU)
-            })
-            .collect();
-        unwrap_angles(&mut us);
-        let u_min = us.iter().copied().fold(f64::INFINITY, f64::min);
         let vs: Vec<f64> = outer_3d
             .iter()
             .map(|&p| (p - ax0.origin).dot(ax0.z_axis))
             .collect();
-        let v_max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max).max(1e-3);
-        let ax = rotate_axis_xy(ax0, u_min);
-        let cone = Cone::with_frame(ax, cone0.half_angle, v_max).ok()?;
-        let o_uv: Vec<DVec2> = us
-            .iter()
-            .zip(vs.iter())
-            .map(|(&u, &v)| DVec2::new(u - u_min, v))
-            .collect();
-        let i_uvs: Vec<Vec<DVec2>> = inners_3d
-            .iter()
-            .map(|lp| {
-                let mut iu: Vec<f64> = lp
-                    .iter()
-                    .map(|&p| {
-                        let d = p - ax.origin;
-                        d.dot(ax.y_axis)
-                            .atan2(d.dot(ax.x_axis))
-                            .rem_euclid(std::f64::consts::TAU)
-                    })
-                    .collect();
-                unwrap_angles(&mut iu);
-                lp.iter()
-                    .enumerate()
-                    .map(|(k, &p)| DVec2::new(iu[k], (p - ax.origin).dot(ax.z_axis)))
-                    .collect()
+        let ov_min = vs.iter().copied().fold(f64::INFINITY, f64::min);
+        let ov_max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+        // Detect seam-less 2-cap-loop full-360° frustum cone faces
+        let cap_band = if (ov_max - ov_min).abs() < 1e-4 && !inners_3d.is_empty() {
+            inners_3d.iter().enumerate().find_map(|(idx, lp)| {
+                let lvs: Vec<f64> = lp.iter().map(|&p| (p - ax0.origin).dot(ax0.z_axis)).collect();
+                let lv_min = lvs.iter().copied().fold(f64::INFINITY, f64::min);
+                let lv_max = lvs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                if (lv_max - lv_min).abs() < 1e-4 && (lv_min - ov_min).abs() > 1e-4 {
+                    Some((idx, ov_min.min(lv_min), ov_max.max(lv_max)))
+                } else {
+                    None
+                }
             })
-            .collect();
-        (SurfaceGeom::Cone(cone), o_uv, i_uvs)
+        } else {
+            None
+        };
+
+        if let Some((cap_idx, v_lo, v_hi)) = cap_band {
+            let cone = Cone::with_frame(ax0, cone0.half_angle, v_hi.max(1e-3)).ok()?;
+            let o_uv = vec![
+                DVec2::new(0.0, v_lo),
+                DVec2::new(std::f64::consts::TAU, v_lo),
+                DVec2::new(std::f64::consts::TAU, v_hi),
+                DVec2::new(0.0, v_hi),
+            ];
+            let i_uvs: Vec<Vec<DVec2>> = inners_3d
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| k != cap_idx)
+                .map(|(_, lp)| {
+                    let mut iu: Vec<f64> = lp
+                        .iter()
+                        .map(|&p| {
+                            let d = p - ax0.origin;
+                            d.dot(ax0.y_axis)
+                                .atan2(d.dot(ax0.x_axis))
+                                .rem_euclid(std::f64::consts::TAU)
+                        })
+                        .collect();
+                    unwrap_angles(&mut iu);
+                    lp.iter()
+                        .enumerate()
+                        .map(|(k, &p)| DVec2::new(iu[k], (p - ax0.origin).dot(ax0.z_axis)))
+                        .collect()
+                })
+                .collect();
+            (SurfaceGeom::Cone(cone), o_uv, i_uvs)
+        } else {
+            let mut us: Vec<f64> = outer_3d
+                .iter()
+                .map(|&p| {
+                    let d = p - ax0.origin;
+                    d.dot(ax0.y_axis)
+                        .atan2(d.dot(ax0.x_axis))
+                        .rem_euclid(std::f64::consts::TAU)
+                })
+                .collect();
+            unwrap_angles(&mut us);
+            let u_min = us.iter().copied().fold(f64::INFINITY, f64::min);
+            let v_max = ov_max.max(1e-3);
+            let ax = rotate_axis_xy(ax0, u_min);
+            let cone = Cone::with_frame(ax, cone0.half_angle, v_max).ok()?;
+            let o_uv: Vec<DVec2> = us
+                .iter()
+                .zip(vs.iter())
+                .map(|(&u, &v)| DVec2::new(u - u_min, v))
+                .collect();
+            let i_uvs: Vec<Vec<DVec2>> = inners_3d
+                .iter()
+                .map(|lp| {
+                    let mut iu: Vec<f64> = lp
+                        .iter()
+                        .map(|&p| {
+                            let d = p - ax.origin;
+                            d.dot(ax.y_axis)
+                                .atan2(d.dot(ax.x_axis))
+                                .rem_euclid(std::f64::consts::TAU)
+                        })
+                        .collect();
+                    unwrap_angles(&mut iu);
+                    lp.iter()
+                        .enumerate()
+                        .map(|(k, &p)| DVec2::new(iu[k], (p - ax.origin).dot(ax.z_axis)))
+                        .collect()
+                })
+                .collect();
+            (SurfaceGeom::Cone(cone), o_uv, i_uvs)
+        }
     } else if let Some(s_args) = surf_ent.find_part("SPHERICAL_SURFACE") {
         let ax_id = s_args.get(1)?.as_ref()?;
-        let radius = s_args.get(2)?.as_f64()?;
-        let ax0 = resolve_axis3(entities, ax_id)?;
+        let radius = s_args.get(2)?.as_f64()? * scale;
+        let ax0 = tf.apply_axis(resolve_axis3(entities, ax_id, scale)?);
         let mut us: Vec<f64> = outer_3d
             .iter()
             .map(|&p| {
@@ -1060,7 +1853,7 @@ fn reconstruct_trimmed_face(
             })
             .collect();
         (SurfaceGeom::Sphere(sph), o_uv, i_uvs)
-    } else if let Some(tor0) = resolve_toroidal_surface(entities, surf_ent) {
+    } else if let Some(tor0) = resolve_toroidal_surface(entities, surf_ent, scale, tf) {
         let ax0 = tor0.frame;
         let big_r = tor0.major_radius;
         let mut us: Vec<f64> = outer_3d
@@ -1097,9 +1890,38 @@ fn reconstruct_trimmed_face(
             .zip(vs.iter())
             .map(|(&u, &v)| DVec2::new(u - u_min, v + v_shift))
             .collect();
-        (SurfaceGeom::Torus(tor), o_uv, Vec::new())
+        let i_uvs: Vec<Vec<DVec2>> = inners_3d
+            .iter()
+            .map(|lp| {
+                let mut iu: Vec<f64> = lp
+                    .iter()
+                    .map(|&p| {
+                        let d = p - ax.origin;
+                        d.dot(ax.y_axis)
+                            .atan2(d.dot(ax.x_axis))
+                            .rem_euclid(std::f64::consts::TAU)
+                    })
+                    .collect();
+                let mut iv: Vec<f64> = lp
+                    .iter()
+                    .map(|&p| {
+                        let d = p - ax.origin;
+                        let r_xy = d.dot(ax.x_axis).hypot(d.dot(ax.y_axis));
+                        let lz = d.dot(ax.z_axis);
+                        lz.atan2(r_xy - big_r).rem_euclid(std::f64::consts::TAU)
+                    })
+                    .collect();
+                unwrap_angles(&mut iu);
+                unwrap_angles(&mut iv);
+                iu.into_iter()
+                    .zip(iv)
+                    .map(|(u, v)| DVec2::new(u, v + v_shift))
+                    .collect()
+            })
+            .collect();
+        (SurfaceGeom::Torus(tor), o_uv, i_uvs)
     } else {
-        let nurbs = resolve_bspline_surface(entities, surf_ent)?;
+        let nurbs = resolve_bspline_surface(entities, surf_ent, scale, tf)?;
         let proj_loop = |pts: &[DVec3]| -> Vec<DVec2> {
             let mut out = Vec::with_capacity(pts.len());
             let mut prev = None;
@@ -1127,17 +1949,209 @@ fn reconstruct_trimmed_face(
     ))
 }
 
+/// Resolves all shell IDs (`CLOSED_SHELL`, `OPEN_SHELL`, `ORIENTED_CLOSED_SHELL`) referenced
+/// by a solid or surface-model entity (`MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`,
+/// `SHELL_BASED_SURFACE_MODEL`, `FACE_BASED_SURFACE_MODEL`).
+fn collect_shell_face_ids(entities: &HashMap<usize, StepEntity>, shell_id: usize) -> Vec<usize> {
+    let Some(ent) = entities.get(&shell_id) else {
+        return Vec::new();
+    };
+    if let Some(ocs) = ent.find_part("ORIENTED_CLOSED_SHELL")
+        && let Some(inner_id) = ocs.get(2).and_then(StepVal::as_ref)
+    {
+        return collect_shell_face_ids(entities, inner_id);
+    }
+    let list_opt = ent
+        .find_part("CLOSED_SHELL")
+        .or_else(|| ent.find_part("OPEN_SHELL"))
+        .or_else(|| ent.find_part("CONNECTED_FACE_SET"))
+        .and_then(|args| args.get(1))
+        .and_then(StepVal::as_list);
+    let Some(list) = list_opt else {
+        return Vec::new();
+    };
+    list.iter().filter_map(StepVal::as_ref).collect()
+}
+
+/// Resolves assembly-level placement transforms (`ITEM_DEFINED_TRANSFORMATION` via
+/// `REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION`, and `MAPPED_ITEM` -> `REPRESENTATION_MAP`)
+/// into a list of `(solid_or_shell_item_id, world_transform)` placements.
+fn collect_assembly_item_placements(
+    entities: &HashMap<usize, StepEntity>,
+    sorted_ids: &[usize],
+    scale: f64,
+) -> HashMap<usize, Vec<RigidTf>> {
+    // 1. Collect shape representations and their direct item lists
+    let mut rep_items: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &id in sorted_ids {
+        let ent = &entities[&id];
+        let items_args = ent
+            .find_part("ADVANCED_BREP_SHAPE_REPRESENTATION")
+            .or_else(|| ent.find_part("MANIFOLD_SURFACE_SHAPE_REPRESENTATION"))
+            .or_else(|| ent.find_part("SHAPE_REPRESENTATION"));
+        if let Some(args) = items_args
+            && let Some(list) = args.get(1).and_then(StepVal::as_list)
+        {
+            rep_items.insert(id, list.iter().filter_map(StepVal::as_ref).collect());
+        }
+    }
+
+    // 2. Build directed edges parent_rep -> (child_rep, RigidTf)
+    let mut rep_edges: HashMap<usize, Vec<(usize, RigidTf)>> = HashMap::new();
+    let mut child_reps = std::collections::HashSet::new();
+
+    // 2a. MAPPED_ITEM(#mapping_source_rep_map, #mapping_target_axis) inside any rep
+    for (&rep_id, items) in &rep_items {
+        for &item_id in items {
+            let Some(mi) = entities.get(&item_id).and_then(|e| e.find_part("MAPPED_ITEM")) else {
+                continue;
+            };
+            let Some(map_id) = mi.get(1).and_then(StepVal::as_ref) else {
+                continue;
+            };
+            let Some(to_ax_id) = mi.get(2).and_then(StepVal::as_ref) else {
+                continue;
+            };
+            let Some(rm) = entities
+                .get(&map_id)
+                .and_then(|e| e.find_part("REPRESENTATION_MAP"))
+            else {
+                continue;
+            };
+            let Some(from_ax_id) = rm.first().and_then(StepVal::as_ref) else {
+                continue;
+            };
+            let Some(mapped_rep_id) = rm.get(1).and_then(StepVal::as_ref) else {
+                continue;
+            };
+            if let (Some(from_ax), Some(to_ax)) = (
+                resolve_axis3(entities, from_ax_id, scale),
+                resolve_axis3(entities, to_ax_id, scale),
+            ) {
+                let tf = RigidTf::from_axis_to_axis(from_ax, to_ax);
+                rep_edges.entry(rep_id).or_default().push((mapped_rep_id, tf));
+                child_reps.insert(mapped_rep_id);
+            }
+        }
+    }
+
+    // 2b. REPRESENTATION_RELATIONSHIP + REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION -> ITEM_DEFINED_TRANSFORMATION
+    for &id in sorted_ids {
+        let ent = &entities[&id];
+        let rr_opt = ent
+            .find_part("REPRESENTATION_RELATIONSHIP")
+            .or_else(|| ent.find_part("SHAPE_REPRESENTATION_RELATIONSHIP"));
+        let rrt_opt = ent.find_part("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION");
+        let (rep_a, rep_b, xform_id) = if let (Some(rr), Some(rrt)) = (rr_opt, rrt_opt) {
+            let Some(ra) = rr.get(2).and_then(StepVal::as_ref) else {
+                continue;
+            };
+            let Some(rb) = rr.get(3).and_then(StepVal::as_ref) else {
+                continue;
+            };
+            let Some(xf) = rrt.first().and_then(StepVal::as_ref) else {
+                continue;
+            };
+            (ra, rb, xf)
+        } else if let Some(rrt) = rrt_opt
+            && rrt.len() >= 5
+        {
+            let Some(ra) = rrt.get(2).and_then(StepVal::as_ref) else {
+                continue;
+            };
+            let Some(rb) = rrt.get(3).and_then(StepVal::as_ref) else {
+                continue;
+            };
+            let Some(xf) = rrt.get(4).and_then(StepVal::as_ref) else {
+                continue;
+            };
+            (ra, rb, xf)
+        } else {
+            continue;
+        };
+        let Some(idt) = entities
+            .get(&xform_id)
+            .and_then(|e| e.find_part("ITEM_DEFINED_TRANSFORMATION"))
+        else {
+            continue;
+        };
+        let Some(from_ax_id) = idt.get(2).and_then(StepVal::as_ref) else {
+            continue;
+        };
+        let Some(to_ax_id) = idt.get(3).and_then(StepVal::as_ref) else {
+            continue;
+        };
+        if let (Some(from_ax), Some(to_ax)) = (
+            resolve_axis3(entities, from_ax_id, scale),
+            resolve_axis3(entities, to_ax_id, scale),
+        ) {
+            // In ISO 10303-43, rep_1 is the child/component rep placed into parent/assembly rep_2
+            // (transform maps rep_1's from_ax onto rep_2's to_ax).
+            let tf = RigidTf::from_axis_to_axis(from_ax, to_ax);
+            rep_edges.entry(rep_b).or_default().push((rep_a, tf));
+            child_reps.insert(rep_a);
+        }
+    }
+
+    if rep_edges.is_empty() {
+        return HashMap::new();
+    }
+
+    // 3. Propagate world transforms from top-level assembly roots down to leaf geometric items
+    let mut item_tfs: HashMap<usize, Vec<RigidTf>> = HashMap::new();
+    let mut roots: Vec<usize> = rep_edges
+        .keys()
+        .copied()
+        .filter(|r| !child_reps.contains(r))
+        .collect();
+    roots.sort_unstable();
+    if roots.is_empty() {
+        roots = rep_edges.keys().copied().collect();
+        roots.sort_unstable();
+    }
+
+    fn walk_rep(
+        rep_id: usize,
+        cur_tf: RigidTf,
+        depth: usize,
+        rep_items: &HashMap<usize, Vec<usize>>,
+        rep_edges: &HashMap<usize, Vec<(usize, RigidTf)>>,
+        item_tfs: &mut HashMap<usize, Vec<RigidTf>>,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        if let Some(items) = rep_items.get(&rep_id) {
+            for &iid in items {
+                item_tfs.entry(iid).or_default().push(cur_tf);
+            }
+        }
+        if let Some(children) = rep_edges.get(&rep_id) {
+            for &(child_rep, child_tf) in children {
+                let next_tf = cur_tf.compose(child_tf);
+                walk_rep(child_rep, next_tf, depth + 1, rep_items, rep_edges, item_tfs);
+            }
+        }
+    }
+
+    for root in roots {
+        walk_rep(root, RigidTf::IDENTITY, 0, &rep_items, &rep_edges, &mut item_tfs);
+    }
+    item_tfs
+}
+
 /// Parses and reconstructs geometry and manifold solids from an ISO 10303-21 STEP AP242 string.
 pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImportError> {
-    let data_pos = step_text
-        .find("DATA;")
-        .ok_or(StepImportError::MissingDataSection)?;
-    let data_slice = &step_text[data_pos + "DATA;".len()..];
+    let data_slice = find_data_section(step_text).ok_or(StepImportError::MissingDataSection)?;
     let mut parser = Parser::new(data_slice);
-    let entities = parser.parse_data_entities()?;
+    let (entities, skipped_entities) = parser.parse_data_entities()?;
 
     let mut sorted_ids: Vec<usize> = entities.keys().copied().collect();
     sorted_ids.sort_unstable();
+
+    let units = detect_step_units(&entities, &sorted_ids);
+    let scale = units.length_scale_to_mm;
+    let item_placements = collect_assembly_item_placements(&entities, &sorted_ids, scale);
 
     let mut product_name = None;
     let mut nurbs_surfaces = Vec::new();
@@ -1156,12 +2170,12 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
         {
             product_name = Some(name.to_string());
         }
-        if let Some(nurbs) = resolve_bspline_surface(&entities, ent) {
+        if let Some(nurbs) = resolve_bspline_surface(&entities, ent, scale, RigidTf::IDENTITY) {
             nurbs_surfaces.push(nurbs);
         }
         if let Some(args) = ent.find_part("PLANE")
             && let Some(ax_id) = args.get(1).and_then(StepVal::as_ref)
-            && let Some(ax) = resolve_axis3(&entities, ax_id)
+            && let Some(ax) = resolve_axis3(&entities, ax_id, scale)
         {
             planes.push(Plane {
                 origin: ax.origin,
@@ -1174,44 +2188,113 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
         if let Some(args) = ent.find_part("CYLINDRICAL_SURFACE")
             && let Some(ax_id) = args.get(1).and_then(StepVal::as_ref)
             && let Some(r) = args.get(2).and_then(StepVal::as_f64)
-            && let Some(ax) = resolve_axis3(&entities, ax_id)
-            && let Ok(cyl) = Cylinder::with_frame(ax, r, 1.0)
+            && let Some(ax) = resolve_axis3(&entities, ax_id, scale)
+            && let Ok(cyl) = Cylinder::with_frame(ax, r * scale, 1.0)
         {
             cylinders.push(cyl);
         }
         if let Some(args) = ent.find_part("SPHERICAL_SURFACE")
             && let Some(ax_id) = args.get(1).and_then(StepVal::as_ref)
             && let Some(r) = args.get(2).and_then(StepVal::as_f64)
-            && let Some(ax) = resolve_axis3(&entities, ax_id)
-            && let Ok(sph) = Sphere::with_frame(ax, r)
+            && let Some(ax) = resolve_axis3(&entities, ax_id, scale)
+            && let Ok(sph) = Sphere::with_frame(ax, r * scale)
         {
             spheres.push(sph);
         }
-        if let Some(cone) = resolve_conical_surface(&entities, ent) {
+        if let Some(cone) = resolve_conical_surface(&entities, ent, &units, RigidTf::IDENTITY) {
             cones.push(cone);
         }
-        if let Some(tor) = resolve_toroidal_surface(&entities, ent) {
+        if let Some(tor) = resolve_toroidal_surface(&entities, ent, scale, RigidTf::IDENTITY) {
             tori.push(tor);
         }
     }
 
-    // Reconstruct ALL hybrid analytic/NURBS `ADVANCED_FACE` entities from `CLOSED_SHELL`
-    // and `OPEN_SHELL` shells into exact `TrimmedBRep`!
-    let mut trimmed_brep = TrimmedBRep::new();
-    let mut trimmed_faces = Vec::new();
-    let mut seen_af = std::collections::HashSet::new();
+    // Collect solid / surface-model bodies with their shell face lists & assembly placement transforms
+    let mut solid_jobs: Vec<(usize, Vec<usize>, RigidTf)> = Vec::new();
+    let mut owned_shells = std::collections::HashSet::new();
+    let mut assembly_instances = 0usize;
+
     for &id in &sorted_ids {
         let ent = &entities[&id];
-        let af_list = ent
-            .find_part("CLOSED_SHELL")
-            .or_else(|| ent.find_part("OPEN_SHELL"))
-            .and_then(|args| args.get(1))
-            .and_then(StepVal::as_list);
-        if let Some(list) = af_list {
-            for af_ref in list {
-                if let Some(af_id) = af_ref.as_ref()
-                    && seen_af.insert(af_id)
-                    && let Some(tfid) = reconstruct_trimmed_face(&entities, af_id, &mut trimmed_brep)
+        let mut face_ids: Vec<usize> = Vec::new();
+        if let Some(msb) = ent.find_part("MANIFOLD_SOLID_BREP")
+            && let Some(shell_id) = msb.get(1).and_then(StepVal::as_ref)
+        {
+            owned_shells.insert(shell_id);
+            face_ids.extend(collect_shell_face_ids(&entities, shell_id));
+        } else if let Some(bwv) = ent.find_part("BREP_WITH_VOIDS") {
+            if let Some(outer_sh) = bwv.get(1).and_then(StepVal::as_ref) {
+                owned_shells.insert(outer_sh);
+                face_ids.extend(collect_shell_face_ids(&entities, outer_sh));
+            }
+            if let Some(voids) = bwv.get(2).and_then(StepVal::as_list) {
+                for vref in voids {
+                    if let Some(vsh) = vref.as_ref() {
+                        owned_shells.insert(vsh);
+                        face_ids.extend(collect_shell_face_ids(&entities, vsh));
+                    }
+                }
+            }
+        } else if let Some(sbsm) = ent
+            .find_part("SHELL_BASED_SURFACE_MODEL")
+            .or_else(|| ent.find_part("FACE_BASED_SURFACE_MODEL"))
+            && let Some(shells) = sbsm.get(1).and_then(StepVal::as_list)
+        {
+            for sref in shells {
+                if let Some(sh) = sref.as_ref() {
+                    owned_shells.insert(sh);
+                    face_ids.extend(collect_shell_face_ids(&entities, sh));
+                }
+            }
+        }
+
+        if !face_ids.is_empty() {
+            if let Some(tfs) = item_placements.get(&id)
+                && !tfs.is_empty()
+            {
+                for &tf in tfs {
+                    if !tf.is_identity() || tfs.len() > 1 {
+                        assembly_instances += 1;
+                    }
+                    solid_jobs.push((id, face_ids.clone(), tf));
+                }
+            } else {
+                solid_jobs.push((id, face_ids, RigidTf::IDENTITY));
+            }
+        }
+    }
+
+    // Reconstruct ALL hybrid analytic/NURBS `ADVANCED_FACE`/`FACE_SURFACE` entities into `TrimmedBRep`!
+    let mut trimmed_brep = TrimmedBRep::new();
+    let mut trimmed_faces = Vec::new();
+    if !solid_jobs.is_empty() {
+        for (_id, face_ids, tf) in &solid_jobs {
+            for &af_id in face_ids {
+                if let Some(tfid) =
+                    reconstruct_trimmed_face(&entities, af_id, &units, *tf, &mut trimmed_brep)
+                {
+                    trimmed_faces.push(tfid);
+                }
+            }
+        }
+    }
+    // Also capture standalone `CLOSED_SHELL` / `OPEN_SHELL` entities not already inside a solid job
+    let mut seen_loose_af = std::collections::HashSet::new();
+    for &id in &sorted_ids {
+        if owned_shells.contains(&id) {
+            continue;
+        }
+        let ent = &entities[&id];
+        if ent.find_part("CLOSED_SHELL").is_some() || ent.find_part("OPEN_SHELL").is_some() {
+            for af_id in collect_shell_face_ids(&entities, id) {
+                if seen_loose_af.insert(af_id)
+                    && let Some(tfid) = reconstruct_trimmed_face(
+                        &entities,
+                        af_id,
+                        &units,
+                        RigidTf::IDENTITY,
+                        &mut trimmed_brep,
+                    )
                 {
                     trimmed_faces.push(tfid);
                 }
@@ -1219,11 +2302,10 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
         }
     }
 
-    // Reconstruct MANIFOLD_SOLID_BREP -> CLOSED_SHELL -> ADVANCED_FACE solids into `BRep`
+    // Reconstruct MANIFOLD_SOLID_BREP / BREP_WITH_VOIDS solids into `BRep` (with assembly instances
+    // and curved edge sampling for CIRCLE, ELLIPSE, B_SPLINE_CURVE*, POLYLINE!)
     let mut brep = BRep::new();
     let mut solids = Vec::new();
-    let mut vp_to_vid: HashMap<usize, VertexId> = HashMap::new();
-    let mut circle_edge_interior: HashMap<usize, Vec<VertexId>> = HashMap::new();
 
     let newell_normal = |pts: &[DVec3]| -> DVec3 {
         let mut n = DVec3::ZERO;
@@ -1241,26 +2323,26 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
         }
     };
 
-    for &id in &sorted_ids {
-        let Some(msb_args) = entities[&id].find_part("MANIFOLD_SOLID_BREP") else {
+    for (job_idx, (owner_id, face_ids, tf)) in solid_jobs.iter().enumerate() {
+        let owner_ent = &entities[owner_id];
+        if owner_ent.find_part("MANIFOLD_SOLID_BREP").is_none()
+            && owner_ent.find_part("BREP_WITH_VOIDS").is_none()
+        {
             continue;
-        };
-        let Some(shell_id) = msb_args.get(1).and_then(StepVal::as_ref) else {
-            continue;
-        };
-        let Some(shell_args) = entities.get(&shell_id).and_then(|e| e.find_part("CLOSED_SHELL")) else {
-            continue;
-        };
-        let Some(af_list) = shell_args.get(1).and_then(StepVal::as_list) else {
-            continue;
-        };
+        }
+        let mut vp_to_vid: HashMap<usize, VertexId> = HashMap::new();
+        let mut curved_edge_interior: HashMap<usize, Vec<VertexId>> = HashMap::new();
+        let _ = job_idx;
 
         let mut solid_faces = Vec::new();
-        for af_ref in af_list {
-            let Some(af_id) = af_ref.as_ref() else {
+        for &af_id in face_ids {
+            let Some(af_ent) = entities.get(&af_id) else {
                 continue;
             };
-            let Some(af_args) = entities.get(&af_id).and_then(|e| e.find_part("ADVANCED_FACE")) else {
+            let Some(af_args) = af_ent
+                .find_part("ADVANCED_FACE")
+                .or_else(|| af_ent.find_part("FACE_SURFACE"))
+            else {
                 continue;
             };
             let Some(bounds) = af_args.get(1).and_then(StepVal::as_list) else {
@@ -1276,11 +2358,10 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
                 .and_then(|se| se.find_part("PLANE"))
                 .and_then(|pa| pa.get(1))
                 .and_then(StepVal::as_ref)
-                .and_then(|ax| resolve_axis3(&entities, ax))
-                .map(|ax| ax.z_axis * if same_sense { 1.0 } else { -1.0 });
+                .and_then(|ax| resolve_axis3(&entities, ax, scale))
+                .map(|ax| tf.apply_axis(ax).z_axis * if same_sense { 1.0 } else { -1.0 });
 
-            // Extract ALL bounds: FACE_OUTER_BOUND + FACE_BOUND (supporting inner holes and
-            // CAD exporters that emit FACE_BOUND for outer boundaries too!)
+            // Extract ALL bounds: FACE_OUTER_BOUND + FACE_BOUND
             let mut explicit_outer: Option<Vec<VertexId>> = None;
             let mut other_loops: Vec<Vec<VertexId>> = Vec::new();
 
@@ -1332,62 +2413,42 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
                     let chosen_vp = if oe_sense { start_vp } else { end_vp };
                     if let Some(vp_id) = chosen_vp {
                         let vid = *vp_to_vid.entry(vp_id).or_insert_with(|| {
-                            let pt = resolve_vertex_point(&entities, vp_id).unwrap_or(DVec3::ZERO);
+                            let pt = resolve_vertex_point(&entities, vp_id, scale, *tf)
+                                .unwrap_or(DVec3::ZERO);
                             brep.vertices.insert(Vertex { point: pt })
                         });
                         loop_vids.push(vid);
                     }
 
-                    // Sample CIRCLE edge curves into shared interior vertices (cached per ec_id)
-                    if let (Some(svp), Some(evp), Some(gid)) = (start_vp, end_vp, ec_geom_id)
-                        && let Some(circ_args) = entities.get(&gid).and_then(|e| e.find_part("CIRCLE"))
-                        && let Some(ax_id) = circ_args.get(1).and_then(StepVal::as_ref)
-                        && let Some(radius) = circ_args.get(2).and_then(StepVal::as_f64)
-                        && radius > 1e-7
-                        && let Some(ax) = resolve_axis3(&entities, ax_id)
-                    {
-                        let interior = circle_edge_interior.entry(ec_id).or_insert_with(|| {
-                            let p_start = resolve_vertex_point(&entities, svp).unwrap_or(ax.origin + ax.x_axis * radius);
-                            let p_end = resolve_vertex_point(&entities, evp).unwrap_or(p_start);
-                            let ds = p_start - ax.origin;
-                            let a0 = ds.dot(ax.y_axis).atan2(ds.dot(ax.x_axis));
-                            let mut sweep = if svp == evp || (p_start - p_end).length() < 1e-6 {
-                                if ec_same_sense {
-                                    std::f64::consts::TAU
-                                } else {
-                                    -std::f64::consts::TAU
-                                }
-                            } else {
-                                let de = p_end - ax.origin;
-                                let a1 = de.dot(ax.y_axis).atan2(de.dot(ax.x_axis));
-                                let mut d = a1 - a0;
-                                if ec_same_sense {
-                                    while d <= 1e-6 {
-                                        d += std::f64::consts::TAU;
-                                    }
-                                } else {
-                                    while d >= -1e-6 {
-                                        d -= std::f64::consts::TAU;
-                                    }
-                                }
-                                d
+                    // Sample CIRCLE, ELLIPSE, B_SPLINE_CURVE*, POLYLINE edge curves into shared
+                    // interior vertices (cached per ec_id so adjacent faces stay 100% manifold!)
+                    if let Some(gid) = ec_geom_id {
+                        let interior = curved_edge_interior.entry(ec_id).or_insert_with(|| {
+                            let Some(pts) = sample_edge_curve_geom_3d(
+                                &entities,
+                                gid,
+                                start_vp,
+                                end_vp,
+                                ec_same_sense,
+                                scale,
+                                *tf,
+                            ) else {
+                                return Vec::new();
                             };
-                            if !sweep.is_finite() {
-                                sweep = std::f64::consts::TAU;
+                            if pts.len() <= 2 {
+                                return Vec::new();
                             }
-                            let n_div = ((sweep.abs() / std::f64::consts::TAU * 24.0).round() as usize).clamp(4, 24);
-                            let mut mids = Vec::with_capacity(n_div.saturating_sub(1));
-                            for k in 1..n_div {
-                                let ang = a0 + sweep * (k as f64) / (n_div as f64);
-                                let pt = ax.origin + (ax.x_axis * ang.cos() + ax.y_axis * ang.sin()) * radius;
-                                mids.push(brep.vertices.insert(Vertex { point: pt }));
-                            }
-                            mids
+                            pts[1..pts.len() - 1]
+                                .iter()
+                                .map(|&pt| brep.vertices.insert(Vertex { point: pt }))
+                                .collect()
                         });
-                        if oe_sense {
-                            loop_vids.extend(interior.iter().copied());
-                        } else {
-                            loop_vids.extend(interior.iter().rev().copied());
+                        if !interior.is_empty() {
+                            if oe_sense {
+                                loop_vids.extend(interior.iter().copied());
+                            } else {
+                                loop_vids.extend(interior.iter().rev().copied());
+                            }
                         }
                     }
                 }
@@ -1564,6 +2625,10 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
 
     Ok(StepImportResult {
         product_name,
+        unit_name: units.unit_name,
+        length_scale_to_mm: units.length_scale_to_mm,
+        assembly_instances,
+        skipped_entities,
         entity_count: entities.len(),
         nurbs_surfaces,
         planes,
@@ -1849,5 +2914,169 @@ END-ISO-10303-21;"#;
         assert_eq!(imp_tor.trimmed_faces.len(), 1);
         assert!((imp_tor.tori[0].major_radius - 2.0).abs() < 1e-9);
         assert!((imp_tor.tori[0].minor_radius - 0.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn step_reader_hardening_inch_units_seamless_cylinder_ellipse_swept_surfaces_and_assembly() {
+        use kernel_brep::{SolidOracle, TrimmedSolid, mesh_signed_volume, tessellate_trimmed_solid};
+
+        // 1. Inch-unit STEP file (CONVERSION_BASED_UNIT('INCH') + header 'DATA;' trap + malformed vendor PMI entity)
+        //    with a seam-less 2-cap-loop full-360° cylinder (classic SolidWorks / OpenCASCADE pattern)!
+        let step_inch_cyl = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Part exported from DATA; folder'),'2;1');
+FILE_NAME('spacer_1in.step','2026-12-20',(''),(''),'','','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+/* Leading comment before data section */
+data ;
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#2 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1);
+#3 = ( CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(*) );
+#4 = VENDOR_PMI_BLOB(@@@INVALID_SYNTAX_SHOULD_RECOVER@@@);
+#10 = CARTESIAN_POINT('',(0.,0.,0.));
+#11 = CARTESIAN_POINT('',(0.,0.,2.0));
+#12 = CARTESIAN_POINT('',(.5,0.,0.));
+#13 = CARTESIAN_POINT('',(.5,0.,2.0));
+#14 = DIRECTION('',(0.,0.,1.));
+#15 = DIRECTION('',(1.,0.,0.));
+#16 = AXIS2_PLACEMENT_3D('',#10,#14,#15);
+#17 = AXIS2_PLACEMENT_3D('',#11,#14,#15);
+#18 = CYLINDRICAL_SURFACE('',#16,.5);
+#19 = PLANE('',#16);
+#20 = PLANE('',#17);
+#21 = CIRCLE('',#16,.5);
+#22 = CIRCLE('',#17,.5);
+#23 = VERTEX_POINT('',#12);
+#24 = VERTEX_POINT('',#13);
+#25 = EDGE_CURVE('',#23,#23,#21,.T.);
+#26 = EDGE_CURVE('',#24,#24,#22,.T.);
+#27 = ORIENTED_EDGE('',*,*,#25,.T.);
+#28 = ORIENTED_EDGE('',*,*,#26,.T.);
+#29 = ORIENTED_EDGE('',*,*,#25,.F.);
+#30 = EDGE_LOOP('',(#27));
+#31 = EDGE_LOOP('',(#28));
+#32 = EDGE_LOOP('',(#29));
+#33 = FACE_BOUND('',#30,.T.);
+#34 = FACE_BOUND('',#31,.T.);
+#35 = ADVANCED_FACE('',(#33,#34),#18,.T.);
+#36 = FACE_OUTER_BOUND('',#32,.T.);
+#37 = ADVANCED_FACE('',(#36),#19,.F.);
+#38 = FACE_OUTER_BOUND('',#31,.T.);
+#39 = ADVANCED_FACE('',(#38),#20,.T.);
+#40 = CLOSED_SHELL('',(#35,#37,#39));
+#41 = MANIFOLD_SOLID_BREP('InchSpacer',#40);
+ENDSEC;
+END-ISO-10303-21;"#;
+
+        let imp_in = import_step_ap242(step_inch_cyl).expect("inch 2-cap cylinder STEP imports cleanly");
+        assert_eq!(imp_in.unit_name, "in");
+        assert!((imp_in.length_scale_to_mm - 25.4).abs() < 1e-9);
+        assert!(imp_in.skipped_entities >= 1, "malformed vendor PMI record recovered cleanly");
+        assert_eq!(imp_in.cylinders.len(), 1);
+        assert!(
+            (imp_in.cylinders[0].radius - 12.7).abs() < 1e-6,
+            "0.5 in radius must scale to 12.7 mm, got {}",
+            imp_in.cylinders[0].radius
+        );
+        assert_eq!(imp_in.trimmed_faces.len(), 3);
+        let cyl_solid = TrimmedSolid {
+            faces: imp_in.trimmed_faces.clone(),
+            oracle: SolidOracle::Box {
+                min: DVec3::ZERO,
+                max: DVec3::splat(1.0),
+            },
+        };
+        let mesh = tessellate_trimmed_solid(&imp_in.trimmed_brep, &cyl_solid, 20, 12);
+        let vol = mesh_signed_volume(&mesh).abs();
+        let exact_vol = std::f64::consts::PI * 12.7_f64.powi(2) * 50.8; // R=0.5 in, H=2.0 in -> mm³
+        assert!(
+            (vol - exact_vol).abs() / exact_vol < 0.03,
+            "Seam-less 2-cap-loop inch cylinder volume mismatch: got {vol:.1}, expected {exact_vol:.1}"
+        );
+
+        // 2. ELLIPSE edge, SURFACE_OF_LINEAR_EXTRUSION, SURFACE_OF_REVOLUTION, & Multi-Instance Assembly
+        let step_asm = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Assembly & Swept Surfaces'),'2;1');
+FILE_NAME('asm.step','2026-12-20',(''),(''),'','','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1 = CARTESIAN_POINT('',(0.0,0.0,0.0));
+#2 = CARTESIAN_POINT('',(2.0,0.0,0.0));
+#3 = CARTESIAN_POINT('',(2.0,1.0,0.0));
+#4 = CARTESIAN_POINT('',(0.0,1.0,0.0));
+#5 = CARTESIAN_POINT('',(10.0,0.0,0.0));
+#6 = CARTESIAN_POINT('',(20.0,5.0,0.0));
+#7 = DIRECTION('',(0.0,0.0,1.0));
+#8 = DIRECTION('',(1.0,0.0,0.0));
+#9 = DIRECTION('',(0.0,1.0,0.0));
+#10 = AXIS2_PLACEMENT_3D('',#1,#7,#8);
+#11 = AXIS2_PLACEMENT_3D('',#5,#7,#8);
+#12 = AXIS2_PLACEMENT_3D('',#6,#7,#9);
+#13 = PLANE('',#10);
+#14 = ELLIPSE('',#10,3.0,1.5);
+#15 = VECTOR('',#7,4.0);
+#16 = SURFACE_OF_LINEAR_EXTRUSION('',#14,#15);
+#17 = CARTESIAN_POINT('',(2.0,0.0,0.0));
+#18 = CARTESIAN_POINT('',(2.5,0.0,3.0));
+#19 = POLYLINE('',(#17,#18));
+#20 = AXIS1_PLACEMENT('',#1,#7);
+#21 = SURFACE_OF_REVOLUTION('',#19,#20);
+#22 = VERTEX_POINT('',#1);
+#23 = VERTEX_POINT('',#2);
+#24 = VERTEX_POINT('',#3);
+#25 = VERTEX_POINT('',#4);
+#26 = LINE('',#1,#15);
+#27 = EDGE_CURVE('',#22,#23,#26,.T.);
+#28 = EDGE_CURVE('',#23,#24,#26,.T.);
+#29 = EDGE_CURVE('',#24,#25,#26,.T.);
+#30 = EDGE_CURVE('',#25,#22,#26,.T.);
+#31 = ORIENTED_EDGE('',*,*,#27,.T.);
+#32 = ORIENTED_EDGE('',*,*,#28,.T.);
+#33 = ORIENTED_EDGE('',*,*,#29,.T.);
+#34 = ORIENTED_EDGE('',*,*,#30,.T.);
+#35 = EDGE_LOOP('',(#31,#32,#33,#34));
+#36 = FACE_OUTER_BOUND('',#35,.T.);
+#37 = ADVANCED_FACE('',(#36),#13,.T.);
+#38 = CLOSED_SHELL('',(#37));
+#39 = MANIFOLD_SOLID_BREP('PlatePart',#38);
+#40 = ADVANCED_BREP_SHAPE_REPRESENTATION('PartRep',(#39),#99);
+#41 = SHAPE_REPRESENTATION('TopAsm',(#10),#99);
+#42 = ITEM_DEFINED_TRANSFORMATION('T1','',#10,#11);
+#43 = ITEM_DEFINED_TRANSFORMATION('T2','',#10,#12);
+#44 = ( REPRESENTATION_RELATIONSHIP('R1','',#40,#41) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#42) SHAPE_REPRESENTATION_RELATIONSHIP() );
+#45 = ( REPRESENTATION_RELATIONSHIP('R2','',#40,#41) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#43) SHAPE_REPRESENTATION_RELATIONSHIP() );
+ENDSEC;
+END-ISO-10303-21;"#;
+
+        let imp_asm = import_step_ap242(step_asm).expect("assembly & swept STEP imports cleanly");
+        assert_eq!(imp_asm.nurbs_surfaces.len(), 2, "Extruded ellipse + revolved polyline become 2 NURBS surfaces");
+        assert_eq!(imp_asm.solids.len(), 2, "Single MANIFOLD_SOLID_BREP instanced twice via ITEM_DEFINED_TRANSFORMATION");
+        assert_eq!(imp_asm.assembly_instances, 2);
+
+        // Verify exact SE(3) translation & 90° rotation of both instanced plates!
+        let solid_bounds = |sid: SolidId| -> (DVec3, DVec3) {
+            let mut mn = DVec3::splat(f64::INFINITY);
+            let mut mx = DVec3::splat(f64::NEG_INFINITY);
+            if let Some(s) = imp_asm.brep.solids.get(sid) {
+                for &fid in &s.faces {
+                    if let Some(f) = imp_asm.brep.faces.get(fid) {
+                        for &vid in &f.vertices {
+                            if let Some(v) = imp_asm.brep.vertices.get(vid) {
+                                mn = mn.min(v.point);
+                                mx = mx.max(v.point);
+                            }
+                        }
+                    }
+                }
+            }
+            (mn, mx)
+        };
+        let c0 = solid_bounds(imp_asm.solids[0]);
+        let c1 = solid_bounds(imp_asm.solids[1]);
+        assert!((c0.0.x - 10.0).abs() < 1e-6 && (c0.1.x - 12.0).abs() < 1e-6);
+        assert!((c1.0.x - 19.0).abs() < 1e-6 && (c1.1.x - 20.0).abs() < 1e-6 && (c1.1.y - 7.0).abs() < 1e-6);
     }
 }

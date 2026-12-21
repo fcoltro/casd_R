@@ -1,41 +1,56 @@
 # Aether Kernel (`casd_R`)
 
-An open-source, **pure-Rust**, **zero-dependency**, `#![forbid(unsafe_code)]` next-generation geometric modeling kernel — unifying **Class-A surfacing (`G0`–`G3`)**, **rational NURBS & Catmull-Clark SubD**, **adaptive variational surfacing**, **curved B-Rep modeling with built-in Topological Naming (`ProvenanceDag`)**, **2D Parametric Sketching & Feature History**, **B-Rep Edge Chamfer & Rolling-Ball Fillets**, and **Hybrid SDF / Sparse Octree Dual Contouring**.
+An open-source, **pure-Rust**, **zero-dependency**, `#![forbid(unsafe_code)]` next-generation geometric modeling kernel — unifying **Class-A surfacing (`G0`–`G3`)**, **rational NURBS & Catmull-Clark SubD**, **adaptive variational surfacing**, **curved B-Rep modeling with built-in Topological Naming (`ProvenanceDag`)**, **2D Parametric Sketching & Parametric Feature History**, **Constant & Variable-Radius Rolling-Ball Fillets**, **Sheet Metal Unfolding & 2D Nesting**, **3D Assembly Kinematics & GD&T**, **Mesh Repair / QEM / Remesh**, and **Hybrid SDF / Sparse Octree Dual Contouring**.
 
 ---
 
 ## Quick Start — Aether Studio (Native `wgpu` + `egui` Desktop CAD App)
 
-Launch the native GPU-accelerated **Aether Studio** direct-modeling desktop workbench (`eframe`/`egui` HUD over a custom `wgpu` 4× MSAA WGSL 3D CAD viewport, with all 14 core `crates/kernel-*` libraries remaining 100% zero external dependencies):
+Launch the native GPU-accelerated **Aether Studio** pure-CAD desktop workbench (`eframe`/`egui` HUD over a custom `wgpu` 4× MSAA WGSL 3D viewport, while all **17 core `crates/kernel-*` libraries remain 100% zero external dependencies**):
 
 ```bash
 cargo run --release -p aether-studio
 ```
 
-It opens directly as a native desktop window (Vulkan / DX12 / Metal) with zero browser overhead, interactive 3D View Cube, floating CAD HUD, and native OS file dialogs.
+It opens directly as a native desktop window (Vulkan / DX12 / Metal) with zero browser overhead, interactive 3D View Cube / Navigation Ring, Dark & Light Studio themes, tabbed multi-document workspace, and native OS file dialogs.
 
 ### Aether Studio Controls & Workflows
-- **Camera & Navigation:** **Left-Drag / Middle-Drag:** Orbit &nbsp;|&nbsp; **Right-Drag / Alt+Drag / Shift+MMB:** Pan &nbsp;|&nbsp; **Scroll:** Zoom &nbsp;|&nbsp; **`/`:** Frame scene/selection &nbsp;|&nbsp; **3D View Cube** (top-right): Click faces/edges/corners or drag to orbit, plus Perspective / Orthographic toggle.
-- **Selection Hierarchy (`1–5` & `Ctrl+1..4`):**
-  - **`1` CV Mode:** Click any Curve, NURBS, Bézier, or SubD control vertex → press **`G`** to drag live in 3D with real-time curvature combs.
-  - **`2` Edge Mode:** Click or **`Shift+Click`** sharp B-Rep edges (with **Tangent Propagation** auto-chaining across smooth/premade filleted corners) → press **`B`** to drag **Fillet (`+`)** or **Chamfer (`−`)** interactively (`D` cycles arc smoothness).
-  - **`3` Face Mode:** Click any planar face (TNP tag highlighted) → drag the 3D normal gizmo or press **`E`** (Push/Pull), **`O`** (Shell Hollow), **`K`** (Sketch on Face Boss/Pocket), or **`Space`** (align Temporary Construction Plane).
-  - **`4` Body Mode & `5` Smart All:** Live modal **`G`** Move / **`R`** Rotate / **`S`** Scale (`X/Y/Z` axis & `Shift+X/Y/Z` plane locks, `Tab` numeric precision, LMB/RMB/Enter confirm), **`Alt+X`** Exact Mirror, Linear/Radial/Curve Arrays, **`C`** Plane Cut, and **`Q`** Boolean Difference/Union/Intersect (`Shift+Click` 2 bodies — automatic planar B-Rep or curved SSI + Conforming CDT Booleans).
-- **3D Curves, Surfacing & Class-A Studio:** 3D PolySpline, Exact Rational NURBS Circle, Rounded Slot, Line, Rect, Arc, Helix, **`E`** Extrude Closed Region, **`P`** Bishop-RMF Pipe, **`O`** Offset Curve, **`L`** Loft, **`Shift+P`** 1/2-Rail Sweep, Square Coons Patch, 3–6-Sided **xNURBS** (`G0`/`G1`/`G2` with live Bubble & Tension sculpt), Class-A Single-Span Deg-5 **G2 Fillets**, **Várady–Rockwood 6-Sided Setback Corner Blends**, **Thicken**, **Join / Unjoin**, and **Asymmetric / Symmetric / Collinear Class-A Edge Align**.
-- **2D Sketcher & Live 2D GCS (`K`):** Switch between **Free Draw** on the snapping grid and the live **Parametric 2D GCS Solver** (Chamfered Bracket, Symmetric T-Slot, Equal-Leg L-Angle solved in real time via Levenberg–Marquardt), then extrude with molded **Draft Angle**.
-- **Diagnostics & Viewport Shading:** Studio Clay, tintable **Glossy Ceramic** & **Brushed Chrome** MatCaps, **Zebra Stripes**, **3-Mode Curvature Shader** (Gaussian $K$ / Mean $H$ / Max Principal $\kappa$), **Auto-Scale 3D Curvature Combs**, Rep-Type Geometry Colors (`T`), Wireframe (`W`), X-Ray, and **Section Cutaway Plane** (`X/Y/Z` + flip).
-- **Fast Discovery & Scene Management:** Fuzzy **Command Palette (`F`)**, 8-wedge **Radial Pie Menu (`Shift+Q`)**, collapsible Outliner (`[`) with Groups (`Ctrl+G` / `Alt+G`), Lock, Hide (`H`), Isolate (`.`), Rep-Type Filter Pills, and **Reusable Assets Library**, plus collapsible Inspector (`]`).
-- **Native CAD I/O (`rfd` OS Dialogs):** Import `.step` and export `.step` (ISO 10303-21 AP242), **`.svg` 2D Hidden-Line Technical Drawings**, `.glb` (glTF 2.0), `.stl` (binary), or `.obj`.
+- **Camera & Selection Navigation:**
+  - **Left-Click / Left-Drag:** Pick or **Window (`L → R`) / Crossing (`R → L`) Marquee Select** across **Bodies (`4`)**, **Faces (`3`)**, **Edges (`2`)**, **CVs (`1`)**, and **2D Sketch entities** (`Shift` adds/toggles).
+  - **Middle-Drag:** Orbit &nbsp;|&nbsp; **Right-Drag / Shift+MMB / Alt+Drag:** Pan &nbsp;|&nbsp; **Scroll:** Zoom &nbsp;|&nbsp; **`/`:** Frame scene/selection &nbsp;|&nbsp; **Top-Right View Cube / Ring:** Click faces/edges/corners or drag to orbit, plus Perspective / Orthographic toggle.
+- **Direct & Parametric 3D Modeling (`Model` Workbench):**
+  - **Selection Hierarchy (`1–5` & `Ctrl+1..4`):**
+    - **`1` CV Mode:** Click or marquee-select multiple Curve, NURBS, Bézier, or SubD control vertices → **`G`** to drag live in 3D with real-time curvature combs.
+    - **`2` Edge Mode:** Click, `Shift+Click`, or marquee-select sharp B-Rep edges (with **Tangent Propagation** across curved/hole rims) → **`B`** for interactive **Constant or Variable-Radius Rolling-Ball Fillet (`+`)** / **Chamfer (`−`)** (`V` toggles variable `R1 → R2`, `D` cycles smoothness).
+    - **`3` Face Mode:** Click or marquee-select planar faces (TNP-tracked) → drag the 3D normal arrow or press **`E`** (Push/Pull), **`O`** (multi-face Shell Hollow), **Draft Face**, **`K`** (Sketch on Face Boss/Pocket), or **`Space`** (Temporary Construction Plane).
+    - **`4` Body Mode & `5` Smart All:** Compact constant-screen-size Universal 3D Gizmo (Drag or Click-to-Type), **`G`/`R`/`S`** modals with axis/plane locks & 3D Object Snap, **Parametric Hole Wizard** (`Simple`, `Counterbore`, `Countersink`, `Through-All` with ISO M4–M10 presets & live depth/Ø 3D drag handles), **`Alt+X`** Mirror, Linear/Radial Arrays, **`C`** Plane Cut, and **`Q`** Boolean Difference/Union/Intersect.
+  - **Parametric Feature Tree, `fx` Formulas & Part Families:** Every solid, sketch, hole, shell, draft, and fillet records into a live TNP-backed feature tree with rollback bar, suppression, double-click Edit Feature Inspector, symbolic `fx` Formula Sheet bindings, and Multi-Configuration Part Family tables.
+- **2D Sketcher & Live 2D GCS (`K`):**
+  - Full interactive 2D drafting & Levenberg–Marquardt constraint solver: **Line**, **Rectangle**, **Circle**, **3-Point Arc**, **Slot**, **Spline**, **Fillet**, **Trim**, **Offset**, **Mirror**, **Linear/Circular Pattern**, **Construction Geometry (`X`)**, **Window/Crossing Marquee Select**, **Smart Dimension (`D`)** with live `fx` parameter bindings, **2D DXF / SVG Profile Import**, and **Extrude / Revolve / Cut / Region** output.
+- **3D Curves, Surfacing & Class-A Studio (`Surface` Workbench):**
+  - Exact rational NURBS curves & surfaces: PolySpline, Circle, Slot, Arc, Helix, **`E`** Extrude (with direct 3D drag arrow), **`P`** Bishop-RMF Pipe, **`O`** Offset, **`L`** Loft, **`Shift+P`** 1/2-Rail Sweep, Coons Patch, 3–6-Sided **xNURBS** (`G0`/`G1`/`G2` with live Bubble sculpt), Class-A Single-Span Deg-5 **G2 Fillets**, **Várady–Rockwood 6-Sided Setback Corner Blends**, **Catmull-Clark SubD → G1 Gregory / Deg-5×5 Polynomial STEP**, and **Class-A `G0`–`G3` Edge Align & Fairing**.
+- **Sheet Metal, Assembly & Inspect Workbenches:**
+  - **Sheet Metal:** Parametric base tabs, multi-edge flanges, hems, cutouts, DIN 6935 K-factor bend tables, exact flat-pattern unfolding, 2D sheet nesting, and `.dxf`/`.svg`/`.csv` export.
+  - **Assembly:** Multi-body SE(3) mates (Coincident, Concentric, Distance, Angle, Revolute/Slider), animated kinematic driver, real-time BVH collision detection, exploded view trails, and mass/cost BOM.
+  - **Inspect:** Mass properties & principal axes, minimum distance caliper, GPU Mold Draft Analysis & Core/Cavity split, feature recognition & defeature, QEM decimation, isotropic remeshing, and mesh repair.
+- **PBR Materials, Diagnostics & Interactive Cutaway:**
+  - **12-Preset Per-Body Cook-Torrance GGX PBR Material Library** (Studio Satin, Brushed Aluminum, Anodized Cobalt, Machined Steel, Polished Brass, Satin Copper, Bead Titanium, Matte ABS, Glossy Acrylic, Carbon Composite, Cast Iron, Optical Clear Glass) with dual-lobe studio floor contact shadows and `.aetherproj` persistence.
+  - **Real-Time GPU Surface Diagnostics:** Rotatable **Zebra Stripes**, **Class-A Isophotes**, **Gaussian $K$ / Mean $H$ / Max $\kappa$ Curvature**, **Mold Draft Angle Map**, **Auto-Scale 3D Curvature Combs**, Rep-Type Colors (`T`), Wireframe (`W`), and X-Ray.
+  - **Draggable 3D Section Cutaway Plane (`X`/`Y`/`Z`):** Live on-canvas 3D slider arrow (drag to slice, click to flip), **solid cross-section caps with true even-odd cavity/hole cutouts**, **45° ANSI cross-section hatching**, and exact net cross-section area readout.
+- **Native CAD & Mesh I/O (`rfd` OS Dialogs):**
+  - **`.aetherproj` (v4 CRC-32)** full multi-workbench project archive & **`.aetherb`** binary solid format.
+  - **STEP AP242 (`.step` / `.stp`)** hardened import & export — automatic length-unit conversion (`mm`, `in`, `m`, `cm`, `ft`), `FACE_BOUND` holes, seam-less 2-cap cylinders/cones, `CIRCLE`/`ELLIPSE`/`POLYLINE`/`B_SPLINE_CURVE*`, `SURFACE_OF_LINEAR_EXTRUSION`/`REVOLUTION`, `BREP_WITH_VOIDS`, and `ITEM_DEFINED_TRANSFORMATION` / `MAPPED_ITEM` multi-instance assemblies.
+  - **IGES 5.3 (`.igs`)**, **DXF / SVG** 2D sketch profile import, plus **`.3mf`**, **`.glb`** (glTF 2.0), **`.stl`** (binary), **`.obj`**, **`.ply`**, and C99/C++17 SDK header export.
 
 ---
 
 ## Other Entry Points
 
-- **Live 6-Studio Parametric CAD Workbench** (`Class-A`, `B-Rep`, `Fillet`, `SubD`, `SDF`, `Sketch`):
+- **Live 6-Studio Parametric CAD HTTP Workbench:**
   ```bash
   cargo run --release -p kernel-cli -- --serve
   ```
-- **Full 28-Benchmark Kernel Verification Suite** (exports `.obj`, `.step`, `.glb`, `.stl`, and offline HTML5 WebGL2 inspector into `target/class_a_demo/`):
+- **Full Kernel Benchmark Verification Suite** (exports `.obj`, `.step`, `.glb`, `.stl`, and offline HTML5 WebGL2 inspector into `target/class_a_demo/`):
   ```bash
   cargo run --release -p kernel-cli
   ```
@@ -47,25 +62,28 @@ It opens directly as a native desktop window (Vulkan / DX12 / Metal) with zero b
 
 ---
 
-## Workspace Architecture (14 Zero-Dependency Core Crates + Native Desktop Studio)
+## Workspace Architecture (17 Zero-Dependency Core Crates + Native Desktop Studio)
 
 | Crate | Purpose |
 | :--- | :--- |
 | `crates/kernel-math` | Exact Shewchuk predicates, Bernstein/B-spline basis, dense/sparse CSR + Skyline Cholesky + `IC(0)`-PCG solvers, dual-tree `Bvh3`, `LocalFrame` |
-| `crates/kernel-geom` | Class-A Bézier (`deg 1..11`), rational NURBS, analytic primitives, Loft, Bishop RMF 1/2-Rail Sweep, Coons/Gordon networks, orthogonal CoS |
+| `crates/kernel-geom` | Class-A Bézier (`deg 1..11`), rational NURBS, analytic primitives (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`), Loft, Bishop RMF 1/2-Rail Sweep, Coons/Gordon networks |
 | `crates/kernel-class-a` | Exact `G0`/`G1`/`G2`/`G3` curve & surface seam alignment + variational thin-plate interior fairing |
 | `crates/kernel-diag` | Analytical first/second fundamental forms ($K, H, \kappa_1, \kappa_2$), curvature combs, Zebra tessellation |
 | `crates/kernel-variational` | Adaptive multi-span variational NURBS (`G0`+`G1`+`G2`, Dörfler $h$-refinement, sparse Skyline solver) & $N$-sided Várady/Salvi ribbon patches |
 | `crates/kernel-subd` | Arbitrary-valence Catmull-Clark SubD, Loop & Schaefer exact `G1` Gregory patches, pure polynomial Deg-5×5 STEP caps |
 | `crates/kernel-ssi` | Certified marching + Newton-corrected Surface-Surface Intersection (SSI) |
-| `crates/kernel-brep` | Generational-arena `BRep`, sharp edge extraction, built-in `ProvenanceDag` TNP, Conforming 2D CDT, planar & curved SSI Booleans |
-| `crates/kernel-fillet` | Direct B-Rep Edge Chamfer & Rolling-Ball Edge Fillet (convex & concave), Choi & Ju offset-SSI curved fillets, Várady–Rockwood 6-sided setback blends |
+| `crates/kernel-brep` | Generational-arena `BRep` & `TrimmedBRep`, built-in `ProvenanceDag` TNP, Conforming 2D CDT, planar & curved SSI Booleans, moldability & feature recognition |
+| `crates/kernel-fillet` | Constant & variable-radius B-Rep Rolling-Ball Edge Fillets (convex & concave, adaptive clearance), Asymmetric Chamfers, Choi & Ju curved fillets, Várady–Rockwood 6-sided blends |
 | `crates/kernel-sdf` | Hybrid SDFs, Marching Tetrahedra, Dual Contouring QEF, Lipschitz-pruned Sparse Octree Dual Contouring |
-| `crates/kernel-sketch` | 15-constraint Levenberg–Marquardt 2D GCS, `Extrude`+`Draft`, `Revolve` (exact rational NURBS), TNP `Shell`, parametric feature tree |
-| `crates/kernel-io` | ISO 10303-21 STEP AP242 exporter & lossless parser/importer, binary glTF 2.0 (`.glb`), binary `.stl` |
-| `crates/kernel-sdk` | `AetherSession` JSON-RPC bridge, C-ABI header (`include/aether_kernel.h`), offline WebGL2 inspector, 6-studio HTTP workbench |
-| `crates/kernel-cli` | 28-benchmark suite + 7-test adversarial torture suite (`tests/torture_suite.rs`) |
-| `examples/aether-studio` | Native `wgpu` + `egui` + `rfd` direct-modeling desktop CAD app (4× MSAA WGSL shaders, 3D curves/surfacing, Class-A, GCS sketcher, STEP/SVG/GLB/STL/OBJ I/O) |
+| `crates/kernel-sketch` | 15-constraint Levenberg–Marquardt 2D GCS, symbolic `ParamSheet` evaluator, `Extrude`+`Draft`, `Revolve` (exact rational NURBS), TNP `Shell` |
+| `crates/kernel-assembly` | Rigid `SE(3)` assembly constraint solver, revolute/slider kinematic mates, BVH interference detection, exploded view & GD&T tolerance stacks |
+| `crates/kernel-sheetmetal` | Parametric sheet metal flanges, hems, reliefs, DIN 6935 K-factor bend allowance, flat-pattern unfolding, 2D nesting, DXF/SVG/CSV export |
+| `crates/kernel-mesh` | Exact triangle-mesh mass properties, manifold diagnostics, QEM decimation, Botsch-Kobbelt isotropic remeshing, hole-filling mesh repair |
+| `crates/kernel-io` | Hardened ISO 10303-21 STEP AP242 importer & exporter (units, PMI, curved trimmed B-Rep, assemblies), IGES 5.3, binary `.glb`, `.3mf`, binary `.stl`, `.obj`, `.ply` |
+| `crates/kernel-sdk` | `AetherSession` JSON-RPC bridge, C-ABI header (`include/aether_kernel.h`), binary `.aetherb` codec, exact mesh section slicer & distance queries |
+| `crates/kernel-cli` | 28-benchmark suite + adversarial torture test suite (`tests/torture_suite.rs`) |
+| `examples/aether-studio` | Native `wgpu` + `egui` + `rfd` pure-CAD desktop app (4× MSAA Cook-Torrance PBR WGSL shaders, 2D GCS sketcher, parametric feature tree, hole wizard, variable fillets, draggable section caps, STEP/IGES/DXF/SVG/3MF/GLB/STL/OBJ/PLY I/O) |
 
 ---
 

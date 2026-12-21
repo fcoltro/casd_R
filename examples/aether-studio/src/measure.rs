@@ -796,7 +796,7 @@ pub fn paint_modern_3d_gizmo(
             };
             let depth = project_to_screen(probe, vp, rect).map(|(_, d)| d).unwrap_or(0.5);
             let layer = match &h.kind {
-                GizmoKind::TranslatePlane { .. } => 0,
+                GizmoKind::SectionPlane { .. } | GizmoKind::TranslatePlane { .. } => 0,
                 GizmoKind::RotateRing { .. } => 1,
                 GizmoKind::TranslateAxis
                 | GizmoKind::ScaleAxis
@@ -1102,6 +1102,80 @@ pub fn paint_modern_3d_gizmo(
                 painter.circle_filled(p0, 3.0, halo);
                 painter.circle_filled(p0, 2.1, fg);
             }
+            GizmoKind::SectionPlane { center, u_axis, v_axis, half_u, half_v, .. } => {
+                // Translucent 3D section cutaway frame rectangle
+                let c0 = *center - *u_axis * *half_u - *v_axis * *half_v;
+                let c1 = *center + *u_axis * *half_u - *v_axis * *half_v;
+                let c2 = *center + *u_axis * *half_u + *v_axis * *half_v;
+                let c3 = *center - *u_axis * *half_u + *v_axis * *half_v;
+                if let (Some((s0, _)), Some((s1, _)), Some((s2, _)), Some((s3, _))) = (
+                    project_to_screen(c0, vp, rect),
+                    project_to_screen(c1, vp, rect),
+                    project_to_screen(c2, vp, rect),
+                    project_to_screen(c3, vp, rect),
+                ) {
+                    let fill_a = if is_hot { 34 } else { 18 };
+                    let fill = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), fill_a);
+                    let border_col = Color32::from_rgba_unmultiplied(
+                        fg.r(),
+                        fg.g(),
+                        fg.b(),
+                        if is_hot { 225 } else { 145 },
+                    );
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![s0, s1, s2, s3],
+                        fill,
+                        Stroke::new(if is_hot { 2.0 } else { 1.35 }, border_col),
+                    ));
+                }
+                // Glowing directional slider arrow on the section frame edge
+                let Some((p1, _)) = project_to_screen(tip, vp, rect) else {
+                    continue;
+                };
+                let delta = p1 - p0;
+                let slen = delta.length();
+                if slen < 10.0 {
+                    continue;
+                }
+                let dir = delta / slen;
+                let perp = Vec2::new(-dir.y, dir.x);
+                let head_len: f32 = if is_hot { 13.5 } else { 11.5 };
+                let half_w: f32 = if is_hot { 5.4 } else { 4.6 };
+                let base = p1 - dir * head_len.min(slen * 0.45);
+                let notch = base + dir * 2.2;
+                let stem_w = if is_hot { 3.4 } else { 2.6 };
+                painter.line_segment([p0, notch], Stroke::new(stem_w + 2.0, halo));
+                painter.line_segment([p0, notch], Stroke::new(stem_w, fg));
+                // Frame edge grip tab pill
+                painter.circle_filled(p0, 4.4, halo);
+                painter.circle_filled(p0, 3.2, fg);
+                // Solid directional dart arrowhead
+                painter.add(egui::Shape::convex_polygon(
+                    vec![p1, base + perp * half_w, notch],
+                    fg,
+                    Stroke::new(0.8, halo),
+                ));
+                painter.add(egui::Shape::convex_polygon(
+                    vec![p1, notch, base - perp * half_w],
+                    fg,
+                    Stroke::new(0.8, halo),
+                ));
+                let lbl_pos = p1 + dir * 13.0;
+                painter.text(
+                    lbl_pos + Vec2::new(0.8, 0.8),
+                    Align2::CENTER_CENTER,
+                    h.axis_name,
+                    FontId::monospace(9.8),
+                    halo,
+                );
+                painter.text(
+                    lbl_pos,
+                    Align2::CENTER_CENTER,
+                    h.axis_name,
+                    FontId::monospace(9.8),
+                    fg,
+                );
+            }
         }
     }
 
@@ -1355,6 +1429,21 @@ pub fn paint_live_viewport_hud(
                 format!("Hole Ø {:.2} {u_lbl}", gd.value * u_scale),
                 GOLD,
             ),
+            GizmoKind::SectionPlane { axis, .. } => {
+                let ax = match axis {
+                    1 => "X",
+                    2 => "Y",
+                    _ => "Z",
+                };
+                let pos_disp = f64::from(app.section_pos) * u_scale;
+                let area_disp = app.live_section_area * u_scale * u_scale;
+                let txt = if app.live_section_area > 1e-6 {
+                    format!("Section {ax} = {pos_disp:.2} {u_lbl} · A = {area_disp:.2} {u_lbl}²")
+                } else {
+                    format!("Section {ax} = {pos_disp:.2} {u_lbl}")
+                };
+                (gd.handle.tip, txt, ORANGE)
+            }
         };
         if let Some((sp, _)) = project_to_screen(pt, vp, rect) {
             paint_callout_pill(painter, sp + Vec2::new(0.0, -24.0), &txt, col, theme);

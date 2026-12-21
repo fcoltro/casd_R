@@ -31,8 +31,8 @@ use kernel_subd::SubdControlNet;
 use crate::camera::Camera;
 use crate::configs::{ConfigurationTableState, PartConfiguration};
 use crate::document::{
-    BodyKind, DisplayCache, ProjectBodyRecord, SceneBody, SdfBodySpec, StudioDoc,
-    build_display_cache,
+    BodyKind, DisplayCache, PbrMaterialPreset, ProjectBodyRecord, SceneBody, SdfBodySpec,
+    StudioDoc, build_display_cache,
 };
 use crate::features::{FeatureRecipe, FeatureStatus, ParametricFeature};
 use crate::sketch_ui::{SketchProfile, SketchSnapshot};
@@ -332,6 +332,7 @@ pub struct LoadedProject {
     pub formulas: Vec<FormulaRow>,
     pub bodies: Vec<ProjectBodyRecord>,
     pub body_ids: Option<Vec<u64>>,
+    pub body_materials: Option<Vec<PbrMaterialPreset>>,
     pub feature_seed_bodies: Vec<SceneBody>,
     pub feature_seed_next_id: u64,
     pub features: Vec<ParametricFeature>,
@@ -427,6 +428,8 @@ pub fn encode_project_v4_bytes(
         write_saved_workbenches(&mut w, &saved);
         // Trailing Milestone 13 Feature TNP Persistent Face/Edge References
         write_feature_tnp_table(&mut w, &doc.features);
+        // Trailing Milestone 18 Per-Body PBR Material Presets (backward-compatible)
+        write_body_materials_table(&mut w, &doc.bodies, &doc.feature_seed_bodies);
     }
 
     // Append trailing IEEE CRC-32 checksum over entire payload
@@ -503,7 +506,7 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         bodies.push((name, visible, locked, group, color, kind));
     }
 
-    let (feature_seed_bodies, feature_seed_next_id, mut features, rollback_limit) = if ver >= VERSION_V2 {
+    let (mut feature_seed_bodies, feature_seed_next_id, mut features, rollback_limit) = if ver >= VERSION_V2 {
         let seed_next_id = r.u64()?;
         let rollback_limit = if r.bool()? {
             Some(r.u32()? as usize)
@@ -525,15 +528,20 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         (Vec::new(), 1, Vec::new(), None)
     };
 
-    let (body_ids, workbenches) = if ver >= VERSION_V4 {
+    let (body_ids, body_materials, workbenches) = if ver >= VERSION_V4 {
         let ids = r.u64_vec()?;
         let wb = read_saved_workbenches(&mut r)?;
         if r.pos < r.buf.len() {
             read_feature_tnp_table(&mut r, &mut features)?;
         }
-        (Some(ids), Some(wb))
+        let mats = if r.pos < r.buf.len() {
+            read_body_materials_table(&mut r, &mut feature_seed_bodies)?
+        } else {
+            None
+        };
+        (Some(ids), mats, Some(wb))
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     Ok(LoadedProject {
@@ -542,6 +550,7 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         formulas,
         bodies,
         body_ids,
+        body_materials,
         feature_seed_bodies,
         feature_seed_next_id,
         features,
@@ -1206,6 +1215,48 @@ fn read_saved_workbenches(r: &mut BinReader<'_>) -> Result<SavedWorkbenches, Str
     })
 }
 
+fn write_body_materials_table(
+    w: &mut BinWriter,
+    bodies: &[SceneBody],
+    seed_bodies: &[SceneBody],
+) {
+    w.u32(0x4D41_5431); // Magic "MAT1"
+    w.u32(bodies.len() as u32);
+    for b in bodies {
+        w.u8(b.material.id());
+    }
+    w.u32(seed_bodies.len() as u32);
+    for sb in seed_bodies {
+        w.u8(sb.material.id());
+    }
+}
+
+fn read_body_materials_table(
+    r: &mut BinReader<'_>,
+    seed_bodies: &mut [SceneBody],
+) -> Result<Option<Vec<PbrMaterialPreset>>, String> {
+    if r.pos + 4 > r.buf.len() {
+        return Ok(None);
+    }
+    let magic = r.u32()?;
+    if magic != 0x4D41_5431 {
+        return Ok(None);
+    }
+    let n_bodies = r.u32()? as usize;
+    let mut mats = Vec::with_capacity(n_bodies.min(512));
+    for _ in 0..n_bodies {
+        mats.push(PbrMaterialPreset::from_id(r.u8()?));
+    }
+    let n_seed = r.u32()? as usize;
+    for i in 0..n_seed {
+        let preset = PbrMaterialPreset::from_id(r.u8()?);
+        if let Some(sb) = seed_bodies.get_mut(i) {
+            sb.material = preset;
+        }
+    }
+    Ok(Some(mats))
+}
+
 fn write_scene_body(w: &mut BinWriter, b: &SceneBody) -> Result<(), String> {
     w.u64(b.id);
     w.str(&b.name);
@@ -1234,6 +1285,7 @@ fn read_scene_body(r: &mut BinReader<'_>) -> Result<SceneBody, String> {
         locked,
         group,
         color,
+        material: PbrMaterialPreset::Default,
         kind,
         cache,
     })

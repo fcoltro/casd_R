@@ -2080,6 +2080,7 @@ impl StudioApp {
                                 GizmoKind::ExtrudeCurve => "DRAG EXTRUDE CURVE DEPTH".into(),
                                 GizmoKind::HoleDepth => "DRAG HOLE DEPTH".into(),
                                 GizmoKind::HoleDiameter => "DRAG HOLE BORE Ø".into(),
+                                GizmoKind::SectionPlane { .. } => "DRAG SECTION CUTAWAY PLANE".into(),
                             };
                             ui.label(
                                 RichText::new(label)

@@ -98,6 +98,8 @@ pub struct BodyDrawCmd {
     pub model: Mat4,
     pub color: [f32; 3],
     pub alpha: f32,
+    /// Physically-based Cook-Torrance GGX shading parameters `[metallic, roughness, clearcoat, env_strength]`.
+    pub pbr_params: [f32; 4],
     pub sel_state: i32,
     pub is_curve: bool,
     pub is_polygon: bool,
@@ -358,7 +360,7 @@ impl CadGpuRenderer {
             })
         };
 
-        let surf_bgl = make_dyn_ub_bgl("surf_bgl", 208);
+        let surf_bgl = make_dyn_ub_bgl("surf_bgl", 224);
         let line_bgl = make_dyn_ub_bgl("line_bgl", 160);
         let point_bgl = make_dyn_ub_bgl("point_bgl", 160);
 
@@ -855,7 +857,7 @@ impl CadGpuRenderer {
             cache: None,
         });
 
-        let (surf_ub, surf_bg) = make_dyn_ub(device, &surf_bgl, "surf_ub", 64, 208);
+        let (surf_ub, surf_bg) = make_dyn_ub(device, &surf_bgl, "surf_ub", 64, 224);
         let (line_ub, line_bg) = make_dyn_ub(device, &line_bgl, "line_ub", 128, 160);
         let (point_ub, point_bg) = make_dyn_ub(device, &point_bgl, "point_ub", 64, 160);
 
@@ -1070,13 +1072,13 @@ impl CadGpuRenderer {
                 continue;
             }
             let slot = (surf_u_bytes.len() / UNIFORM_STRIDE) as u32;
-            let is_blend = frame.xray || b.is_curve;
+            let is_blend = frame.xray || b.is_curve || b.alpha < 0.99;
             let alpha = if b.is_curve {
                 b.alpha
             } else if frame.xray {
                 0.40
             } else {
-                1.0
+                b.alpha.clamp(0.08, 1.0)
             };
             pack_surface_uniform(
                 &mut surf_u_bytes,
@@ -1098,6 +1100,7 @@ impl CadGpuRenderer {
                     frame.curv_gain.clamp(0.1, 10.0),
                     frame.isophote_freq.clamp(2.0, 48.0),
                 ],
+                b.pbr_params,
             );
             surf_draws.push((b.id, slot, is_blend));
         }
@@ -1263,7 +1266,7 @@ impl CadGpuRenderer {
         let surf_slots = (surf_u_bytes.len() / UNIFORM_STRIDE).max(1);
         if surf_slots > self.surf_cap_slots {
             self.surf_cap_slots = surf_slots.next_power_of_two();
-            let (b, bg) = make_dyn_ub(device, &self.surf_bgl, "surf_ub", self.surf_cap_slots, 208);
+            let (b, bg) = make_dyn_ub(device, &self.surf_bgl, "surf_ub", self.surf_cap_slots, 224);
             self.surf_ub = b;
             self.surf_bg = bg;
         }
@@ -1654,6 +1657,7 @@ fn pack_surface_uniform(
     clip_sign: f32,
     draft_min_tenths_deg: i32,
     diag_params: [f32; 4],
+    pbr_params: [f32; 4],
 ) {
     let start = out.len();
     push_mat4(out, vp); // 0..64
@@ -1678,6 +1682,10 @@ fn pack_surface_uniform(
     push_f32(out, diag_params[1]);
     push_f32(out, diag_params[2]);
     push_f32(out, diag_params[3]); // 192..208
+    push_f32(out, pbr_params[0]);
+    push_f32(out, pbr_params[1]);
+    push_f32(out, pbr_params[2]);
+    push_f32(out, pbr_params[3]); // 208..224
     out.resize(start + UNIFORM_STRIDE, 0);
 }
 
@@ -1795,11 +1803,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ax_x = (1.0 - clamp(abs(p.y) / (fw.y * 1.45), 0.0, 1.0)) * radial_fade;
     let ax_y = (1.0 - clamp(abs(p.x) / (fw.x * 1.45), 0.0, 1.0)) * radial_fade;
 
-    // Soft studio ambient contact shadow beneath the scene's z = 0 footprint
+    // Dual-lobe studio ambient contact shadow beneath the scene's z = 0 footprint
+    // (tight dark contact core directly under the part + smooth wider ambient penumbra)
     let sd = length(p - fl.shadow_disk.xy) / max(fl.shadow_disk.z, 0.5);
-    let shadow_a = exp(-sd * sd * 1.55) * fl.shadow_disk.w;
+    let core_ao = exp(-sd * sd * 3.6) * 0.62;
+    let penumbra = exp(-sd * sd * 1.15) * 0.38;
+    let shadow_a = clamp((core_ao + penumbra) * fl.shadow_disk.w * 1.18, 0.0, 0.62);
 
-    var col = vec3<f32>(0.02, 0.03, 0.05);
+    var col = vec3<f32>(0.015, 0.022, 0.036);
     var alpha = shadow_a;
 
     let grid_a = g_val * fl.grid_color.a * fade * (0.65 + 0.55 * major);
@@ -1838,6 +1849,7 @@ struct SurfUniform {
     tint_clip_sign: vec4<f32>,
     flags: vec4<i32>, // x=mode, y=sel_state, z=clip_axis, w=draft_min_tenths
     diag_params: vec4<f32>, // x=zebra_freq, y=zebra_angle_rad, z=curv_gain, w=isophote_freq
+    pbr_params: vec4<f32>, // x=metallic, y=roughness, z=clearcoat, w=env_strength
 };
 
 @group(0) @binding(0) var<uniform> u: SurfUniform;
@@ -1865,6 +1877,77 @@ fn vs_main(v: VsIn) -> VsOut {
     out.kh = v.kh;
     out.clip_pos = u.vp * wp;
     return out;
+}
+
+fn d_ggx(ndh: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * denom * denom, 1e-5);
+}
+
+fn v_smith_ggx(ndv: f32, ndl: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let gv = ndl * sqrt(ndv * ndv * (1.0 - a2) + a2);
+    let gl = ndv * sqrt(ndl * ndl * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1e-4);
+}
+
+fn f_schlick(cos_t: f32, f0: vec3<f32>) -> vec3<f32> {
+    let x = clamp(1.0 - cos_t, 0.0, 1.0);
+    let x2 = x * x;
+    return f0 + (vec3<f32>(1.0) - f0) * (x2 * x2 * x);
+}
+
+fn sample_studio_env(dir: vec3<f32>, rough: f32) -> vec3<f32> {
+    let up = clamp(dir.z, -1.0, 1.0);
+    let horizon = smoothstep(-0.14 - rough * 0.22, 0.16 + rough * 0.25, up);
+    let ground = mix(vec3<f32>(0.11, 0.13, 0.17), vec3<f32>(0.28, 0.31, 0.37), clamp(up + 1.0, 0.0, 1.0));
+    let sky = mix(vec3<f32>(0.84, 0.89, 0.96), vec3<f32>(0.34, 0.46, 0.64), pow(max(up, 0.0), 0.58));
+    var env = mix(ground, sky, horizon);
+    // Overhead key softbox + cool side fill strip (softened by roughness)
+    let sharp = mix(0.92, 0.55, rough);
+    let key_box = smoothstep(sharp, min(sharp + 0.12, 0.995), dot(dir, normalize(vec3<f32>(0.44, 0.58, 0.68))));
+    let rim_box = smoothstep(sharp - 0.04, min(sharp + 0.14, 0.995), dot(dir, normalize(vec3<f32>(-0.68, -0.36, 0.63))));
+    let boost = mix(1.0, 0.26, rough * rough);
+    env = env + vec3<f32>(0.82, 0.85, 0.90) * key_box * boost + vec3<f32>(0.36, 0.46, 0.62) * rim_box * boost;
+    return env;
+}
+
+fn eval_pbr_light(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    radiance: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    a: f32,
+    f0: vec3<f32>,
+    clearcoat: f32,
+) -> vec3<f32> {
+    let ndl = max(dot(n, l), 0.0);
+    if (ndl <= 0.0001) {
+        return vec3<f32>(0.0);
+    }
+    let ndv = max(dot(n, v), 0.001);
+    let h = normalize(l + v);
+    let ndh = max(dot(n, h), 0.0);
+    let vdh = max(dot(v, h), 0.0);
+
+    let d = d_ggx(ndh, a);
+    let vis = v_smith_ggx(ndv, ndl, a);
+    let f = f_schlick(vdh, f0);
+    let spec = d * vis * f;
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    var contrib = (kd * albedo / 3.14159265 + spec) * radiance * ndl;
+
+    if (clearcoat > 0.01) {
+        let cc_a = 0.085;
+        let cc_d = d_ggx(ndh, cc_a);
+        let cc_v = v_smith_ggx(ndv, ndl, cc_a);
+        let cc_f = f_schlick(vdh, vec3<f32>(0.04));
+        contrib = contrib + cc_d * cc_v * cc_f * clearcoat * radiance * ndl * 0.72;
+    }
+    return contrib;
 }
 
 fn turbo(v: f32) -> vec3<f32> {
@@ -1933,10 +2016,34 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     let mode = u.flags.x;
     let alpha = u.cam_alpha.w;
     if (mode == 0) {
-        let col = base * (0.26 + 0.22 * hemi + 0.62 * ndl1 + 0.22 * ndl2)
-            + vec3<f32>(0.26) * spec
-            + vec3<f32>(0.18, 0.26, 0.36) * fres;
-        return vec4<f32>(col, alpha);
+        let metallic = clamp(u.pbr_params.x, 0.0, 1.0);
+        let rough = clamp(u.pbr_params.y, 0.06, 0.96);
+        let clearcoat = clamp(u.pbr_params.z, 0.0, 1.0);
+        let env_str = clamp(u.pbr_params.w, 0.1, 1.6);
+        let a = max(rough * rough, 0.012);
+        let f0 = mix(vec3<f32>(0.04), base, metallic);
+        let ndv = max(dot(n, v), 0.001);
+
+        // 3-point studio softbox Cook-Torrance GGX lighting (key + cool fill + warm rim)
+        let l3 = normalize(vec3<f32>(0.18, -0.82, 0.54));
+        var lo = eval_pbr_light(n, v, l1, vec3<f32>(2.15, 2.10, 2.04), base, metallic, a, f0, clearcoat)
+            + eval_pbr_light(n, v, l2, vec3<f32>(0.88, 0.98, 1.16), base, metallic, a, f0, clearcoat)
+            + eval_pbr_light(n, v, l3, vec3<f32>(0.58, 0.54, 0.50), base, metallic, a, f0, clearcoat);
+
+        // Studio HDRI-style IBL diffuse + specular + clearcoat reflection
+        let f_env = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
+        let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
+        let env_diff = mix(vec3<f32>(0.24, 0.27, 0.33), vec3<f32>(0.68, 0.73, 0.80), hemi);
+        let env_spec = sample_studio_env(r, rough) * f_env * env_str;
+        var col = kd_env * base * env_diff + env_spec * mix(0.42, 0.88, metallic) + lo;
+        if (clearcoat > 0.01) {
+            let cc_env = sample_studio_env(r, 0.08) * f_schlick(ndv, vec3<f32>(0.04)) * clearcoat * 0.52;
+            col = col + cc_env;
+        }
+        // Subtle soft-shoulder filmic compression so high-metallic highlights remain crisp
+        col = col / (col + vec3<f32>(0.42)) * 1.38;
+        let eff_alpha = select(alpha, clamp(alpha + fres * 0.42, alpha, 0.92), alpha < 0.98);
+        return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), eff_alpha);
     } else if (mode == 1) {
         let band = smoothstep(-zebra_aa, zebra_aa, zebra_s);
         let zcol = mix(vec3<f32>(0.06, 0.07, 0.10), vec3<f32>(0.95, 0.97, 1.0), band) * (0.88 + 0.12 * ndl1);
@@ -2222,7 +2329,7 @@ mod tests {
         let surf_uploads = build_doc_uploads(&doc);
         assert!(surf_uploads.iter().any(|u| u.cage_count > 0 && u.cv_count > 0));
 
-        // Exact WGSL uniform stride verification (SurfUniform 208B -> 256B, LineUniform 160B -> 256B)
+        // Exact WGSL uniform stride verification (SurfUniform 224B -> 256B, LineUniform 160B -> 256B)
         let mut su = Vec::new();
         pack_surface_uniform(
             &mut su,
@@ -2239,6 +2346,7 @@ mod tests {
             1.0,
             20,
             [16.0, 0.0, 1.0, 14.0],
+            [0.88, 0.28, 0.08, 1.05],
         );
         assert_eq!(su.len(), UNIFORM_STRIDE);
 
@@ -2305,7 +2413,8 @@ mod tests {
                 id: b.id,
                 model: MAT4_IDENTITY,
                 color: b.color,
-                alpha: if matches!(b.kind, BodyKind::Curve3D { .. }) { 0.25 } else { 1.0 },
+                alpha: if matches!(b.kind, BodyKind::Curve3D { .. }) { 0.25 } else { b.material.alpha() },
+                pbr_params: b.material.pbr_params(),
                 sel_state: 1,
                 is_curve: matches!(b.kind, BodyKind::Curve3D { .. }),
                 is_polygon: false,

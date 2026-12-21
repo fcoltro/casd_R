@@ -550,6 +550,11 @@ impl StudioApp {
             proj.features,
             proj.rollback_limit,
         );
+        if let Some(mats) = proj.body_materials {
+            for (b, m) in self.doc.bodies.iter_mut().zip(mats) {
+                b.material = m;
+            }
+        }
         self.cam = proj.cam;
         self.named_views = proj.named_views;
         if !proj.formulas.is_empty() {
