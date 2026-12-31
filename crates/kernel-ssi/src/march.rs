@@ -1,6 +1,9 @@
-use kernel_geom::ParametricSurface;
+use kernel_geom::{
+    GeomError, NurbsCurve, Parameterization, ParametricSurface, interpolate_ep_curve,
+};
 use kernel_math::{DVec3, LocalFrame, solve_spd_multi_rhs};
 
+use crate::singular::{SingularKind, SingularPoint, isolate_singular_points};
 use crate::subdivide::{OverlapCell, find_intersection_seeds};
 
 /// Configuration for certified Surface-Surface Intersection (SSI).
@@ -44,11 +47,47 @@ pub struct IntersectionCurve {
     pub is_closed: bool,
 }
 
+impl IntersectionCurve {
+    /// Fits an Alias-ready smooth 3D `NurbsCurve` interpolating the marched intersection samples.
+    pub fn to_nurbs_curve(&self) -> Result<NurbsCurve, GeomError> {
+        if self.points.len() < 2 {
+            return Err(GeomError::InvalidParameter(
+                "intersection curve needs at least 2 points",
+            ));
+        }
+        let mut pts: Vec<DVec3> = self.points.iter().map(|p| p.point).collect();
+        if self.is_closed
+            && (pts[0] - *pts.last().unwrap()).length() > 1e-9
+        {
+            pts.push(pts[0]);
+        }
+        // Filter duplicate consecutive points so the interpolation matrix is strictly non-singular
+        let mut clean = Vec::with_capacity(pts.len());
+        for p in pts {
+            if clean
+                .last()
+                .is_none_or(|&prev: &DVec3| (p - prev).length() > 1e-9)
+            {
+                clean.push(p);
+            }
+        }
+        if clean.len() < 2 {
+            return Err(GeomError::InvalidParameter(
+                "degenerate intersection curve",
+            ));
+        }
+        let deg = 3.min(clean.len() - 1);
+        interpolate_ep_curve(&clean, deg, Parameterization::ChordLength)
+    }
+}
+
 /// Complete output of `intersect_surfaces`.
 #[derive(Debug, Clone)]
 pub struct SsiResult {
     pub curves: Vec<IntersectionCurve>,
     pub overlap_cells: Vec<OverlapCell>,
+    /// Isolated and differentially classified singular/tangent points (deflated Newton + ΔII).
+    pub singular_points: Vec<SingularPoint>,
     pub max_residual: f64,
 }
 
@@ -255,19 +294,62 @@ fn tangent_to_param_step(du_vec: DVec3, dv_vec: DVec3, dir: DVec3) -> Option<(f6
     Some((du, dv))
 }
 
-/// Marches along the intersection curve in `sign` (`+1.0` or `-1.0`) direction from `start`.
+/// Estimates a curvature-adapted initial step size so small closed loops (e.g. radius 0.01)
+/// are traced smoothly without stepping across the loop diameter.
+fn initial_adaptive_step<SA: ParametricSurface, SB: ParametricSurface>(
+    surf_a: &SA,
+    surf_b: &SB,
+    pt: IntersectionPoint,
+    nominal_step: f64,
+) -> f64 {
+    let ea = surf_a.evaluate(pt.ua, pt.va);
+    let eb = surf_b.evaluate(pt.ub, pt.vb);
+    let (Some(na), Some(nb)) = (ea.normal(), eb.normal()) else {
+        return nominal_step;
+    };
+    let cross = na.cross(nb);
+    let sin_theta = cross.length();
+    if sin_theta < 1e-5 {
+        return nominal_step;
+    }
+    let tang = cross / sin_theta;
+    let normal_curv = |e: &kernel_geom::SurfaceEval, n: DVec3| -> f64 {
+        let Some((du, dv)) = tangent_to_param_step(e.du, e.dv, tang) else {
+            return 0.0;
+        };
+        let d2 = e.duu * (du * du) + e.duv * (2.0 * du * dv) + e.dvv * (dv * dv);
+        d2.dot(n).abs()
+    };
+    let ka = normal_curv(&ea, na);
+    let kb = normal_curv(&eb, nb);
+    // Curve curvature vector projection bound: kappa_curve <= (|ka| + |kb|) / sin(theta)
+    let kappa_est = (ka + kb) / sin_theta.max(1e-3);
+    if kappa_est > 1e-6 {
+        let r_est = 1.0 / kappa_est;
+        (0.28 * r_est).clamp(nominal_step * 0.01, nominal_step)
+    } else {
+        nominal_step
+    }
+}
+
+/// Marches along the intersection curve in `sign` (`+1.0` or `-1.0`) direction from `start`
+/// using curvature-adaptive step control and step-halving backtracking.
 fn march_direction<SA: ParametricSurface, SB: ParametricSurface>(
     surf_a: &SA,
     surf_b: &SB,
     frame: LocalFrame,
     start: IntersectionPoint,
     sign: f64,
+    init_tangent: Option<DVec3>,
     config: SsiConfig,
 ) -> (Vec<IntersectionPoint>, bool, f64) {
     let mut pts = Vec::new();
     let mut cur = start;
     let mut max_err = 0.0_f64;
-    let mut prev_tangent: Option<DVec3> = None;
+    let mut prev_tangent: Option<DVec3> = init_tangent;
+    let mut local_step = initial_adaptive_step(surf_a, surf_b, start, config.step_size);
+    let min_step = (config.step_size * 0.005).max(1e-5);
+    let mut arc_len = 0.0_f64;
 
     for step_idx in 0..config.max_steps_per_branch {
         let ea = surf_a.evaluate(cur.ua, cur.va);
@@ -278,9 +360,7 @@ fn march_direction<SA: ParametricSurface, SB: ParametricSurface>(
         let mut tang = na.cross(nb);
         let mut step_mult = 1.0_f64;
         if tang.length_squared() < 1e-12 {
-            // Isolated singular / saddle crossing point (e.g. Steinmetz equal-radius orthogonal
-            // cylinders where na || nb right at the crossing): continue smoothly via previous
-            // tangent direction and step past the singularity!
+            // Isolated singular / saddle crossing point: continue smoothly along previous tangent
             if let Some(prev) = prev_tangent {
                 tang = prev;
                 step_mult = 1.5;
@@ -295,38 +375,74 @@ fn march_direction<SA: ParametricSurface, SB: ParametricSurface>(
                 tang = -tang;
             }
         }
+
+        // Adapt step size downward when tangent bends sharply (protects tight loops)
+        if let Some(prev) = prev_tangent {
+            let turn = prev.dot(tang).clamp(-1.0, 1.0).acos();
+            if turn > 0.35 {
+                local_step = (local_step * 0.6).max(min_step);
+            } else if turn < 0.12 && local_step < config.step_size {
+                local_step = (local_step * 1.15).min(config.step_size);
+            }
+        }
         prev_tangent = Some(tang);
 
-        let step_vec = tang * (config.step_size * step_mult);
-        let Some((dua, dva)) = tangent_to_param_step(ea.du, ea.dv, step_vec) else {
-            break;
-        };
-        let Some((dub, dvb)) = tangent_to_param_step(eb.du, eb.dv, step_vec) else {
-            break;
-        };
+        // Predictor-corrector with step-halving backtracking for high-curvature / tight loops
+        let mut try_step = local_step * step_mult;
+        let mut stepped: Option<(IntersectionPoint, f64)> = None;
+        let mut last_param_step: Option<(f64, f64, f64, f64)> = None;
 
-        if let Some((next, err)) = newton_project(
-            surf_a,
-            surf_b,
-            frame,
-            cur.ua + dua,
-            cur.va + dva,
-            cur.ub + dub,
-            cur.vb + dvb,
-            config.tolerance,
-        ) {
+        for attempt in 0..4 {
+            let step_vec = tang * try_step;
+            let (Some((dua, dva)), Some((dub, dvb))) = (
+                tangent_to_param_step(ea.du, ea.dv, step_vec),
+                tangent_to_param_step(eb.du, eb.dv, step_vec),
+            ) else {
+                break;
+            };
+            last_param_step = Some((dua, dva, dub, dvb));
+            if let Some((next, err)) = newton_project(
+                surf_a,
+                surf_b,
+                frame,
+                cur.ua + dua,
+                cur.va + dva,
+                cur.ub + dub,
+                cur.vb + dvb,
+                config.tolerance,
+            ) {
+                let jump = (next.point - cur.point).length();
+                if jump > 1e-10 && jump < try_step * 3.5 {
+                    stepped = Some((next, err));
+                    if attempt > 0 {
+                        local_step = try_step.max(min_step);
+                    }
+                    break;
+                }
+            }
+            try_step *= 0.5;
+            if try_step < min_step {
+                break;
+            }
+        }
+
+        if let Some((next, err)) = stepped {
+            let seg = (next.point - cur.point).length();
+            arc_len += seg;
             max_err = max_err.max(err);
             pts.push(next);
             cur = next;
 
-            // Loop closure detection (supports both large and tight-radius closed intersections)
-            if step_idx >= 3 && (cur.point - start.point).length() < config.step_size * 0.9 {
+            // Loop closure detection scaled to local_step (works for both large & tiny loops!)
+            let close_dist = (cur.point - start.point).length();
+            let close_thresh = (local_step * 1.15).max(seg * 1.15);
+            if step_idx >= 3 && arc_len > close_thresh * 2.2 && close_dist < close_thresh {
                 return (pts, true, max_err);
             }
         } else {
-            // Exact boundary-hit bisection so open branches land cleanly on the surface edge
-            if let Some((b_pt, b_err)) =
-                refine_boundary_hit(surf_a, surf_b, frame, cur, dua, dva, dub, dvb, config.tolerance)
+            if let Some((dua, dva, dub, dvb)) = last_param_step
+                && let Some((b_pt, b_err)) =
+                    refine_boundary_hit(surf_a, surf_b, frame, cur, dua, dva, dub, dvb, config.tolerance)
                 && (b_pt.point - cur.point).length() > 1e-9
             {
                 max_err = max_err.max(b_err);
@@ -339,9 +455,10 @@ fn march_direction<SA: ParametricSurface, SB: ParametricSurface>(
     (pts, false, max_err)
 }
 
-/// Computes certified intersection curves and overlap regions between any two `ParametricSurface`s,
-/// operating inside a shared `LocalFrame` with exact disjoint normal-cone subdivision, periodic wrap,
-/// and exact boundary-edge endpoint refinement.
+/// Computes certified intersection curves, isolated singular/tangent points, and overlap regions
+/// between any two `ParametricSurface`s, operating inside a shared `LocalFrame` with certified
+/// convex-hull/interval subdivision, deflated singularity classification, curvature-adaptive
+/// small-loop marching, periodic wrap, and exact boundary-edge endpoint refinement.
 pub fn intersect_surfaces<SA: ParametricSurface, SB: ParametricSurface>(
     surf_a: &SA,
     surf_b: &SB,
@@ -350,20 +467,62 @@ pub fn intersect_surfaces<SA: ParametricSurface, SB: ParametricSurface>(
     let bb = surf_a.bounding_box().union(&surf_b.bounding_box());
     let frame = LocalFrame::new(0.5 * (bb.min() + bb.max()));
 
-    let (seeds, overlap_cells) =
+    let (mut seeds, overlap_cells) =
         find_intersection_seeds(surf_a, surf_b, config.max_subdivision_depth);
 
-    let mut curves: Vec<IntersectionCurve> = Vec::new();
-    let mut max_residual = 0.0_f64;
-    let dedup_radius_sq = (config.step_size * 0.6).powi(2);
+    // Isolate and classify singular/tangent points via deflated Newton + ΔII
+    let singular_points = isolate_singular_points(
+        surf_a,
+        surf_b,
+        frame,
+        &overlap_cells,
+        config.tolerance,
+        (config.step_size * 0.25).max(1e-4),
+    );
 
-    let pt_near_curve = |p: DVec3, curve: &IntersectionCurve| -> bool {
+    // For every detected hyperbolic Saddle singularity, explicitly launch seeds along both
+    // analytical asymptotic branch tangents ±v_+, ±v_- so every crossing branch is traced!
+    let mut saddle_hints: Vec<(crate::subdivide::SeedPair, DVec3)> = Vec::new();
+    for sp in &singular_points {
+        if sp.kind == SingularKind::Saddle {
+            let ea = surf_a.evaluate(sp.ua, sp.va);
+            let eb = surf_b.evaluate(sp.ub, sp.vb);
+            let eps_step = (config.step_size * 0.25).max(1e-3);
+            for &vt in &sp.branch_tangents {
+                for dir_sign in [1.0_f64, -1.0_f64] {
+                    let step_v = vt * (eps_step * dir_sign);
+                    if let (Some((dua, dva)), Some((dub, dvb))) = (
+                        tangent_to_param_step(ea.du, ea.dv, step_v),
+                        tangent_to_param_step(eb.du, eb.dv, step_v),
+                    ) {
+                        saddle_hints.push((
+                            crate::subdivide::SeedPair {
+                                ua: sp.ua + dua,
+                                va: sp.va + dva,
+                                ub: sp.ub + dub,
+                                vb: sp.vb + dvb,
+                            },
+                            vt * dir_sign,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut curves: Vec<IntersectionCurve> = Vec::new();
+    let mut max_residual = singular_points
+        .iter()
+        .map(|s| s.residual)
+        .fold(0.0_f64, f64::max);
+
+    let pt_near_curve = |p: DVec3, curve: &IntersectionCurve, thresh_sq: f64| -> bool {
         let pts = &curve.points;
         if pts.is_empty() {
             return false;
         }
         if pts.len() == 1 {
-            return (p - pts[0].point).length_squared() < dedup_radius_sq;
+            return (p - pts[0].point).length_squared() < thresh_sq;
         }
         let segs = if curve.is_closed {
             pts.len()
@@ -381,14 +540,21 @@ pub fn intersect_surfaces<SA: ParametricSurface, SB: ParametricSurface>(
                 let t = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
                 (p - (a + ab * t)).length_squared()
             };
-            if d2 < dedup_radius_sq {
+            if d2 < thresh_sq {
                 return true;
             }
         }
         false
     };
 
-    for seed in seeds {
+    // Process saddle-launched seeds first, then regular subdivision seeds
+    let mut all_seeds: Vec<(crate::subdivide::SeedPair, Option<DVec3>)> = saddle_hints
+        .into_iter()
+        .map(|(s, t)| (s, Some(t)))
+        .collect();
+    all_seeds.extend(seeds.drain(..).map(|s| (s, None)));
+
+    for (seed, hint_tangent) in all_seeds {
         let Some((start, err0)) = newton_project(
             surf_a,
             surf_b,
@@ -402,13 +568,19 @@ pub fn intersect_surfaces<SA: ParametricSurface, SB: ParametricSurface>(
             continue;
         };
 
-        let already_covered = curves.iter().any(|c| pt_near_curve(start.point, c));
+        // Scale deduplication radius to local adaptive step so tiny loops aren't wrongly merged
+        let local_step = initial_adaptive_step(surf_a, surf_b, start, config.step_size);
+        let dedup_r = (local_step * 0.6).min(config.step_size * 0.6);
+        let dedup_r_sq = dedup_r * dedup_r;
+
+        let already_covered = curves.iter().any(|c| pt_near_curve(start.point, c, dedup_r_sq));
         if already_covered {
             continue;
         }
 
         max_residual = max_residual.max(err0);
-        let (fwd, closed, err_f) = march_direction(surf_a, surf_b, frame, start, 1.0, config);
+        let (fwd, closed, err_f) =
+            march_direction(surf_a, surf_b, frame, start, 1.0, hint_tangent, config);
         max_residual = max_residual.max(err_f);
 
         if closed {
@@ -420,7 +592,9 @@ pub fn intersect_surfaces<SA: ParametricSurface, SB: ParametricSurface>(
                 is_closed: true,
             });
         } else {
-            let (mut bwd, _, err_b) = march_direction(surf_a, surf_b, frame, start, -1.0, config);
+            let rev_hint = hint_tangent.map(|t| -t);
+            let (mut bwd, _, err_b) =
+                march_direction(surf_a, surf_b, frame, start, -1.0, rev_hint, config);
             max_residual = max_residual.max(err_b);
             bwd.reverse();
             bwd.push(start);
@@ -437,6 +611,7 @@ pub fn intersect_surfaces<SA: ParametricSurface, SB: ParametricSurface>(
     SsiResult {
         curves,
         overlap_cells,
+        singular_points,
         max_residual,
     }
 }
@@ -490,7 +665,6 @@ mod tests {
         let res = intersect_surfaces(&s1, &s2, SsiConfig::default());
         assert!(!res.curves.is_empty());
         assert!(res.max_residual < 1e-10, "residual = {}", res.max_residual);
-        // Verify open branch endpoints snapped right onto a domain boundary edge (< 1e-5)
         for c in &res.curves {
             if !c.is_closed {
                 for &ep in &[c.points[0], *c.points.last().unwrap()] {
@@ -545,7 +719,6 @@ mod tests {
             assert!((pt.point.x.hypot(pt.point.y) - expected_r).abs() < 1e-8);
         }
 
-        // Torus intersected by horizontal plane z = 0 produces 2 concentric circles (R - r and R + r)
         let torus = Torus::new(DVec3::ZERO, 3.0, 0.8).unwrap();
         let plane_mid = Plane::from_origin_normal(DVec3::ZERO, DVec3::Z)
             .unwrap()
@@ -560,7 +733,6 @@ mod tests {
     fn certified_ssi_steinmetz_equal_radius_cylinders_march_through_singular_saddle() {
         use kernel_geom::Axis3;
 
-        // Equal-radius orthogonal cylinders (R = 1.0 along Z and X): singular tangent saddles at (0, ±1, 0)!
         let cyl_z = Cylinder::new(DVec3::new(0.0, 0.0, -2.0), 1.0, 4.0).unwrap();
         let cyl_x = Cylinder::with_frame(
             Axis3 {
@@ -581,7 +753,6 @@ mod tests {
                 ..SsiConfig::default()
             },
         );
-        // Must trace BOTH closed Steinmetz intersection ellipses (z = +x and z = -x) cleanly!
         assert_eq!(
             res.curves.len(),
             2,
@@ -592,7 +763,6 @@ mod tests {
         assert!(res.max_residual < 1e-8);
         for c in &res.curves {
             for pt in &c.points {
-                // Every point on both Steinmetz ellipses satisfies |z| == |x| and x^2 + y^2 == 1!
                 assert!((pt.point.x.abs() - pt.point.z.abs()).abs() < 1e-6);
                 assert!((pt.point.x * pt.point.x + pt.point.y * pt.point.y - 1.0).abs() < 1e-6);
             }

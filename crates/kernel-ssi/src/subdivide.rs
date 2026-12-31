@@ -1,4 +1,12 @@
-use kernel_geom::ParametricSurface;
+//! Certified parameter-space subdivision for Surface-Surface Intersection (SSI).
+//!
+//! Uses mathematically certified convex-hull and interval-arithmetic enclosures
+//! (`ParametricSurface::sub_bounds`) together with the Gauss-map normal-cone
+//! loop-absence theorem (Yang, Jia & Yan 2023–2026): when two sub-patches have
+//! strictly disjoint certified Gauss-map cones (for both `+n` and `-n`), no
+//! closed intersection loop or tangential singularity can exist inside them.
+
+use kernel_geom::{CertifiedPatchBounds, ParametricSurface};
 use kernel_math::{DVec3, Interval, IntervalBox3};
 
 /// A 2D parameter-space cell `[u0, u1] x [v0, v1]`.
@@ -36,67 +44,36 @@ impl ParamCell {
     }
 }
 
-/// Conservative bounding box + normal-cone summary of a surface sub-patch.
+/// Conservative bounding box + Gauss-map normal-cone summary of a surface sub-patch.
 #[derive(Debug, Clone, Copy)]
 pub struct PatchBounds {
     pub bbox: IntervalBox3,
     pub avg_normal: DVec3,
-    /// Minimum dot product between any sampled normal and `avg_normal` (`cos(half_angle)`).
+    /// Guaranteed lower bound on `N(u, v) · avg_normal` (`cos(half_angle)`).
     pub cos_cone_half_angle: f64,
+    /// `true` when derived from certified convex-hull / interval-arithmetic bounds.
+    pub is_certified: bool,
 }
 
-/// Evaluates conservative 4x4 grid bounds and normal cone for a surface sub-patch.
-pub fn sample_patch_bounds<S: ParametricSurface>(surf: &S, cell: ParamCell) -> PatchBounds {
-    let mut pts = [DVec3::ZERO; 16];
-    let mut norms = [DVec3::ZERO; 16];
-    let mut norm_count = 0usize;
-    let mut sum_n = DVec3::ZERO;
-    let mut max_sag = 0.0_f64;
-
-    let du = cell.u.width();
-    let dv = cell.v.width();
-    let mut idx = 0;
-    for iu in 0..4 {
-        let u = cell.u.min + (iu as f64 / 3.0) * du;
-        for iv in 0..4 {
-            let v = cell.v.min + (iv as f64 / 3.0) * dv;
-            let e = surf.evaluate(u, v);
-            pts[idx] = e.point;
-            if let Some(n) = e.normal() {
-                norms[norm_count] = n;
-                norm_count += 1;
-                sum_n += n;
-            }
-            // Conservative 2nd-derivative Lipschitz sag bound over cell
-            let sag = 0.25
-                * (du * du * e.duu.length()
-                    + 2.0 * du * dv * e.duv.length()
-                    + dv * dv * e.dvv.length());
-            max_sag = max_sag.max(sag);
-            idx += 1;
+impl From<CertifiedPatchBounds> for PatchBounds {
+    #[inline]
+    fn from(b: CertifiedPatchBounds) -> Self {
+        Self {
+            bbox: b.bbox,
+            avg_normal: b.avg_normal,
+            cos_cone_half_angle: b.cos_cone_half_angle,
+            is_certified: b.is_certified,
         }
     }
-
-    let bbox = IntervalBox3::from_points(&pts).inflate(max_sag + 1e-6);
-    let avg_normal = if sum_n.length_squared() > 1e-16 {
-        sum_n.normalize()
-    } else {
-        DVec3::Z
-    };
-
-    let mut min_dot = 1.0_f64;
-    for &n in &norms[..norm_count] {
-        min_dot = min_dot.min(n.dot(avg_normal));
-    }
-
-    PatchBounds {
-        bbox,
-        avg_normal,
-        cos_cone_half_angle: min_dot.clamp(-1.0, 1.0),
-    }
 }
 
-/// Pair of parameter cells where two surfaces are nearly tangent / overlapping.
+/// Evaluates certified spatial bounding box and Gauss-map normal cone for a surface sub-patch.
+#[inline]
+pub fn sample_patch_bounds<S: ParametricSurface>(surf: &S, cell: ParamCell) -> PatchBounds {
+    PatchBounds::from(surf.sub_bounds(cell.u, cell.v))
+}
+
+/// Pair of parameter cells where two surfaces are nearly tangent, singular, or overlapping.
 #[derive(Debug, Clone, Copy)]
 pub struct OverlapCell {
     pub cell_a: ParamCell,
@@ -114,8 +91,11 @@ pub struct SeedPair {
     pub vb: f64,
 }
 
-/// Recursively subdivides the parameter domains of `surf_a` and `surf_b` using conservative
-/// Lipschitz-inflated bounding boxes and normal-cone separation tests.
+/// Recursively subdivides the parameter domains of `surf_a` and `surf_b` using certified
+/// convex-hull / interval bounding boxes and Gauss-map normal-cone separation tests.
+///
+/// Cells whose normal cones overlap (potential small closed loops, tangent points, or
+/// saddle singularities) are adaptively refined beyond `max_depth` to isolate tight features.
 pub fn find_intersection_seeds<SA: ParametricSurface, SB: ParametricSurface>(
     surf_a: &SA,
     surf_b: &SB,
@@ -132,8 +112,12 @@ pub fn find_intersection_seeds<SA: ParametricSurface, SB: ParametricSurface>(
     let mut seeds = Vec::new();
     let mut overlaps = Vec::new();
     let mut stack = vec![(root_a, root_b, 0usize)];
+    let extra_singular_depth = max_depth.saturating_add(4);
+    let max_pops = 32_000usize;
+    let mut pops = 0usize;
 
     while let Some((ca, cb, depth)) = stack.pop() {
+        pops += 1;
         let ba = sample_patch_bounds(surf_a, ca);
         let bb = sample_patch_bounds(surf_b, cb);
 
@@ -141,22 +125,41 @@ pub fn find_intersection_seeds<SA: ParametricSurface, SB: ParametricSurface>(
             continue;
         }
 
-        // Exact disjoint normal-cone criterion (Yang, Jia & Yan 2023):
-        // The two Gauss-map cones are strictly disjoint iff θ_AB > α_A + α_B (both +n and -n).
+        // Exact disjoint Gauss-map normal-cone criterion (Yang, Jia & Yan 2023–2026):
+        // Both cones must be strictly contained in a hemisphere (cos > 0) and separated by
+        // θ_AB > α_A + α_B + margin (checking both +n and -n via |n_A · n_B|).
         let normal_dot = ba.avg_normal.dot(bb.avg_normal).abs().clamp(0.0, 1.0);
-        let theta_ab = normal_dot.acos();
-        let alpha_a = ba.cos_cone_half_angle.clamp(-1.0, 1.0).acos();
-        let alpha_b = bb.cos_cone_half_angle.clamp(-1.0, 1.0).acos();
-        let cones_strictly_disjoint = theta_ab > (alpha_a + alpha_b + 0.02);
+        let cones_valid = ba.cos_cone_half_angle > 0.05 && bb.cos_cone_half_angle > 0.05;
+        let cones_strictly_disjoint = if cones_valid {
+            let theta_ab = normal_dot.acos();
+            let alpha_a = ba.cos_cone_half_angle.clamp(-1.0, 1.0).acos();
+            let alpha_b = bb.cos_cone_half_angle.clamp(-1.0, 1.0).acos();
+            theta_ab > (alpha_a + alpha_b + 0.02)
+        } else {
+            false
+        };
 
-        if depth >= max_depth || (depth >= 4 && cones_strictly_disjoint) {
+        // Allow deeper adaptive isolation when normal cones overlap (small loops / tangencies)
+        let effective_limit = if !cones_strictly_disjoint
+            && pops < max_pops / 2
+            && (ca.max_width() > 2e-3 || cb.max_width() > 2e-3)
+        {
+            extra_singular_depth
+        } else {
+            max_depth
+        };
+
+        let force_stop = pops >= max_pops;
+        if force_stop || depth >= effective_limit || (depth >= 4 && cones_strictly_disjoint) {
             let (ua, va) = ca.center();
             let (ub, vb) = cb.center();
-            if normal_dot > 0.9995 {
-                let pa = surf_a.evaluate(ua, va).point;
-                let pb = surf_b.evaluate(ub, vb).point;
-                let dist = (pa - pb).length();
-                if dist < 1e-2 {
+            let pa = surf_a.evaluate(ua, va).point;
+            let pb = surf_b.evaluate(ub, vb).point;
+            let dist = (pa - pb).length();
+
+            if !cones_strictly_disjoint {
+                let diag = ba.bbox.diagonal_len().max(bb.bbox.diagonal_len()).max(1e-2);
+                if dist < diag.max(1e-2) {
                     overlaps.push(OverlapCell {
                         cell_a: ca,
                         cell_b: cb,
@@ -164,14 +167,14 @@ pub fn find_intersection_seeds<SA: ParametricSurface, SB: ParametricSurface>(
                         normal_alignment: normal_dot,
                     });
                 }
-            } else {
+            }
+            if normal_dot < 0.9999 {
                 seeds.push(SeedPair { ua, va, ub, vb });
             }
             continue;
         }
 
-        // Subdivide whichever domain cell is relatively larger (or both at coarse depths)
-        if ca.max_width() >= cb.max_width() {
+        if ba.bbox.diagonal_len() >= bb.bbox.diagonal_len() {
             let (a0, a1) = ca.split();
             stack.push((a0, cb, depth + 1));
             stack.push((a1, cb, depth + 1));
