@@ -1,3 +1,4 @@
+#[cfg(feature = "brep")]
 use kernel_brep::{
     FeatureId, ProvenanceOp, SurfaceGeom, TrimmedBRep, TrimmedFaceId, TrimmedSolid,
     split_trimmed_face_by_pcurves,
@@ -219,6 +220,7 @@ pub fn create_curved_rolling_ball_fillet<SA: ParametricSurface, SB: ParametricSu
     })
 }
 
+#[cfg(feature = "brep")]
 macro_rules! dispatch_curved_fillet_a {
     ($a:expr, $sa:expr, $sb_surf:expr, $sb:expr, $r:expr, $cfg:expr) => {
         match $a {
@@ -662,6 +664,7 @@ pub fn create_g2_curved_fillet<SA: ParametricSurface, SB: ParametricSurface>(
 }
 
 /// Dispatches `create_curved_rolling_ball_fillet` for any two `SurfaceGeom` variants.
+#[cfg(feature = "brep")]
 pub fn create_curved_rolling_ball_fillet_geoms(
     surf_a: &SurfaceGeom,
     sign_a: f64,
@@ -691,6 +694,7 @@ pub fn create_curved_rolling_ball_fillet_geoms(
 ///
 /// Set `convex = true` to round an outer/bore edge (rolling ball inside solid material), or
 /// `convex = false` for an internal concave fillet (rolling ball outside solid material, e.g. boss root).
+#[cfg(feature = "brep")]
 #[allow(clippy::too_many_arguments)]
 pub fn apply_curved_fillet_to_trimmed_solid(
     tbrep: &mut TrimmedBRep,
@@ -908,6 +912,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "brep")]
     #[test]
     fn apply_curved_fillet_directly_to_drilled_box_bore_matches_pappus_volume() {
         use std::f64::consts::PI;

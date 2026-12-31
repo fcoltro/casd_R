@@ -20,6 +20,18 @@ members = [
     "crates/kernel-cli",
     "examples/aether-studio",
 ]
+# Active NURBS & Class-A Surfacing core (non-NURBS B-Rep/mesh/SDF/SubD/sketch/assembly/sheetmetal
+# crates stay intact in `members` and can still be built via `--workspace`).
+default-members = [
+    "crates/kernel-math",
+    "crates/kernel-geom",
+    "crates/kernel-ssi",
+    "crates/kernel-class-a",
+    "crates/kernel-diag",
+    "crates/kernel-variational",
+    "crates/kernel-fillet",
+    "crates/kernel-io",
+]
 
 [workspace.package]
 version = "0.1.0"

@@ -4,29 +4,43 @@
 //! - Binary **glTF 2.0 (`.glb`)** exporter with vertex-color curvature / Zebra attributes
 //! - Binary **STL** exporter for additive SDF lattices & rapid prototyping
 
+#[cfg(feature = "mesh")]
 pub mod gltf;
 pub mod iges;
+#[cfg(feature = "mesh")]
 pub mod mesh_formats;
+#[cfg(feature = "brep")]
 pub mod pmi;
+#[cfg(feature = "brep")]
 pub mod step_ap242;
+#[cfg(feature = "brep")]
 pub mod step_reader;
+#[cfg(feature = "mesh")]
 pub mod stl;
+#[cfg(feature = "mesh")]
 pub mod threemf;
 
+#[cfg(feature = "mesh")]
 pub use gltf::export_mesh_glb;
 pub use iges::{IgesError, IgesImportResult, export_nurbs_iges, import_iges_file};
+#[cfg(feature = "mesh")]
 pub use mesh_formats::{
     IndexedMeshData, export_mesh_obj, export_mesh_ply_ascii, export_mesh_ply_binary,
     import_mesh_obj, import_mesh_ply,
 };
+#[cfg(feature = "brep")]
 pub use pmi::{
     GdtKind, StepColorRgb, StepDatum, StepGeometricTolerance, StepLayerStyle, StepPmiData,
     export_brep_solid_step_with_pmi, export_trimmed_solid_step_with_pmi, extract_step_pmi,
 };
+#[cfg(feature = "brep")]
 pub use step_ap242::{
     StepWriter, export_bezier_surfaces_step, export_brep_solid_step, export_nurbs_surfaces_step,
     export_trimmed_brep_step, export_trimmed_solid_step,
 };
+#[cfg(feature = "brep")]
 pub use step_reader::{StepImportError, StepImportResult, import_step_ap242};
+#[cfg(feature = "mesh")]
 pub use stl::export_mesh_stl_binary;
+#[cfg(feature = "mesh")]
 pub use threemf::{export_mesh_3mf_model_xml, export_mesh_3mf_zip, extract_3mf_zip_entries};

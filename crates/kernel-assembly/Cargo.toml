@@ -8,7 +8,7 @@ license.workspace = true
 kernel-math.workspace = true
 kernel-geom.workspace = true
 kernel-brep.workspace = true
-kernel-io.workspace = true
+kernel-io = { workspace = true, features = ["brep"] }
 
 [lints]
 workspace = true

@@ -12,8 +12,8 @@ kernel-diag.workspace = true
 kernel-subd.workspace = true
 kernel-ssi.workspace = true
 kernel-brep.workspace = true
-kernel-fillet.workspace = true
-kernel-io.workspace = true
+kernel-fillet = { workspace = true, features = ["brep"] }
+kernel-io = { workspace = true, features = ["brep"] }
 kernel-sdf.workspace = true
 kernel-sketch.workspace = true
 kernel-assembly.workspace = true
