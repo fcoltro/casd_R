@@ -1,7 +1,9 @@
-use kernel_math::{DVec3, IntervalBox3, MAX_BEZIER_DEGREE, bernstein_all_derivs};
+use kernel_math::{DVec3, Interval, IntervalBox3, MAX_BEZIER_DEGREE, bernstein_all_derivs};
 
 use crate::nurbs::{NurbsCurve, NurbsSurface};
-use crate::traits::{CurveEval, GeomError, ParametricCurve, ParametricSurface, SurfaceEval};
+use crate::traits::{
+    CertifiedPatchBounds, CurveEval, GeomError, ParametricCurve, ParametricSurface, SurfaceEval,
+};
 
 /// Endpoint selector for a parametric curve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -122,6 +124,32 @@ impl BezierCurve {
         )
     }
 
+    /// Extracts the exact sub-curve on `[t0, t1] ⊆ [0, 1]` via de Casteljau subdivision.
+    pub fn sub_curve(&self, t0: f64, t1: f64) -> Self {
+        let a = t0.clamp(0.0, 1.0);
+        let b = t1.clamp(0.0, 1.0);
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        if lo <= 0.0 && hi >= 1.0 {
+            return self.clone();
+        }
+        if (hi - lo) <= 1e-15 {
+            let p = self.evaluate(0.5 * (lo + hi)).point;
+            return Self {
+                control_points: vec![p; self.control_points.len()],
+            };
+        }
+        let left = if hi < 1.0 {
+            self.split(hi).0
+        } else {
+            self.clone()
+        };
+        if lo > 0.0 {
+            left.split((lo / hi).clamp(0.0, 1.0)).1
+        } else {
+            left
+        }
+    }
+
     /// Converts this single-span Bézier curve into an equivalent clamped NURBS curve.
     pub fn to_nurbs(&self) -> NurbsCurve {
         NurbsCurve::from_bezier(self)
@@ -152,6 +180,13 @@ impl ParametricCurve for BezierCurve {
 
     fn bounding_box(&self) -> IntervalBox3 {
         IntervalBox3::from_points(&self.control_points)
+    }
+
+    fn sub_bounding_box(&self, t: Interval) -> IntervalBox3 {
+        let sub = self.sub_curve(t.min, t.max);
+        let bb = IntervalBox3::from_points(&sub.control_points);
+        let scale = bb.max().length().max(bb.min().length()).max(1.0);
+        bb.inflate(64.0 * f64::EPSILON * scale)
     }
 }
 
@@ -376,6 +411,40 @@ impl BezierSurface {
         Ok(s)
     }
 
+    /// Extracts the exact Bézier sub-patch over `[u0, u1] × [v0, v1] ⊆ [0, 1]^2` via tensor-product
+    /// de Casteljau subdivision.
+    pub fn sub_patch(&self, u0: f64, u1: f64, v0: f64, v1: f64) -> Self {
+        let nu = self.deg_u + 1;
+        let nv = self.deg_v + 1;
+        let mut mid_grid = vec![DVec3::ZERO; nu * nv];
+        // Crop each row along v
+        for i in 0..nu {
+            let row = BezierCurve {
+                control_points: (0..nv).map(|j| self.cp(i, j)).collect(),
+            };
+            let cropped = row.sub_curve(v0, v1);
+            for (j, &p) in cropped.control_points().iter().enumerate() {
+                mid_grid[i * nv + j] = p;
+            }
+        }
+        // Crop each column along u
+        let mut final_grid = vec![DVec3::ZERO; nu * nv];
+        for j in 0..nv {
+            let col = BezierCurve {
+                control_points: (0..nu).map(|i| mid_grid[i * nv + j]).collect(),
+            };
+            let cropped = col.sub_curve(u0, u1);
+            for (i, &p) in cropped.control_points().iter().enumerate() {
+                final_grid[i * nv + j] = p;
+            }
+        }
+        Self {
+            deg_u: self.deg_u,
+            deg_v: self.deg_v,
+            grid: final_grid,
+        }
+    }
+
     /// Converts this single-span Bézier surface into an equivalent clamped NURBS surface.
     pub fn to_nurbs(&self) -> NurbsSurface {
         NurbsSurface::from_bezier(self)
@@ -436,6 +505,38 @@ impl ParametricSurface for BezierSurface {
 
     fn bounding_box(&self) -> IntervalBox3 {
         IntervalBox3::from_points(&self.grid)
+    }
+
+    fn sub_bounds(&self, u: Interval, v: Interval) -> CertifiedPatchBounds {
+        let sub = self.sub_patch(u.min, u.max, v.min, v.max);
+        let raw_bb = IntervalBox3::from_points(&sub.grid);
+        let scale = raw_bb.max().length().max(raw_bb.min().length()).max(1.0);
+        let bbox = raw_bb.inflate(64.0 * f64::EPSILON * scale);
+
+        let mut du_pts = Vec::with_capacity(self.deg_u * (self.deg_v + 1));
+        let su_scale = self.deg_u as f64;
+        for i in 0..self.deg_u {
+            for j in 0..=self.deg_v {
+                du_pts.push(su_scale * (sub.cp(i + 1, j) - sub.cp(i, j)));
+            }
+        }
+        let du_raw = IntervalBox3::from_points(&du_pts);
+        let du_eps = 64.0 * f64::EPSILON * du_raw.max().length().max(du_raw.min().length()).max(1.0);
+        let du_box = du_raw.inflate(du_eps);
+
+        let mut dv_pts = Vec::with_capacity((self.deg_u + 1) * self.deg_v);
+        let sv_scale = self.deg_v as f64;
+        for i in 0..=self.deg_u {
+            for j in 0..self.deg_v {
+                dv_pts.push(sv_scale * (sub.cp(i, j + 1) - sub.cp(i, j)));
+            }
+        }
+        let dv_raw = IntervalBox3::from_points(&dv_pts);
+        let dv_eps = 64.0 * f64::EPSILON * dv_raw.max().length().max(dv_raw.min().length()).max(1.0);
+        let dv_box = dv_raw.inflate(dv_eps);
+
+        let normal_box = du_box.cross_box(&dv_box);
+        CertifiedPatchBounds::from_boxes(bbox, normal_box, true)
     }
 }
 

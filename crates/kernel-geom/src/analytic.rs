@@ -1,8 +1,21 @@
 use std::f64::consts::TAU;
 
-use kernel_math::{DVec3, IntervalBox3};
+use kernel_math::{DVec3, Interval, IntervalBox3};
 
-use crate::traits::{GeomError, ParametricSurface, SurfaceEval};
+use crate::traits::{CertifiedPatchBounds, GeomError, ParametricSurface, SurfaceEval};
+
+#[inline]
+fn frame_interval_vec(frame: &Axis3, lx: Interval, ly: Interval, lz: Interval) -> IntervalBox3 {
+    IntervalBox3::point(frame.x_axis)
+        .scale_interval(lx)
+        .add_box(&IntervalBox3::point(frame.y_axis).scale_interval(ly))
+        .add_box(&IntervalBox3::point(frame.z_axis).scale_interval(lz))
+}
+
+#[inline]
+fn frame_interval_point(frame: &Axis3, lx: Interval, ly: Interval, lz: Interval) -> IntervalBox3 {
+    IntervalBox3::point(frame.origin).add_box(&frame_interval_vec(frame, lx, ly, lz))
+}
 
 /// Right-handed orthonormal 3D coordinate frame for arbitrary orientation of analytic surfaces.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,6 +127,21 @@ impl ParametricSurface for Plane {
         ];
         IntervalBox3::from_points(&pts)
     }
+
+    fn sub_bounds(&self, u: Interval, v: Interval) -> CertifiedPatchBounds {
+        let bbox = IntervalBox3::point(self.origin)
+            .add_box(&IntervalBox3::point(self.x_axis).scale_interval(u))
+            .add_box(&IntervalBox3::point(self.y_axis).scale_interval(v));
+        let n = self.x_axis.cross(self.y_axis).normalize();
+        let normal_box = IntervalBox3::point(n);
+        CertifiedPatchBounds {
+            bbox,
+            normal_box,
+            avg_normal: n,
+            cos_cone_half_angle: 1.0,
+            is_certified: true,
+        }
+    }
 }
 
 /// Exact analytic Cylinder oriented along arbitrary `Axis3::z_axis`:
@@ -187,6 +215,15 @@ impl ParametricSurface for Cylinder {
         ];
         IntervalBox3::from_points(&corners)
     }
+
+    fn sub_bounds(&self, u: Interval, v: Interval) -> CertifiedPatchBounds {
+        let cu = u.cos();
+        let su = u.sin();
+        let r = Interval::point(self.radius);
+        let bbox = frame_interval_point(&self.frame, r * cu, r * su, v);
+        let normal_box = frame_interval_vec(&self.frame, cu, su, Interval::point(0.0));
+        CertifiedPatchBounds::from_boxes(bbox, normal_box, true)
+    }
 }
 
 /// Exact analytic Sphere in an arbitrary `Axis3` frame:
@@ -247,6 +284,20 @@ impl ParametricSurface for Sphere {
             self.frame.origin - DVec3::splat(r),
             self.frame.origin + DVec3::splat(r),
         ])
+    }
+
+    fn sub_bounds(&self, u: Interval, v: Interval) -> CertifiedPatchBounds {
+        let cu = u.cos();
+        let su = u.sin();
+        let cv = v.cos();
+        let sv = v.sin();
+        let nx = cv * cu;
+        let ny = cv * su;
+        let nz = sv;
+        let r = Interval::point(self.radius);
+        let bbox = frame_interval_point(&self.frame, r * nx, r * ny, r * nz);
+        let normal_box = frame_interval_vec(&self.frame, nx, ny, nz);
+        CertifiedPatchBounds::from_boxes(bbox, normal_box, true)
     }
 }
 
@@ -314,6 +365,18 @@ impl ParametricSurface for Cone {
             self.frame.to_world_point(DVec3::new(-r, r, h)),
         ];
         IntervalBox3::from_points(&corners)
+    }
+
+    fn sub_bounds(&self, u: Interval, v: Interval) -> CertifiedPatchBounds {
+        let cu = u.cos();
+        let su = u.sin();
+        let t = Interval::point(self.half_angle.tan()).inflate(1e-14);
+        let ca = Interval::point(self.half_angle.cos()).inflate(1e-14);
+        let sa = Interval::point(self.half_angle.sin()).inflate(1e-14);
+        let rv = v * t;
+        let bbox = frame_interval_point(&self.frame, rv * cu, rv * su, v);
+        let normal_box = frame_interval_vec(&self.frame, ca * cu, ca * su, -sa);
+        CertifiedPatchBounds::from_boxes(bbox, normal_box, true)
     }
 }
 
@@ -396,5 +459,17 @@ impl ParametricSurface for Torus {
             self.frame.to_world_point(DVec3::new(-ext, ext, r)),
         ];
         IntervalBox3::from_points(&corners)
+    }
+
+    fn sub_bounds(&self, u: Interval, v: Interval) -> CertifiedPatchBounds {
+        let cu = u.cos();
+        let su = u.sin();
+        let cv = v.cos();
+        let sv = v.sin();
+        let rho = Interval::point(self.major_radius) + Interval::point(self.minor_radius) * cv;
+        let r = Interval::point(self.minor_radius);
+        let bbox = frame_interval_point(&self.frame, rho * cu, rho * su, r * sv);
+        let normal_box = frame_interval_vec(&self.frame, cv * cu, cv * su, sv);
+        CertifiedPatchBounds::from_boxes(bbox, normal_box, true)
     }
 }
