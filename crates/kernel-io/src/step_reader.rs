@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::fmt;
 
 use kernel_brep::{
@@ -56,6 +57,10 @@ pub struct StepImportResult {
     pub trimmed_brep: TrimmedBRep,
     /// All reconstructed hybrid `TrimmedFaceId`s from `CLOSED_SHELL` and `OPEN_SHELL` entities.
     pub trimmed_faces: Vec<TrimmedFaceId>,
+    /// `trimmed_faces` grouped by body: one entry per placed solid, surface model, or loose shell.
+    pub trimmed_bodies: Vec<Vec<TrimmedFaceId>>,
+    /// Faces left out because their surface or boundary could not be reconstructed.
+    pub dropped_faces: usize,
 }
 
 /// Rigid SE(3) placement transform used to position STEP assembly occurrences (`from_axis -> to_axis`).
@@ -878,11 +883,89 @@ fn synthesize_clamped_knots(n_ctrl: usize, deg: usize, uniform_unclamped: bool) 
     Some(knots)
 }
 
+/// Resolves the `(point, unit direction)` of a STEP `LINE`.
+fn resolve_line(
+    entities: &HashMap<usize, StepEntity>,
+    id: usize,
+    scale: f64,
+    tf: RigidTf,
+) -> Option<(DVec3, DVec3)> {
+    let args = entities.get(&id)?.find_part("LINE")?;
+    let p = resolve_point(entities, args.get(1)?.as_ref()?, scale)?;
+    let d = resolve_vector(entities, args.get(2)?.as_ref()?, 1.0)?;
+    Some((tf.apply_point(p), tf.apply_vec(d).normalize()))
+}
+
+fn range_of(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    values.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)))
+}
+
+/// A `SURFACE_OF_LINEAR_EXTRUSION` of an unbounded `LINE` is a plane. Returns it, sized to `face_pts`.
+fn resolve_extruded_line_plane(
+    entities: &HashMap<usize, StepEntity>,
+    entity: &StepEntity,
+    scale: f64,
+    tf: RigidTf,
+    face_pts: &[DVec3],
+) -> Option<Plane> {
+    let args = entity.find_part("SURFACE_OF_LINEAR_EXTRUSION")?;
+    let (origin, x_axis) = resolve_line(entities, args.get(1)?.as_ref()?, scale, tf)?;
+    let ext = tf.apply_vec(resolve_vector(entities, args.get(2)?.as_ref()?, scale)?);
+    let y_raw = ext - x_axis * ext.dot(x_axis);
+    if y_raw.length_squared() < 1e-18 {
+        return None;
+    }
+    let y_axis = y_raw.normalize();
+    Some(Plane {
+        origin,
+        x_axis,
+        y_axis,
+        u_range: range_of(face_pts.iter().map(|&p| (p - origin).dot(x_axis))),
+        v_range: range_of(face_pts.iter().map(|&p| (p - origin).dot(y_axis))),
+    })
+}
+
+/// Samples the part of an unbounded `LINE` that sweeps over `face_pts` when revolved around `ax`.
+fn revolved_line_extent(origin: DVec3, dir: DVec3, ax: Axis3, face_pts: &[DVec3]) -> Option<Vec<DVec3>> {
+    let rel = origin - ax.origin;
+    let dz = dir.dot(ax.z_axis);
+    let (lo, hi) = if dz.abs() > 1e-9 {
+        let z0 = rel.dot(ax.z_axis);
+        range_of(face_pts.iter().map(|&p| ((p - ax.origin).dot(ax.z_axis) - z0) / dz))
+    } else {
+        // Flat annulus: match radii on the side of the axis where the line starts.
+        let s_near = -rel.dot(dir);
+        let perp = rel - ax.z_axis * rel.dot(ax.z_axis);
+        let m2 = (perp + dir * s_near).length_squared();
+        let side = if s_near <= 1e-9 { 1.0 } else { -1.0 };
+        range_of(face_pts.iter().map(|&p| {
+            let d = p - ax.origin;
+            let r2 = d.dot(ax.x_axis).powi(2) + d.dot(ax.y_axis).powi(2);
+            s_near + side * (r2 - m2).max(0.0).sqrt()
+        }))
+    };
+    if !(hi - lo).is_finite() || hi - lo < 1e-9 {
+        return None;
+    }
+    // Two points are exact only if the line meets the axis plane; a skew line sweeps a hyperboloid.
+    let perp = rel - ax.z_axis * rel.dot(ax.z_axis);
+    let skew = ax.z_axis.cross(dir).dot(perp).abs() > 1e-9;
+    let n = if skew { 24 } else { 1 };
+    Some(
+        (0..=n)
+            .map(|i| origin + dir * (lo + (hi - lo) * f64::from(i) / f64::from(n)))
+            .collect(),
+    )
+}
+
+/// Resolves B-spline and swept surfaces. Swept surfaces are unbounded in STEP, so `face_pts` (the
+/// trimmed face's boundary) sets their extent; when empty, the raw sweep vector length is used.
 fn resolve_bspline_surface(
     entities: &HashMap<usize, StepEntity>,
     entity: &StepEntity,
     scale: f64,
     tf: RigidTf,
+    face_pts: &[DVec3],
 ) -> Option<NurbsSurface> {
     let extract_grid = |rows: &[StepVal]| -> Option<(usize, usize, Vec<DVec3>)> {
         let nu = rows.len();
@@ -935,10 +1018,18 @@ fn resolve_bspline_surface(
                 return None;
             }
             let nu = prof_pts.len();
+            let (mut v_lo, mut v_hi) = (DVec3::ZERO, ext_vec);
+            if !face_pts.is_empty() {
+                let dir = ext_vec.normalize();
+                let (c_lo, c_hi) = range_of(prof_pts.iter().map(|p| p.dot(dir)));
+                let (f_lo, f_hi) = range_of(face_pts.iter().map(|p| p.dot(dir)));
+                v_lo = dir * (f_lo - c_hi);
+                v_hi = dir * (f_hi - c_lo).max(f_lo - c_hi + 1e-6);
+            }
             let mut pts = Vec::with_capacity(nu * 2);
             for p in &prof_pts {
-                pts.push(*p);
-                pts.push(*p + ext_vec);
+                pts.push(*p + v_lo);
+                pts.push(*p + v_hi);
             }
             let ku = synthesize_clamped_knots(nu, 1, false)?;
             let kv = vec![0.0, 0.0, 1.0, 1.0];
@@ -952,11 +1043,16 @@ fn resolve_bspline_surface(
             let (ax_o_raw, ax_d_raw) = resolve_axis1(entities, ax1_id, scale)?;
             let ax_o = tf.apply_point(ax_o_raw);
             let ax_d = tf.apply_vec(ax_d_raw).normalize();
-            let prof_pts = sample_standalone_curve_points(entities, curve_id, scale, tf)?;
+            let ax = Axis3::from_origin_z(ax_o, ax_d).ok()?;
+            let line_pts = resolve_line(entities, curve_id, scale, tf)
+                .and_then(|(o, d)| revolved_line_extent(o, d, ax, face_pts));
+            let prof_pts = match line_pts {
+                Some(pts) => pts,
+                None => sample_standalone_curve_points(entities, curve_id, scale, tf)?,
+            };
             if prof_pts.len() < 2 {
                 return None;
             }
-            let ax = Axis3::from_origin_z(ax_o, ax_d).ok()?;
             // Exact rational 9-point periodic Deg-2 NURBS circle sweep around `ax`
             let w_mid = std::f64::consts::FRAC_1_SQRT_2;
             let ring_cos = [1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0, 1.0, 1.0];
@@ -1424,19 +1520,270 @@ fn extract_edge_loop_3d(
     if pts.len() >= 3 { Some(pts) } else { None }
 }
 
-/// Continuously unwraps a periodic angle sequence `angles` so consecutive jumps stay within `[-π, π]`.
-fn unwrap_angles(angles: &mut [f64]) {
-    let tau = std::f64::consts::TAU;
-    for i in 1..angles.len() {
-        let mut d = angles[i] - angles[i - 1];
-        while d > std::f64::consts::PI {
-            d -= tau;
+/// Analytic surfaces whose `u` (and, for the torus, `v`) parameter wraps every `2π`.
+#[derive(Debug, Clone, Copy)]
+enum PeriodicKind {
+    Cylinder,
+    /// Frame origin at the apex, `v` measured along the axis.
+    Cone,
+    Sphere {
+        radius: f64,
+    },
+    Torus {
+        major: f64,
+    },
+}
+
+impl PeriodicKind {
+    /// Maps a surface point to raw `(u, v)`. The flag is true at a pole or apex, where `u` is undefined.
+    fn project(self, ax: Axis3, p: DVec3) -> (DVec2, bool) {
+        let d = p - ax.origin;
+        let (x, y, z) = (d.dot(ax.x_axis), d.dot(ax.y_axis), d.dot(ax.z_axis));
+        let r = x.hypot(y);
+        let u = y.atan2(x);
+        match self {
+            Self::Cylinder => (DVec2::new(u, z), false),
+            Self::Cone => {
+                let singular = r < 1e-6;
+                (DVec2::new(u, if singular { 0.0 } else { z }), singular)
+            }
+            Self::Sphere { radius } => {
+                if r < 1e-6 * radius.max(1.0) {
+                    (DVec2::new(u, FRAC_PI_2.copysign(z)), true)
+                } else {
+                    (DVec2::new(u, (z / radius).clamp(-1.0, 1.0).asin()), false)
+                }
+            }
+            Self::Torus { major } => (DVec2::new(u, z.atan2(r - major)), false),
         }
-        while d < -std::f64::consts::PI {
-            d += tau;
-        }
-        angles[i] = angles[i - 1] + d;
     }
+}
+
+/// Boundary loop unwrapped into continuous `(u, v)`.
+struct UvLoop {
+    /// For a winding loop the first point is repeated at the end, offset by the full turn.
+    pts: Vec<DVec2>,
+    /// Net turns in `u` and `v`; both zero for a loop that closes in the parameter plane.
+    turns: [i32; 2],
+}
+
+impl UvLoop {
+    fn winds(&self) -> bool {
+        self.turns != [0, 0]
+    }
+
+    /// Moves the start of a loop winding along `axis` to point `k`, keeping it continuous.
+    fn rotate_start(&mut self, axis: usize, k: usize) {
+        let n = self.pts.len() - 1;
+        let period = f64::from(self.turns[axis]) * TAU;
+        let rotated = (0..=n)
+            .map(|i| {
+                let mut p = self.pts[(k + i) % n];
+                p[axis] += period * ((k + i) / n) as f64;
+                p
+            })
+            .collect();
+        self.pts = rotated;
+    }
+
+    fn reverse(&mut self) {
+        self.pts.reverse();
+        self.turns = self.turns.map(|t| -t);
+    }
+}
+
+fn wrap_pi(a: f64) -> f64 {
+    a - (a / TAU).round() * TAU
+}
+
+fn uv_bounds(pts: &[DVec2]) -> (DVec2, DVec2) {
+    pts.iter().fold(
+        (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+        |(lo, hi), &p| (lo.min(p), hi.max(p)),
+    )
+}
+
+fn shift_uv(outer: &mut [DVec2], inners: &mut [Vec<DVec2>], by: DVec2) {
+    for p in outer.iter_mut().chain(inners.iter_mut().flatten()) {
+        *p += by;
+    }
+}
+
+fn loop_span_sq(pts: &[DVec3]) -> f64 {
+    let (lo, hi) = pts.iter().fold(
+        (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+        |(lo, hi), &p| (lo.min(p), hi.max(p)),
+    );
+    (hi - lo).length_squared()
+}
+
+/// Unwraps one 3D loop. `ccw` states that the face interior lies to the left of the loop when
+/// looking against the natural surface normal, which decides which way `u` jumps across a pole.
+fn unwrap_periodic_loop(kind: PeriodicKind, ax: Axis3, pts: &[DVec3], ccw: bool) -> Option<UvLoop> {
+    let raw: Vec<(DVec2, bool)> = pts.iter().map(|&p| kind.project(ax, p)).collect();
+    let n = raw.len();
+    let start = raw.iter().position(|&(_, singular)| !singular)?;
+    let first = raw[start].0;
+    let mut out = vec![first];
+    let mut prev = first;
+    let mut pole_v: Option<f64> = None;
+    for i in 1..=n {
+        let (p, singular) = raw[(start + i) % n];
+        if singular {
+            pole_v = Some(p.y);
+            continue;
+        }
+        let mut du = wrap_pi(p.x - prev.x);
+        if let Some(v) = pole_v.take() {
+            // The interior is west of a northbound path and east of a southbound one.
+            let mut positive = (v > 0.0) != ccw;
+            if du.abs() < 1e-6 {
+                // In and out along one seam: undo the turn already made, if there was one.
+                du = 0.0;
+                let made = prev.x - first.x;
+                if made.abs() > PI {
+                    positive = made < 0.0;
+                }
+            }
+            if positive && du <= 0.0 {
+                du += TAU;
+            } else if !positive && du >= 0.0 {
+                du -= TAU;
+            }
+            out.push(DVec2::new(prev.x, v));
+            out.push(DVec2::new(prev.x + du, v));
+        }
+        let v = if matches!(kind, PeriodicKind::Torus { .. }) {
+            prev.y + wrap_pi(p.y - prev.y)
+        } else {
+            p.y
+        };
+        prev = DVec2::new(prev.x + du, v);
+        out.push(prev);
+    }
+    let turns = [
+        ((prev.x - first.x) / TAU).round() as i32,
+        ((prev.y - first.y) / TAU).round() as i32,
+    ];
+    if turns == [0, 0] {
+        out.pop();
+    }
+    Some(UvLoop { pts: out, turns })
+}
+
+/// Projects the boundary loops of a periodic face into one closed outer `(u, v)` polygon plus holes.
+///
+/// Faces written without a seam edge have boundary loops that wind around the surface. Two such
+/// loops are joined into a band, and a single one is closed over the pole or apex it surrounds.
+/// With no loops at all, the whole closed surface is returned.
+fn periodic_face_uv(
+    kind: PeriodicKind,
+    ax: Axis3,
+    loops: &[Vec<DVec3>],
+    ccw: bool,
+) -> Option<(Vec<DVec2>, Vec<Vec<DVec2>>)> {
+    let mut uv: Vec<UvLoop> = loops
+        .iter()
+        .filter_map(|l| unwrap_periodic_loop(kind, ax, l, ccw))
+        .collect();
+    if uv.is_empty() {
+        let (v0, v1) = match kind {
+            PeriodicKind::Sphere { .. } => (-FRAC_PI_2, FRAC_PI_2),
+            PeriodicKind::Torus { .. } => (0.0, TAU),
+            PeriodicKind::Cylinder | PeriodicKind::Cone => return None,
+        };
+        let full = vec![
+            DVec2::new(0.0, v0),
+            DVec2::new(TAU, v0),
+            DVec2::new(TAU, v1),
+            DVec2::new(0.0, v1),
+        ];
+        return Some((full, Vec::new()));
+    }
+
+    let mut outer = uv.remove(uv.iter().position(UvLoop::winds).unwrap_or(0));
+    if outer.winds() {
+        let axis = usize::from(outer.turns[0] == 0);
+        let partner = uv
+            .iter()
+            .position(|l| l.turns[axis].abs() == outer.turns[axis].abs() && l.turns[1 - axis] == 0)
+            .map(|i| uv.remove(i));
+
+        // Put the artificial seam where it does not cross a hole.
+        let hole_spans: Vec<(f64, f64)> = uv
+            .iter()
+            .map(|l| {
+                let (lo, hi) = uv_bounds(&l.pts);
+                (0.5 * (lo[axis] + hi[axis]), 0.5 * (hi[axis] - lo[axis]))
+            })
+            .collect();
+        let clear = |p: &DVec2| {
+            hole_spans
+                .iter()
+                .all(|&(mid, half)| wrap_pi(p[axis] - mid).abs() > half + 1e-9)
+        };
+        if let Some(k) = outer.pts.iter().position(clear)
+            && k + 1 < outer.pts.len()
+        {
+            outer.rotate_start(axis, k);
+        }
+
+        let forward = outer.turns[axis] > 0;
+        let (seam_start, seam_end) = (outer.pts[0], *outer.pts.last()?);
+        if let Some(mut other) = partner {
+            if (other.turns[axis] > 0) == forward {
+                other.reverse();
+            }
+            let dist = |p: &DVec2| wrap_pi(p[axis] - seam_end[axis]).abs();
+            let k = (0..other.pts.len() - 1)
+                .min_by(|&a, &b| dist(&other.pts[a]).total_cmp(&dist(&other.pts[b])))?;
+            other.rotate_start(axis, k);
+            let mut by = DVec2::ZERO;
+            by[axis] = ((seam_end[axis] - other.pts[0][axis]) / TAU).round() * TAU;
+            if matches!(kind, PeriodicKind::Torus { .. }) {
+                // Either side of the torus joins the two loops; the interior is on the left.
+                let cross = 1 - axis;
+                let gap = other.pts[0][cross] - seam_end[cross];
+                let positive = (forward == ccw) == (axis == 0);
+                by[cross] = if positive {
+                    gap.rem_euclid(TAU) - gap
+                } else {
+                    -(-gap).rem_euclid(TAU) - gap
+                };
+            }
+            outer.pts.extend(other.pts.iter().map(|&p| p + by));
+        } else {
+            let close_v = match kind {
+                PeriodicKind::Sphere { .. } if forward == ccw => FRAC_PI_2,
+                PeriodicKind::Sphere { .. } => -FRAC_PI_2,
+                PeriodicKind::Cone => 0.0,
+                PeriodicKind::Cylinder | PeriodicKind::Torus { .. } => return None,
+            };
+            outer.pts.push(DVec2::new(seam_end.x, close_v));
+            outer.pts.push(DVec2::new(seam_start.x, close_v));
+        }
+    }
+
+    // Bring every hole onto the same turn as the outer polygon.
+    let (lo, hi) = uv_bounds(&outer.pts);
+    let mid = (lo + hi) * 0.5;
+    let holes = uv
+        .into_iter()
+        .map(|l| {
+            let (hlo, hhi) = uv_bounds(&l.pts);
+            let d = mid - (hlo + hhi) * 0.5;
+            let by = DVec2::new(
+                (d.x / TAU).round() * TAU,
+                if matches!(kind, PeriodicKind::Torus { .. }) {
+                    (d.y / TAU).round() * TAU
+                } else {
+                    0.0
+                },
+            );
+            l.pts.into_iter().map(|p| p + by).collect()
+        })
+        .collect();
+    Some((outer.pts, holes))
 }
 
 /// Warm-started 2D Gauss-Newton closest-point projection of `target` onto a `NurbsSurface`.
@@ -1496,10 +1843,11 @@ fn project_point_onto_nurbs(nurbs: &NurbsSurface, target: DVec3, hint: Option<DV
 
 /// Reconstructs a single STEP `ADVANCED_FACE` or `FACE_SURFACE` (planar, analytic curved, or
 /// rational NURBS, with outer AND inner hole loops, plus seamless 2-cap-loop cylinders/cones)
-/// into `TrimmedBRep`.
+/// into `TrimmedBRep`. `flipped` reverses the face, for faces of a reversed `ORIENTED_CLOSED_SHELL`.
 fn reconstruct_trimmed_face(
     entities: &HashMap<usize, StepEntity>,
     af_id: usize,
+    flipped: bool,
     units: &StepUnits,
     tf: RigidTf,
     tbrep: &mut TrimmedBRep,
@@ -1517,6 +1865,7 @@ fn reconstruct_trimmed_face(
     // Extract outer and inner 3D loops (skipping pole VERTEX_LOOP bounds gracefully)
     let mut explicit_outer: Option<Vec<DVec3>> = None;
     let mut other_loops: Vec<Vec<DVec3>> = Vec::new();
+    let mut unreadable_bound = false;
     for b_ref in bounds {
         let Some(bid) = b_ref.as_ref() else {
             continue;
@@ -1541,31 +1890,45 @@ fn reconstruct_trimmed_face(
             } else {
                 other_loops.push(pts);
             }
+        } else if entities
+            .get(&loop_id)
+            .is_none_or(|l| l.find_part("VERTEX_LOOP").is_none())
+        {
+            unreadable_bound = true;
         }
     }
 
-    let (outer_3d, inners_3d) = if let Some(outer) = explicit_outer {
-        (outer, other_loops)
-    } else if !other_loops.is_empty() {
-        let mut best_i = 0usize;
-        let mut best_span = -1.0_f64;
-        for (i, lp) in other_loops.iter().enumerate() {
-            let mut mn = DVec3::splat(f64::INFINITY);
-            let mut mx = DVec3::splat(f64::NEG_INFINITY);
-            for &p in lp {
-                mn = mn.min(p);
-                mx = mx.max(p);
-            }
-            let span = (mx - mn).length_squared();
-            if span > best_span {
-                best_span = span;
-                best_i = i;
-            }
-        }
-        let outer = other_loops.remove(best_i);
-        (outer, other_loops)
-    } else {
+    // Keep the outer loop first. Without an explicit FACE_OUTER_BOUND it is the largest loop.
+    // The list stays empty for a closed face bounded only by a VERTEX_LOOP (e.g. a full sphere).
+    let mut all_loops = other_loops;
+    if let Some(outer) = explicit_outer {
+        all_loops.insert(0, outer);
+    } else if let Some(best_i) = (0..all_loops.len()).max_by(|&a, &b| {
+        loop_span_sq(&all_loops[a]).total_cmp(&loop_span_sq(&all_loops[b]))
+    }) {
+        all_loops.swap(0, best_i);
+    }
+    let (outer_3d, inners_3d): (&[DVec3], &[Vec<DVec3>]) = match all_loops.split_first() {
+        Some((o, rest)) => (o, rest),
+        None => (&[], &[]),
+    };
+    let is_closed_surface = surf_ent.find_part("SPHERICAL_SURFACE").is_some()
+        || surf_ent.find_part("TOROIDAL_SURFACE").is_some();
+    if outer_3d.is_empty() && (unreadable_bound || !is_closed_surface) {
         return None;
+    }
+
+    let mut add_face = |surf: SurfaceGeom, outer: Vec<DVec2>, inners: Vec<Vec<DVec2>>| {
+        tbrep.add_trimmed_face_with_loops(
+            surf,
+            outer,
+            inners,
+            same_sense != flipped,
+            FeatureId(0),
+            ProvenanceOp::Created,
+            Vec::new(),
+            "step_imported_trimmed_face",
+        )
     };
 
     let rotate_axis_xy = |ax: Axis3, theta: f64| -> Axis3 {
@@ -1590,7 +1953,7 @@ fn reconstruct_trimmed_face(
                 })
                 .collect()
         };
-        let o_uv = proj(&outer_3d);
+        let o_uv = proj(outer_3d);
         let i_uvs: Vec<Vec<DVec2>> = inners_3d.iter().map(|l| proj(l)).collect();
         let u_min = o_uv.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
         let u_max = o_uv.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
@@ -1608,320 +1971,59 @@ fn reconstruct_trimmed_face(
         let ax_id = c_args.get(1)?.as_ref()?;
         let radius = c_args.get(2)?.as_f64()? * scale;
         let ax0 = tf.apply_axis(resolve_axis3(entities, ax_id, scale)?);
-        let vs: Vec<f64> = outer_3d
-            .iter()
-            .map(|&p| (p - ax0.origin).dot(ax0.z_axis))
-            .collect();
-        let ov_min = vs.iter().copied().fold(f64::INFINITY, f64::min);
-        let ov_max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
-        // Detect SolidWorks / OpenCASCADE seam-less 2-cap-loop full-360° cylinder faces
-        // (two horizontal circular loops at z=v0 and z=v1 with no vertical seam edge).
-        let cap_band = if (ov_max - ov_min).abs() < 1e-4 && !inners_3d.is_empty() {
-            inners_3d.iter().enumerate().find_map(|(idx, lp)| {
-                let lvs: Vec<f64> = lp.iter().map(|&p| (p - ax0.origin).dot(ax0.z_axis)).collect();
-                let lv_min = lvs.iter().copied().fold(f64::INFINITY, f64::min);
-                let lv_max = lvs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                if (lv_max - lv_min).abs() < 1e-4 && (lv_min - ov_min).abs() > 1e-4 {
-                    Some((idx, ov_min.min(lv_min), ov_max.max(lv_max)))
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
-
-        if let Some((cap_idx, v_lo, v_hi)) = cap_band {
-            let mut ax = ax0;
-            ax.origin += ax.z_axis * v_lo;
-            let height = (v_hi - v_lo).max(1e-3);
-            let cyl = Cylinder::with_frame(ax, radius, height).ok()?;
-            let o_uv = vec![
-                DVec2::new(0.0, 0.0),
-                DVec2::new(std::f64::consts::TAU, 0.0),
-                DVec2::new(std::f64::consts::TAU, height),
-                DVec2::new(0.0, height),
-            ];
-            let i_uvs: Vec<Vec<DVec2>> = inners_3d
-                .iter()
-                .enumerate()
-                .filter(|&(k, _)| k != cap_idx)
-                .map(|(_, lp)| {
-                    let mut iu: Vec<f64> = lp
-                        .iter()
-                        .map(|&p| {
-                            let d = p - ax.origin;
-                            d.dot(ax.y_axis)
-                                .atan2(d.dot(ax.x_axis))
-                                .rem_euclid(std::f64::consts::TAU)
-                        })
-                        .collect();
-                    unwrap_angles(&mut iu);
-                    lp.iter()
-                        .enumerate()
-                        .map(|(k, &p)| DVec2::new(iu[k], (p - ax.origin).dot(ax.z_axis)))
-                        .collect()
-                })
-                .collect();
-            (SurfaceGeom::Cylinder(cyl), o_uv, i_uvs)
-        } else {
-            let mut us: Vec<f64> = outer_3d
-                .iter()
-                .map(|&p| {
-                    let d = p - ax0.origin;
-                    d.dot(ax0.y_axis)
-                        .atan2(d.dot(ax0.x_axis))
-                        .rem_euclid(std::f64::consts::TAU)
-                })
-                .collect();
-            unwrap_angles(&mut us);
-            let u_min = us.iter().copied().fold(f64::INFINITY, f64::min);
-
-            let mut ax = rotate_axis_xy(ax0, u_min);
-            ax.origin += ax.z_axis * ov_min;
-            let height = (ov_max - ov_min).max(1e-3);
-            let cyl = Cylinder::with_frame(ax, radius, height).ok()?;
-
-            let o_uv: Vec<DVec2> = us
-                .iter()
-                .zip(vs.iter())
-                .map(|(&u, &v)| DVec2::new(u - u_min, v - ov_min))
-                .collect();
-            let i_uvs: Vec<Vec<DVec2>> = inners_3d
-                .iter()
-                .map(|lp| {
-                    let mut iu: Vec<f64> = lp
-                        .iter()
-                        .map(|&p| {
-                            let d = p - ax.origin;
-                            d.dot(ax.y_axis)
-                                .atan2(d.dot(ax.x_axis))
-                                .rem_euclid(std::f64::consts::TAU)
-                        })
-                        .collect();
-                    unwrap_angles(&mut iu);
-                    lp.iter()
-                        .enumerate()
-                        .map(|(k, &p)| DVec2::new(iu[k], (p - ax.origin).dot(ax.z_axis)))
-                        .collect()
-                })
-                .collect();
-            (SurfaceGeom::Cylinder(cyl), o_uv, i_uvs)
-        }
+        let (mut outer, mut inners) =
+            periodic_face_uv(PeriodicKind::Cylinder, ax0, &all_loops, same_sense)?;
+        let (lo, hi) = uv_bounds(&outer);
+        shift_uv(&mut outer, &mut inners, -lo);
+        let mut ax = rotate_axis_xy(ax0, lo.x);
+        ax.origin += ax.z_axis * lo.y;
+        let cyl = Cylinder::with_frame(ax, radius, (hi.y - lo.y).max(1e-3)).ok()?;
+        (SurfaceGeom::Cylinder(cyl), outer, inners)
     } else if let Some(cone0) = resolve_conical_surface(entities, surf_ent, units, tf) {
-        let ax0 = cone0.frame;
-        let vs: Vec<f64> = outer_3d
-            .iter()
-            .map(|&p| (p - ax0.origin).dot(ax0.z_axis))
-            .collect();
-        let ov_min = vs.iter().copied().fold(f64::INFINITY, f64::min);
-        let ov_max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
-        // Detect seam-less 2-cap-loop full-360° frustum cone faces
-        let cap_band = if (ov_max - ov_min).abs() < 1e-4 && !inners_3d.is_empty() {
-            inners_3d.iter().enumerate().find_map(|(idx, lp)| {
-                let lvs: Vec<f64> = lp.iter().map(|&p| (p - ax0.origin).dot(ax0.z_axis)).collect();
-                let lv_min = lvs.iter().copied().fold(f64::INFINITY, f64::min);
-                let lv_max = lvs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                if (lv_max - lv_min).abs() < 1e-4 && (lv_min - ov_min).abs() > 1e-4 {
-                    Some((idx, ov_min.min(lv_min), ov_max.max(lv_max)))
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
-
-        if let Some((cap_idx, v_lo, v_hi)) = cap_band {
-            let cone = Cone::with_frame(ax0, cone0.half_angle, v_hi.max(1e-3)).ok()?;
-            let o_uv = vec![
-                DVec2::new(0.0, v_lo),
-                DVec2::new(std::f64::consts::TAU, v_lo),
-                DVec2::new(std::f64::consts::TAU, v_hi),
-                DVec2::new(0.0, v_hi),
-            ];
-            let i_uvs: Vec<Vec<DVec2>> = inners_3d
-                .iter()
-                .enumerate()
-                .filter(|&(k, _)| k != cap_idx)
-                .map(|(_, lp)| {
-                    let mut iu: Vec<f64> = lp
-                        .iter()
-                        .map(|&p| {
-                            let d = p - ax0.origin;
-                            d.dot(ax0.y_axis)
-                                .atan2(d.dot(ax0.x_axis))
-                                .rem_euclid(std::f64::consts::TAU)
-                        })
-                        .collect();
-                    unwrap_angles(&mut iu);
-                    lp.iter()
-                        .enumerate()
-                        .map(|(k, &p)| DVec2::new(iu[k], (p - ax0.origin).dot(ax0.z_axis)))
-                        .collect()
-                })
-                .collect();
-            (SurfaceGeom::Cone(cone), o_uv, i_uvs)
-        } else {
-            let mut us: Vec<f64> = outer_3d
-                .iter()
-                .map(|&p| {
-                    let d = p - ax0.origin;
-                    d.dot(ax0.y_axis)
-                        .atan2(d.dot(ax0.x_axis))
-                        .rem_euclid(std::f64::consts::TAU)
-                })
-                .collect();
-            unwrap_angles(&mut us);
-            let u_min = us.iter().copied().fold(f64::INFINITY, f64::min);
-            let v_max = ov_max.max(1e-3);
-            let ax = rotate_axis_xy(ax0, u_min);
-            let cone = Cone::with_frame(ax, cone0.half_angle, v_max).ok()?;
-            let o_uv: Vec<DVec2> = us
-                .iter()
-                .zip(vs.iter())
-                .map(|(&u, &v)| DVec2::new(u - u_min, v))
-                .collect();
-            let i_uvs: Vec<Vec<DVec2>> = inners_3d
-                .iter()
-                .map(|lp| {
-                    let mut iu: Vec<f64> = lp
-                        .iter()
-                        .map(|&p| {
-                            let d = p - ax.origin;
-                            d.dot(ax.y_axis)
-                                .atan2(d.dot(ax.x_axis))
-                                .rem_euclid(std::f64::consts::TAU)
-                        })
-                        .collect();
-                    unwrap_angles(&mut iu);
-                    lp.iter()
-                        .enumerate()
-                        .map(|(k, &p)| DVec2::new(iu[k], (p - ax.origin).dot(ax.z_axis)))
-                        .collect()
-                })
-                .collect();
-            (SurfaceGeom::Cone(cone), o_uv, i_uvs)
-        }
+        let (mut outer, mut inners) =
+            periodic_face_uv(PeriodicKind::Cone, cone0.frame, &all_loops, same_sense)?;
+        let (lo, hi) = uv_bounds(&outer);
+        shift_uv(&mut outer, &mut inners, DVec2::new(-lo.x, 0.0));
+        let ax = rotate_axis_xy(cone0.frame, lo.x);
+        let cone = Cone::with_frame(ax, cone0.half_angle, hi.y.max(1e-3)).ok()?;
+        (SurfaceGeom::Cone(cone), outer, inners)
     } else if let Some(s_args) = surf_ent.find_part("SPHERICAL_SURFACE") {
         let ax_id = s_args.get(1)?.as_ref()?;
         let radius = s_args.get(2)?.as_f64()? * scale;
         let ax0 = tf.apply_axis(resolve_axis3(entities, ax_id, scale)?);
-        let mut us: Vec<f64> = outer_3d
-            .iter()
-            .map(|&p| {
-                let d = p - ax0.origin;
-                d.dot(ax0.y_axis)
-                    .atan2(d.dot(ax0.x_axis))
-                    .rem_euclid(std::f64::consts::TAU)
-            })
-            .collect();
-        unwrap_angles(&mut us);
-        let u_min = us.iter().copied().fold(f64::INFINITY, f64::min);
-        let ax = rotate_axis_xy(ax0, u_min);
-        let sph = Sphere::with_frame(ax, radius).ok()?;
-        let o_uv: Vec<DVec2> = outer_3d
-            .iter()
-            .enumerate()
-            .map(|(k, &p)| {
-                let lz = (p - ax.origin).dot(ax.z_axis);
-                DVec2::new(us[k] - u_min, (lz / radius).clamp(-1.0, 1.0).asin())
-            })
-            .collect();
-        let i_uvs: Vec<Vec<DVec2>> = inners_3d
-            .iter()
-            .map(|lp| {
-                let mut iu: Vec<f64> = lp
-                    .iter()
-                    .map(|&p| {
-                        let d = p - ax.origin;
-                        d.dot(ax.y_axis)
-                            .atan2(d.dot(ax.x_axis))
-                            .rem_euclid(std::f64::consts::TAU)
-                    })
-                    .collect();
-                unwrap_angles(&mut iu);
-                lp.iter()
-                    .enumerate()
-                    .map(|(k, &p)| {
-                        let lz = (p - ax.origin).dot(ax.z_axis);
-                        DVec2::new(iu[k], (lz / radius).clamp(-1.0, 1.0).asin())
-                    })
-                    .collect()
-            })
-            .collect();
-        (SurfaceGeom::Sphere(sph), o_uv, i_uvs)
+        let (mut outer, mut inners) =
+            periodic_face_uv(PeriodicKind::Sphere { radius }, ax0, &all_loops, same_sense)?;
+        let (lo, _) = uv_bounds(&outer);
+        shift_uv(&mut outer, &mut inners, DVec2::new(-lo.x, 0.0));
+        let sph = Sphere::with_frame(rotate_axis_xy(ax0, lo.x), radius).ok()?;
+        (SurfaceGeom::Sphere(sph), outer, inners)
     } else if let Some(tor0) = resolve_toroidal_surface(entities, surf_ent, scale, tf) {
-        let ax0 = tor0.frame;
-        let big_r = tor0.major_radius;
-        let mut us: Vec<f64> = outer_3d
-            .iter()
-            .map(|&p| {
-                let d = p - ax0.origin;
-                d.dot(ax0.y_axis)
-                    .atan2(d.dot(ax0.x_axis))
-                    .rem_euclid(std::f64::consts::TAU)
-            })
-            .collect();
-        let mut vs: Vec<f64> = outer_3d
-            .iter()
-            .map(|&p| {
-                let d = p - ax0.origin;
-                let r_xy = d.dot(ax0.x_axis).hypot(d.dot(ax0.y_axis));
-                let lz = d.dot(ax0.z_axis);
-                lz.atan2(r_xy - big_r).rem_euclid(std::f64::consts::TAU)
-            })
-            .collect();
-        unwrap_angles(&mut us);
-        unwrap_angles(&mut vs);
-        let u_min = us.iter().copied().fold(f64::INFINITY, f64::min);
-        let ax = rotate_axis_xy(ax0, u_min);
-        let tor = Torus::with_frame(ax, tor0.major_radius, tor0.minor_radius).ok()?;
-        let v_min = vs.iter().copied().fold(f64::INFINITY, f64::min);
-        let v_shift = if v_min < 0.0 {
-            (-v_min / std::f64::consts::TAU).ceil() * std::f64::consts::TAU
-        } else {
-            0.0
+        let kind = PeriodicKind::Torus {
+            major: tor0.major_radius,
         };
-        let o_uv: Vec<DVec2> = us
-            .iter()
-            .zip(vs.iter())
-            .map(|(&u, &v)| DVec2::new(u - u_min, v + v_shift))
-            .collect();
-        let i_uvs: Vec<Vec<DVec2>> = inners_3d
-            .iter()
-            .map(|lp| {
-                let mut iu: Vec<f64> = lp
-                    .iter()
-                    .map(|&p| {
-                        let d = p - ax.origin;
-                        d.dot(ax.y_axis)
-                            .atan2(d.dot(ax.x_axis))
-                            .rem_euclid(std::f64::consts::TAU)
-                    })
-                    .collect();
-                let mut iv: Vec<f64> = lp
-                    .iter()
-                    .map(|&p| {
-                        let d = p - ax.origin;
-                        let r_xy = d.dot(ax.x_axis).hypot(d.dot(ax.y_axis));
-                        let lz = d.dot(ax.z_axis);
-                        lz.atan2(r_xy - big_r).rem_euclid(std::f64::consts::TAU)
-                    })
-                    .collect();
-                unwrap_angles(&mut iu);
-                unwrap_angles(&mut iv);
-                iu.into_iter()
-                    .zip(iv)
-                    .map(|(u, v)| DVec2::new(u, v + v_shift))
-                    .collect()
-            })
-            .collect();
-        (SurfaceGeom::Torus(tor), o_uv, i_uvs)
+        let (mut outer, mut inners) = periodic_face_uv(kind, tor0.frame, &all_loops, same_sense)?;
+        let (lo, _) = uv_bounds(&outer);
+        let v_turns = (lo.y / TAU + 1e-9).floor() * TAU;
+        shift_uv(&mut outer, &mut inners, DVec2::new(-lo.x, -v_turns));
+        let ax = rotate_axis_xy(tor0.frame, lo.x);
+        let tor = Torus::with_frame(ax, tor0.major_radius, tor0.minor_radius).ok()?;
+        (SurfaceGeom::Torus(tor), outer, inners)
     } else {
-        let nurbs = resolve_bspline_surface(entities, surf_ent, scale, tf)?;
+        let face_pts: Vec<DVec3> = all_loops.iter().flatten().copied().collect();
+        if let Some(plane) = resolve_extruded_line_plane(entities, surf_ent, scale, tf, &face_pts) {
+            let proj = |pts: &[DVec3]| -> Vec<DVec2> {
+                pts.iter()
+                    .map(|&p| {
+                        let d = p - plane.origin;
+                        DVec2::new(d.dot(plane.x_axis), d.dot(plane.y_axis))
+                    })
+                    .collect()
+            };
+            let o_uv = proj(outer_3d);
+            let i_uvs: Vec<Vec<DVec2>> = inners_3d.iter().map(|l| proj(l)).collect();
+            return Some(add_face(SurfaceGeom::Plane(plane), o_uv, i_uvs));
+        }
+        let nurbs = resolve_bspline_surface(entities, surf_ent, scale, tf, &face_pts)?;
         let proj_loop = |pts: &[DVec3]| -> Vec<DVec2> {
             let mut out = Vec::with_capacity(pts.len());
             let mut prev = None;
@@ -1932,45 +2034,48 @@ fn reconstruct_trimmed_face(
             }
             out
         };
-        let o_uv = proj_loop(&outer_3d);
+        let o_uv = proj_loop(outer_3d);
         let i_uvs: Vec<Vec<DVec2>> = inners_3d.iter().map(|l| proj_loop(l)).collect();
         (SurfaceGeom::Nurbs(nurbs), o_uv, i_uvs)
     };
 
-    Some(tbrep.add_trimmed_face_with_loops(
-        surf_geom,
-        outer_uv,
-        inners_uv,
-        same_sense,
-        FeatureId(0),
-        ProvenanceOp::Created,
-        Vec::new(),
-        "step_imported_trimmed_face",
-    ))
+    Some(add_face(surf_geom, outer_uv, inners_uv))
 }
+
+/// STEP id of a shell face, and whether its shell reverses it.
+type ShellFace = (usize, bool);
 
 /// Resolves all shell IDs (`CLOSED_SHELL`, `OPEN_SHELL`, `ORIENTED_CLOSED_SHELL`) referenced
 /// by a solid or surface-model entity (`MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`,
 /// `SHELL_BASED_SURFACE_MODEL`, `FACE_BASED_SURFACE_MODEL`).
-fn collect_shell_face_ids(entities: &HashMap<usize, StepEntity>, shell_id: usize) -> Vec<usize> {
+///
+/// Each face carries a flag telling whether an `ORIENTED_CLOSED_SHELL` reverses it (void shells).
+fn collect_shell_face_ids(
+    entities: &HashMap<usize, StepEntity>,
+    shell_id: usize,
+) -> Vec<ShellFace> {
     let Some(ent) = entities.get(&shell_id) else {
         return Vec::new();
     };
-    if let Some(ocs) = ent.find_part("ORIENTED_CLOSED_SHELL")
-        && let Some(inner_id) = ocs.get(2).and_then(StepVal::as_ref)
+    let (ent, flipped) = if let Some(ocs) = ent.find_part("ORIENTED_CLOSED_SHELL")
+        && let Some(inner) = ocs.get(2).and_then(StepVal::as_ref).and_then(|id| entities.get(&id))
     {
-        return collect_shell_face_ids(entities, inner_id);
-    }
-    let list_opt = ent
-        .find_part("CLOSED_SHELL")
+        (inner, ocs.get(3).and_then(StepVal::as_bool) == Some(false))
+    } else {
+        (ent, false)
+    };
+    ent.find_part("CLOSED_SHELL")
         .or_else(|| ent.find_part("OPEN_SHELL"))
         .or_else(|| ent.find_part("CONNECTED_FACE_SET"))
         .and_then(|args| args.get(1))
-        .and_then(StepVal::as_list);
-    let Some(list) = list_opt else {
-        return Vec::new();
-    };
-    list.iter().filter_map(StepVal::as_ref).collect()
+        .and_then(StepVal::as_list)
+        .map(|list| {
+            list.iter()
+                .filter_map(StepVal::as_ref)
+                .map(|id| (id, flipped))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Resolves assembly-level placement transforms (`ITEM_DEFINED_TRANSFORMATION` via
@@ -1995,6 +2100,48 @@ fn collect_assembly_item_placements(
             rep_items.insert(id, list.iter().filter_map(StepVal::as_ref).collect());
         }
     }
+
+    // 1b. A plain SHAPE_REPRESENTATION_RELATIONSHIP (no transformation) states that two
+    // representations describe the same part in the same frame: exporters place a bare
+    // SHAPE_REPRESENTATION and keep the solids in a linked ADVANCED_BREP_SHAPE_REPRESENTATION.
+    // Merge such representations under one id.
+    let mut alias: HashMap<usize, usize> = HashMap::new();
+    fn canonical(alias: &HashMap<usize, usize>, mut id: usize) -> usize {
+        while let Some(&next) = alias.get(&id) {
+            id = next;
+        }
+        id
+    }
+    for &id in sorted_ids {
+        let ent = &entities[&id];
+        if ent.find_part("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION").is_some() {
+            continue;
+        }
+        if let Some(srr) = ent.find_part("SHAPE_REPRESENTATION_RELATIONSHIP")
+            && let Some(args) = ent
+                .find_part("REPRESENTATION_RELATIONSHIP")
+                .or(Some(srr))
+            && let Some(a) = args.get(2).and_then(StepVal::as_ref)
+            && let Some(b) = args.get(3).and_then(StepVal::as_ref)
+        {
+            let (a, b) = (canonical(&alias, a), canonical(&alias, b));
+            if a != b {
+                alias.insert(b, a);
+            }
+        }
+    }
+    let mut merged: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &id in sorted_ids {
+        if let Some(items) = rep_items.get(&id) {
+            let into = merged.entry(canonical(&alias, id)).or_default();
+            for &item in items {
+                if !into.contains(&item) {
+                    into.push(item);
+                }
+            }
+        }
+    }
+    let rep_items = merged;
 
     // 2. Build directed edges parent_rep -> (child_rep, RigidTf)
     let mut rep_edges: HashMap<usize, Vec<(usize, RigidTf)>> = HashMap::new();
@@ -2029,6 +2176,7 @@ fn collect_assembly_item_placements(
                 resolve_axis3(entities, to_ax_id, scale),
             ) {
                 let tf = RigidTf::from_axis_to_axis(from_ax, to_ax);
+                let mapped_rep_id = canonical(&alias, mapped_rep_id);
                 rep_edges.entry(rep_id).or_default().push((mapped_rep_id, tf));
                 child_reps.insert(mapped_rep_id);
             }
@@ -2088,6 +2236,7 @@ fn collect_assembly_item_placements(
             // In ISO 10303-43, rep_1 is the child/component rep placed into parent/assembly rep_2
             // (transform maps rep_1's from_ax onto rep_2's to_ax).
             let tf = RigidTf::from_axis_to_axis(from_ax, to_ax);
+            let (rep_a, rep_b) = (canonical(&alias, rep_a), canonical(&alias, rep_b));
             rep_edges.entry(rep_b).or_default().push((rep_a, tf));
             child_reps.insert(rep_a);
         }
@@ -2170,7 +2319,7 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
         {
             product_name = Some(name.to_string());
         }
-        if let Some(nurbs) = resolve_bspline_surface(&entities, ent, scale, RigidTf::IDENTITY) {
+        if let Some(nurbs) = resolve_bspline_surface(&entities, ent, scale, RigidTf::IDENTITY, &[]) {
             nurbs_surfaces.push(nurbs);
         }
         if let Some(args) = ent.find_part("PLANE")
@@ -2210,13 +2359,13 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
     }
 
     // Collect solid / surface-model bodies with their shell face lists & assembly placement transforms
-    let mut solid_jobs: Vec<(usize, Vec<usize>, RigidTf)> = Vec::new();
+    let mut solid_jobs: Vec<(usize, Vec<ShellFace>, RigidTf)> = Vec::new();
     let mut owned_shells = std::collections::HashSet::new();
     let mut assembly_instances = 0usize;
 
     for &id in &sorted_ids {
         let ent = &entities[&id];
-        let mut face_ids: Vec<usize> = Vec::new();
+        let mut face_ids: Vec<ShellFace> = Vec::new();
         if let Some(msb) = ent.find_part("MANIFOLD_SOLID_BREP")
             && let Some(shell_id) = msb.get(1).and_then(StepVal::as_ref)
         {
@@ -2231,6 +2380,13 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
                 for vref in voids {
                     if let Some(vsh) = vref.as_ref() {
                         owned_shells.insert(vsh);
+                        owned_shells.extend(
+                            entities
+                                .get(&vsh)
+                                .and_then(|e| e.find_part("ORIENTED_CLOSED_SHELL"))
+                                .and_then(|a| a.get(2))
+                                .and_then(StepVal::as_ref),
+                        );
                         face_ids.extend(collect_shell_face_ids(&entities, vsh));
                     }
                 }
@@ -2267,16 +2423,23 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
     // Reconstruct ALL hybrid analytic/NURBS `ADVANCED_FACE`/`FACE_SURFACE` entities into `TrimmedBRep`!
     let mut trimmed_brep = TrimmedBRep::new();
     let mut trimmed_faces = Vec::new();
-    if !solid_jobs.is_empty() {
-        for (_id, face_ids, tf) in &solid_jobs {
-            for &af_id in face_ids {
-                if let Some(tfid) =
-                    reconstruct_trimmed_face(&entities, af_id, &units, *tf, &mut trimmed_brep)
-                {
-                    trimmed_faces.push(tfid);
-                }
+    let mut trimmed_bodies: Vec<Vec<TrimmedFaceId>> = Vec::new();
+    let mut dropped_faces = 0usize;
+    let mut add_body = |face_ids: &[ShellFace], tf: RigidTf| {
+        let mut body = Vec::with_capacity(face_ids.len());
+        for &(af_id, flipped) in face_ids {
+            match reconstruct_trimmed_face(&entities, af_id, flipped, &units, tf, &mut trimmed_brep) {
+                Some(tfid) => body.push(tfid),
+                None => dropped_faces += 1,
             }
         }
+        if !body.is_empty() {
+            trimmed_faces.extend_from_slice(&body);
+            trimmed_bodies.push(body);
+        }
+    };
+    for (_id, face_ids, tf) in &solid_jobs {
+        add_body(face_ids, *tf);
     }
     // Also capture standalone `CLOSED_SHELL` / `OPEN_SHELL` entities not already inside a solid job
     let mut seen_loose_af = std::collections::HashSet::new();
@@ -2286,19 +2449,9 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
         }
         let ent = &entities[&id];
         if ent.find_part("CLOSED_SHELL").is_some() || ent.find_part("OPEN_SHELL").is_some() {
-            for af_id in collect_shell_face_ids(&entities, id) {
-                if seen_loose_af.insert(af_id)
-                    && let Some(tfid) = reconstruct_trimmed_face(
-                        &entities,
-                        af_id,
-                        &units,
-                        RigidTf::IDENTITY,
-                        &mut trimmed_brep,
-                    )
-                {
-                    trimmed_faces.push(tfid);
-                }
-            }
+            let mut face_ids = collect_shell_face_ids(&entities, id);
+            face_ids.retain(|&(af_id, _)| seen_loose_af.insert(af_id));
+            add_body(&face_ids, RigidTf::IDENTITY);
         }
     }
 
@@ -2335,7 +2488,7 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
         let _ = job_idx;
 
         let mut solid_faces = Vec::new();
-        for &af_id in face_ids {
+        for &(af_id, flipped) in face_ids {
             let Some(af_ent) = entities.get(&af_id) else {
                 continue;
             };
@@ -2359,7 +2512,7 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
                 .and_then(|pa| pa.get(1))
                 .and_then(StepVal::as_ref)
                 .and_then(|ax| resolve_axis3(&entities, ax, scale))
-                .map(|ax| tf.apply_axis(ax).z_axis * if same_sense { 1.0 } else { -1.0 });
+                .map(|ax| tf.apply_axis(ax).z_axis * if same_sense != flipped { 1.0 } else { -1.0 });
 
             // Extract ALL bounds: FACE_OUTER_BOUND + FACE_BOUND
             let mut explicit_outer: Option<Vec<VertexId>> = None;
@@ -2452,7 +2605,7 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
                         }
                     }
                 }
-                if !bound_sense {
+                if bound_sense == flipped {
                     loop_vids.reverse();
                 }
                 if loop_vids.len() >= 3 {
@@ -2640,6 +2793,8 @@ pub fn import_step_ap242(step_text: &str) -> Result<StepImportResult, StepImport
         solids,
         trimmed_brep,
         trimmed_faces,
+        trimmed_bodies,
+        dropped_faces,
     })
 }
 

@@ -567,11 +567,20 @@ impl TrimmedBRep {
             })
             .collect();
 
+        // A loop on a periodic surface may run past the nominal domain (e.g. a torus band crossing
+        // v = 2π), so continue the grid over the whole loop. The CDT discards points outside it.
+        let grid = |step: f64, n: usize, lo: f64, hi: f64| {
+            let first = ((lo / step).floor() as i64 + 1).clamp(-(n as i64), 1);
+            let last = ((hi / step).ceil() as i64 - 1).clamp(n as i64 - 2, 2 * n as i64);
+            (first..=last).map(move |i| i as f64 * step)
+        };
+        let (lo, hi) = outer.iter().fold(
+            (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+            |(lo, hi), &p| (lo.min(p), hi.max(p)),
+        );
         let mut steiner = Vec::with_capacity((nu - 2) * (nv - 2));
-        for i in 1..(nu - 1) {
-            let un = (i as f64) * du_n;
-            for j in 1..(nv - 1) {
-                let vn = (j as f64) * dv_n;
+        for un in grid(du_n, nu, lo.x, hi.x) {
+            for vn in grid(dv_n, nv, lo.y, hi.y) {
                 steiner.push(DVec2::new(un, vn));
             }
         }
