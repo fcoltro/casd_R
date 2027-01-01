@@ -1581,7 +1581,7 @@ impl StudioDoc {
         f
     }
 
-    fn push_undo(&mut self) {
+    pub(crate) fn push_undo(&mut self) {
         if self.replaying {
             return;
         }
@@ -1604,7 +1604,7 @@ impl StudioDoc {
         PALETTE[(self.next_id as usize) % PALETTE.len()]
     }
 
-    fn add_body(&mut self, name: impl Into<String>, kind: BodyKind) -> u64 {
+    pub(crate) fn add_body(&mut self, name: impl Into<String>, kind: BodyKind) -> u64 {
         let id = self.alloc_id();
         let color = self.next_color();
         let cache = build_display_cache(&kind);
@@ -1674,6 +1674,12 @@ impl StudioDoc {
                     },
                 );
                 self.last_message = "Loaded Class-A G3 Fender Pair (switch to Zebra shader!)".into();
+            }
+            "surface_tools" => {
+                for (name, kind) in crate::surface_tools::sample_scene() {
+                    self.add_body(name, kind);
+                }
+                self.last_message = "Loaded Surface Tools (try Blend & Fill on the Surface tab)".into();
             }
             "subd_sculpture" => {
                 let cage = SubdControlNet::bipyramid(5, 2.2, 2.0);
@@ -4404,6 +4410,9 @@ impl StudioDoc {
                     return Err("Selected body is not a multi-sided xNURBS patch".into());
                 }
             }
+            tool if crate::surface_tools::OPS.contains(&tool) => {
+                crate::surface_tools::run(self, tool, json)?
+            }
             "create_g2_fillet" => {
                 let r0 = json_f64(json, "r_start", 0.65).clamp(0.15, 2.5);
                 let r1 = json_f64(json, "r_end", r0).clamp(0.15, 2.5);
@@ -4993,20 +5002,7 @@ impl StudioDoc {
                 }
             }
             BodyKind::CurvedTrimmed { tbrep, solid } => {
-                for &fid in &solid.faces {
-                    if let Some(f) = tbrep.faces.get(fid)
-                        && let SurfaceGeom::Nurbs(ns) = &f.surface
-                    {
-                        let uv = |l| TrimLoop2D::new(tbrep.loop_uv_polygon(l), true);
-                        let holes = f.inner_loops.iter().map(|&l| uv(l)).collect::<Result<_, _>>();
-                        let trimmed = uv(f.outer_loop).and_then(|outer| {
-                            TrimmedNurbsSurface::with_trim_loops(ns.clone(), outer, holes?)
-                        });
-                        owned_trimmed.push(
-                            trimmed.map_err(|e| format!("IGES export of a trimmed face failed: {e}"))?,
-                        );
-                    }
-                }
+                owned_trimmed = trimmed_nurbs_faces(tbrep, solid)?;
             }
             _ => {}
         }
@@ -5215,7 +5211,7 @@ impl StudioDoc {
         Ok((stem, (pos, nrm, tris)))
     }
 
-    fn find_idx(&self, id: u64) -> Result<usize, String> {
+    pub(crate) fn find_idx(&self, id: u64) -> Result<usize, String> {
         self.bodies
             .iter()
             .position(|b| b.id == id)
@@ -6764,9 +6760,32 @@ fn copy_solid_into_brep(src: &BRep, src_solid: SolidId, dst: &mut BRep, feat: Fe
     dst.solids.insert(kernel_brep::Solid { faces: new_faces })
 }
 
+/// The NURBS faces of a trimmed body with their trim loops.
+pub(crate) fn trimmed_nurbs_faces(
+    tbrep: &TrimmedBRep,
+    solid: &TrimmedSolid,
+) -> Result<Vec<TrimmedNurbsSurface>, String> {
+    let uv = |l| TrimLoop2D::new(tbrep.loop_uv_polygon(l), true);
+    solid
+        .faces
+        .iter()
+        .filter_map(|&fid| tbrep.faces.get(fid))
+        .filter_map(|f| match &f.surface {
+            SurfaceGeom::Nurbs(ns) => Some((f, ns)),
+            _ => None,
+        })
+        .map(|(f, ns)| {
+            let holes = f.inner_loops.iter().map(|&l| uv(l)).collect::<Result<_, _>>();
+            uv(f.outer_loop)
+                .and_then(|outer| TrimmedNurbsSurface::with_trim_loops(ns.clone(), outer, holes?))
+                .map_err(|e| format!("A trimmed face could not be read: {e}"))
+        })
+        .collect()
+}
+
 /// Body of faces read from a file. What is inside it follows from its mesh, as the file does not
 /// say which basic shape it is, if any.
-fn imported_solid(tbrep: &TrimmedBRep, faces: Vec<TrimmedFaceId>) -> TrimmedSolid {
+pub(crate) fn imported_solid(tbrep: &TrimmedBRep, faces: Vec<TrimmedFaceId>) -> TrimmedSolid {
     let empty = SolidOracle::Polyhedron {
         triangles: Vec::new(),
         bbox: IntervalBox3::from_points(&[DVec3::ZERO]),

@@ -95,6 +95,27 @@ pub enum CreateTool {
     PlaneCut,
     Thicken,
     HoleWizard,
+    SurfaceFillet,
+    FreeformBlend,
+    TubeOffset,
+    CornerBlend,
+    FillSurface,
+    Evaluate,
+}
+
+impl CreateTool {
+    /// Whether the tool works on selected bodies, so that selecting one must not close it.
+    pub fn picks_bodies(self) -> bool {
+        matches!(
+            self,
+            Self::SurfaceFillet
+                | Self::FreeformBlend
+                | Self::TubeOffset
+                | Self::CornerBlend
+                | Self::FillSurface
+                | Self::Evaluate
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -349,6 +370,7 @@ pub struct ToolParams {
     pub hole_csink_angle: f64,
     pub hole_offset_u: f64,
     pub hole_offset_v: f64,
+    pub surf: crate::surface_panels::SurfaceToolParams,
 }
 
 impl Default for ToolParams {
@@ -415,6 +437,7 @@ impl Default for ToolParams {
             hole_csink_angle: 90.0,
             hole_offset_u: 0.0,
             hole_offset_v: 0.0,
+            surf: Default::default(),
         }
     }
 }
@@ -2280,7 +2303,7 @@ impl StudioApp {
     }
 
     /// Assembles the complete immutable `ViewportFrame` for `wgpu` rendering!
-    fn build_viewport_frame(&mut self, rect: Rect) -> ViewportFrame {
+    pub(crate) fn build_viewport_frame(&mut self, rect: Rect) -> ViewportFrame {
         let aspect = rect.width() / rect.height().max(1.0);
         let vp = self.cam.view_proj(aspect);
         self.last_vp = vp;
@@ -2886,6 +2909,10 @@ impl StudioApp {
             &mut dyn_points,
             elapsed,
         );
+
+        if self.create_tool == Some(CreateTool::Evaluate) {
+            self.eng.evaluate.emit_3d_overlays(self.doc_rev, &mut dyn_lines, &mut dyn_points);
+        }
 
         // Live 3D Section Cutaway Plane: Solid Cross-Section Caps, 45° ANSI Hatching, Contour Rim & 3D Frame
         if self.section_axis != 0 {
@@ -5815,8 +5842,8 @@ mod tests {
     fn solidcraft_shell_65_hidpi_icons_fonts_four_themes_ribbon_tabs_and_auto_inspector() {
         use crate::svg_icons::{StudioIcon, rasterize_icon};
 
-        // 1. Verify all 94 original tiny-skia CAD & monochrome icons rasterize cleanly in Dark & Light
-        assert_eq!(StudioIcon::ALL.len(), 94);
+        // 1. Verify all 100 tiny-skia CAD & monochrome icons rasterize cleanly in Dark & Light
+        assert_eq!(StudioIcon::ALL.len(), 100);
         for icon in StudioIcon::ALL {
             for dark in [false, true] {
                 let img = rasterize_icon(icon, icon.default_accent(), dark, 64);
@@ -6193,6 +6220,12 @@ mod tests {
             CreateTool::Array,
             CreateTool::PlaneCut,
             CreateTool::Thicken,
+            CreateTool::SurfaceFillet,
+            CreateTool::FreeformBlend,
+            CreateTool::TubeOffset,
+            CreateTool::CornerBlend,
+            CreateTool::FillSurface,
+            CreateTool::Evaluate,
         ];
         for (idx, tool) in all_tools.into_iter().enumerate() {
             let preset = ThemePreset::ALL[idx % ThemePreset::ALL.len()];

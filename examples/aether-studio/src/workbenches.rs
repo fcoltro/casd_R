@@ -2812,6 +2812,7 @@ pub struct EngineeringState {
     pub assembly: AssemblyState,
     pub inspect: InspectState,
     pub class_a: ClassADiagState,
+    pub evaluate: crate::surface_evaluate::EvaluateState,
 }
 
 impl EngineeringState {

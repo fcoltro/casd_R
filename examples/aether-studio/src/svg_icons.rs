@@ -101,6 +101,12 @@ pub enum StudioIcon {
     CoonsSquare,
     Xnurbs,
     G2Fillet,
+    SurfFillet,
+    FreeBlend,
+    TubeOffset,
+    CornerBlend,
+    FillSurface,
+    Evaluate,
     ClassA,
     SurfaceMatch,
     SurfaceFair,
@@ -163,7 +169,7 @@ pub enum StudioIcon {
 impl StudioIcon {
     /// All 94 original vector icons in the catalog (useful for prewarm/validation).
     #[allow(dead_code)]
-    pub const ALL: [Self; 94] = [
+    pub const ALL: [Self; 100] = [
         Self::AetherMark,
         Self::WorkspaceDesign,
         Self::NewSketch,
@@ -203,6 +209,12 @@ impl StudioIcon {
         Self::CoonsSquare,
         Self::Xnurbs,
         Self::G2Fillet,
+        Self::SurfFillet,
+        Self::FreeBlend,
+        Self::TubeOffset,
+        Self::CornerBlend,
+        Self::FillSurface,
+        Self::Evaluate,
         Self::ClassA,
         Self::SurfaceMatch,
         Self::SurfaceFair,
@@ -273,6 +285,7 @@ impl StudioIcon {
             | Self::SketchPolygon
             | Self::SurfaceFair
             | Self::ContinuityCheck
+            | Self::Evaluate
             | Self::PlayMotion
             | Self::FeaFixed
             | Self::MeshToBrep
@@ -285,6 +298,11 @@ impl StudioIcon {
             | Self::CoonsSquare
             | Self::Xnurbs
             | Self::G2Fillet
+            | Self::SurfFillet
+            | Self::FreeBlend
+            | Self::TubeOffset
+            | Self::CornerBlend
+            | Self::FillSurface
             | Self::ClassA
             | Self::Thicken
             | Self::CurvatureComb
@@ -1542,6 +1560,85 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             }
             c.circle(22.0, 26.0, 2.8, Some(Role::A1), Some((Role::SolidInk, 1.6)));
             c.circle(42.0, 26.0, 2.8, Some(Role::A1), Some((Role::SolidInk, 1.6)));
+        }
+        StudioIcon::SurfFillet => {
+            // Two walls meeting in a rolled inner corner, with the ball that sets it
+            c.fill_stroke_poly(&[(8.0, 10.0), (20.0, 16.0), (20.0, 42.0), (8.0, 36.0)], Role::P2, Role::SolidInk, 2.0);
+            c.fill_stroke_poly(&[(32.0, 54.0), (58.0, 54.0), (50.0, 44.0), (34.0, 44.0)], Role::P2, Role::SolidInk, 2.0);
+            let mut pb = sk::PathBuilder::new();
+            pb.move_to(20.0, 30.0);
+            pb.quad_to(20.0, 44.0, 36.0, 44.0);
+            pb.line_to(32.0, 54.0);
+            pb.quad_to(8.0, 54.0, 8.0, 30.0);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                c.fill_path(&p, Role::A2, 1.0);
+                c.stroke_path(&p, Role::SolidInk, 2.1, None);
+            }
+            c.circle(38.0, 26.0, 15.0, None, Some((Role::Guide, 2.0)));
+            c.line((38.0, 26.0), (27.0, 36.0), Role::AccentStroke, 2.4);
+            c.circle(38.0, 26.0, 2.6, Some(Role::A1), Some((Role::SolidInk, 1.4)));
+        }
+        StudioIcon::FreeBlend => {
+            // An S-shaped strip joining a low and a high edge
+            c.fill_stroke_poly(&[(5.0, 42.0), (19.0, 42.0), (19.0, 56.0), (5.0, 56.0)], Role::P2, Role::SolidInk, 2.0);
+            c.fill_stroke_poly(&[(45.0, 8.0), (59.0, 8.0), (59.0, 22.0), (45.0, 22.0)], Role::P2, Role::SolidInk, 2.0);
+            let mut pb = sk::PathBuilder::new();
+            pb.move_to(19.0, 42.0);
+            pb.cubic_to(36.0, 42.0, 28.0, 8.0, 45.0, 8.0);
+            pb.line_to(45.0, 22.0);
+            pb.cubic_to(28.0, 22.0, 36.0, 56.0, 19.0, 56.0);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                c.fill_path(&p, Role::A2, 1.0);
+                c.stroke_path(&p, Role::SolidInk, 2.1, None);
+            }
+        }
+        StudioIcon::TubeOffset => {
+            // A tube along a curve with its two rails
+            c.fill_stroke_poly(&[(6.0, 40.0), (40.0, 16.0), (58.0, 28.0), (24.0, 54.0)], Role::P2, Role::SolidInk, 2.0);
+            c.line((14.0, 47.0), (48.0, 21.5), Role::A1, 15.0);
+            c.line((14.0, 47.0), (48.0, 21.5), Role::SolidInk, 2.0);
+            c.line((9.0, 42.5), (43.0, 18.0), Role::AccentStroke, 2.6);
+            c.line((20.0, 51.5), (54.0, 25.5), Role::AccentStroke, 2.6);
+            c.circle(48.0, 21.5, 7.5, Some(Role::A2), Some((Role::SolidInk, 2.0)));
+        }
+        StudioIcon::CornerBlend => {
+            // Three fillets running into a rounded corner patch
+            for (a, b) in [((32.0, 32.0), (32.0, 6.0)), ((32.0, 32.0), (8.0, 50.0)), ((32.0, 32.0), (56.0, 50.0))] {
+                c.line(a, b, Role::SolidInk, 15.0);
+                c.line(a, b, Role::P2, 11.0);
+            }
+            c.fill_stroke_poly(&[(32.0, 48.0), (17.0, 24.0), (47.0, 24.0)], Role::A2, Role::SolidInk, 2.2);
+            c.circle(32.0, 32.0, 3.4, Some(Role::A1), Some((Role::SolidInk, 1.5)));
+        }
+        StudioIcon::FillSurface => {
+            // A hole with a smooth cover and its boundary points
+            let hex = IconCanvas::ellipse_pts(32.0, 32.0, 25.0, 23.0, 6);
+            c.fill_stroke_poly(&hex, Role::P2, Role::SolidInk, 2.0);
+            let inner = IconCanvas::ellipse_pts(32.0, 32.0, 17.0, 15.5, 6);
+            c.fill_stroke_poly(&inner, Role::A2, Role::SolidInk, 2.0);
+            c.line((20.0, 36.0), (44.0, 28.0), Role::Rim, 1.8);
+            c.line((27.0, 22.0), (37.0, 42.0), Role::Rim, 1.8);
+            for &(x, y) in &inner {
+                c.circle(x, y, 2.6, Some(Role::A1), Some((Role::SolidInk, 1.3)));
+            }
+        }
+        StudioIcon::Evaluate => {
+            // A curve with its comb under a magnifier
+            for k in 0..6 {
+                let x = 9.0 + 6.0 * k as f32;
+                let h = [6.0, 11.0, 15.0, 15.0, 11.0, 6.0][k];
+                c.line((x, 50.0 - 0.6 * h), (x, 46.0 - 1.9 * h), Role::AccentStroke, 2.0);
+            }
+            let mut pb = sk::PathBuilder::new();
+            pb.move_to(6.0, 50.0);
+            pb.quad_to(24.0, 34.0, 42.0, 50.0);
+            if let Some(p) = pb.finish() {
+                c.stroke_path(&p, Role::Line, 2.8, None);
+            }
+            c.circle(42.0, 26.0, 12.0, Some(Role::A1), Some((Role::SolidInk, 3.0)));
+            c.line((50.5, 35.0), (59.0, 45.0), Role::Line, 5.0);
         }
         StudioIcon::Subd => {
             let hex = IconCanvas::ellipse_pts(32.0, 32.0, 22.0, 22.0, 6);
