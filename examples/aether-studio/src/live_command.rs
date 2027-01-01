@@ -15,6 +15,7 @@ use kernel_math::DVec3;
 use crate::app::{CreateTool, ModalAxis, ModalKind, ModalOp, StudioApp};
 use crate::camera::{pick_curve_body, pick_edge, pick_surface, project_to_screen};
 use crate::create_tools::create_tool;
+use crate::nodes::Node;
 use crate::document::{json_bool, json_f64, json_find_val, json_str, json_u64, json_usize, json_usize_array, target_ids_from_json};
 use crate::features::ParametricFeature;
 use crate::surface_panels::SurfaceToolParams;
@@ -392,6 +393,23 @@ fn modal_from_json(json: &str) -> Option<ModalKind> {
     })
 }
 
+/// The name of a command, such as "Plane cut" for `plane_cut`.
+fn op_title(op: &str) -> String {
+    let plain = match op {
+        "translate" => "move",
+        "array_linear" | "array_radial" => "pattern",
+        "apply" => "fixed shape",
+        "hole_wizard" => "hole",
+        "sheet_metal" => "solid",
+        op => op.strip_prefix("create_").unwrap_or(op),
+    };
+    let mut text = plain.replace('_', " ");
+    if let Some(first) = text.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    text
+}
+
 /// The name of the tool that made this step.
 pub fn step_title(feature: &ParametricFeature) -> String {
     let json = feature.recipe.to_command_json().unwrap_or_default();
@@ -400,8 +418,7 @@ pub fn step_title(feature: &ParametricFeature) -> String {
     }
     match surface_tool(&json) {
         Some(tool) => SurfaceToolParams::default().spec(tool).map_or_else(String::new, |s| s.title),
-        // These are named after what they made.
-        None => feature.name.trim_start_matches("Created ").split(" (").next().unwrap_or("").into(),
+        None => op_title(&feature.op),
     }
 }
 
@@ -631,7 +648,12 @@ impl StudioApp {
             spec.params.push(pivot);
         }
         if let Some(step) = self.changed_step() {
-            spec.title = format!("{} · step {}", spec.title, step + 1);
+            // Counted like in the list of its object.
+            let bodies = &self.doc.features[step].effect;
+            let body = bodies.made.iter().chain(&bodies.changed).find(|id| self.doc.bodies.iter().any(|b| b.id == **id));
+            let nodes = body.map(|id| self.doc.nodes_of(*id)).unwrap_or_default();
+            let n = nodes.iter().position(|n| n.index == step).unwrap_or(step);
+            spec.title = format!("{} · node {}", spec.title, n + 1);
             spec.hint = "Changes this step of the history. The later ones follow.";
             spec.apply = "Update";
         }
@@ -680,6 +702,43 @@ impl StudioApp {
             self.open_tool(tool);
             self.tool_feature = Some(id);
             self.read_create(tool, &json);
+        }
+    }
+
+    /// The nodes of the selected objects. `None` without a selection, for all steps.
+    pub fn shown_nodes(&self) -> Option<Vec<Node>> {
+        (!self.selected_ids.is_empty()).then(|| self.doc.nodes_of_all(&self.selected_ids))
+    }
+
+    /// What to call the selection.
+    pub fn selected_name(&self) -> String {
+        match self.selected_ids.as_slice() {
+            [id] => self.doc.bodies.iter().find(|b| b.id == *id).map_or_else(String::new, |b| b.name.clone()),
+            ids => format!("{} objects", ids.len()),
+        }
+    }
+
+    pub fn remove_node(&mut self, step: u64) {
+        let result = self.doc.remove_node(step, &self.eng.formulas);
+        self.node_changed(result);
+    }
+
+    pub fn apply_node(&mut self, step: u64, body: u64) {
+        let result = self.doc.apply_node(step, body, &self.eng.formulas);
+        self.node_changed(result);
+    }
+
+    fn node_changed(&mut self, result: Result<String, String>) {
+        // A running dialog may belong to a step that is gone.
+        self.cancel_modal(true);
+        self.create_tool = None;
+        self.sync_doc_changed();
+        match result {
+            Ok(message) => {
+                let broken = message.contains("no longer work");
+                self.set_toast(message, broken);
+            }
+            Err(e) => self.set_toast(e, true),
         }
     }
 
@@ -1942,12 +2001,12 @@ mod tests {
         app.confirm_live_command();
         app.exec_cmd(&format!(r#"{{"op":"translate","ids":[{id}],"dx":5.0,"dy":0,"dz":0}}"#), false);
         let step = app.doc.features.iter().find(|f| f.op == "fillet_edges").unwrap().id;
-        assert!(app.doc.features_of(id).iter().any(|f| f.id == step));
+        assert!(app.doc.nodes_of(id).iter().any(|n| app.doc.features[n.index].id == step));
         let before = app.doc.bodies[0].cache.positions.clone();
 
         app.reopen_feature(step);
         assert_eq!(value(&app, "size"), 0.3);
-        assert!(app.live_spec().unwrap().title.contains("step 2"));
+        assert!(app.live_spec().unwrap().title.contains("node 2"));
         app.set_command_value("size", 0.8);
         app.confirm_live_command();
         assert!(app.modal.is_none() && !app.toast_err, "{}", app.toast);
@@ -1980,9 +2039,9 @@ mod tests {
         app.confirm_live_command();
         let made = app.doc.bodies.last().unwrap();
         let (made, before) = (made.id, made.cache.positions.clone());
-        let steps = app.doc.features_of(made);
-        assert_eq!(steps.len(), 1);
-        let step = steps[0].id;
+        let nodes = app.doc.nodes_of(made);
+        assert_eq!(nodes.len(), 1);
+        let step = app.doc.features[nodes[0].index].id;
         app.params.surf = Default::default();
         app.reopen_feature(step);
         assert_eq!(value(&app, "size"), 0.5);

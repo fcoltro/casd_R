@@ -294,9 +294,28 @@ pub struct ParametricFeature {
     /// Live TNP resolution diagnostic summary from the most recent parametric rebuild.
     pub tnp_summary: TnpResolutionSummary,
     pub status: FeatureStatus,
+    /// What it did to the objects.
+    pub effect: crate::nodes::StepEffect,
 }
 
 impl ParametricFeature {
+    /// A nameless step that has not run yet.
+    pub fn new(recipe: FeatureRecipe) -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            op: String::new(),
+            suppressed: false,
+            recipe,
+            bindings: BTreeMap::new(),
+            face_refs: Vec::new(),
+            edge_refs: Vec::new(),
+            tnp_summary: TnpResolutionSummary::default(),
+            status: FeatureStatus::Ok,
+            effect: Default::default(),
+        }
+    }
+
     /// Returns true if this feature (or its embedded 2D sketch Smart Dimensions) has one or more
     /// live `fx` Formula Sheet bindings attached.
     pub fn has_fx_bindings(&self) -> bool {

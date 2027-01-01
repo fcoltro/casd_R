@@ -11,6 +11,7 @@ mod live_command;
 mod live_preview;
 mod measure;
 mod menubar;
+mod nodes;
 mod panels;
 mod pies;
 mod project_io;

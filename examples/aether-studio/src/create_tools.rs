@@ -278,7 +278,7 @@ impl StudioApp {
             let mut ids = self.create_ids(CreateTool::PlaneCut);
             if let Some(step) = self.tool_feature {
                 // The other half belongs to what was cut.
-                let made = |id: u64| self.doc.features_of(id).iter().any(|f| f.id == step);
+                let made = |id: u64| self.doc.features.iter().any(|f| f.id == step && f.effect.made.contains(&id));
                 ids.extend(self.doc.bodies.iter().map(|b| b.id).filter(|id| made(*id)));
             }
             let c = self.compute_selection_pivot(&ids);

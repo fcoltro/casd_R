@@ -4,7 +4,8 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, RichText, Stroke
 use kernel_class_a::Continuity;
 use kernel_math::DVec3;
 
-use crate::live_command::can_reopen;
+use crate::live_command::{can_reopen, step_title};
+use crate::nodes::{Node, is_fixed_shape};
 use crate::app::{
     CreateTool, OutlinerTab, RepFilter, SelectMode, StudioApp, TopPopover,
 };
@@ -1463,10 +1464,19 @@ impl StudioApp {
         let mut reopen: Option<u64> = None;
         let mut toggle_sup: Option<u64> = None;
         let mut del_feat: Option<u64> = None;
+        let mut apply: Option<(u64, u64)> = None;
+        let nodes = self.shown_nodes();
         let mut set_rollback: Option<Option<usize>> = None;
 
         ui.horizontal(|ui| {
-            section_header(ui, "Parametric Feature Tree", None);
+            match &nodes {
+                Some(_) => {
+                    section_header(ui, &format!("Nodes · {}", self.selected_name()), None);
+                }
+                None => {
+                    section_header(ui, "All Steps", None);
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .small_button("↻ Rebuild")
@@ -1530,33 +1540,42 @@ impl StudioApp {
         });
 
         // Base Seed Scene node (rollback step 0)
-        theme.metric_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Base Seed · {} body(s)",
-                        self.doc.feature_seed_bodies.len()
-                    ))
-                    .size(10.2)
-                    .strong()
-                    .color(theme.muted),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if feat_count > 0
-                        && ui
-                            .small_button("|◀")
-                            .on_hover_text("Roll back before Feature #1")
-                            .clicked()
-                    {
-                        set_rollback = Some(Some(0));
-                    }
+        if nodes.is_none() {
+            theme.metric_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Base Seed · {} body(s)",
+                            self.doc.feature_seed_bodies.len()
+                        ))
+                        .size(10.2)
+                        .strong()
+                        .color(theme.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if feat_count > 0
+                            && ui
+                                .small_button("|◀")
+                                .on_hover_text("Roll back before Feature #1")
+                                .clicked()
+                        {
+                            set_rollback = Some(Some(0));
+                        }
+                    });
                 });
             });
-        });
+        }
 
         let used = (ui.cursor().top() - tab_top).max(0.0);
         let list_h = (body_h - used).max(80.0);
-        if feat_count == 0 {
+        if nodes.as_ref().is_some_and(Vec::is_empty) {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("This object was there from the start, so it has no steps yet. What you do to it is listed here.")
+                    .size(10.2)
+                    .color(theme.muted),
+            );
+        } else if feat_count == 0 {
             ui.allocate_ui(Vec2::new(ui.available_width(), list_h), |ui| {
                 ui.add_space(6.0);
                 ui.label(
@@ -1575,10 +1594,13 @@ impl StudioApp {
                     .max_height(list_h)
                     .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
-                if active_limit == 0 {
+                if active_limit == 0 && nodes.is_none() {
                     draw_rollback_divider(ui, GOLD, "Rollback Bar (Seed)");
                 }
-                for (idx, feat) in self.doc.features.iter().enumerate() {
+                let all = || (0..feat_count).map(|index| Node { index, body: 0, first: false }).collect();
+                let rows = nodes.clone().unwrap_or_else(all);
+                for (n, node) in rows.iter().enumerate() {
+                    let (idx, feat) = (node.index, &self.doc.features[node.index]);
                     let is_editing = self.editing_feature_id == Some(feat.id);
                     let is_err = feat.status.is_error();
                     let is_sup = feat.suppressed;
@@ -1647,7 +1669,7 @@ impl StudioApp {
                                 } else {
                                     theme.text
                                 };
-                                let mut rt = RichText::new(format!("{}. {}", idx + 1, feat.name))
+                                let mut rt = RichText::new(format!("{}. {}", n + 1, step_title(feat)))
                                     .size(10.5)
                                     .color(name_col);
                                 if is_sup {
@@ -1655,13 +1677,13 @@ impl StudioApp {
                                 }
                                 let lbl_r = ui
                                     .add_sized(
-                                        Vec2::new(118.0, 17.0),
+                                        Vec2::new(if nodes.is_some() { 99.0 } else { 118.0 }, 17.0),
                                         egui::Label::new(rt).truncate().sense(egui::Sense::click()),
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(format!(
-                                        "{}\n{}\nClick to Edit Feature · Double-click to reopen its tool",
-                                        feat.recipe.title(),
+                                        "{}\n{}\nClick to edit its values · Double-click to reopen its tool",
+                                        feat.name,
                                         feat.summary_text()
                                     ));
                                 if lbl_r.double_clicked() && feat.recipe.has_editable_sketch() {
@@ -1709,18 +1731,34 @@ impl StudioApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 2.0;
-                                        if icon_button(
-                                            ui,
-                                            theme,
-                                            CadIcon::Close,
-                                            17.0,
-                                            Some(theme.muted),
-                                            false,
-                                            "Delete Feature",
-                                        )
-                                        .clicked()
-                                        {
+                                        // Without its first step there is no object.
+                                        let fixed = is_fixed_shape(feat);
+                                        let tip = match (fixed, node.first) {
+                                            (true, _) => "Remove the fixed shape, so that it follows the steps before again",
+                                            (_, true) => "This step makes the object. To remove it, delete the object",
+                                            _ => "Remove this step. The later ones run again without it",
+                                        };
+                                        let removable = ui.add_enabled_ui(fixed || !node.first, |ui| {
+                                            icon_button(ui, theme, CadIcon::Close, 17.0, Some(theme.muted), false, tip)
+                                                .on_disabled_hover_text(tip)
+                                        });
+                                        if removable.inner.clicked() {
                                             del_feat = Some(feat.id);
+                                        }
+                                        if nodes.is_some()
+                                            && !fixed
+                                            && icon_button(
+                                                ui,
+                                                theme,
+                                                CadIcon::Check,
+                                                17.0,
+                                                Some(theme.muted),
+                                                false,
+                                                "Apply: keep the shape up to here and forget how it was made",
+                                            )
+                                            .clicked()
+                                        {
+                                            apply = Some((feat.id, node.body));
                                         }
                                         let eye_ic = if is_sup {
                                             CadIcon::EyeOff
@@ -1779,7 +1817,7 @@ impl StudioApp {
                             }
                         });
 
-                    if self.doc.rollback_limit.is_some() && idx + 1 == active_limit {
+                    if nodes.is_none() && self.doc.rollback_limit.is_some() && idx + 1 == active_limit {
                         draw_rollback_divider(ui, GOLD, "Rollback Bar");
                     }
                 }
@@ -1805,14 +1843,11 @@ impl StudioApp {
             self.sync_doc_changed();
             self.set_toast(self.doc.last_message.clone(), err > 0);
         }
-        if let Some(fid) = del_feat
-            && let Some((_, err)) = self.doc.delete_feature(fid, &self.eng.formulas)
-        {
-            if self.editing_feature_id == Some(fid) {
-                self.editing_feature_id = None;
-            }
-            self.sync_doc_changed();
-            self.set_toast(self.doc.last_message.clone(), err > 0);
+        if let Some(fid) = del_feat {
+            self.remove_node(fid);
+        }
+        if let Some((step, body)) = apply {
+            self.apply_node(step, body);
         }
         if let Some(lim) = set_rollback {
             let (_, err) = self.doc.set_rollback_limit(lim, &self.eng.formulas);

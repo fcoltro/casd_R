@@ -18,6 +18,7 @@ use eframe::egui::{
 
 use crate::live_command::{can_reopen, step_title};
 use crate::app::{
+    OutlinerTab,
     CreateTool, SelectMode, StudioApp, TimelineMode, TopPopover,
 };
 use crate::camera::{GizmoKind, GizmoMode};
@@ -2659,14 +2660,21 @@ impl StudioApp {
                         if dropdown_cmd_row(ui, &theme, StudioIcon::PlaneCut, "Plane Cut / Split", "C") { act = Some("tool_cut"); }
                         hairline(ui, &theme);
                         // The steps that built this body, as far as they have a dialog.
-                        let steps = self.doc.features_of(first_id);
-                        let steps: Vec<_> = steps.into_iter().filter(|f| can_reopen(f)).take(4).collect();
+                        let nodes = self.doc.nodes_of(first_id);
+                        let steps = nodes.iter().enumerate().rev().map(|(n, node)| (n + 1, &self.doc.features[node.index]));
+                        let steps: Vec<_> = steps.filter(|(_, f)| can_reopen(f)).take(4).collect();
                         if !steps.is_empty() {
-                            ui.label(RichText::new("REOPEN TOOL").size(9.2).strong().color(theme.readable_accent(TEAL)));
-                            for f in steps {
-                                let step = self.doc.features.iter().position(|x| x.id == f.id).unwrap_or(0) + 1;
-                                let text = format!("Step {step} · {}", step_title(f));
+                            ui.label(RichText::new("NODES").size(9.2).strong().color(theme.readable_accent(TEAL)));
+                            for (n, f) in steps {
+                                let text = format!("{n} · {}", step_title(f));
                                 if dropdown_cmd_row(ui, &theme, icon_for_history_op(&f.op), &text, "") { reopen = Some(f.id); }
+                            }
+                        }
+                        if !nodes.is_empty() {
+                            if dropdown_cmd_row(ui, &theme, StudioIcon::FlatDisplay, "All Nodes...", "") {
+                                self.ol_tab = OutlinerTab::Features;
+                                self.ol_collapsed = false;
+                                close_now = true;
                             }
                             hairline(ui, &theme);
                         }
@@ -2772,6 +2780,11 @@ impl StudioApp {
         let mut delete_feat: Option<u64> = None;
         let mut set_rollback: Option<Option<usize>> = None;
 
+        let nodes = self.shown_nodes();
+        let shown: Vec<usize> = match &nodes {
+            Some(nodes) => nodes.iter().map(|n| n.index).collect(),
+            None => (0..feat_count).collect(),
+        };
         let showing_features = self.timeline_mode == TimelineMode::Features && feat_count > 0;
         let showing_undo = self.timeline_mode == TimelineMode::Undo && total_ops > 0;
 
@@ -2915,7 +2928,7 @@ impl StudioApp {
                         if showing_features {
                             // Live Parametric Feature Tree Tiles with Status Badges & Rollback Bar!
                             let max_tiles = 14usize;
-                            let start_idx = feat_count.saturating_sub(max_tiles);
+                            let start_idx = shown.len().saturating_sub(max_tiles);
                             if start_idx > 0 {
                                 ui.label(
                                     RichText::new(format!("+{start_idx}"))
@@ -2924,7 +2937,7 @@ impl StudioApp {
                                         .color(theme.muted),
                                 );
                             }
-                            if active_feat_limit == 0 {
+                            if active_feat_limit == 0 && nodes.is_none() {
                                 let (pr, _) = ui.allocate_exact_size(Vec2::new(4.0, 22.0), Sense::hover());
                                 ui.painter().rect_filled(
                                     Rect::from_center_size(pr.center(), Vec2::new(2.5, 22.0)),
@@ -2932,7 +2945,7 @@ impl StudioApp {
                                     GOLD,
                                 );
                             }
-                            for idx in start_idx..feat_count {
+                            for &idx in &shown[start_idx..] {
                                 let feat = &self.doc.features[idx];
                                 let is_editing = self.editing_feature_id == Some(feat.id);
                                 let is_err = feat.status.is_error();
@@ -3070,7 +3083,7 @@ impl StudioApp {
                                 });
 
                                 // Glowing vertical Rollback Playhead Bar right after active_feat_limit
-                                if idx + 1 == active_feat_limit {
+                                if idx + 1 == active_feat_limit && nodes.is_none() {
                                     let (pr, _) = ui.allocate_exact_size(Vec2::new(4.0, 22.0), Sense::hover());
                                     ui.painter().rect_filled(
                                         Rect::from_center_size(pr.center(), Vec2::new(2.5, 22.0)),
@@ -3253,14 +3266,8 @@ impl StudioApp {
             self.sync_doc_changed();
             self.set_toast(self.doc.last_message.clone(), err > 0);
         }
-        if let Some(fid) = delete_feat
-            && let Some((_, err)) = self.doc.delete_feature(fid, &self.eng.formulas)
-        {
-            if self.editing_feature_id == Some(fid) {
-                self.editing_feature_id = None;
-            }
-            self.sync_doc_changed();
-            self.set_toast(self.doc.last_message.clone(), err > 0);
+        if let Some(fid) = delete_feat {
+            self.remove_node(fid);
         }
         if let Some(lim) = set_rollback {
             let (_, err) = self.doc.set_rollback_limit(lim, &self.eng.formulas);

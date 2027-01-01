@@ -430,6 +430,7 @@ pub fn encode_project_v4_bytes(
         write_feature_tnp_table(&mut w, &doc.features);
         // Trailing Milestone 18 Per-Body PBR Material Presets (backward-compatible)
         write_body_materials_table(&mut w, &doc.bodies, &doc.feature_seed_bodies);
+        write_step_effects(&mut w, &doc.features);
     }
 
     // Append trailing IEEE CRC-32 checksum over entire payload
@@ -539,6 +540,7 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         } else {
             None
         };
+        read_step_effects(&mut r, &mut features)?;
         (Some(ids), mats, Some(wb))
     } else {
         (None, None, None)
@@ -836,6 +838,33 @@ fn read_feature_tnp_table(
                 crate::features::TnpResolutionSummary::captured(frefs.len(), erefs.len());
             feat.face_refs = frefs;
             feat.edge_refs = erefs;
+        }
+    }
+    Ok(())
+}
+
+const STEP_EFFECTS: u32 = 0x5354_4550; // "STEP"
+
+/// What each step did to the objects. Older versions skip it.
+fn write_step_effects(w: &mut BinWriter, features: &[ParametricFeature]) {
+    w.u32(STEP_EFFECTS);
+    w.u32(features.len() as u32);
+    for f in features {
+        let e = &f.effect;
+        for ids in [&e.ids, &e.made, &e.changed, &e.removed] {
+            w.u64_slice(ids);
+        }
+    }
+}
+
+fn read_step_effects(r: &mut BinReader<'_>, features: &mut [ParametricFeature]) -> Result<(), String> {
+    if r.pos + 8 > r.buf.len() || r.u32()? != STEP_EFFECTS || r.u32()? as usize != features.len() {
+        return Ok(());
+    }
+    for f in features {
+        let e = &mut f.effect;
+        for ids in [&mut e.ids, &mut e.made, &mut e.changed, &mut e.removed] {
+            *ids = r.u64_vec()?;
         }
     }
     Ok(())
@@ -2128,6 +2157,7 @@ fn read_parametric_feature(r: &mut BinReader<'_>, ver: u32) -> Result<Parametric
         edge_refs: Vec::new(),
         tnp_summary: crate::features::TnpResolutionSummary::default(),
         status,
+        effect: Default::default(),
     })
 }
 

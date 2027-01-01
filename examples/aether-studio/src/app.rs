@@ -6256,6 +6256,7 @@ mod tests {
             edge_refs: Vec::new(),
             tnp_summary: crate::features::TnpResolutionSummary::default(),
             status: FeatureStatus::Ok,
+            effect: Default::default(),
         });
         let (ok_err, err_cnt) = app.rebuild_parametric_features();
         assert_eq!((ok_err, err_cnt), (3, 1));

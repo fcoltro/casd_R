@@ -573,6 +573,7 @@ impl StudioApp {
             self.eng.formulas.rows = proj.formulas;
             self.eng.formulas.recompute();
         }
+        self.doc.trace_old_steps(&self.eng.formulas);
         if let Some(wb) = proj.workbenches {
             wb.apply_to(&mut self.eng, &self.doc);
             if wb.workbench != ActiveWorkbench::Modeling {

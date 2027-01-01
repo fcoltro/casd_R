@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
+use crate::nodes::StepEffect;
 use crate::features::{
     FeatureRecipe, FeatureStatus, ParametricFeature, TnpResolutionSummary,
     is_recordable_feature_op,
@@ -552,8 +553,14 @@ pub struct StudioDoc {
     pub features: Vec<ParametricFeature>,
     /// Optional rollback bar limit (`Some(k)` replays only `features[0..k]`).
     pub rollback_limit: Option<usize>,
-    /// Bodies and the features that made them.
-    makers: Vec<(u64, u64)>,
+    /// The numbers left for the objects of the step that runs again.
+    reserved: Vec<u64>,
+    /// The first number that no step has, while the steps run again.
+    unused_id: u64,
+    /// Objects numbered since the last step was recorded.
+    numbered: Vec<u64>,
+    /// Whether the latest undo state is the one before the running command.
+    fresh_undo: bool,
     next_id: u64,
     next_feature: u64,
     next_param_feat_id: u64,
@@ -593,7 +600,10 @@ impl StudioDoc {
             feature_seed_next_id: 1,
             features: Vec::new(),
             rollback_limit: None,
-            makers: Vec::new(),
+            reserved: Vec::new(),
+            unused_id: 0,
+            numbered: Vec::new(),
+            fresh_undo: false,
             next_id: 1,
             next_feature: 10,
             next_param_feat_id: 1,
@@ -649,6 +659,7 @@ impl StudioDoc {
         }
         self.feature_seed_bodies = self.bodies.clone();
         self.feature_seed_next_id = self.next_id;
+        self.numbered.clear();
         self.features.clear();
         self.rollback_limit = None;
         self.next_param_feat_id = 1;
@@ -684,6 +695,7 @@ impl StudioDoc {
             let max_fid = features.iter().map(|f| f.id).max().unwrap_or(0);
             self.features = features;
             self.next_param_feat_id = max_fid + 1;
+            self.keep_ids_free();
             self.rollback_limit = rollback_limit.map(|l| l.min(self.features.len()));
             self.last_message = format!(
                 "Opened parametric project ({} bodies, {} features)",
@@ -796,8 +808,10 @@ impl StudioDoc {
         if let Some(lim) = self.rollback_limit.take() {
             self.features.truncate(lim.min(self.features.len()));
         }
-        let id = self.next_param_feat_id;
-        self.next_param_feat_id += 1;
+        let id = self.new_step_id();
+        let ids = std::mem::take(&mut self.numbered);
+        let before = self.undo_stack.last().filter(|_| std::mem::take(&mut self.fresh_undo));
+        let effect = before.map_or_else(Default::default, |b| StepEffect::between(ids, &b.bodies, &self.bodies));
         let tnp_summary = TnpResolutionSummary::captured(face_refs.len(), edge_refs.len());
         self.features.push(ParametricFeature {
             id,
@@ -810,7 +824,27 @@ impl StudioDoc {
             edge_refs,
             tnp_summary,
             status: FeatureStatus::Ok,
+            effect,
         });
+    }
+
+    pub(crate) fn new_step_id(&mut self) -> u64 {
+        self.next_param_feat_id += 1;
+        self.next_param_feat_id - 1
+    }
+
+    /// Makes sure that new objects do not get the number of one in the history.
+    pub(crate) fn keep_ids_free(&mut self) {
+        let used = self.features.iter().flat_map(|f| f.effect.ids.iter().copied());
+        let used = used.chain(self.bodies.iter().map(|b| b.id)).max();
+        self.next_id = self.next_id.max(used.map_or(0, |id| id + 1));
+    }
+
+    /// Records bodies from a file, the last ones of the scene, as a step.
+    fn record_import(&mut self, name: &str, first: usize) {
+        let bodies = self.bodies[first..].to_vec();
+        self.stamp_last_op("import", name);
+        self.record_parametric_feature("import", name, FeatureRecipe::SnapshotBodies { bodies });
     }
 
     /// Captures scale-invariant `PersistentFaceRef` / `PersistentEdgeRef` descriptors for any
@@ -1177,7 +1211,9 @@ impl StudioDoc {
             .collect();
 
         self.bodies = self.feature_seed_bodies.clone();
-        self.next_id = self.feature_seed_next_id;
+        let numbered = self.features.iter().any(|f| !f.effect.ids.is_empty());
+        self.keep_ids_free();
+        let mut unused = if numbered { self.next_id } else { self.feature_seed_next_id };
         self.next_feature = 10;
 
         let total = self.features.len();
@@ -1215,8 +1251,11 @@ impl StudioDoc {
             self.features[idx].tnp_summary = tnp_summary;
 
             let saved_bodies = self.bodies.clone();
-            let saved_next_id = self.next_id;
             let saved_next_feat = self.next_feature;
+            self.unused_id = unused;
+            self.reserved = self.features[idx].effect.ids.iter().rev().copied().collect();
+            self.next_id = self.reserved.pop().unwrap_or(unused);
+            self.numbered.clear();
 
             self.replaying = true;
             let outcome = catch_unwind(AssertUnwindSafe(|| self.replay_single_recipe(&recipe)));
@@ -1225,19 +1264,21 @@ impl StudioDoc {
             match outcome {
                 Ok(Ok(())) => {
                     self.features[idx].status = FeatureStatus::Ok;
-                    self.note_maker(saved_next_id, self.features[idx].id);
+                    unused = self.unused_id;
+                    let effect = &mut self.features[idx].effect;
+                    let mut ids = std::mem::take(&mut effect.ids);
+                    ids.extend(self.numbered.iter().skip(ids.len()));
+                    *effect = StepEffect::between(ids, &saved_bodies, &self.bodies);
                     ok_count += 1;
                 }
                 Ok(Err(err_msg)) => {
                     self.bodies = saved_bodies;
-                    self.next_id = saved_next_id;
                     self.next_feature = saved_next_feat;
                     self.features[idx].status = FeatureStatus::Error(err_msg);
                     err_count += 1;
                 }
                 Err(_) => {
                     self.bodies = saved_bodies;
-                    self.next_id = saved_next_id;
                     self.next_feature = saved_next_feat;
                     self.features[idx].status = FeatureStatus::Error(
                         "Kernel limit reached during regeneration (try smaller radius or thickness)"
@@ -1247,6 +1288,10 @@ impl StudioDoc {
                 }
             }
         }
+
+        self.reserved.clear();
+        self.numbered.clear();
+        self.next_id = unused;
 
         // Preserve user visibility/lock overrides for matching body IDs across rebuilds
         for b in &mut self.bodies {
@@ -1318,7 +1363,16 @@ impl StudioDoc {
                     for b in bodies {
                         let mut c = b.clone();
                         c.id = self.alloc_id();
-                        self.bodies.push(c);
+                        // An applied shape takes the place of its object.
+                        match self.bodies.iter_mut().find(|b| b.id == c.id) {
+                            Some(old) => {
+                                if c.material == PbrMaterialPreset::Default {
+                                    c.material = old.material;
+                                }
+                                *old = c;
+                            }
+                            None => self.bodies.push(c),
+                        }
                     }
                     Ok(())
                 }
@@ -1575,7 +1629,9 @@ impl StudioDoc {
 
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
-        self.next_id += 1;
+        self.unused_id = if self.replaying { self.unused_id.max(id + 1) } else { id + 1 };
+        self.next_id = self.reserved.pop().unwrap_or(self.unused_id);
+        self.numbered.push(id);
         id
     }
 
@@ -1594,7 +1650,10 @@ impl StudioDoc {
             feature_seed_next_id: self.feature_seed_next_id,
             features: Vec::new(),
             rollback_limit: None,
-            makers: Vec::new(),
+            reserved: Vec::new(),
+            unused_id: 0,
+            numbered: Vec::new(),
+            fresh_undo: false,
             next_id: self.next_id,
             next_feature: self.next_feature,
             next_param_feat_id: self.next_param_feat_id,
@@ -1613,6 +1672,7 @@ impl StudioDoc {
             return;
         }
         self.undo_stack.push(self.take_snapshot());
+        self.fresh_undo = true;
         self.undo_ops.push(HistoryOp {
             op: "edit".into(),
             label: "Edit".into(),
@@ -1628,7 +1688,8 @@ impl StudioDoc {
     }
 
     fn next_color(&self) -> [f32; 3] {
-        PALETTE[(self.next_id as usize) % PALETTE.len()]
+        let last = self.numbered.last().map_or(self.next_id, |id| id + 1);
+        PALETTE[(last as usize) % PALETTE.len()]
     }
 
     pub(crate) fn add_body(&mut self, name: impl Into<String>, kind: BodyKind) -> u64 {
@@ -1809,6 +1870,7 @@ impl StudioDoc {
         }
         self.feature_seed_bodies = self.bodies.clone();
         self.feature_seed_next_id = self.next_id;
+        self.numbered.clear();
         self.features.clear();
         self.rollback_limit = None;
         self.next_param_feat_id = 1;
@@ -1818,25 +1880,6 @@ impl StudioDoc {
 
     /// Executes a JSON direct-modeling command from the Aether Studio frontend and records
     /// it into the live Parametric Feature Tree with captured Persistent Topological Naming refs.
-    /// Remembers that `feature` made the bodies from `first_new` on.
-    fn note_maker(&mut self, first_new: u64, feature: u64) {
-        self.makers.retain(|(body, _)| *body < first_new);
-        let new = self.bodies.iter().map(|b| b.id).filter(|id| *id >= first_new);
-        self.makers.extend(new.map(|id| (id, feature)));
-    }
-
-    /// The features that made or changed a body, latest first.
-    pub fn features_of(&self, body: u64) -> Vec<&ParametricFeature> {
-        let made = self.makers.iter().find(|(b, _)| *b == body).map(|m| m.1);
-        let works_on = |f: &ParametricFeature| {
-            f.recipe.to_command_json().is_some_and(|j| {
-                target_ids_from_json(&j).contains(&body)
-                    || ["id", "curve_id", "target_id"].iter().any(|k| json_u64(&j, k, 0) == body)
-            })
-        };
-        self.features.iter().rev().filter(|f| Some(f.id) == made || works_on(f)).collect()
-    }
-
     /// Gives a feature a new command and rebuilds everything after it.
     pub fn change_feature(&mut self, id: u64, json: &str, formulas: &FormulaSheetState) -> Result<String, String> {
         let idx = self.features.iter().position(|f| f.id == id).ok_or("This step is no longer in the history")?;
@@ -1882,17 +1925,17 @@ impl StudioDoc {
         } else {
             None
         };
-        let first_new = self.next_id;
+        self.numbered.clear();
+        self.fresh_undo = false;
         let msg = self.execute_command_inner(json)?;
         if !self.replaying && !matches!(op.as_str(), "undo" | "redo" | "preset") {
             let short_lbl: String = msg.chars().take(46).collect();
             self.stamp_last_op(&op, short_lbl.clone());
             if let Some((recipe, fr, er)) = pre_capture {
                 self.record_parametric_feature_with_refs(&op, short_lbl, recipe, fr, er);
-                let feature = self.next_param_feat_id - 1;
-                self.note_maker(first_new, feature);
             }
         }
+        self.numbered.clear();
         Ok(msg)
     }
 
@@ -5150,6 +5193,7 @@ impl StudioDoc {
                 kind,
                 cache,
             });
+            self.record_import(&format!("Import: {name}"), self.bodies.len() - 1);
             self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
             return Ok(format!("Opened .aetherb Curved Solid '{name}' (#{id})"));
         }
@@ -5164,6 +5208,7 @@ impl StudioDoc {
             return Err("IGES file contained no NURBS surfaces (128, 144) or curves (126)".into());
         }
         self.push_undo();
+        let first = self.bodies.len();
         let mut added = 0usize;
         if !imp.surfaces.is_empty() {
             let kind = BodyKind::NurbsGroup {
@@ -5236,6 +5281,7 @@ impl StudioDoc {
         } else {
             String::new()
         };
+        self.record_import(&format!("IGES: {name}"), first);
         let msg = format!("Imported IGES 5.3 '{name}' ({added} body/bodies){note}");
         self.last_message = msg.clone();
         Ok(msg)
