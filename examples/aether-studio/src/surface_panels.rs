@@ -6,6 +6,7 @@ use kernel_class_a::Continuity;
 use crate::app::{CreateTool, StudioApp};
 use crate::document::BodyKind;
 use crate::surface_evaluate::{Measurement, evaluate};
+use crate::surface_preview::{Request, Status};
 use crate::theme::{
     GOLD, GREEN, ORANGE, StudioTheme, TEAL, VIOLET, card_header_band, dialog_footer, hairline,
     prop_row, soft_button, toggle_button, unit_slider,
@@ -201,8 +202,16 @@ impl StudioApp {
                 choice(ui, theme, "Second side", &LEVELS, &mut p.cont_b, VIOLET);
                 list(ui, theme, "First edge", &EDGES, &mut p.edge_a);
                 list(ui, theme, "Second edge", &EDGES, &mut p.edge_b);
-                prop_row(ui, theme, "Shape", |ui| ui.add(egui::Slider::new(&mut p.shape, 0.2..=3.0)));
-                prop_row(ui, theme, "Crown", |ui| ui.add(egui::Slider::new(&mut p.crown, -1.0..=1.0)));
+                prop_row(ui, theme, "Shape", |ui| {
+                    ui.add(egui::Slider::new(&mut p.shape, 0.2..=3.0))
+                        .on_hover_text("How far the blend follows the surfaces before it turns")
+                });
+                prop_row(ui, theme, "Crown", |ui| {
+                    ui.add(egui::Slider::new(&mut p.crown, -1.0..=1.0)).on_hover_text(
+                        "Fuller or flatter middle. Shows most where the sides meet at an angle, and \
+                         hardly at all between level surfaces",
+                    )
+                });
                 ui.checkbox(&mut p.flip, "Untwist (run the second edge backwards)");
                 format!(
                     r#""cont_a":"{}","cont_b":"{}","edge_a":"{}","edge_b":"{}","shape":{:.4},"crown":{:.4},"flip":{}"#,
@@ -250,21 +259,43 @@ impl StudioApp {
             CreateTool::CornerBlend => "corner_blend",
             _ => "fill_surface",
         };
+        let ids = Self::ids_json(&self.selected_ids);
+        let json = format!(r#"{{"op":"{op}","ids":{ids},{options}}}"#);
+        ui.checkbox(&mut self.surface_preview.on, "Live preview");
         let (cancel, ok) = dialog_footer(ui, theme, apply, theme.accent);
         if cancel {
             self.create_tool = None;
         }
         if ok {
-            let ids = Self::ids_json(&self.selected_ids);
             // The panel stays open after a failure, so that another value can be tried.
-            if self.exec_cmd(&format!(r#"{{"op":"{op}","ids":{ids},{options}}}"#), false) {
+            if self.exec_cmd(&json, false) {
                 self.create_tool = None;
                 if let Some(last) = self.doc.bodies.last() {
                     self.select_body(last.id, false);
                 }
             }
         }
+        // Below the buttons, so that they stay in place while the message changes.
+        if self.create_tool == Some(tool) {
+            self.show_preview(ui, theme, op, &json);
+        }
         true
+    }
+
+    /// Keeps the live preview up to date and says how it went.
+    fn show_preview(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, op: &'static str, json: &str) {
+        let request =
+            Request { doc_rev: self.doc_rev, op, ids: self.selected_ids.clone(), json: json.to_owned() };
+        self.surface_preview.update(&self.doc, Some(request), ui.ctx());
+        let (text, color) = match self.surface_preview.status() {
+            None => return,
+            Some(Status::Working) => ("Updating…".to_owned(), theme.muted),
+            Some(Status::Ready(message)) => {
+                (format!("Preview: {message}"), theme.readable_accent(TEAL))
+            }
+            Some(Status::Failed(message)) => (message.to_owned(), theme.readable_accent(ORANGE)),
+        };
+        ui.add(egui::Label::new(RichText::new(text).size(9.8).color(color)).wrap());
     }
 
     fn selection_line(&self, ui: &mut egui::Ui, theme: &StudioTheme) {

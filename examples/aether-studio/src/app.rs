@@ -447,6 +447,7 @@ impl Default for ToolParams {
 pub struct StudioApp {
     pub doc: StudioDoc,
     pub doc_rev: u64,
+    pub surface_preview: crate::surface_preview::SurfacePreview,
     pub cached_uploads: Option<Arc<Vec<BodyUpload>>>,
     pub cam: Camera,
     pub last_vp: Mat4,
@@ -668,6 +669,7 @@ impl StudioApp {
             pie_center: Pos2::new(640.0, 400.0),
             sketch: SketchModalState::default(),
             eng: EngineeringState::default(),
+            surface_preview: Default::default(),
         }
     }
 
@@ -2912,6 +2914,10 @@ impl StudioApp {
 
         if self.create_tool == Some(CreateTool::Evaluate) {
             self.eng.evaluate.emit_3d_overlays(self.doc_rev, &mut dyn_lines, &mut dyn_points);
+        }
+
+        if self.create_tool.is_some_and(|t| t.picks_bodies() && t != CreateTool::Evaluate) {
+            self.surface_preview.emit(self.doc_rev, &mut dyn_color_tris, &mut dyn_lines);
         }
 
         // Live 3D Section Cutaway Plane: Solid Cross-Section Caps, 45° ANSI Hatching, Contour Rim & 3D Frame

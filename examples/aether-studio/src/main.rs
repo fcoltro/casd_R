@@ -15,6 +15,7 @@ mod sketch_import;
 mod sketch_ui;
 mod surface_evaluate;
 mod surface_panels;
+mod surface_preview;
 mod surface_tools;
 mod svg_icons;
 mod theme;

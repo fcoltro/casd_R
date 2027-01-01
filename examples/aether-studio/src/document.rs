@@ -1581,6 +1581,28 @@ impl StudioDoc {
         f
     }
 
+    /// A document of its own with copies of `ids`, without history, that numbers new bodies alike.
+    pub(crate) fn with_only(&self, ids: &[u64]) -> Self {
+        Self {
+            bodies: self.bodies.iter().filter(|b| ids.contains(&b.id)).cloned().collect(),
+            custom_assets: Vec::new(),
+            feature_seed_bodies: Vec::new(),
+            feature_seed_next_id: self.feature_seed_next_id,
+            features: Vec::new(),
+            rollback_limit: None,
+            next_id: self.next_id,
+            next_feature: self.next_feature,
+            next_param_feat_id: self.next_param_feat_id,
+            replaying: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            undo_ops: Vec::new(),
+            redo_ops: Vec::new(),
+            last_message: String::new(),
+            last_ms: 0.0,
+        }
+    }
+
     pub(crate) fn push_undo(&mut self) {
         if self.replaying {
             return;
