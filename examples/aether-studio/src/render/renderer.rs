@@ -488,7 +488,7 @@ impl CadGpuRenderer {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("aether_exact_wgsl"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Owned(
-                    [WGSL_SURFACE, shaders::WGSL].concat(),
+                    [WGSL_SURFACE, shaders::WGSL_EXACT].concat(),
                 )),
             });
             let entry = |binding: u32| wgpu::BindGroupLayoutEntry {
@@ -2087,7 +2087,6 @@ mod tests {
         doc.execute_command(r#"{"op":"create_sphere","r":1.0,"x":0.0,"y":0.0,"z":0.0}"#)
             .unwrap();
         let mut cam = Camera::default();
-        cam.target = DVec3::ZERO;
         for (dist, target) in [(4.0, DVec3::ZERO), (1.3, DVec3::new(0.0, 0.0, 0.9))] {
             cam.dist = dist;
             cam.target = target;

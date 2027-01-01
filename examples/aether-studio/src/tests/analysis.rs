@@ -11,7 +11,7 @@ use crate::ui::ribbon::tabs::RibbonTab;
 use crate::ui::theme::{ThemePreset, apply_studio_preset, install_studio_fonts};
 
 #[test]
-fn engineering_viz_gpu_draft_curvature_legend_and_live_section_area() {
+fn draft_curvature_and_section_areas_are_shown() {
     let section = |doc: &StudioDoc, axis, at| {
         let s = crate::analysis::section::compute_live_section_data(
             doc,
@@ -92,7 +92,7 @@ fn engineering_viz_gpu_draft_curvature_legend_and_live_section_area() {
 }
 
 #[test]
-fn class_a_surfacing_continuity_analyzer_cross_body_match_fairing_isophotes_and_xnurbs_upgrade() {
+fn continuity_is_measured_matched_and_faired() {
     use crate::analysis::seams::SeamCombMetric;
     use crate::app::workbench::ActiveWorkbench;
     use crate::io::project::encode_project;
@@ -578,7 +578,7 @@ fn formulas_steps_and_design_table() {
 }
 
 #[test]
-fn milestone_18_pbr_materials_draggable_section_caps_and_real_world_step() {
+fn materials_sections_and_a_large_step_file() {
     use crate::analysis::section::compute_live_section_data;
     use crate::document::material::PbrMaterialPreset;
     use crate::io::project::encode_project;

@@ -18,7 +18,7 @@ use crate::ui::theme::{
 };
 
 #[test]
-fn studio_ui_themes_view_navigator_status_pills_and_headless_egui_pass() {
+fn every_theme_draws_the_whole_window() {
     let mut app = StudioApp::new_headless();
     assert_eq!(app.theme_mode, ThemeMode::Dark);
     assert_eq!(app.nav_mode, NavWidgetMode::Cube);
@@ -213,7 +213,7 @@ fn files_inspection_and_both_workbenches() {
 }
 
 #[test]
-fn hidpi_icons_fonts_four_themes_ribbon_tabs_and_auto_inspector() {
+fn icons_fonts_and_ribbon_tabs() {
     use crate::ui::icons::draw::rasterize_icon;
     use crate::ui::icons::studio::StudioIcon;
 
@@ -299,7 +299,7 @@ fn hidpi_icons_fonts_four_themes_ribbon_tabs_and_auto_inspector() {
 }
 
 #[test]
-fn workstation_multitabs_prefs_camera_anim_ghosts_rename_history_scrub_and_ctx_menu() {
+fn tabs_preferences_camera_names_and_history() {
     let mut app = StudioApp::new_headless();
     let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 920.0));
 
@@ -418,7 +418,7 @@ fn workstation_multitabs_prefs_camera_anim_ghosts_rename_history_scrub_and_ctx_m
 }
 
 #[test]
-fn ui_polish_p0_p1_theme_fidelity_units_toast_narrow_window_and_all_2col_dialogs() {
+fn themes_units_messages_and_dialogs_in_narrow_windows() {
     use crate::app::workbench::LengthUnit;
 
     // 1. ThemePreset context fidelity: StudioTheme::from_ctx preserves Graphite & Blueprint!
@@ -531,7 +531,7 @@ fn ui_polish_p0_p1_theme_fidelity_units_toast_narrow_window_and_all_2col_dialogs
 }
 
 #[test]
-fn fx_eval_select_all_dirty_tab_guard_modal_strip_and_pie_mesh() {
+fn formulas_selecting_all_and_closing_changed_tabs() {
     // 2. FormulaSheetState::eval_expr algebraic evaluation against ParamSheet vars
     let mut app = StudioApp::new_headless();
     let val = app
@@ -603,8 +603,7 @@ fn fx_eval_select_all_dirty_tab_guard_modal_strip_and_pie_mesh() {
 }
 
 #[test]
-fn ui_polish_m12_contrast_responsive_ribbon_inspector_reopen_palette_scrim_empty_states_and_esc_cascade()
- {
+fn contrast_ribbon_palette_empty_states_and_escape() {
     use crate::ui::ribbon::tabs::RibbonTab;
     use crate::ui::theme::{GOLD, GREEN, ORANGE, StudioTheme, TEAL, ThemePreset};
 

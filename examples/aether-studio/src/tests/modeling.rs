@@ -16,7 +16,7 @@ use crate::view::paint::paint_live_viewport_hud;
 use crate::view::snap::{SnapSettings, snap_3d_object_point};
 
 #[test]
-fn studio_app_direct_modeling_modals_cplane_and_frame_generation() {
+fn moving_things_and_the_plane_they_lie_on() {
     let mut app = StudioApp::new_headless();
     assert!(!app.doc.bodies.is_empty());
 
@@ -69,7 +69,7 @@ fn studio_app_direct_modeling_modals_cplane_and_frame_generation() {
 }
 
 #[test]
-fn measure_caliper_marquee_box_select_named_views_and_aetherproj_roundtrip() {
+fn measuring_selecting_views_and_saving() {
     use crate::io::project::{decode_project, encode_project};
     use crate::view::snap::{MeasurePoint, MeasureSnapKind};
 
@@ -183,7 +183,7 @@ fn measure_caliper_marquee_box_select_named_views_and_aetherproj_roundtrip() {
 }
 
 #[test]
-fn milestone14_multi_mode_gizmo_snaps_contextual_action_bar_guidance_strip_and_hover_readout() {
+fn handles_snapping_and_the_bars_in_the_view() {
     let mut app = StudioApp::new_headless();
     let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
     app.last_viewport_rect = rect;
@@ -574,7 +574,7 @@ fn milestone14_multi_mode_gizmo_snaps_contextual_action_bar_guidance_strip_and_h
 }
 
 #[test]
-fn milestone16_3d_subelement_marquee_edges_faces_and_cvs() {
+fn a_box_selects_edges_faces_and_points() {
     let mut app = StudioApp::new_headless();
     assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
     assert!(app.exec_cmd(
