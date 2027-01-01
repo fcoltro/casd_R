@@ -74,7 +74,7 @@ It opens directly as a native desktop window (Vulkan / DX12 / Metal) with zero b
 | `crates/kernel-subd` | Arbitrary-valence Catmull-Clark SubD, Loop & Schaefer exact `G1` Gregory patches, pure polynomial Deg-5×5 STEP caps |
 | `crates/kernel-ssi` | Certified marching + Newton-corrected Surface-Surface Intersection (SSI) |
 | `crates/kernel-brep` | Generational-arena `BRep` & `TrimmedBRep`, built-in `ProvenanceDag` TNP, Conforming 2D CDT, planar & curved SSI Booleans, moldability & feature recognition |
-| `crates/kernel-fillet` | Constant & variable-radius B-Rep Rolling-Ball Edge Fillets (convex & concave, adaptive clearance), Asymmetric Chamfers, Choi & Ju curved fillets, Várady–Rockwood 6-sided blends |
+| `crates/kernel-fillet` | NURBS Surface Fillet (circular, chordal, `G2`/`G3` with form factor, variable size), Freeform Blend, Tubular Offset & Corner Blend with rail trimming, Constant & variable-radius B-Rep Rolling-Ball Edge Fillets (convex & concave, adaptive clearance), Asymmetric Chamfers, Choi & Ju curved fillets, Várady–Rockwood 6-sided blends |
 | `crates/kernel-sdf` | Hybrid SDFs, Marching Tetrahedra, Dual Contouring QEF, Lipschitz-pruned Sparse Octree Dual Contouring |
 | `crates/kernel-sketch` | 15-constraint Levenberg–Marquardt 2D GCS, symbolic `ParamSheet` evaluator, `Extrude`+`Draft`, `Revolve` (exact rational NURBS), TNP `Shell` |
 | `crates/kernel-assembly` | Rigid `SE(3)` assembly constraint solver, revolute/slider kinematic mates, BVH interference detection, exploded view & GD&T tolerance stacks |

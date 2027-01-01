@@ -14,7 +14,9 @@
 
 use std::fmt;
 
-use kernel_class_a::{Continuity, SurfaceSeamReport, directional_normal_curvature};
+use kernel_class_a::{
+    Continuity, SurfaceSeamReport, measure_boundary_mismatch, path_normal_derivs,
+};
 use kernel_geom::{
     EdgeSide, GeomError, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, SurfaceEval,
     TrimLoop2D, TrimmedNurbsSurface, interpolate_surface_grid,
@@ -1003,29 +1005,6 @@ struct Station {
     weight: [f64; 4],
 }
 
-/// Values `n · D_wᵏ T`, `k = 1..=3`, for the path on the target that the fill follows, given the
-/// fill's own first and second derivatives.
-fn target_normal_derivs(t: &SurfaceEval, n: DVec3, s1: DVec3, s2: DVec3) -> [f64; 3] {
-    let (e, f, g) = (t.du.dot(t.du), t.du.dot(t.dv), t.dv.dot(t.dv));
-    let det = e * g - f * f;
-    let solve = |x: DVec3| -> (f64, f64) {
-        let (a, b) = (x.dot(t.du), x.dot(t.dv));
-        ((g * a - f * b) / det, (e * b - f * a) / det)
-    };
-    let second = |a: (f64, f64), b: (f64, f64)| {
-        t.duu * (a.0 * b.0) + t.duv * (a.0 * b.1 + a.1 * b.0) + t.dvv * (a.1 * b.1)
-    };
-    let q1 = solve(s1);
-    let t11 = second(q1, q1);
-    let q2 = solve(s2 - t11);
-    let third = t.duuu * q1.0.powi(3)
-        + t.duuv * (3.0 * q1.0 * q1.0 * q1.1)
-        + t.duvv * (3.0 * q1.0 * q1.1 * q1.1)
-        + t.dvvv * q1.1.powi(3)
-        + second(q1, q2) * 3.0;
-    [0.0, n.dot(t11), n.dot(third)]
-}
-
 struct LevelSolver<'a> {
     stations: &'a [Station],
     factor: BandCholesky,
@@ -1112,7 +1091,7 @@ impl<'a> LevelSolver<'a> {
             for (i, st) in self.stations.iter().enumerate() {
                 add_vector(&mut rhs, &st.jet, 0, st.point * st.weight[0] + lam_p[i]);
                 if let (Some((t, nrm)), true) = (&st.target, st.order > 0) {
-                    targets[i] = target_normal_derivs(t, *nrm, derivs[i].0, derivs[i].1);
+                    targets[i] = path_normal_derivs(t, *nrm, derivs[i].0, derivs[i].1);
                     for k in 1..=st.order {
                         let c = targets[i][k - 1] * st.weight[k] + lam_n[i][k];
                         add_vector(&mut rhs, &st.jet, k, *nrm * c);
@@ -1237,15 +1216,7 @@ fn certify(
     let mut marks = Vec::new();
     let samples = (6 * grid.nu().max(grid.nv()) + 1).max(65);
     for (i, side) in b.sides.iter().enumerate() {
-        let mut r = SurfaceSeamReport {
-            samples,
-            max_position_gap: 0.0,
-            max_normal_angle_deg: 0.0,
-            max_cross_tangent_angle_deg: 0.0,
-            max_cross_curvature_diff: 0.0,
-            max_normal_curvature_diff: 0.0,
-            max_cross_curvature_rate_diff: 0.0,
-        };
+        let mut r = SurfaceSeamReport::empty(samples);
         let level = side.spec.continuity;
         for k in 0..samples {
             let s = k as f64 / (samples - 1) as f64;
@@ -1256,48 +1227,20 @@ fn certify(
             r.max_position_gap = r.max_position_gap.max(gap);
             let mut score = gap / options.tol_position;
             if let Some((t, n)) = &e.target {
-                // A fill without a normal is as far from tangent as it can be.
-                let angle = f.normal().map_or(90.0, |m| line_angle_deg(m, *n));
-                r.max_normal_angle_deg = r.max_normal_angle_deg.max(angle);
-                let w = DVec2::new(-d.y, d.x).normalize();
-                let s1 = f.du * w.x + f.dv * w.y;
-                let speed = s1.length();
-                if speed > 1e-9 && w.length() > 0.5 {
-                    let s2 = f.duu * (w.x * w.x) + f.duv * (2.0 * w.x * w.y) + f.dvv * (w.y * w.y);
-                    let s3 = f.duuu * w.x.powi(3)
-                        + f.duuv * (3.0 * w.x * w.x * w.y)
-                        + f.duvv * (3.0 * w.x * w.y * w.y)
-                        + f.dvvv * w.y.powi(3);
-                    let want = target_normal_derivs(t, *n, s1, s2);
-                    let tilt = 90.0 - line_angle_deg(*n, s1);
-                    let cross = (n.dot(s2) - want[1]).abs() / speed.powi(2) / b.scale;
-                    let rate = (n.dot(s3) - want[2]).abs() / speed.powi(3) / b.scale.powi(2);
-                    let mut dupin = cross;
-                    let t0 = t.du.normalize();
-                    let t1 = n.cross(t0);
-                    for a in 0..4 {
-                        let a = f64::from(a) * std::f64::consts::FRAC_PI_4;
-                        let dir = t0 * a.cos() + t1 * a.sin();
-                        if let (Some(x), Some(y)) = (
-                            directional_normal_curvature(&f, *n, dir),
-                            directional_normal_curvature(t, *n, dir),
-                        ) {
-                            dupin = dupin.max((x - y).abs() / b.scale);
-                        }
-                    }
-                    r.max_cross_tangent_angle_deg = r.max_cross_tangent_angle_deg.max(tilt);
-                    r.max_cross_curvature_diff = r.max_cross_curvature_diff.max(cross);
-                    r.max_normal_curvature_diff = r.max_normal_curvature_diff.max(dupin);
-                    r.max_cross_curvature_rate_diff = r.max_cross_curvature_rate_diff.max(rate);
-                    if level >= Continuity::G2 {
-                        score = score.max(dupin / options.tol_curvature);
-                    }
-                    if level >= Continuity::G3 {
-                        score = score.max(rate / options.tol_curvature_rate);
-                    }
-                }
+                let mut m = measure_boundary_mismatch(&f, DVec2::new(-d.y, d.x), t, *n);
+                // The solver works at unit size.
+                m.cross_curvature /= b.scale;
+                m.normal_curvature /= b.scale;
+                m.curvature_rate /= b.scale.powi(2);
+                r.include(&m);
                 if level >= Continuity::G1 {
-                    score = score.max(angle / options.tol_angle_deg);
+                    score = score.max(m.normal_angle_deg / options.tol_angle_deg);
+                }
+                if level >= Continuity::G2 {
+                    score = score.max(m.normal_curvature / options.tol_curvature);
+                }
+                if level >= Continuity::G3 {
+                    score = score.max(m.curvature_rate / options.tol_curvature_rate);
                 }
             }
             marks.push(Indicator {
@@ -1621,33 +1564,5 @@ impl FillResult {
             }
             count = (count * 3 / 2).min(48);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use kernel_geom::Axis3;
-
-    /// A curve drawn on the target must satisfy the boundary conditions exactly, whatever its
-    /// speed. Its derivatives are taken by finite differences, independently of the formula.
-    #[test]
-    fn target_normal_derivs_match_a_curve_on_the_target() {
-        let t = NurbsSurface::torus(Axis3::world(DVec3::ZERO), 3.0, 1.0).unwrap();
-        let path = |s: f64| t.evaluate(0.13 + 0.3 * s - 0.2 * s * s, 0.08 + 0.2 * s + 0.4 * s * s);
-        let e = path(0.0);
-        let n = e.normal().unwrap();
-        let h = 2e-3;
-        let p: Vec<DVec3> = (-3..=3).map(|k| path(f64::from(k) * h).point).collect();
-        let s1 = ((p[4] - p[2]) * 45.0 - (p[5] - p[1]) * 9.0 + (p[6] - p[0])) / (60.0 * h);
-        let s2 = ((p[4] + p[2]) * 270.0 - (p[5] + p[1]) * 27.0 + (p[6] + p[0]) * 2.0
-            - p[3] * 490.0)
-            / (180.0 * h * h);
-        let s3 = ((p[2] - p[4]) * 13.0 + (p[5] - p[1]) * 8.0 - (p[6] - p[0])) / (8.0 * h.powi(3));
-        let got = target_normal_derivs(&e, n, s1, s2);
-        assert!(n.dot(s1).abs() < 1e-8);
-        assert!((got[1] - n.dot(s2)).abs() < 1e-6 * n.dot(s2).abs().max(1.0));
-        assert!(n.dot(s3).abs() > 1.0, "the check needs a third derivative to compare");
-        assert!((got[2] - n.dot(s3)).abs() < 1e-3 * n.dot(s3).abs());
     }
 }
