@@ -551,34 +551,6 @@ impl GizmoHandle {
         matches!(self.kind, GizmoKind::PushPullFace)
     }
 
-    pub fn hover_label(&self) -> String {
-        match &self.kind {
-            GizmoKind::TranslateAxis => format!("Move {} (Drag · Click to type)", self.axis_name),
-            GizmoKind::TranslatePlane { .. } => format!("Move Plane {} (Drag · Click to type)", self.axis_name),
-            GizmoKind::RotateRing { .. } => format!("Rotate {} (Drag · Click to type)", self.axis_name),
-            GizmoKind::ScaleAxis => format!("Scale {} (Drag · Click to type)", self.axis_name),
-            GizmoKind::ScaleUniform { .. } => "Uniform Scale (Drag · Click to type)".into(),
-            GizmoKind::PushPullFace => format!("Push/Pull Face #{} (Drag · Click to type)", self.face_index),
-            GizmoKind::EdgeBevel { edge_indices } => {
-                if edge_indices.len() == 1 {
-                    "Fillet (+) / Chamfer (−) Edge (Drag · Click to type)".into()
-                } else {
-                    format!("Fillet (+) / Chamfer (−) {} Edges (Drag · Click to type)", edge_indices.len())
-                }
-            }
-            GizmoKind::ExtrudeCurve => "Extrude Curve (Drag · Click to type)".into(),
-            GizmoKind::HoleDepth => "Hole Depth (Drag inward/outward)".into(),
-            GizmoKind::HoleDiameter => "Hole Bore Diameter Ø (Drag radially)".into(),
-            GizmoKind::SectionPlane { axis, .. } => {
-                let ax = match axis {
-                    1 => "X",
-                    2 => "Y",
-                    _ => "Z",
-                };
-                format!("Slide Section {ax} Cutaway (Drag · Click to flip)")
-            }
-        }
-    }
 }
 
 fn dist_point_to_seg_2d(pos: Pos2, pa: Pos2, pb: Pos2, t_min: f32, t_max: f32) -> f32 {

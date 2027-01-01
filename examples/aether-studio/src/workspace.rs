@@ -36,12 +36,14 @@ pub struct DocumentTab {
 }
 
 /// Persistent desktop user preferences serialized via zero-dependency `key=value` lines.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StudioPrefs {
     pub theme_preset: ThemePreset,
     pub unit: LengthUnit,
     pub nav_mode: NavWidgetMode,
     pub recent_files: Vec<String>,
+    /// Arrangement of the command dialogs.
+    pub commands: crate::live_command::CommandPrefs,
 }
 
 impl Default for StudioPrefs {
@@ -51,6 +53,7 @@ impl Default for StudioPrefs {
             unit: LengthUnit::Mm,
             nav_mode: NavWidgetMode::Cube,
             recent_files: Vec::new(),
+            commands: Default::default(),
         }
     }
 }
@@ -119,6 +122,7 @@ impl StudioPrefs {
                 out.push('\n');
             }
         }
+        out += &self.commands.to_lines();
         out
     }
 
@@ -159,6 +163,7 @@ impl StudioPrefs {
                 {
                     prefs.recent_files.push(v.to_string());
                 }
+                k if k.starts_with("cmd.") => prefs.commands.read_line(k, v),
                 _ => {}
             }
         }

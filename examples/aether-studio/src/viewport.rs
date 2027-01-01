@@ -142,11 +142,17 @@ pub struct DynamicColorTri {
     pub colors: [[f32; 4]; 3],
 }
 
+/// Marks the id of a body of the live preview.
+pub const PREVIEW_ID: u64 = 1 << 63;
+
 /// Complete immutable per-frame render description passed to `egui_wgpu::Callback`.
 #[derive(Debug, Clone)]
 pub struct ViewportFrame {
     pub doc_rev: u64,
     pub uploads: Option<Arc<Vec<BodyUpload>>>,
+    /// Bodies of the live preview with their number. They are drawn by commands whose id has
+    /// [`PREVIEW_ID`] set.
+    pub preview: Option<(u64, Arc<Vec<BodyUpload>>)>,
     pub vp: Mat4,
     pub eye: [f32; 3],
     pub shader_mode: i32,
@@ -302,6 +308,8 @@ struct CadGpuRenderer {
     dyn_point_cap_bytes: usize,
     // Cached scene body GPU buffers
     uploaded_rev: u64,
+    /// Number of the live preview in `bodies`, 0 for none.
+    uploaded_preview: u64,
     bodies: HashMap<u64, GpuBodyBuffers>,
     targets: Option<OffscreenTargets>,
 }
@@ -930,6 +938,7 @@ impl CadGpuRenderer {
             dyn_point_vb,
             dyn_point_cap_bytes,
             uploaded_rev: 0,
+            uploaded_preview: 0,
             bodies: HashMap::new(),
             targets: None,
         }
@@ -1006,14 +1015,27 @@ impl CadGpuRenderer {
     }
 
     fn sync_uploads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &ViewportFrame) {
-        if frame.doc_rev == self.uploaded_rev {
-            return;
+        if frame.doc_rev != self.uploaded_rev
+            && let Some(uploads) = &frame.uploads
+        {
+            self.bodies.clear();
+            self.upload(device, queue, uploads, 0);
+            self.uploaded_rev = frame.doc_rev;
+            self.uploaded_preview = 0;
         }
-        let Some(uploads) = &frame.uploads else {
-            return;
-        };
-        self.bodies.clear();
-        for u in uploads.iter() {
+        let serial = frame.preview.as_ref().map_or(0, |p| p.0);
+        if serial != self.uploaded_preview {
+            self.bodies.retain(|id, _| id & PREVIEW_ID == 0);
+            if let Some((_, uploads)) = &frame.preview {
+                self.upload(device, queue, uploads, PREVIEW_ID);
+            }
+            self.uploaded_preview = serial;
+        }
+    }
+
+    /// Creates the buffers of bodies, under their ids combined with `flag`.
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, uploads: &[BodyUpload], flag: u64) {
+        for u in uploads {
             let opt_buf = |label: &str, usage: wgpu::BufferUsages, bytes: &[u8]| {
                 if bytes.is_empty() {
                     None
@@ -1022,7 +1044,7 @@ impl CadGpuRenderer {
                 }
             };
             self.bodies.insert(
-                u.id,
+                u.id | flag,
                 GpuBodyBuffers {
                     surf_vb: opt_buf("b_svb", wgpu::BufferUsages::VERTEX, &u.surface_verts),
                     surf_ib: opt_buf("b_sib", wgpu::BufferUsages::INDEX, &u.surface_indices),
@@ -1042,7 +1064,6 @@ impl CadGpuRenderer {
                 },
             );
         }
-        self.uploaded_rev = frame.doc_rev;
     }
 
     fn render_offscreen(
@@ -2435,6 +2456,7 @@ mod tests {
         let frame = ViewportFrame {
             doc_rev: 1,
             uploads: Some(uploads),
+            preview: None,
             vp,
             eye: [eye.x as f32, eye.y as f32, eye.z as f32],
             shader_mode: 1, // Zebra exercises fwidth() path in WGSL_SURFACE

@@ -24,7 +24,7 @@ use crate::sketch_ui::{SketchModalState, SketchSubmitAction, show_sketch_hud};
 use crate::theme::{
     StudioTheme, ThemeMode, ThemePreset, apply_studio_preset, install_studio_fonts,
 };
-use crate::viewport::{
+use crate::viewport::{PREVIEW_ID, 
     BodyDrawCmd, BodyUpload, DynamicLineBatch, DynamicPointBatch, ViewportFrame, build_doc_uploads,
     init_viewport_renderer, viewport_paint_callback,
 };
@@ -257,21 +257,6 @@ pub enum ModalAxis {
     Xyz,
 }
 
-impl ModalAxis {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Free => "FREE",
-            Self::X => "X",
-            Self::Y => "Y",
-            Self::Z => "Z",
-            Self::Xy => "XY",
-            Self::Xz => "XZ",
-            Self::Yz => "YZ",
-            Self::Xyz => "XYZ",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum ModalKind {
     Move { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, vec: DVec3, value: f64 },
@@ -447,7 +432,8 @@ impl Default for ToolParams {
 pub struct StudioApp {
     pub doc: StudioDoc,
     pub doc_rev: u64,
-    pub surface_preview: crate::surface_preview::SurfacePreview,
+    pub live_preview: crate::live_preview::LivePreview,
+    pub live: crate::live_command::LiveCommand,
     pub cached_uploads: Option<Arc<Vec<BodyUpload>>>,
     pub cam: Camera,
     pub last_vp: Mat4,
@@ -669,7 +655,8 @@ impl StudioApp {
             pie_center: Pos2::new(640.0, 400.0),
             sketch: SketchModalState::default(),
             eng: EngineeringState::default(),
-            surface_preview: Default::default(),
+            live_preview: Default::default(),
+            live: Default::default(),
         }
     }
 
@@ -1248,6 +1235,9 @@ impl StudioApp {
         self.modal = None;
         self.create_tool = Some(tool);
         self.insp_collapsed = false;
+        if tool.picks_bodies() {
+            self.set_select_mode(SelectMode::Body);
+        }
         if tool == CreateTool::HoleWizard {
             self.params.hole_offset_u = 0.0;
             self.params.hole_offset_v = 0.0;
@@ -1527,188 +1517,121 @@ impl StudioApp {
         }
     }
 
+    /// Runs the modal command. It stays open if it fails, so that another value can be tried.
     pub fn confirm_modal(&mut self) {
         self.active_snap_pt = None;
         let Some(m) = self.modal.take() else {
             return;
         };
+        let Some(json) = Self::modal_json(&m.kind) else {
+            return;
+        };
+        if !self.exec_cmd(&json, false) {
+            self.modal = Some(m);
+            return;
+        }
         match m.kind {
-            ModalKind::Move { ids, vec, .. } => {
-                if vec.length() >= 1e-4 {
-                    self.exec_cmd(
-                        &format!(
-                            r#"{{"op":"translate","ids":{},"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
-                            Self::ids_json(&ids),
-                            vec.x,
-                            vec.y,
-                            vec.z
-                        ),
-                        false,
-                    );
+            ModalKind::Bevel { .. } => self.picked_edges = None,
+            ModalKind::PushPull { .. } | ModalKind::Shell { .. } | ModalKind::Draft { .. } => self.picked_face = None,
+            ModalKind::ExtrudeCurve { .. } | ModalKind::Pipe { .. } | ModalKind::OffsetCurve { .. } => {
+                if let Some(last) = self.doc.bodies.last() {
+                    self.select_body(last.id, false);
                 }
             }
-            ModalKind::MoveCv { body_id, cv_index, extra_indices, vec, .. } => {
-                if vec.length() >= 1e-4 {
-                    let mut all_cvs = vec![cv_index];
-                    for idx in extra_indices {
-                        if !all_cvs.contains(&idx) {
-                            all_cvs.push(idx);
-                        }
+            _ => {}
+        }
+    }
+
+    /// The document command of a modal, or `None` if it would change nothing.
+    pub fn modal_json(kind: &ModalKind) -> Option<String> {
+        let axis_name = |axis: &ModalAxis| match axis {
+            ModalAxis::X => "x",
+            ModalAxis::Y => "y",
+            _ => "z",
+        };
+        match kind {
+            ModalKind::Move { ids, vec, .. } => (vec.length() >= 1e-4).then(|| {
+                format!(
+                    r#"{{"op":"translate","ids":{},"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
+                    Self::ids_json(ids),
+                    vec.x,
+                    vec.y,
+                    vec.z
+                )
+            }),
+            ModalKind::MoveCv { body_id, cv_index, extra_indices, vec, .. } => (vec.length() >= 1e-4).then(|| {
+                let mut all_cvs = vec![*cv_index];
+                for idx in extra_indices {
+                    if !all_cvs.contains(idx) {
+                        all_cvs.push(*idx);
                     }
-                    self.exec_cmd(
-                        &format!(
-                            r#"{{"op":"move_cv","id":{body_id},"cv_index":{cv_index},"cv_indices":{},"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
-                            Self::usize_json(&all_cvs),
-                            vec.x,
-                            vec.y,
-                            vec.z
-                        ),
-                        false,
-                    );
                 }
-            }
-            ModalKind::Rotate { ids, axis, deg, .. } => {
-                if deg.abs() >= 0.05 {
-                    let ax = match axis {
-                        ModalAxis::X => "x",
-                        ModalAxis::Y => "y",
-                        _ => "z",
-                    };
-                    self.exec_cmd(
-                        &format!(
-                            r#"{{"op":"rotate","ids":{},"axis":"{ax}","deg":{:.3}}}"#,
-                            Self::ids_json(&ids),
-                            deg
-                        ),
-                        false,
-                    );
-                }
-            }
+                format!(
+                    r#"{{"op":"move_cv","id":{body_id},"cv_index":{cv_index},"cv_indices":{},"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
+                    Self::usize_json(&all_cvs),
+                    vec.x,
+                    vec.y,
+                    vec.z
+                )
+            }),
+            ModalKind::Rotate { ids, axis, deg, .. } => (deg.abs() >= 0.05).then(|| {
+                format!(
+                    r#"{{"op":"rotate","ids":{},"axis":"{}","deg":{deg:.3}}}"#,
+                    Self::ids_json(ids),
+                    axis_name(axis)
+                )
+            }),
             ModalKind::Scale { ids, axis, factor, .. } => {
                 let s = factor.clamp(0.05, 20.0);
-                if (s - 1.0).abs() >= 1e-3 {
-                    let sx = if matches!(axis, ModalAxis::Xyz | ModalAxis::X) { s } else { 1.0 };
-                    let sy = if matches!(axis, ModalAxis::Xyz | ModalAxis::Y) { s } else { 1.0 };
-                    let sz = if matches!(axis, ModalAxis::Xyz | ModalAxis::Z) { s } else { 1.0 };
-                    self.exec_cmd(
-                        &format!(
-                            r#"{{"op":"scale","ids":{},"sx":{sx:.4},"sy":{sy:.4},"sz":{sz:.4}}}"#,
-                            Self::ids_json(&ids)
-                        ),
-                        false,
-                    );
-                }
+                let on = |a: ModalAxis| if matches!(axis, ModalAxis::Xyz) || *axis == a { s } else { 1.0 };
+                let (sx, sy, sz) = (on(ModalAxis::X), on(ModalAxis::Y), on(ModalAxis::Z));
+                ((s - 1.0).abs() >= 1e-3).then(|| {
+                    format!(
+                        r#"{{"op":"scale","ids":{},"sx":{sx:.4},"sy":{sy:.4},"sz":{sz:.4}}}"#,
+                        Self::ids_json(ids)
+                    )
+                })
             }
             ModalKind::Bevel { body_id, edges, value, end_value, segments } => {
                 let mag = value.abs();
-                if mag >= 0.02 {
-                    let ok = if value >= 0.0 {
-                        let cmd = if let Some(r_end) = end_value
-                            && (r_end.abs() - mag).abs() > 1e-4
-                        {
-                            format!(
-                                r#"{{"op":"fillet_edges","id":{body_id},"edges":{},"radius":{mag:.4},"radius_end":{:.4},"segments":{segments}}}"#,
-                                Self::usize_json(&edges),
-                                r_end.abs().clamp(0.02, 5.0)
-                            )
-                        } else {
-                            format!(
-                                r#"{{"op":"fillet_edges","id":{body_id},"edges":{},"radius":{mag:.4},"segments":{segments}}}"#,
-                                Self::usize_json(&edges)
-                            )
-                        };
-                        self.exec_cmd(&cmd, false)
-                    } else {
-                        self.exec_cmd(
-                            &format!(
-                                r#"{{"op":"chamfer_edges","id":{body_id},"edges":{},"distance":{mag:.4}}}"#,
-                                Self::usize_json(&edges)
-                            ),
-                            false,
-                        )
-                    };
-                    if ok {
-                        self.picked_edges = None;
+                let edges = Self::usize_json(edges);
+                let end = end_value.map(|r| r.abs().clamp(0.02, 5.0)).filter(|r| (r - mag).abs() > 1e-4);
+                (mag >= 0.02).then(|| match end {
+                    _ if *value < 0.0 => {
+                        format!(r#"{{"op":"chamfer_edges","id":{body_id},"edges":{edges},"distance":{mag:.4}}}"#)
                     }
-                }
-            }
-            ModalKind::PushPull { body_id, face_index, value, .. } => {
-                if value.abs() >= 0.01
-                    && self.exec_cmd(
-                        &format!(
-                            r#"{{"op":"push_pull","id":{body_id},"face_index":{face_index},"distance":{value:.4}}}"#
-                        ),
-                        false,
-                    )
-                {
-                    self.picked_face = None;
-                }
-            }
-            ModalKind::Shell { body_id, face_indices, thickness } => {
-                if thickness >= 0.05
-                    && !face_indices.is_empty()
-                    && self.exec_cmd(
-                        &format!(
-                            r#"{{"op":"shell","id":{body_id},"face_index":{},"face_indices":{},"thickness":{thickness:.4}}}"#,
-                            face_indices[0],
-                            Self::usize_json(&face_indices)
-                        ),
-                        false,
-                    )
-                {
-                    self.picked_face = None;
-                }
-            }
-            ModalKind::Draft { body_id, face_index, pull_axis, angle_deg } => {
-                if angle_deg.abs() >= 0.1 {
-                    let ax = match pull_axis {
-                        ModalAxis::X => "x",
-                        ModalAxis::Y => "y",
-                        _ => "z",
-                    };
-                    if self.exec_cmd(
-                        &format!(
-                            r#"{{"op":"draft_face","id":{body_id},"face_index":{face_index},"angle_deg":{angle_deg:.3},"axis":"{ax}"}}"#
-                        ),
-                        false,
-                    ) {
-                        self.picked_face = None;
-                    }
-                }
-            }
-            ModalKind::ExtrudeCurve { body_id, depth, draft_deg } => {
-                if self.exec_cmd(
-                    &format!(
-                        r#"{{"op":"extrude_curve","id":{body_id},"depth":{depth:.4},"draft_deg":{draft_deg:.2}}}"#
+                    Some(end) => format!(
+                        r#"{{"op":"fillet_edges","id":{body_id},"edges":{edges},"radius":{mag:.4},"radius_end":{end:.4},"segments":{segments}}}"#
                     ),
-                    false,
-                ) && let Some(last) = self.doc.bodies.last()
-                {
-                    self.select_body(last.id, false);
-                }
+                    None => format!(
+                        r#"{{"op":"fillet_edges","id":{body_id},"edges":{edges},"radius":{mag:.4},"segments":{segments}}}"#
+                    ),
+                })
             }
+            ModalKind::PushPull { body_id, face_index, value, .. } => (value.abs() >= 0.01).then(|| {
+                format!(r#"{{"op":"push_pull","id":{body_id},"face_index":{face_index},"distance":{value:.4}}}"#)
+            }),
+            ModalKind::Shell { body_id, face_indices, thickness } => {
+                let first = face_indices.first().filter(|_| *thickness >= 0.05)?;
+                Some(format!(
+                    r#"{{"op":"shell","id":{body_id},"face_index":{first},"face_indices":{},"thickness":{thickness:.4}}}"#,
+                    Self::usize_json(face_indices)
+                ))
+            }
+            ModalKind::Draft { body_id, face_index, pull_axis, angle_deg } => (angle_deg.abs() >= 0.1).then(|| {
+                format!(
+                    r#"{{"op":"draft_face","id":{body_id},"face_index":{face_index},"angle_deg":{angle_deg:.3},"axis":"{}"}}"#,
+                    axis_name(pull_axis)
+                )
+            }),
+            ModalKind::ExtrudeCurve { body_id, depth, draft_deg } => Some(format!(
+                r#"{{"op":"extrude_curve","id":{body_id},"depth":{depth:.4},"draft_deg":{draft_deg:.2}}}"#
+            )),
             ModalKind::Pipe { body_id, radius } => {
-                if self.exec_cmd(
-                    &format!(r#"{{"op":"pipe","id":{body_id},"radius":{radius:.4}}}"#),
-                    false,
-                ) && let Some(last) = self.doc.bodies.last()
-                {
-                    self.select_body(last.id, false);
-                }
+                Some(format!(r#"{{"op":"pipe","id":{body_id},"radius":{radius:.4}}}"#))
             }
-            ModalKind::OffsetCurve { body_id, distance } => {
-                if distance.abs() >= 0.01
-                    && self.exec_cmd(
-                        &format!(
-                            r#"{{"op":"offset_curve","id":{body_id},"distance":{distance:.4}}}"#
-                        ),
-                        false,
-                    )
-                    && let Some(last) = self.doc.bodies.last()
-                {
-                    self.select_body(last.id, false);
-                }
-            }
+            ModalKind::OffsetCurve { body_id, distance } => (distance.abs() >= 0.01)
+                .then(|| format!(r#"{{"op":"offset_curve","id":{body_id},"distance":{distance:.4}}}"#)),
         }
     }
 
@@ -1965,7 +1888,7 @@ impl StudioApp {
     }
 
     pub fn active_gizmo_handles(&self) -> Vec<GizmoHandle> {
-        if self.modal.is_some() {
+        if self.live_tool().is_some() {
             return Vec::new();
         }
         let mut handles = self.active_selection_gizmo_handles();
@@ -2321,6 +2244,9 @@ impl StudioApp {
         let rep_mode = self.shader_mode == 6;
         let xray = self.shader_mode == 5;
         let sel_curves = self.selected_curve_ids();
+        // The sketched previews below are only needed until the exact one is there.
+        let exact_preview =
+            self.live_tool().is_some_and(|t| self.live_preview.shown(self.doc_rev, t).is_some());
 
         let mut bodies = Vec::with_capacity(self.doc.bodies.len());
         let mut dyn_lines = Vec::new();
@@ -2467,7 +2393,7 @@ impl StudioApp {
                         && gd.handle.body_id == b.id
                     {
                         Some(gd.handle.axis * gd.value)
-                    } else if let Some(m) = &self.modal
+                    } else if let Some(m) = self.modal.as_ref().filter(|_| !exact_preview)
                         && let ModalKind::PushPull { body_id, normal, value, .. } = &m.kind
                         && *body_id == b.id
                     {
@@ -2504,7 +2430,7 @@ impl StudioApp {
             }
 
             // Live 3D Ghost Preview for Active Shell, Draft, ExtrudeCurve, and Pipe Modals / Drags!
-            if let Some(m) = &self.modal {
+            if let Some(m) = self.modal.as_ref().filter(|_| !exact_preview) {
                 match &m.kind {
                     ModalKind::Shell { body_id, face_indices, thickness } if *body_id == b.id => {
                         let mut inset_segs = Vec::new();
@@ -2675,7 +2601,7 @@ impl StudioApp {
                         segs.push([em.start, em.end]);
                     }
                 }
-                let bevel_preview = if let Some(m) = &self.modal
+                let bevel_preview = if let Some(m) = self.modal.as_ref().filter(|_| !exact_preview)
                     && let ModalKind::Bevel { value, end_value, .. } = &m.kind
                 {
                     Some((*value, *end_value))
@@ -2916,8 +2842,39 @@ impl StudioApp {
             self.eng.evaluate.emit_3d_overlays(self.doc_rev, &mut dyn_lines, &mut dyn_points);
         }
 
-        if self.create_tool.is_some_and(|t| t.picks_bodies() && t != CreateTool::Evaluate) {
-            self.surface_preview.emit(self.doc_rev, &mut dyn_color_tris, &mut dyn_lines);
+        // The live preview takes the place of the bodies its command changes.
+        let mut preview = None;
+        if let Some((serial, ghost)) = self.live_tool().and_then(|t| self.live_preview.shown(self.doc_rev, t)) {
+            preview = Some((serial, ghost.uploads.clone()));
+            let style = bodies.first().cloned();
+            bodies.retain(|b| !ghost.removed.contains(&b.id));
+            for b in bodies.iter_mut().filter(|b| ghost.changed.contains(&b.id)) {
+                b.id |= PREVIEW_ID;
+            }
+            for &(id, is_curve) in &ghost.added {
+                if let Some(style) = &style {
+                    bodies.push(BodyDrawCmd {
+                        id: id | PREVIEW_ID,
+                        model: MAT4_IDENTITY,
+                        color: [0.20, 0.78, 0.68],
+                        alpha: 1.0,
+                        sel_state: 0,
+                        is_curve,
+                        is_polygon: false,
+                        draw_wire: false,
+                        draw_cage: false,
+                        draw_cvs: false,
+                        ..style.clone()
+                    });
+                }
+            }
+            dyn_lines.push(DynamicLineBatch {
+                segments: ghost.edges.clone(),
+                model: MAT4_IDENTITY,
+                color: [0.10, 1.0, 0.82, 1.0],
+                width_px: 2.2,
+                depth_test: true,
+            });
         }
 
         // Live 3D Section Cutaway Plane: Solid Cross-Section Caps, 45° ANSI Hatching, Contour Rim & 3D Frame
@@ -3003,6 +2960,7 @@ impl StudioApp {
         ViewportFrame {
             doc_rev: self.doc_rev,
             uploads: self.cached_uploads.clone(),
+            preview,
             vp,
             eye: [basis.eye.x as f32, basis.eye.y as f32, basis.eye.z as f32],
             shader_mode: self.shader_mode,
@@ -3383,29 +3341,7 @@ impl StudioApp {
             return;
         }
 
-        // Active Modal Command: live mouse driving + LMB/RMB tap confirms!
-        if self.modal.is_some() {
-            let dragging_cam = resp.dragged_by(egui::PointerButton::Secondary)
-                || resp.dragged_by(egui::PointerButton::Middle);
-            if dragging_cam {
-                let d = resp.drag_delta();
-                if resp.dragged_by(egui::PointerButton::Secondary) || mods.shift {
-                    self.cam.pan(d.x, d.y);
-                } else {
-                    self.cam.orbit(d.x, d.y);
-                }
-            } else if resp.hovered()
-                && !ctx.egui_wants_keyboard_input()
-                && ctx.input(|i| i.pointer.delta() != Vec2::ZERO)
-                && let Some(pos) = ptr_pos
-            {
-                self.drive_modal_with_pointer(pos, mods.shift);
-            }
-            if resp.clicked_by(egui::PointerButton::Primary)
-                || resp.clicked_by(egui::PointerButton::Secondary)
-            {
-                self.confirm_modal();
-            }
+        if self.live_command_pointer(ctx, rect, resp) {
             return;
         }
 
@@ -4021,7 +3957,8 @@ impl StudioApp {
                 self.start_modal_from_gizmo_handle(&gh);
                 return;
             }
-            self.handle_viewport_click(rect, pos, mods.shift);
+            // While a command runs, Ctrl changes its selection as well.
+            self.handle_viewport_click(rect, pos, mods.shift || (mods.ctrl && self.live_tool().is_some()));
         }
     }
 
@@ -4286,7 +4223,8 @@ impl StudioApp {
         }
     }
 
-    fn drive_modal_with_pointer(&mut self, pos: Pos2, fine: bool) {
+    /// Moves, turns or scales with the cursor. The other commands follow it in `live_command`.
+    pub(crate) fn drive_modal_with_pointer(&mut self, pos: Pos2, fine: bool) {
         let basis = self.cam.basis();
         let dist = self.cam.dist;
         let snap_cfg = self.snap.clone();
@@ -4374,34 +4312,7 @@ impl StudioApp {
             ModalKind::Scale { factor, .. } => {
                 *factor = snap_cfg.quantize_scale(1.0 + dx * 0.006, fine).clamp(0.1, 8.0);
             }
-            ModalKind::Bevel { value, .. } => {
-                let step = if fine { 0.01 } else { 0.02 };
-                *value = (((0.25 + dx * 0.004) / step).round() * step).clamp(-1.2, 1.2);
-            }
-            ModalKind::PushPull { value, .. } => {
-                let step = if fine { 0.02 } else { 0.05 };
-                *value = (((0.50 - dy * 0.008 + dx * 0.004) / step).round() * step).clamp(-3.0, 3.5);
-            }
-            ModalKind::Shell { thickness, .. } => {
-                let step = if fine { 0.01 } else { 0.02 };
-                *thickness = (((0.30 + dx * 0.003) / step).round() * step).clamp(0.06, 1.2);
-            }
-            ModalKind::Draft { angle_deg, .. } => {
-                let step = if fine { 0.5 } else { 1.0 };
-                *angle_deg = (((5.0 + dx * 0.12) / step).round() * step).clamp(-35.0, 35.0);
-            }
-            ModalKind::ExtrudeCurve { depth, .. } => {
-                let step = if fine { 0.05 } else { 0.1 };
-                *depth = (((2.0 - dy * 0.012 + dx * 0.006) / step).round() * step).clamp(0.15, 12.0);
-            }
-            ModalKind::Pipe { radius, .. } => {
-                let step = if fine { 0.01 } else { 0.02 };
-                *radius = (((0.35 + dx * 0.003) / step).round() * step).clamp(0.05, 2.5);
-            }
-            ModalKind::OffsetCurve { distance, .. } => {
-                let step = if fine { 0.02 } else { 0.05 };
-                *distance = (((0.40 + dx * 0.005) / step).round() * step).clamp(-4.0, 4.0);
-            }
+            _ => {}
         }
     }
 
@@ -4542,7 +4453,7 @@ impl StudioApp {
         }
     }
 
-    fn handle_viewport_click(&mut self, rect: Rect, pos: Pos2, shift: bool) {
+    pub(crate) fn handle_viewport_click(&mut self, rect: Rect, pos: Pos2, shift: bool) {
         // Click-on-Face interactive hole placement when Hole Wizard is open!
         if self.create_tool == Some(CreateTool::HoleWizard) {
             if let Some((bid, fidx)) = pick_surface(&self.doc, &self.cam, rect, pos)
@@ -4703,52 +4614,13 @@ impl StudioApp {
         if self.palette_open || self.sketch.open || ctx.egui_wants_keyboard_input() {
             return;
         }
-        let (mods, keys): (egui::Modifiers, Vec<egui::Key>) = ctx.input(|i| {
-            let pressed = i
-                .events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, .. } => Some(*key),
-                    _ => None,
-                })
-                .collect();
-            (i.modifiers, pressed)
-        });
-
-        for key in keys {
-            // Active Modal Hotkeys
-            if let Some(m) = &mut self.modal {
-                match key {
-                    egui::Key::Escape => { self.cancel_modal(false); return; }
-                    egui::Key::Enter => { self.confirm_modal(); return; }
-                    egui::Key::Tab => { m.focus_num = true; return; }
-                    egui::Key::X | egui::Key::Y | egui::Key::Z => {
-                        let new_ax = match (key, mods.shift) {
-                            (egui::Key::X, true) => ModalAxis::Yz,
-                            (egui::Key::Y, true) => ModalAxis::Xz,
-                            (egui::Key::Z, true) => ModalAxis::Xy,
-                            (egui::Key::X, false) => ModalAxis::X,
-                            (egui::Key::Y, false) => ModalAxis::Y,
-                            _ => ModalAxis::Z,
-                        };
-                        match &mut m.kind {
-                            ModalKind::Move { axis, .. } | ModalKind::MoveCv { axis, .. } => *axis = new_ax,
-                            ModalKind::Rotate { axis, .. } | ModalKind::Scale { axis, .. } if !mods.shift => *axis = new_ax,
-                            ModalKind::Draft { pull_axis, .. } if !mods.shift => *pull_axis = new_ax,
-                            _ => {}
-                        }
-                        return;
-                    }
-                    egui::Key::D => {
-                        if let ModalKind::Bevel { segments, .. } = &mut m.kind {
-                            let choices = [8, 12, 14, 18, 24];
-                            let pos = choices.iter().position(|&s| s == *segments).unwrap_or(2);
-                            *segments = choices[(pos + 1) % choices.len()];
-                        }
-                        return;
-                    }
-                    _ => continue,
+        let mods = ctx.input(|i| i.modifiers);
+        for key in self.live_command_keys(ctx) {
+            if self.modal.is_some() {
+                if key == egui::Key::Escape {
+                    self.cancel_modal(false);
                 }
+                continue;
             }
 
             // Modifier combos
@@ -5494,6 +5366,7 @@ impl eframe::App for StudioApp {
         } else {
             self.show_viewport_status_bar(&ctx);
             self.show_command_assist_bar(&ctx);
+            self.show_live_command(&ctx);
             self.show_outliner(&ctx);
             self.show_top_right_rig(&ctx);
             self.show_top_popovers(&ctx);

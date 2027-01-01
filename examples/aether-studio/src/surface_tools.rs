@@ -25,9 +25,6 @@ use crate::document::{
 pub const OPS: [&str; 5] =
     ["surface_fillet", "freeform_blend", "tube_offset", "corner_blend", "fill_surface"];
 
-/// Ends the name of a face that left its body because it was trimmed.
-pub const TRIMMED_SUFFIX: &str = " (trimmed)";
-
 const EDGES: [EdgeSide; 4] = [EdgeSide::U0, EdgeSide::U1, EdgeSide::V0, EdgeSide::V1];
 
 /// A NURBS face of a body.
@@ -279,7 +276,7 @@ fn replace_faces(
             _ => false,
         };
         if left {
-            let name = format!("{}{TRIMMED_SUFFIX}", doc.bodies[idx].name);
+            let name = format!("{} (trimmed)", doc.bodies[idx].name);
             doc.add_body(name, with);
         } else {
             doc.bodies[idx].kind = with;
