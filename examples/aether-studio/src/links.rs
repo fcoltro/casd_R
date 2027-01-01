@@ -645,12 +645,12 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_moves_with_its_surface_and_the_blend_follows() {
+    fn a_turn_around_the_middle_is_followed() {
         let (mut doc, [a, b, _]) = walls();
         let blend = format!(r#"{{"op":"freeform_blend","ids":[{a},{b}],"edge_a":"u1","edge_b":"v1","live":true}}"#);
         run(&mut doc, &blend);
         let f = last(&doc);
-        // A change of a third object, of the blend and of a curve that is part of it.
+        // Steps in between that have nothing to do with it, or only give it a name.
         run(&mut doc, r#"{"op":"create_box","w":1,"d":1,"h":1,"x":20,"y":0,"z":0}"#);
         run(&mut doc, &format!(r#"{{"op":"rename","id":{f},"name":"Bridge"}}"#));
         run(&mut doc, &format!(r#"{{"op":"rotate","ids":[{a}],"axis":"z","deg":5}}"#));
