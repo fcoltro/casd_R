@@ -79,7 +79,7 @@ impl Default for SurfaceToolParams {
 
 const LEVELS: &[&str] = &["G0", "G1", "G2", "G3"];
 const LEVELS_FROM_G1: [&str; 3] = ["G1", "G2", "G3"];
-const SECTIONS: [&str; 4] = ["circular", "chordal", "g2", "g3"];
+const SECTIONS: [&str; 6] = ["linear", "circular", "chordal", "g1", "g2", "g3"];
 const EDGES: [&str; 5] = ["auto", "u0", "u1", "v0", "v1"];
 
 /// Place of `value` among the values of a choice.
@@ -100,14 +100,14 @@ impl SurfaceToolParams {
                     Param::new("size", if chordal { "Width" } else { "Radius" }, Key::D, Length, self.r_start)
                         .range(0.001, 1000.0)
                         .quick(&[0.1, 0.25, 0.5, 1.0, 2.0]),
-                    Param::new("section", "Section", Key::S, Choice(&["Arc", "Chord", "G2", "G3"]), place(&SECTIONS, self.section))
-                        .help("Arc is round, Chord keeps its width, G2 and G3 flow into the surfaces"),
+                    Param::new("section", "Section", Key::S, Choice(&["Linear", "Arc", "Chord", "G1", "G2", "G3"]), place(&SECTIONS, self.section))
+                        .help("Linear is flat, Arc is round like a rolling ball, Chord keeps its width, G1 to G3 flow into the surfaces"),
                     Param::toggle("variable", "Two sizes", Key::V, self.variable),
                 ];
                 if self.variable {
                     params.push(Param::new("end", "End size", Key::E, Length, self.r_end).range(0.001, 1000.0));
                 }
-                if matches!(self.section, "g2" | "g3") {
+                if matches!(self.section, "g1" | "g2" | "g3") {
                     params.push(
                         Param::new("form", "Form", Key::F, Number, self.form)
                             .range(0.1, 2.0)

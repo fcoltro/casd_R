@@ -63,11 +63,17 @@ impl SizeLaw {
 /// Shape of the fillet's cross-section and the meaning of its size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FilletSection {
+    /// Straight line, which only touches both surfaces (`G0`). The size is the radius of the ball
+    /// that sets the contact curves, which at a right angle is the distance to the corner.
+    Linear,
     /// Circular arc (`G1`). The size is the radius.
     Circular,
     /// Circular arc (`G1`). The size is the distance between the two contact curves, which gives
     /// a band of even width where the angle between the surfaces changes.
     Chordal,
+    /// Conic section (`G1`). The size is the radius of the ball that sets the contact curves. At a
+    /// form factor of `1.0` it is the arc; see [`FilletSection::Curvature`] for other values.
+    Conic { form_factor: f64 },
     /// Polynomial section joining with `G2` or `G3` continuity. The size is the radius of the ball
     /// that sets the contact curves.
     Curvature {
@@ -377,6 +383,14 @@ impl Guide {
     }
 }
 
+fn check_form(form_factor: f64) -> Result<(), FilletError> {
+    if (0.1..=2.0).contains(&form_factor) {
+        Ok(())
+    } else {
+        Err(FilletError::InvalidParameter("the form factor must be between 0.1 and 2.0"))
+    }
+}
+
 /// Builds a fillet between two NURBS surfaces. They do not have to touch: it is enough that a ball
 /// of the given size can roll along both. The fillet runs as far as both surfaces reach.
 ///
@@ -390,7 +404,12 @@ pub fn surface_fillet(
     options.size.validate()?;
     options.tolerances.validate()?;
     let continuity = match options.section {
+        FilletSection::Linear => Continuity::G0,
         FilletSection::Circular | FilletSection::Chordal => Continuity::G1,
+        FilletSection::Conic { form_factor } => {
+            check_form(form_factor)?;
+            Continuity::G1
+        }
         FilletSection::Curvature {
             continuity,
             form_factor,
@@ -400,11 +419,7 @@ pub fn surface_fillet(
                     "a curvature section needs G2 or G3",
                 ));
             }
-            if !(0.1..=2.0).contains(&form_factor) {
-                return Err(FilletError::InvalidParameter(
-                    "the form factor must be between 0.1 and 2.0",
-                ));
-            }
+            check_form(form_factor)?;
             continuity
         }
     };
@@ -515,6 +530,12 @@ fn fillet_section(
     let cos = (0.5 * angle).cos();
     let apex = centre + (ra + rb).normalize() * (r / cos);
     let rows = match kind {
+        FilletSection::Linear => vec![lift(ea.point, 1.0), lift(eb.point, 1.0)],
+        FilletSection::Conic { form_factor } => {
+            // How far the top of the section reaches from the chord to the apex.
+            let reach = 1.0 - (1.0 - cos / (1.0 + cos)).powf(form_factor);
+            vec![lift(ea.point, 1.0), lift(apex, reach / (1.0 - reach)), lift(eb.point, 1.0)]
+        }
         FilletSection::Circular | FilletSection::Chordal => {
             vec![lift(ea.point, 1.0), lift(apex, cos), lift(eb.point, 1.0)]
         }

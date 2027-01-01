@@ -770,7 +770,8 @@ impl StudioApp {
         let is_curve = |b: &&SceneBody| matches!(b.kind, BodyKind::Curve3D { .. }) && self.doc.shown(b);
         let by: Vec<u64> = self.doc.bodies.iter().filter(is_curve).map(|b| b.id).filter(|b| *b != id).collect();
         let json = format!(r#"{{"op":"trim_curve","id":{id},"by":{},"t":{at:.6}}}"#, Self::ids_json(&by));
-        Some((vec![id], json))
+        // The preview needs the curves that limit it too.
+        Some((std::iter::once(id).chain(by).collect(), json))
     }
 
     /// Shows what would be cut off under the cursor, and cuts it with a click. Goes on until Esc.
@@ -1087,6 +1088,20 @@ mod tests {
             let grown = value(&app, id) - before;
             assert!((grown - handle.scale).abs() < 0.06, "{id} {grown}");
         }
+    }
+
+    #[test]
+    fn the_preview_of_trim_knows_the_curves_that_limit_it() {
+        let mut app = StudioApp::new_headless();
+        app.doc.execute_command(r#"{"op":"create_curve","kind":"circle","r":2.0}"#).unwrap();
+        let circle = app.doc.bodies.last().unwrap().id;
+        app.doc
+            .execute_command(r#"{"op":"create_curve","kind":"polyline","points3":[-3.0,0.5,0.0,3.0,0.5,0.0]}"#)
+            .unwrap();
+        app.open_tool(CreateTool::TrimCurve);
+        app.params.trim_at = Some((circle, 0.25));
+        let (ids, json) = app.trim_json().unwrap();
+        app.doc.with_only(&ids).run(&json, &app.eng.formulas).unwrap();
     }
 
     #[test]

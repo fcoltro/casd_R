@@ -248,8 +248,10 @@ fn run_surface_fillet(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Resu
     let (r0, r1) = (positive(json, "r_start", 0.5)?, positive(json, "r_end", json_f64(json, "r_start", 0.5))?);
     let form_factor = json_f64(json, "form", 1.0);
     let section = match json_str(json, "section", "g2").as_str() {
+        "linear" => FilletSection::Linear,
         "circular" => FilletSection::Circular,
         "chordal" => FilletSection::Chordal,
+        "g1" => FilletSection::Conic { form_factor },
         "g2" => FilletSection::Curvature { continuity: Continuity::G2, form_factor },
         "g3" => FilletSection::Curvature { continuity: Continuity::G3, form_factor },
         other => return Err(format!("Unknown fillet section '{other}'")),
@@ -780,10 +782,10 @@ mod tests {
 
     #[test]
     fn surface_fillet_trims_both_sides_and_undoes() {
-        for (section, level) in [("circular", Continuity::G1), ("g2", Continuity::G2), ("g3", Continuity::G3)] {
+        for (section, level) in [("linear", Continuity::G0), ("circular", Continuity::G1), ("g1", Continuity::G1), ("g2", Continuity::G2), ("g3", Continuity::G3)] {
             let mut doc = empty();
             let ids = floor_and_wall(&mut doc);
-            let rest = format!(r#","section":"{section}","r_start":0.5"#);
+            let rest = format!(r#","section":"{section}","r_start":0.5,"form":1.3"#);
             let msg = command(&mut doc, "surface_fillet", &ids, &rest).unwrap();
             assert!(!msg.contains("WARNING") && !msg.contains("not trimmed"), "{msg}");
             for id in ids {

@@ -273,6 +273,33 @@ fn form_factor_moves_the_fillet_towards_the_corner() {
 }
 
 #[test]
+fn linear_and_conic_fillets_meet_curved_surfaces() {
+    let (a, b) = curved_pair();
+    let middle = |r: &SurfaceFilletResult| {
+        let at = |u: f64| r.surface.evaluate(u, 0.5).point;
+        (at(0.5) - 0.5 * (at(0.0) + at(1.0))).length()
+    };
+    let linear = surface_fillet(&a, &b, &options(FilletSection::Linear, 0.5)).unwrap();
+    assert!(linear.converged && middle(&linear) < 1e-12);
+    assert_eq!(linear.surface.deg_u(), 1);
+    assert_rails_on_surfaces(&linear, &a, &b);
+    let arc = surface_fillet(&a, &b, &options(FilletSection::Circular, 0.5)).unwrap();
+    let mut height = 0.0;
+    for form_factor in [0.3, 1.0, 1.7] {
+        let r = surface_fillet(&a, &b, &options(FilletSection::Conic { form_factor }, 0.5)).unwrap();
+        assert!(r.converged, "{form_factor}");
+        assert!(r.seam_a.max_normal_angle_deg.max(r.seam_b.max_normal_angle_deg) < 0.02);
+        assert!(middle(&r) > height);
+        height = middle(&r);
+        if form_factor == 1.0 {
+            for (u, v) in [(0.3, 0.2), (0.5, 0.6), (0.8, 0.9)] {
+                assert!((r.surface.evaluate(u, v).point - arc.surface.evaluate(u, v).point).length() < 1e-9);
+            }
+        }
+    }
+}
+
+#[test]
 fn chordal_fillet_keeps_its_width_where_the_angle_changes() {
     // A wall that leans more and more along y.
     let floor = flat(v(-4.0, 0.0, 0.0), DVec3::X * 8.0, DVec3::Y * 4.0);
