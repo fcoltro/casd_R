@@ -14,6 +14,8 @@ use crate::theme::{
 
 #[derive(Debug, Clone)]
 pub struct SurfaceToolParams {
+    /// The result follows the surfaces when they change later.
+    pub live: bool,
     section: &'static str,
     r_start: f64,
     r_end: f64,
@@ -45,6 +47,7 @@ pub struct SurfaceToolParams {
 impl Default for SurfaceToolParams {
     fn default() -> Self {
         Self {
+            live: true,
             section: "g2",
             r_start: 0.5,
             r_end: 0.5,
@@ -90,7 +93,7 @@ impl SurfaceToolParams {
         use Kind::{Choice, Count, Length, Number};
         let edge_names = Choice(&["Nearest", "U start", "U end", "V start", "V end"]);
         let level = |id, label, key, value: &str| Param::new(id, label, key, Choice(LEVELS), place(LEVELS, value));
-        let (tool, title, hint, apply, params) = match tool {
+        let (tool, title, hint, apply, mut params) = match tool {
             CreateTool::SurfaceFillet => {
                 let chordal = self.section == "chordal";
                 let mut params = vec![
@@ -191,6 +194,10 @@ impl SurfaceToolParams {
             ),
             _ => return None,
         };
+        params.push(
+            Param::toggle("live", "Live", Key::L, self.live)
+                .help("Follows the surfaces when they are moved or reshaped later. Off keeps it as it is"),
+        );
         Some(Spec { tool, title: title.into(), hint, apply, params })
     }
 
@@ -200,6 +207,7 @@ impl SurfaceToolParams {
         let at = v.max(0.0) as usize;
         let pick = |values: &[&'static str]| values[at.min(values.len() - 1)];
         match (tool, id) {
+            (_, "live") => self.live = on,
             (CreateTool::SurfaceFillet, "size") => self.r_start = v,
             (CreateTool::SurfaceFillet, "section") => self.section = pick(&SECTIONS),
             (CreateTool::SurfaceFillet, "variable") => {
@@ -242,6 +250,7 @@ impl SurfaceToolParams {
             let v = json_str(json, key, now);
             values.iter().find(|x| **x == v).copied().unwrap_or(now)
         };
+        self.live = on("live", false);
         match tool {
             CreateTool::SurfaceFillet => {
                 self.section = name("section", &SECTIONS, self.section);
@@ -318,7 +327,7 @@ impl SurfaceToolParams {
             }
             _ => return None,
         };
-        Some(format!(r#"{{"op":"{op}","ids":{ids},{options}}}"#))
+        Some(format!(r#"{{"op":"{op}","ids":{ids},{options},"live":{}}}"#, p.live))
     }
 }
 

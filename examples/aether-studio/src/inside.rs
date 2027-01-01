@@ -111,6 +111,7 @@ impl StudioDoc {
 
     /// These objects with the curves inside that move with them.
     pub(crate) fn with_inside(&self, mut indices: Vec<usize>) -> Vec<usize> {
+        indices.retain(|i| !self.held.contains(&self.bodies[*i].id));
         let ids: Vec<u64> = indices.iter().map(|i| self.bodies[*i].id).collect();
         for (i, b) in self.bodies.iter().enumerate() {
             let owner = b.inside.as_ref().and_then(|inside| inside.owners.first());
@@ -183,7 +184,7 @@ impl StudioDoc {
             None => Vec::new(),
         };
         if curves.is_empty() {
-            return self.execute_command(json);
+            return self.run_linked(json, formulas);
         }
         let mut trial = self.with_only(&named);
         let before = trial.bodies.clone();

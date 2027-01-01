@@ -1301,6 +1301,8 @@ impl StudioApp {
         self.modal = None;
         self.create_tool = Some(tool);
         self.tool_feature = None;
+        // New ones are linked, whatever the step has that was open before.
+        self.params.surf.live = true;
         self.start_placing(tool);
         self.insp_collapsed = false;
         if tool.picks_bodies() {
@@ -1376,7 +1378,30 @@ impl StudioApp {
         if any { (mn + mx) * 0.5 } else { DVec3::ZERO }
     }
 
+    /// Says so if all of these follow other objects, and can only be changed when applied.
+    fn refuses_change(&mut self, ids: &[u64]) -> bool {
+        let held = !ids.is_empty() && ids.iter().all(|id| self.doc.follows(*id).is_some());
+        if held {
+            self.set_toast("This is live and follows the surfaces it was made from. Press Apply to change it by hand", true);
+        }
+        held
+    }
+
+    /// Lets the selected objects keep their shape, so that they can be changed by hand.
+    pub fn apply_selected(&mut self) {
+        for id in self.selected_ids.clone() {
+            let last = self.doc.nodes_of(id).last().map(|n| self.doc.features[n.index].id);
+            if let Some(step) = last.filter(|_| self.doc.follows(id).is_some()) {
+                self.apply_node(step, id);
+            }
+        }
+    }
+
     pub fn start_modal_move(&mut self) {
+        let ids = self.picked_cv.as_ref().map_or_else(|| self.selected_ids.clone(), |cv| vec![cv.body_id]);
+        if self.refuses_change(&ids) {
+            return;
+        }
         if let Some(cv) = self.picked_cv.clone() {
             self.create_tool = None;
             self.insp_collapsed = false;
@@ -1420,6 +1445,9 @@ impl StudioApp {
             self.set_toast("Select a body first", true);
             return;
         }
+        if self.refuses_change(&self.selected_ids.clone()) {
+            return;
+        }
         self.create_tool = None;
         self.insp_collapsed = false;
         let ids = self.selected_ids.clone();
@@ -1435,6 +1463,9 @@ impl StudioApp {
     pub fn start_modal_scale(&mut self) {
         if self.selected_ids.is_empty() {
             self.set_toast("Select a body first", true);
+            return;
+        }
+        if self.refuses_change(&self.selected_ids.clone()) {
             return;
         }
         self.create_tool = None;
@@ -2319,6 +2350,7 @@ impl StudioApp {
             });
         }
 
+        let locked = self.doc.followers();
         let shows_curves = self.doc.editing.is_some_and(|e| self.doc.bodies.iter().any(|b| b.is_inside(e)));
         for b in &self.doc.bodies {
             if !self.doc.shown(b) {
@@ -2403,7 +2435,7 @@ impl StudioApp {
                     dyn_lines.push(DynamicLineBatch { segments, model, color, width_px, depth_test: false });
                 }
             }
-            let draw_cvs = (self.select_mode == SelectMode::Cv && in_edit)
+            let draw_cvs = (self.select_mode == SelectMode::Cv && in_edit && !locked.contains(&b.id))
                 || inside
                 || (is_curve && sel_curves.contains(&b.id));
 

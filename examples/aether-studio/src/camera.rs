@@ -684,7 +684,8 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
 }
 
 pub fn pick_cv(doc: &StudioDoc, vp: &Mat4, rect: Rect, pos: Pos2) -> Option<(u64, usize, DVec3)> {
-    pick_cv_where(doc, vp, rect, pos, |_| true)
+    let locked = doc.followers();
+    pick_cv_where(doc, vp, rect, pos, |b| !locked.contains(&b.id))
 }
 
 pub fn pick_cv_where(

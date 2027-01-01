@@ -7,6 +7,7 @@ mod create_tools;
 mod document;
 mod features;
 mod icons;
+mod links;
 mod live_command;
 mod live_preview;
 mod measure;

@@ -1513,8 +1513,9 @@ pub fn select_cvs_in_marquee(
     }
     type CvMarqueeCandidate = (u64, Vec<(usize, DVec3)>, f32);
     let mut candidates: Vec<CvMarqueeCandidate> = Vec::new();
+    let locked = doc.followers();
     for b in &doc.bodies {
-        if !doc.pickable(b) || b.cache.cv_points.is_empty() {
+        if !doc.pickable(b) || b.cache.cv_points.is_empty() || locked.contains(&b.id) {
             continue;
         }
         let mut matched: Vec<(usize, DVec3)> = Vec::new();

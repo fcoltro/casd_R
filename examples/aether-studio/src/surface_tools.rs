@@ -2,7 +2,7 @@
 //! corner blend and fill surface. They run as `StudioDoc` commands, so undo, the feature history
 //! and the command palette treat them like every other operation.
 
-use kernel_brep::{FeatureId, ProvenanceOp, SurfaceGeom, TrimmedBRep};
+use kernel_brep::{FeatureId, ProvenanceOp, SurfaceGeom, TrimmedBRep, TrimmedSolid};
 use kernel_class_a::Continuity;
 use kernel_diag::EvalFace;
 use kernel_fillet::{
@@ -252,6 +252,20 @@ fn trimmed_body(faces: Vec<TrimmedNurbsSurface>) -> BodyKind {
         .collect();
     let solid = imported_solid(&tbrep, ids);
     BodyKind::CurvedTrimmed { tbrep, solid }
+}
+
+/// The same trimmed surfaces with a change to their shape. `None` if the body has other faces.
+pub(crate) fn with_surfaces(
+    tbrep: &TrimmedBRep,
+    solid: &TrimmedSolid,
+    mut change: impl FnMut(&mut NurbsSurface),
+) -> Option<BodyKind> {
+    let mut faces = trimmed_nurbs_faces(tbrep, solid).ok()?;
+    if faces.is_empty() || faces.len() != solid.faces.len() {
+        return None;
+    }
+    faces.iter_mut().for_each(|t| change(&mut t.surface));
+    Some(trimmed_body(faces))
 }
 
 /// Puts `with` in the place of each face. A body that has other faces keeps them, and the
