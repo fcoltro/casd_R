@@ -7,7 +7,7 @@ use eframe::egui::{
 
 use crate::document::RepInfo;
 use crate::icons::{CadIcon, icon_button};
-use crate::workbenches::{FormulaSheetState, LengthUnit};
+use crate::workbenches::LengthUnit;
 
 /// Temporary `egui::Context` key caching the active `ThemePreset` so helper widgets
 /// (`StudioTheme::from_ctx`) stay faithful in Dark Slate, Daylight, Graphite & Blueprint.
@@ -57,24 +57,6 @@ pub const VIOLET: Color32 = Color32::from_rgb(156, 126, 245);
 pub enum ThemeMode {
     Dark,
     Light,
-}
-
-impl ThemeMode {
-    #[allow(dead_code)]
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Dark => Self::Light,
-            Self::Light => Self::Dark,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Dark => "Dark Slate",
-            Self::Light => "Daylight Studio",
-        }
-    }
 }
 
 /// Built-in commercial CAD studio color palettes (Dark Slate, Daylight Studio, Graphite, Blueprint).
@@ -350,16 +332,6 @@ impl StudioTheme {
     }
 }
 
-/// Installs Aether Studio's crisp architectural CAD theme (`Dark` or `Light`) onto `egui::Context`.
-#[allow(dead_code)]
-pub fn apply_studio_theme(ctx: &egui::Context, mode: ThemeMode) {
-    let preset = match mode {
-        ThemeMode::Dark => ThemePreset::DarkSlate,
-        ThemeMode::Light => ThemePreset::DaylightStudio,
-    };
-    apply_studio_preset(ctx, preset);
-}
-
 /// Installs any named `ThemePreset` onto `egui::Context`.
 pub fn apply_studio_preset(ctx: &egui::Context, preset: ThemePreset) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(THEME_PRESET_CTX_KEY), preset));
@@ -453,7 +425,7 @@ pub fn hairline(ui: &mut egui::Ui, theme: &StudioTheme) {
     );
 }
 
-/// Renders a SolidCraft-inspired tinted panel header band with crisp title & optional right badge.
+/// A tinted panel header band with crisp title & optional right badge.
 pub fn card_header_band(
     ui: &mut egui::Ui,
     theme: &StudioTheme,
@@ -491,7 +463,7 @@ pub fn card_header_band(
         });
 }
 
-/// Compact Selection Action Banner (inspired by SolidCraft's selection strip):
+/// Compact Selection Action Banner:
 /// shows active selection summary + divided vector Clear `✕` button. Returns `true` if Clear clicked.
 pub fn selection_banner(
     ui: &mut egui::Ui,
@@ -540,7 +512,7 @@ pub fn rep_colors(rgb: [f32; 3]) -> (Color32, Color32, Color32) {
     )
 }
 
-/// Renders a crisp uppercase geometry-representation pill badge (`SOLID · BREP`, `CURVE · 3D`, etc.).
+/// Renders a crisp uppercase geometry-representation pill badge (`SURFACE`, `CURVE`, …).
 pub fn rep_pill(ui: &mut egui::Ui, rep: RepInfo) {
     let (solid, bg, border) = rep_colors(rep.rgb);
     let theme = StudioTheme::from_ctx(ui.ctx());
@@ -558,7 +530,7 @@ pub fn rep_pill(ui: &mut egui::Ui, rep: RepInfo) {
                     .size(8.8)
                     .color(text_col),
             )
-            .on_hover_text(format!("{} — {}\n{}", rep.title, rep.topology, rep.math));
+            .on_hover_text(format!("{}\n{}", rep.title, rep.ops));
         });
 }
 
@@ -672,7 +644,7 @@ pub fn prop_row<R>(
     .inner
 }
 
-/// Sticky CAD Tool Dialog footer (`Cancel | Apply`) matching SolidCraft / Fusion dialog layout.
+/// Sticky CAD Tool Dialog footer (`Cancel | Apply`).
 pub fn dialog_footer(
     ui: &mut egui::Ui,
     theme: &StudioTheme,
@@ -723,118 +695,6 @@ pub fn unit_slider(
         *kernel_val = (disp / f).clamp(k_lo, k_hi);
     }
     resp
-}
-
-/// Unit-aware CAD slider paired with a compact `fx` popover picker & inline algebraic expression
-/// evaluator powered directly by `FormulaSheetState` (`ParamSheet`).
-pub fn unit_slider_fx(
-    ui: &mut egui::Ui,
-    kernel_val: &mut f64,
-    kernel_range: std::ops::RangeInclusive<f64>,
-    unit: LengthUnit,
-    formulas: &FormulaSheetState,
-    id_salt: &str,
-) -> egui::Response {
-    let f = unit.factor().max(1e-9);
-    let u_lbl = unit.suffix();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        let prev_w = ui.spacing().slider_width;
-        ui.spacing_mut().slider_width = 76.0;
-        let mut resp = unit_slider(ui, kernel_val, kernel_range.clone(), unit);
-        ui.spacing_mut().slider_width = prev_w;
-
-        let expr_id = egui::Id::unique(("aether_fx_expr", id_salt));
-        let err_id = egui::Id::unique(("aether_fx_err", id_salt));
-        let fx_col = StudioTheme::from_ctx(ui.ctx()).readable_accent(TEAL);
-        let menu_resp = ui.menu_button(
-            egui::RichText::new("fx").monospace().strong().size(9.4).color(fx_col),
-            |ui| {
-                ui.set_min_width(214.0);
-                ui.label(
-                    egui::RichText::new("DRIVE FROM fx FORMULA SHEET")
-                        .size(9.0)
-                        .strong()
-                        .color(StudioTheme::from_ctx(ui.ctx()).muted),
-                );
-                let mut expr_buf: String = ui
-                    .ctx()
-                    .data(|d| d.get_temp::<String>(expr_id))
-                    .unwrap_or_default();
-                let mut err_msg: Option<String> = ui.ctx().data(|d| d.get_temp::<String>(err_id));
-
-                let mut apply_expr = false;
-                ui.horizontal(|ui| {
-                    let te = ui.add(
-                        egui::TextEdit::singleline(&mut expr_buf)
-                            .desired_width(148.0)
-                            .hint_text("=base_w / 10"),
-                    );
-                    if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        apply_expr = true;
-                    }
-                    if ui.small_button("=").on_hover_text("Evaluate & Apply Expression").clicked() {
-                        apply_expr = true;
-                    }
-                });
-                if apply_expr {
-                    match formulas.eval_expr(&expr_buf) {
-                        Ok(v) => {
-                            let clamped = if *kernel_range.start() >= 0.0 {
-                                v.max((*kernel_range.start()).min(0.05))
-                            } else {
-                                v
-                            };
-                            *kernel_val = clamped;
-                            err_msg = None;
-                            resp.mark_changed();
-                            ui.close();
-                        }
-                        Err(e) => {
-                            err_msg = Some(e);
-                        }
-                    }
-                }
-                if let Some(ref err) = err_msg {
-                    ui.label(egui::RichText::new(err).size(9.2).color(RED));
-                }
-                ui.ctx().data_mut(|d| {
-                    d.insert_temp(expr_id, expr_buf);
-                    if let Some(e) = err_msg {
-                        d.insert_temp(err_id, e);
-                    } else {
-                        d.remove_temp::<String>(err_id);
-                    }
-                });
-
-                if !formulas.rows.is_empty() {
-                    ui.separator();
-                    for row in &formulas.rows {
-                        let name = row.name.trim();
-                        if let Some(&val) = formulas.evaluated.get(name) {
-                            let lbl = format!("{name}  =  {:.2} {u_lbl}", val * f);
-                            if ui
-                                .button(egui::RichText::new(lbl).monospace().size(10.0))
-                                .on_hover_text(format!("{} = {}", name, row.expr))
-                                .clicked()
-                            {
-                                *kernel_val = if *kernel_range.start() >= 0.0 {
-                                    val.max((*kernel_range.start()).min(0.05))
-                                } else {
-                                    val
-                                };
-                                resp.mark_changed();
-                                ui.close();
-                            }
-                        }
-                    }
-                }
-            },
-        );
-        menu_resp.response.on_hover_text("Bind variable or algebraic formula from fx Parameter Sheet");
-        resp
-    })
-    .inner
 }
 
 /// Unit-aware CAD `DragValue`: displays `kernel_val * unit.factor()` with optional prefix & unit

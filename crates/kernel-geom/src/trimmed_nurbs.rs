@@ -1,4 +1,4 @@
-//! Pure-NURBS Trimmed Surface representation and Alias **Trim Convert** (zero B-Rep dependency):
+//! Pure-NURBS Trimmed Surface representation and Alias **Trim Convert**:
 //! - [`TrimLoop2D`]: closed 2D UV trim boundary loop with signed area, canonical orientation
 //!   normalization (CCW outer / CW inner), and provably exact Shewchuk/Dyadic winding-number test
 //! - [`TrimmedNurbsSurface`]: untrimmed/trimmed NURBS surface with outer loop + arbitrary hole loops,
@@ -383,6 +383,7 @@ impl TrimmedNurbsSurface {
         let (v0, v1) = self.surface.domain_v();
         Some(self.surface.evaluate(u.clamp(u0, u1), v.clamp(v0, v1)))
     }
+
 }
 
 /// Output of Alias **Trim Convert** (`trim_convert_four_sided`): an untrimmed natural 4-sided

@@ -4,7 +4,7 @@
 //! - Reflection / Isophote / Zebra stripe scalar evaluation
 //! - Alias *Evaluate* tools on trimmed and untrimmed NURBS: continuity locator, deviation, combs with
 //!   inflections, draft angle, minimum radius, and zebra / highlight / isophote shading
-//! - Parallel (`rayon`) surface tessellation and `.obj` export
+//! - Surface tessellation with the analysis of every vertex
 
 pub mod continuity;
 pub mod deviation;
@@ -16,7 +16,7 @@ pub mod tessellate;
 
 pub use differential::{
     CurvatureCombSample, CurveDiffGeom, SurfaceDiffGeom, ZebraConfig, analyze_curve_eval,
-    analyze_surface_eval, sample_curvature_comb,
+    analyze_surface_eval,
 };
 pub use continuity::{
     ContinuityOptions, ContinuityReadout, CurveJoint, SurfaceSeam, Worst, closure_continuity, locate_curve_continuity,

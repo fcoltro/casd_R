@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 
 use kernel_math::{DVec2, DVec3};
 
@@ -13,23 +12,6 @@ pub struct MultiSidedMesh {
 }
 
 impl MultiSidedMesh {
-    /// Exports the `N`-sided mesh to Wavefront `.obj` format.
-    pub fn to_obj(&self, object_name: &str) -> String {
-        let mut out = String::with_capacity(self.positions.len() * 64);
-        let _ = writeln!(out, "# Aether Kernel Genuine N-Sided Multi-Sided Patch");
-        let _ = writeln!(out, "o {object_name}");
-        for p in &self.positions {
-            let _ = writeln!(out, "v {:.9} {:.9} {:.9}", p.x, p.y, p.z);
-        }
-        for n in &self.normals {
-            let _ = writeln!(out, "vn {:.9} {:.9} {:.9}", n.x, n.y, n.z);
-        }
-        for &[a, b, c] in &self.triangles {
-            let (i, j, k) = (a + 1, b + 1, c + 1);
-            let _ = writeln!(out, "f {i}//{i} {j}//{j} {k}//{k}");
-        }
-        out
-    }
 }
 
 /// Generates a symmetrical, concentric-ring watertight triangle mesh over any `N`-sided

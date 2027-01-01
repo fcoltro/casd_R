@@ -713,7 +713,6 @@ pub(crate) fn resolve_direction(entities: &HashMap<usize, StepEntity>, id: usize
     Some(DVec3::new(coords[0].as_f64()?, coords[1].as_f64()?, z))
 }
 
-#[cfg(feature = "brep")]
 pub(crate) fn resolve_vector(entities: &HashMap<usize, StepEntity>, id: usize, scale: f64) -> Option<DVec3> {
     let args = entities.get(&id)?.find_part("VECTOR")?;
     let dir = resolve_direction(entities, args.get(1)?.as_ref()?)?.normalize();
@@ -721,7 +720,6 @@ pub(crate) fn resolve_vector(entities: &HashMap<usize, StepEntity>, id: usize, s
     Some(dir * mag)
 }
 
-#[cfg(feature = "brep")]
 pub(crate) fn resolve_axis1(entities: &HashMap<usize, StepEntity>, id: usize, scale: f64) -> Option<(DVec3, DVec3)> {
     let args = entities.get(&id)?.find_part("AXIS1_PLACEMENT")?;
     let origin = resolve_point(entities, args.get(1)?.as_ref()?, scale)?;
@@ -905,14 +903,6 @@ impl RigidTf {
         rot: [DVec3::X, DVec3::Y, DVec3::Z],
         trans: DVec3::ZERO,
     };
-
-    #[cfg(feature = "brep")]
-    pub(crate) fn is_identity(&self) -> bool {
-        (self.rot[0] - DVec3::X).length_squared() < 1e-12
-            && (self.rot[1] - DVec3::Y).length_squared() < 1e-12
-            && (self.rot[2] - DVec3::Z).length_squared() < 1e-12
-            && self.trans.length_squared() < 1e-12
-    }
 
     pub(crate) fn from_axis_to_axis(from: Axis3, to: Axis3) -> Self {
         // World(p) = to.origin + [to.x to.y to.z] * [from.x from.y from.z]^T * (p - from.origin)

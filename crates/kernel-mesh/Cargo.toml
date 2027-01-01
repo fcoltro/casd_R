@@ -6,11 +6,9 @@ license.workspace = true
 
 [dependencies]
 kernel-math.workspace = true
-kernel-geom.workspace = true
-kernel-brep.workspace = true
 
 [dev-dependencies]
-kernel-ssi.workspace = true
+kernel-geom.workspace = true
 
 [lints]
 workspace = true

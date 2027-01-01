@@ -12,7 +12,7 @@ use kernel_math::{DVec2, DVec3};
 use kernel_variational::{FillOptions, FillResult, FillSide, fill_surface};
 
 use crate::rail::{Host, solve_dense};
-use crate::rolling_ball::FilletError;
+use crate::error::FilletError;
 
 /// A fillet running into the corner, with `u` across and `v` along it, as [`surface_fillet()`]
 /// makes them.

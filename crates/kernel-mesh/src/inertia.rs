@@ -1,4 +1,3 @@
-use kernel_brep::{BRep, SolidId};
 use kernel_math::DVec3;
 
 /// Exact rigid-body physical mass properties and 3x3 inertia tensor computed via Mirtich/Eberly
@@ -101,16 +100,6 @@ pub fn compute_mass_properties(
         principal_moments,
         principal_axes,
     }
-}
-
-/// Computes exact mass properties directly for a closed `BRep` solid.
-pub fn compute_brep_mass_properties(
-    brep: &BRep,
-    solid_id: SolidId,
-    density: f64,
-) -> MassProperties {
-    let (pos, _norms, tris) = brep.tessellate_solid(solid_id);
-    compute_mass_properties(&pos, &tris, density)
 }
 
 /// Pure-Rust cyclic Jacobi symmetric 3x3 eigensolver returning sorted eigenvalues `[λ0 <= λ1 <= λ2]`

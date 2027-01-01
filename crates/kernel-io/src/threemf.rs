@@ -157,63 +157,62 @@ pub fn export_mesh_3mf_zip(
     ])
 }
 
-/// Verifies and extracts all STORE-encoded entries `(filename, bytes)` from a `.3mf` PKZIP archive,
-/// validating every file's IEEE-802.3 CRC32 checksum.
-pub fn extract_3mf_zip_entries(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
-    let mut pos = 0usize;
-    let mut out = Vec::new();
-    while pos + 30 <= bytes.len() {
-        let sig = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-        if sig != 0x0403_4B50 {
-            break;
-        }
-        let method = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
-        if method != 0 {
-            return None;
-        }
-        let crc = u32::from_le_bytes([
-            bytes[pos + 14],
-            bytes[pos + 15],
-            bytes[pos + 16],
-            bytes[pos + 17],
-        ]);
-        let size = u32::from_le_bytes([
-            bytes[pos + 18],
-            bytes[pos + 19],
-            bytes[pos + 20],
-            bytes[pos + 21],
-        ]) as usize;
-        let name_len = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
-        let extra_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
-        let name_start = pos + 30;
-        let data_start = name_start + name_len + extra_len;
-        if data_start + size > bytes.len() {
-            return None;
-        }
-        let name = std::str::from_utf8(&bytes[name_start..name_start + name_len])
-            .ok()?
-            .to_string();
-        let data = bytes[data_start..data_start + size].to_vec();
-        if crc32_ieee(&data) != crc {
-            return None;
-        }
-        out.push((name, data));
-        pos = data_start + size;
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
-    use kernel_brep::{BRep, FeatureId};
+    use kernel_geom::{box_faces, tessellate_faces};
 
     use super::*;
 
+    /// Verifies and extracts all STORE-encoded entries `(filename, bytes)` from a `.3mf` PKZIP archive,
+    /// validating every file's IEEE-802.3 CRC32 checksum.
+    fn extract_3mf_zip_entries(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+        let mut pos = 0usize;
+        let mut out = Vec::new();
+        while pos + 30 <= bytes.len() {
+            let sig = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+            if sig != 0x0403_4B50 {
+                break;
+            }
+            let method = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
+            if method != 0 {
+                return None;
+            }
+            let crc = u32::from_le_bytes([
+                bytes[pos + 14],
+                bytes[pos + 15],
+                bytes[pos + 16],
+                bytes[pos + 17],
+            ]);
+            let size = u32::from_le_bytes([
+                bytes[pos + 18],
+                bytes[pos + 19],
+                bytes[pos + 20],
+                bytes[pos + 21],
+            ]) as usize;
+            let name_len = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
+            let extra_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+            let name_start = pos + 30;
+            let data_start = name_start + name_len + extra_len;
+            if data_start + size > bytes.len() {
+                return None;
+            }
+            let name = std::str::from_utf8(&bytes[name_start..name_start + name_len])
+                .ok()?
+                .to_string();
+            let data = bytes[data_start..data_start + size].to_vec();
+            if crc32_ieee(&data) != crc {
+                return None;
+            }
+            out.push((name, data));
+            pos = data_start + size;
+        }
+        Some(out)
+    }
+
     #[test]
     fn threemf_zip_archive_contains_valid_opc_structure_crc32_and_xml_model() {
-        let mut brep = BRep::new();
-        let bx = brep.create_box(DVec3::ZERO, DVec3::new(10.0, 10.0, 10.0), FeatureId(1));
-        let (pos, _, tris) = brep.tessellate_solid(bx);
+        let mesh = tessellate_faces(&box_faces(DVec3::ZERO, DVec3::new(10.0, 10.0, 10.0)).unwrap(), 4, 4);
+        let (pos, tris) = (mesh.positions, mesh.triangles);
 
         let zip = export_mesh_3mf_zip("unit_cube", &pos, &tris);
         assert_eq!(&zip[0..4], b"PK\x03\x04");

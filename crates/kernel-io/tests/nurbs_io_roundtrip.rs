@@ -1,4 +1,4 @@
-//! Pure NURBS exchange through IGES 5.3 and STEP, without any B-Rep crate: exact round trips of our
+//! Pure NURBS exchange through IGES 5.3 and STEP: exact round trips of our
 //! own files, and hand-written files that use what other systems use.
 
 use std::collections::{HashMap, HashSet};
@@ -217,12 +217,12 @@ fn step_round_trip_is_exact() {
     assert_eq!((count("EDGE_CURVE"), count("PCURVE"), count("VERTEX_POINT")), (5, 5, 5));
     let r = import_step_nurbs(&text).unwrap();
     assert!(r.warnings.is_empty() && r.skipped_faces.is_empty(), "{:?}", r.warnings);
-    assert_eq!((r.surfaces.len(), r.trimmed.len(), r.curves.len()), (1, 1, 1));
+    assert_eq!((r.surfaces.len(), r.bodies.len(), r.curves.len()), (1, 1, 1));
     assert_eq!((r.unit_name.as_str(), r.length_scale_to_mm), ("mm", 1.0));
     same_surface(&r.surfaces[0], &s);
-    same_surface(&r.trimmed[0].surface, &t.surface);
+    same_surface(&r.bodies[0][0].surface, &t.surface);
     same_curve(&r.curves[0], &c);
-    same_trim(&t, &r.trimmed[0], 1e-14);
+    same_trim(&t, &r.bodies[0][0], 1e-14);
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn closed_surfaces_with_natural_edges_round_trip() {
         let text = export_nurbs_model_step("closed", &model);
         let step = import_step_nurbs(&text).unwrap();
         assert!(iges.warnings.is_empty() && step.warnings.is_empty(), "{:?}", step.warnings);
-        for back in [&iges.trimmed[0], &step.trimmed[0]] {
+        for back in [&iges.trimmed[0], &step.bodies[0][0]] {
             same_surface(&back.surface, &t.surface);
             same_trim(&t, back, 1e-12);
         }
@@ -247,7 +247,7 @@ fn closed_surfaces_with_natural_edges_round_trip() {
         let blind = text.replace("SURFACE_CURVE('', #", "SURFACE_CURVE('blind', #").replace("PCURVE('', #", "PCURVE('', $, #");
         let step = import_step_nurbs(&blind).unwrap();
         assert!(step.warnings.is_empty(), "{:?}", step.warnings);
-        same_trim(&t, &step.trimmed[0], 1e-6);
+        same_trim(&t, &step.bodies[0][0], 1e-6);
     }
 }
 
@@ -258,7 +258,7 @@ fn trims_without_surface_curves_are_projected() {
     let step = export_nurbs_model_step("p", &model).replace("PCURVE('', #", "PCURVE('', $, #");
     let r = import_step_nurbs(&step).unwrap();
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-    same_trim(&t, &r.trimmed[0], 2e-4);
+    same_trim(&t, &r.bodies[0][0], 2e-4);
 }
 
 /// Lays entities out as an IGES file with the given delimiters, so that tests can write files as
@@ -411,8 +411,8 @@ fn step_faces_from_other_systems_are_read() {
         );
         let r = import_step_nurbs(&step_file(METRE, &format!("{QUARTER}{more}"))).unwrap();
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-        assert_eq!((r.trimmed.len(), r.surfaces.len(), r.curves.len()), (1, 0, 0));
-        r.trimmed[0].clone()
+        assert_eq!((r.bodies.len(), r.surfaces.len(), r.curves.len()), (1, 0, 0));
+        r.bodies[0][0].clone()
     };
     // The face starts at a third of the height of its surface. Metres become millimetres.
     let t = face("T");
@@ -428,7 +428,7 @@ fn step_faces_from_other_systems_are_read() {
 
 #[test]
 fn step_planes_circles_and_assemblies_are_read() {
-    // A plate 10 x 6 with a round hole, placed twice; a cylinder face is counted but not read.
+    // A plate 10 x 6 with a round hole, placed twice; and a cylinder face without an end, which cannot be read.
     let data = "
 #1=CARTESIAN_POINT('',(0.,0.,0.)); #2=CARTESIAN_POINT('',(10.,0.,0.));
 #3=CARTESIAN_POINT('',(10.,6.,0.)); #4=CARTESIAN_POINT('',(0.,6.,0.));
@@ -454,10 +454,9 @@ fn step_planes_circles_and_assemblies_are_read() {
 #46=MAPPED_ITEM('',#41,#43); #47=MAPPED_ITEM('',#41,#45);
 #48=SHAPE_REPRESENTATION('',(#46,#47),$);";
     let r = import_step_nurbs(&step_file(MILLI, data)).unwrap();
-    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-    assert_eq!(r.trimmed.len(), 2);
-    assert_eq!(r.skipped_faces.get("CYLINDRICAL_SURFACE"), Some(&2));
-    for (t, far) in r.trimmed.iter().zip([v(110.0, 6.0, 0.0), v(110.0, 0.0, -6.0)]) {
+    assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+    assert_eq!(r.bodies.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+    for (t, far) in r.bodies.iter().flatten().zip([v(110.0, 6.0, 0.0), v(110.0, 0.0, -6.0)]) {
         assert!((t.outer_loop.signed_area() - 60.0).abs() < 1e-9);
         assert_eq!(t.inner_loops.len(), 1);
         assert!((t.inner_loops[0].signed_area() + 4.0 * PI).abs() < 2e-2);
@@ -473,7 +472,7 @@ fn step_free_geometry_is_separated_from_trim_curves() {
     let (pair, curves) = ([&s, &s], [&c, &c, &c]);
     let model = NurbsModelRef { surfaces: &pair, trimmed: &[&t], curves: &curves };
     let r = import_step_nurbs(&export_nurbs_model_step("m", &model)).unwrap();
-    assert_eq!((r.surfaces.len(), r.trimmed.len(), r.curves.len()), (2, 1, 3));
+    assert_eq!((r.surfaces.len(), r.bodies.len(), r.curves.len()), (2, 1, 3));
     // Plain forms, and a curve whose only user is a layer.
     let data = "
 #1=CARTESIAN_POINT('',(0.,0.,0.)); #2=CARTESIAN_POINT('',(1.,0.,0.)); #3=CARTESIAN_POINT('',(1.,1.,0.));
@@ -486,19 +485,4 @@ fn step_free_geometry_is_separated_from_trim_curves() {
     assert!(import_step_nurbs("no step").is_err());
     let ids: HashSet<usize> = r.curves.iter().map(NurbsCurve::degree).collect();
     assert_eq!(ids, HashSet::from([1, 2]));
-}
-
-/// The B-Rep reader of this crate is separate code, and must see the same faces.
-#[cfg(feature = "brep")]
-#[test]
-fn brep_reader_reads_trimmed_nurbs_step() {
-    let t = trimmed_wavy();
-    let model = NurbsModelRef { trimmed: &[&t], ..NurbsModelRef::default() };
-    let r = kernel_io::import_step_ap242(&export_nurbs_model_step("part", &model)).unwrap();
-    assert_eq!((r.trimmed_faces.len(), r.dropped_faces), (1, 0));
-    let id = r.trimmed_faces[0];
-    assert_eq!(r.trimmed_brep.faces.get(id).unwrap().inner_loops.len(), 2);
-    for (u, v) in [(0.0, 1.4), (1.25, 1.2), (0.5, 1.5), (1.8, 1.5), (-0.9, 0.2), (1.9, 2.9)] {
-        assert_eq!(r.trimmed_brep.point_in_trimmed_face(id, DVec2::new(u, v)), t.contains_uv(u, v));
-    }
 }

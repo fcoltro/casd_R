@@ -148,12 +148,12 @@ impl StudioApp {
             let d = *middle - from;
             let (b, c) = (n.dot(dir), 1.0 - n.dot(dir).powi(2));
             let h = (c > 1e-6).then(|| (b * dir.dot(d) - n.dot(d)) / c)?;
-            return Some(MeasurePoint { pos: *middle + n * round(h), kind: MeasureSnapKind::Grid, body_id: None });
+            return Some(MeasurePoint { pos: *middle + n * round(h), kind: MeasureSnapKind::Grid });
         }
         if !straight {
             let first = self.drawn.points.first().filter(|_| self.closes_at(rect, pos));
             if let Some(p) = first {
-                return Some(MeasurePoint { pos: *p, kind: MeasureSnapKind::Vertex, body_id: None });
+                return Some(MeasurePoint { pos: *p, kind: MeasureSnapKind::Vertex });
             }
             let on_bodies = SnapSettings { snap_grid: false, ..snap.clone() };
             if let Some(pt) = snap_3d_object_point(&self.doc, &self.cam, &self.last_vp, rect, pos, &on_bodies, None) {
@@ -163,7 +163,7 @@ impl StudioApp {
             if last.is_none()
                 && let Some(p) = pick_surface_point(&self.doc, &self.cam, rect, pos)
             {
-                return Some(MeasurePoint { pos: p, kind: MeasureSnapKind::Surface, body_id: None });
+                return Some(MeasurePoint { pos: p, kind: MeasureSnapKind::Surface });
             }
         }
         let o = last.map_or(o, |p| o + n * (p - o).dot(n));
@@ -180,7 +180,7 @@ impl StudioApp {
             let along = u * c + v * s;
             p = last + along * round(d.dot(along));
         }
-        Some(MeasurePoint { pos: p, kind: MeasureSnapKind::Grid, body_id: None })
+        Some(MeasurePoint { pos: p, kind: MeasureSnapKind::Grid })
     }
 
     /// Whether a click here closes the curve.

@@ -1,4 +1,4 @@
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::PI;
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke, Vec2};
 
@@ -7,7 +7,6 @@ use crate::theme::StudioTheme;
 /// Pure-Rust geometric vector CAD icons rendered crisply via `egui::Painter`
 /// at any HiDPI scale without font or emoji inconsistencies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum CadIcon {
     Eye,
     EyeOff,
@@ -16,26 +15,14 @@ pub enum CadIcon {
     Close,
     Home,
     TurnAround,
-    Sun,
-    Moon,
-    Undo,
-    Redo,
-    Search,
     Cube,
     Compass,
     ChevronLeft,
     ChevronRight,
     ChevronDown,
-    Shade,
-    Export,
     Layers,
     Folder,
-    Pie,
-    CPlane,
-    Sketch,
-    Fillet,
     Swap,
-    Trash,
     Check,
 }
 
@@ -145,64 +132,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Col
                 st,
             ));
         }
-        CadIcon::Sun => {
-            painter.circle_stroke(c, side * 0.19, st);
-            for i in 0..8 {
-                let a = (i as f32) * (TAU / 8.0);
-                let p0 = Pos2::new(c.x + a.cos() * side * 0.29, c.y + a.sin() * side * 0.29);
-                let p1 = Pos2::new(c.x + a.cos() * side * 0.41, c.y + a.sin() * side * 0.41);
-                painter.line_segment([p0, p1], st);
-            }
-        }
-        CadIcon::Moon => {
-            let mut pts = Vec::with_capacity(18);
-            for i in 0..=14 {
-                let a = -0.55 + (i as f32 / 14.0) * (PI * 1.45);
-                pts.push(Pos2::new(c.x + a.cos() * side * 0.34, c.y + a.sin() * side * 0.34));
-            }
-            for i in (0..=8).rev() {
-                let a = -0.35 + (i as f32 / 8.0) * (PI * 1.05);
-                pts.push(Pos2::new(
-                    c.x + side * 0.13 + a.cos() * side * 0.24,
-                    c.y - side * 0.08 + a.sin() * side * 0.24,
-                ));
-            }
-            painter.add(egui::Shape::closed_line(pts, st));
-        }
-        CadIcon::Undo => {
-            painter.add(egui::Shape::line(
-                vec![pt(0.36, 0.22), pt(0.16, 0.40), pt(0.36, 0.58)],
-                st,
-            ));
-            let mut arc = Vec::with_capacity(9);
-            arc.push(pt(0.18, 0.40));
-            arc.push(pt(0.58, 0.40));
-            for i in 1..=6 {
-                let a = -FRAC_PI_2 + (i as f32 / 6.0) * PI;
-                arc.push(pt(0.58 + a.cos() * 0.20, 0.60 + a.sin() * 0.20));
-            }
-            arc.push(pt(0.36, 0.80));
-            painter.add(egui::Shape::line(arc, st));
-        }
-        CadIcon::Redo => {
-            painter.add(egui::Shape::line(
-                vec![pt(0.64, 0.22), pt(0.84, 0.40), pt(0.64, 0.58)],
-                st,
-            ));
-            let mut arc = Vec::with_capacity(9);
-            arc.push(pt(0.82, 0.40));
-            arc.push(pt(0.42, 0.40));
-            for i in 1..=6 {
-                let a = -FRAC_PI_2 - (i as f32 / 6.0) * PI;
-                arc.push(pt(0.42 + a.cos() * 0.20, 0.60 + a.sin() * 0.20));
-            }
-            arc.push(pt(0.64, 0.80));
-            painter.add(egui::Shape::line(arc, st));
-        }
-        CadIcon::Search => {
-            painter.circle_stroke(pt(0.43, 0.43), side * 0.24, st);
-            painter.line_segment([pt(0.61, 0.61), pt(0.84, 0.84)], st);
-        }
         CadIcon::Cube => {
             let top = [pt(0.50, 0.14), pt(0.84, 0.32), pt(0.50, 0.50), pt(0.16, 0.32)];
             painter.add(egui::Shape::closed_line(top.to_vec(), st));
@@ -238,27 +167,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Col
                 st,
             ));
         }
-        CadIcon::Shade => {
-            let rad = side * 0.34;
-            painter.circle_stroke(c, rad, st);
-            let mut half = Vec::with_capacity(14);
-            for i in 0..=12 {
-                let a = -FRAC_PI_2 + (i as f32 / 12.0) * PI;
-                half.push(Pos2::new(c.x + a.cos() * rad, c.y + a.sin() * rad));
-            }
-            painter.add(egui::Shape::convex_polygon(half, color, Stroke::NONE));
-        }
-        CadIcon::Export => {
-            painter.add(egui::Shape::line(
-                vec![pt(0.18, 0.60), pt(0.18, 0.82), pt(0.82, 0.82), pt(0.82, 0.60)],
-                st,
-            ));
-            painter.line_segment([pt(0.50, 0.16), pt(0.50, 0.64)], st);
-            painter.add(egui::Shape::line(
-                vec![pt(0.32, 0.46), pt(0.50, 0.64), pt(0.68, 0.46)],
-                st,
-            ));
-        }
         CadIcon::Layers => {
             painter.add(egui::Shape::closed_line(
                 vec![pt(0.50, 0.18), pt(0.84, 0.36), pt(0.50, 0.54), pt(0.16, 0.36)],
@@ -289,44 +197,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Col
             ));
             painter.add(egui::Shape::closed_line(pts, st));
         }
-        CadIcon::Pie => {
-            let rad = side * 0.34;
-            painter.circle_stroke(c, rad, st);
-            painter.line_segment([c, pt(0.50, 0.16)], st);
-            painter.line_segment([c, pt(0.82, 0.62)], st);
-            painter.line_segment([c, pt(0.20, 0.66)], st);
-        }
-        CadIcon::CPlane => {
-            painter.add(egui::Shape::closed_line(
-                vec![pt(0.22, 0.62), pt(0.50, 0.44), pt(0.78, 0.62), pt(0.50, 0.80)],
-                st,
-            ));
-            painter.line_segment([pt(0.50, 0.62), pt(0.50, 0.18)], st);
-            painter.add(egui::Shape::line(
-                vec![pt(0.38, 0.30), pt(0.50, 0.18), pt(0.62, 0.30)],
-                st,
-            ));
-        }
-        CadIcon::Sketch => {
-            // Crisp technical drafting pencil with filled nib
-            painter.line_segment([pt(0.24, 0.76), pt(0.72, 0.28)], st);
-            painter.line_segment([pt(0.62, 0.18), pt(0.82, 0.38)], st);
-            painter.add(egui::Shape::convex_polygon(
-                vec![pt(0.16, 0.84), pt(0.23, 0.65), pt(0.35, 0.77)],
-                color.gamma_multiply(0.35),
-                st,
-            ));
-        }
-        CadIcon::Fillet => {
-            painter.line_segment([pt(0.18, 0.82), pt(0.18, 0.48)], st);
-            painter.line_segment([pt(0.52, 0.18), pt(0.82, 0.18)], st);
-            let mut arc = Vec::with_capacity(9);
-            for i in 0..=8 {
-                let a = PI + (i as f32 / 8.0) * FRAC_PI_2;
-                arc.push(pt(0.52 + a.cos() * 0.34, 0.52 + a.sin() * 0.34));
-            }
-            painter.add(egui::Shape::line(arc, st));
-        }
         CadIcon::Swap => {
             painter.line_segment([pt(0.20, 0.36), pt(0.80, 0.36)], st);
             painter.add(egui::Shape::line(
@@ -338,16 +208,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Col
                 vec![pt(0.34, 0.50), pt(0.20, 0.64), pt(0.34, 0.78)],
                 st,
             ));
-        }
-        CadIcon::Trash => {
-            painter.line_segment([pt(0.20, 0.28), pt(0.80, 0.28)], st);
-            painter.line_segment([pt(0.38, 0.18), pt(0.62, 0.18)], st);
-            painter.add(egui::Shape::line(
-                vec![pt(0.26, 0.28), pt(0.30, 0.82), pt(0.70, 0.82), pt(0.74, 0.28)],
-                st,
-            ));
-            painter.line_segment([pt(0.42, 0.42), pt(0.42, 0.70)], st);
-            painter.line_segment([pt(0.58, 0.42), pt(0.58, 0.70)], st);
         }
     }
 }

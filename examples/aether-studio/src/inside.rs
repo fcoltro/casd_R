@@ -1,6 +1,6 @@
 //! Curves inside objects, and editing an object on its own.
 //!
-//! A curve that a surface or solid is made from goes into that object. It is no longer part of the
+//! A curve that a surface is made from goes into that object. It is no longer part of the
 //! scene, and moves and disappears with the object. Editing the object shows its curves again.
 //! What changes them there is put into the history before the step that used them, so that the
 //! object follows.
@@ -140,9 +140,9 @@ impl StudioDoc {
         }
         let named = bodies_in(json);
         let now: BTreeSet<u64> = self.bodies.iter().map(|b| b.id).collect();
-        let solid = |b: &&SceneBody| !is_curve(b);
+        let made_of_faces = |b: &&SceneBody| !is_curve(b);
         let made: Vec<u64> =
-            self.bodies.iter().filter(solid).map(|b| b.id).filter(|id| !before.contains(id)).collect();
+            self.bodies.iter().filter(made_of_faces).map(|b| b.id).filter(|id| !before.contains(id)).collect();
         let copies = matches!(op.as_str(), "duplicate" | "mirror" | "array_linear" | "array_radial" | "array_curve");
         if !made.is_empty() && !copies {
             for b in &mut self.bodies {
@@ -161,7 +161,7 @@ impl StudioDoc {
         let next = match op.as_str() {
             "delete" => Vec::new(),
             _ if !made.is_empty() => made,
-            _ => self.bodies.iter().filter(solid).map(|b| b.id).filter(|id| named.contains(id)).collect(),
+            _ => self.bodies.iter().filter(made_of_faces).map(|b| b.id).filter(|id| named.contains(id)).collect(),
         };
         for b in &mut self.bodies {
             if let Some(inside) = b.inside.as_mut().filter(|i| i.owners.iter().any(|o| gone.contains(o))) {
@@ -415,14 +415,7 @@ mod tests {
         let mut app = crate::app::StudioApp::new_headless();
         app.doc = doc;
         run(&mut app.doc, &format!(r#"{{"op":"translate","ids":[{sheet}],"dx":5}}"#));
-        let bytes = crate::project_io::encode_project_v4_bytes(
-            &app.doc,
-            &app.cam,
-            &app.named_views,
-            &app.eng.formulas.rows,
-            Some(&app.eng),
-        )
-        .unwrap();
+        let bytes = crate::project_io::encode_project(&app.doc, &app.cam, &app.named_views, &app.eng);
         let mut again = crate::app::StudioApp::new_headless();
         again.load_project_bytes("sheet", &bytes).unwrap();
         assert_eq!(get(&again.doc, curve).inside, get(&app.doc, curve).inside);

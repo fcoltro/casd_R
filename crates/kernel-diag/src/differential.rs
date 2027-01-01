@@ -1,4 +1,4 @@
-use kernel_geom::{CurveEval, ParametricCurve, SurfaceEval};
+use kernel_geom::{CurveEval, SurfaceEval};
 use kernel_math::DVec3;
 
 /// Analytical Frenet-Serret differential invariants of a 3D curve at a point.
@@ -84,31 +84,6 @@ pub struct CurvatureCombSample {
     pub curvature: f64,
     pub torsion: f64,
     pub curvature_rate_ds: f64,
-}
-
-/// Samples a curve uniformly to generate a Class-A curvature/torsion comb dataset.
-pub fn sample_curvature_comb<C: ParametricCurve>(
-    curve: &C,
-    samples: usize,
-    comb_scale: f64,
-) -> Vec<CurvatureCombSample> {
-    let samples = samples.max(2);
-    let (t0, t1) = curve.domain();
-    (0..samples)
-        .map(|i| {
-            let t = t0 + (t1 - t0) * (i as f64) / ((samples - 1) as f64);
-            let dg = analyze_curve_eval(&curve.evaluate(t));
-            let comb_tip = dg.point - dg.normal * (dg.curvature * comb_scale);
-            CurvatureCombSample {
-                t,
-                point: dg.point,
-                comb_tip,
-                curvature: dg.curvature,
-                torsion: dg.torsion,
-                curvature_rate_ds: dg.curvature_rate_ds,
-            }
-        })
-        .collect()
 }
 
 /// Configuration for Zebra / isophote reflection stripe evaluation.

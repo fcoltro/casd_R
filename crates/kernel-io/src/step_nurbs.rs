@@ -1,5 +1,5 @@
-//! STEP import for pure NURBS models: B-spline curves and surfaces, and faces on B-spline surfaces
-//! and planes as trimmed surfaces. Needs no B-Rep crate.
+//! STEP import as NURBS: B-spline curves and surfaces, and the faces of solids and sheets on any
+//! kind of surface as trimmed surfaces.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
@@ -28,9 +28,9 @@ pub struct StepNurbsImport {
     pub curves: Vec<NurbsCurve>,
     /// Surfaces that are not part of a face.
     pub surfaces: Vec<NurbsSurface>,
-    /// Faces on B-spline surfaces and on planes, oriented like the face.
-    pub trimmed: Vec<TrimmedNurbsSurface>,
-    /// Number of faces left out for each kind of surface that is not a B-spline or a plane.
+    /// The faces of each solid or sheet of the file, oriented like the face.
+    pub bodies: Vec<Vec<TrimmedNurbsSurface>>,
+    /// Number of faces left out for each kind of surface that is not supported.
     pub skipped_faces: BTreeMap<String, usize>,
     /// What was read only in part, or could not be read, and why.
     pub warnings: Vec<String>,
@@ -46,6 +46,17 @@ const SHAPES: [&str; 7] = [
     "FACE_BASED_SURFACE_MODEL",
     "GEOMETRIC_SET",
     "GEOMETRIC_CURVE_SET",
+];
+
+/// Kinds of surface, besides B-splines, that faces can be on.
+const OTHER_SURFACES: [&str; 7] = [
+    "PLANE",
+    "CYLINDRICAL_SURFACE",
+    "CONICAL_SURFACE",
+    "SPHERICAL_SURFACE",
+    "TOROIDAL_SURFACE",
+    "SURFACE_OF_LINEAR_EXTRUSION",
+    "SURFACE_OF_REVOLUTION",
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,17 +91,22 @@ fn references(e: &StepEntity) -> Vec<usize> {
     out
 }
 
-struct Reader<'a> {
-    entities: &'a Entities,
-    scale: f64,
+pub(crate) struct Reader<'a> {
+    pub(crate) entities: &'a Entities,
+    pub(crate) scale: f64,
+    /// Factor from the angles of the file to radians.
+    pub(crate) angle: f64,
 }
 
+/// A face, surface or curve of a shape, and whether its shell turns it around.
+type Found = (usize, Leaf, bool);
+
 impl Reader<'_> {
-    fn part(&self, id: usize, name: &str) -> Option<&[StepVal]> {
+    pub(crate) fn part(&self, id: usize, name: &str) -> Option<&[StepVal]> {
         self.entities.get(&id)?.find_part(name)
     }
 
-    fn arg(&self, id: usize, name: &str, i: usize) -> Option<usize> {
+    pub(crate) fn arg(&self, id: usize, name: &str, i: usize) -> Option<usize> {
         self.part(id, name)?.get(i)?.as_ref()
     }
 
@@ -100,23 +116,25 @@ impl Reader<'_> {
     }
 
     /// Curve in 3D, or in the parameter space of a surface, which has no unit.
-    fn curve(&self, id: usize, tf: RigidTf, scale: f64) -> Option<NurbsCurve> {
+    pub(crate) fn curve(&self, id: usize, tf: RigidTf, scale: f64) -> Option<NurbsCurve> {
         let point = |p| resolve_point(self.entities, p, scale).map(|p| tf.apply_point(p));
         let c = bspline_curve(self.entities.get(&id)?, &point)?;
         NurbsCurve::new(c.degree, c.knots, &c.points, &c.weights).ok()
     }
 
     /// Faces, surfaces and curves below an entity, without the geometry inside faces.
-    fn leaves(&self, id: usize, seen: &mut HashSet<usize>, out: &mut Vec<(usize, Leaf)>) {
-        let mut stack = vec![id];
-        while let Some(id) = stack.pop() {
+    fn leaves(&self, id: usize, seen: &mut HashSet<usize>, out: &mut Vec<Found>) {
+        let mut stack = vec![(id, false)];
+        while let Some((id, turned)) = stack.pop() {
             let Some(e) = self.entities.get(&id) else { continue };
             if !seen.insert(id) {
                 continue;
             }
+            let shell = e.find_part("ORIENTED_CLOSED_SHELL").and_then(|a| a.get(3)?.as_bool());
+            let turned = turned != (shell == Some(false));
             match leaf_kind(e) {
-                Some(leaf) => out.push((id, leaf)),
-                None => stack.extend(references(e).into_iter().rev()),
+                Some(leaf) => out.push((id, leaf, turned)),
+                None => stack.extend(references(e).into_iter().rev().map(|r| (r, turned))),
             }
         }
     }
@@ -321,7 +339,7 @@ impl Reader<'_> {
         Ok((space, flat))
     }
 
-    fn face(&self, id: usize, tf: RigidTf) -> Result<TrimmedNurbsSurface, String> {
+    fn face(&self, id: usize, tf: RigidTf, turned: bool) -> Result<TrimmedNurbsSurface, String> {
         let args = self.part(id, "ADVANCED_FACE").or_else(|| self.part(id, "FACE_SURFACE"));
         let args = args.ok_or("not a face")?;
         let surface_id = args.get(2).and_then(StepVal::as_ref).ok_or("no surface")?;
@@ -332,24 +350,43 @@ impl Reader<'_> {
             let outer = self.part(b, "FACE_OUTER_BOUND");
             let bound = outer.or_else(|| self.part(b, "FACE_BOUND")).ok_or("no boundary")?;
             let l = bound.get(1).and_then(StepVal::as_ref).ok_or("no boundary")?;
-            loops.push((outer.is_some(), l));
+            loops.push((outer.is_some(), l, bound.get(2).and_then(StepVal::as_bool) != Some(false)));
         }
+        let same_sense = args.get(3).and_then(StepVal::as_bool) != Some(false);
+        let vertex_loop = |l: usize| self.part(l, "VERTEX_LOOP").is_some();
         let plane = self.arg(surface_id, "PLANE", 1);
-        let (surface, flat_loops) = if let Some(ax) = plane {
-            let ax = resolve_axis3(self.entities, ax, self.scale).ok_or("a plane has no axes")?;
-            let ax = tf.apply_axis(ax);
-            let mut flat: Vec<Vec<DVec2>> = Vec::new();
-            for &(_, l) in &loops {
+        // Loops in space are enough for planes and for surfaces that are not stored as NURBS.
+        let space_loops = |keep_plane: bool| {
+            let mut all: Vec<Vec<DVec3>> = Vec::new();
+            for &(outer, l, forward) in loops.iter().filter(|l| !vertex_loop(l.1)) {
                 // The size of the face is not known yet; take it from the vertices of the loop.
                 let (rough, _) = self.edge_loop(l, tf, surface_id, None, 1e-3)?;
                 let d = |p: &DVec3| (*p - rough[0]).length();
                 let size = rough.iter().map(d).fold(0.0, f64::max);
-                let (pts, _) = self.edge_loop(l, tf, surface_id, None, (1e-3 * size).max(1e-9))?;
-                let uv = |p: &DVec3| {
-                    DVec2::new((*p - ax.origin).dot(ax.x_axis), (*p - ax.origin).dot(ax.y_axis))
-                };
-                flat.push(pts.iter().map(uv).collect());
+                let (mut pts, _) = self.edge_loop(l, tf, surface_id, None, (1e-3 * size).max(1e-9))?;
+                if !forward && !keep_plane {
+                    pts.reverse();
+                }
+                let at = if outer && !keep_plane { 0 } else { all.len() };
+                all.insert(at, pts);
             }
+            Ok::<_, String>(all)
+        };
+        let stored = self.surface(surface_id, tf);
+        if plane.is_none() && stored.is_none() {
+            let round = self.round_face(surface_id, tf, &space_loops(false)?, same_sense);
+            if let Some(t) = round {
+                return t.map(|t| if same_sense != turned { t } else { t.reversed() });
+            }
+        }
+        let (surface, flat_loops) = if let Some(ax) = plane {
+            let ax = resolve_axis3(self.entities, ax, self.scale).ok_or("a plane has no axes")?;
+            let ax = tf.apply_axis(ax);
+            let uv = |p: &DVec3| {
+                DVec2::new((*p - ax.origin).dot(ax.x_axis), (*p - ax.origin).dot(ax.y_axis))
+            };
+            let flat = space_loops(true)?;
+            let flat: Vec<Vec<DVec2>> = flat.iter().map(|l| l.iter().map(uv).collect()).collect();
             let range = |f: fn(&DVec2) -> f64| {
                 let all = flat.iter().flatten().map(f);
                 all.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)))
@@ -358,12 +395,16 @@ impl Reader<'_> {
             let s = NurbsSurface::plane(ax.origin, ax.x_axis, ax.y_axis, ru, rv);
             (s.map_err(|e| e.to_string())?, flat)
         } else {
-            let s = self.surface(surface_id, tf).ok_or("its surface cannot be read")?;
+            let s = match stored {
+                Some(s) => s,
+                None => self
+                    .swept(surface_id, tf, &space_loops(true)?.concat())
+                    .ok_or("its surface cannot be read")?,
+            };
             let tol = 1e-3 * surface_size(&s);
             let mut flat = Vec::new();
-            for &(_, l) in &loops {
-                let vertex_loop = self.part(l, "VERTEX_LOOP").is_some();
-                if vertex_loop {
+            for &(_, l, _) in &loops {
+                if vertex_loop(l) {
                     // A single point is no boundary: the face ends where the surface does.
                     continue;
                 }
@@ -377,7 +418,7 @@ impl Reader<'_> {
             }
             (s, flat)
         };
-        let mut t = if flat_loops.is_empty() {
+        let t = if flat_loops.is_empty() {
             TrimmedNurbsSurface::untrimmed(surface)
         } else {
             let marked = (loops.len() == flat_loops.len()).then(|| loops.iter().position(|l| l.0));
@@ -385,22 +426,12 @@ impl Reader<'_> {
             let outer = marked.flatten().map(|i| inner.remove(i));
             trimmed_surface(surface, outer, inner).map_err(|e| e.to_string())?
         };
-        if args.get(3).and_then(StepVal::as_bool) == Some(false) {
-            let (u0, u1) = t.surface.domain_u();
-            t.surface = t.surface.reverse_u();
-            for l in std::iter::once(&mut t.outer_loop).chain(&mut t.inner_loops) {
-                l.points_uv.iter_mut().for_each(|p| p.x = (u0 + u1 - p.x).clamp(u0, u1));
-                l.normalize_orientation();
-            }
-        }
-        Ok(t)
+        Ok(if same_sense != turned { t } else { t.reversed() })
     }
 }
 
 /// Reads the NURBS curves, surfaces and trimmed faces of a STEP file, converted to millimetres and
 /// placed in the assembly.
-///
-/// Faces on other kinds of surface than B-splines and planes are counted in `skipped_faces`.
 pub fn import_step_nurbs(step_text: &str) -> Result<StepNurbsImport, StepImportError> {
     let data = find_data_section(step_text).ok_or(StepImportError::MissingDataSection)?;
     let (entities, _) = Parser::new(data).parse_data_entities()?;
@@ -410,12 +441,13 @@ pub fn import_step_nurbs(step_text: &str) -> Result<StepNurbsImport, StepImportE
     let reader = Reader {
         entities: &entities,
         scale: units.length_scale_to_mm,
+        angle: units.angle_to_rad,
     };
     let placements = collect_assembly_item_placements(&entities, &ids, reader.scale);
 
     // Shapes of the model, then geometry that stands on its own.
     let mut seen = HashSet::new();
-    let mut found: Vec<(usize, Vec<(usize, Leaf)>)> = Vec::new();
+    let mut found: Vec<(usize, Vec<Found>)> = Vec::new();
     for &id in &ids {
         if SHAPES.iter().any(|n| entities[&id].find_part(n).is_some()) {
             // A face may be shared between shapes, so each shape looks for itself.
@@ -440,7 +472,7 @@ pub fn import_step_nurbs(step_text: &str) -> Result<StepNurbsImport, StepImportE
     }
     for &id in ids.iter().filter(|id| !seen.contains(id) && !owned.contains(id)) {
         if let Some(leaf) = leaf_kind(&entities[&id]) {
-            found.push((id, vec![(id, leaf)]));
+            found.push((id, vec![(id, leaf, false)]));
         }
     }
 
@@ -454,7 +486,8 @@ pub fn import_step_nurbs(step_text: &str) -> Result<StepNurbsImport, StepImportE
     for (shape, leaves) in found {
         let placed = placements.get(&shape).filter(|p| !p.is_empty());
         for &tf in placed.map_or(&[RigidTf::IDENTITY][..], Vec::as_slice) {
-            for &(id, leaf) in &leaves {
+            let mut body = Vec::new();
+            for &(id, leaf, turned) in &leaves {
                 let read = match leaf {
                     Leaf::Surface => reader.surface(id, tf).map(|s| out.surfaces.push(s)),
                     Leaf::Curve => reader.curve(id, tf, reader.scale).map(|c| out.curves.push(c)),
@@ -462,15 +495,16 @@ pub fn import_step_nurbs(step_text: &str) -> Result<StepNurbsImport, StepImportE
                         let on = ["ADVANCED_FACE", "FACE_SURFACE"];
                         let on = on.iter().find_map(|n| reader.arg(id, n, 2));
                         let kind = on.and_then(|s| entities.get(&s)).filter(|s| {
-                            leaf_kind(s) != Some(Leaf::Surface) && s.find_part("PLANE").is_none()
+                            leaf_kind(s) != Some(Leaf::Surface)
+                                && !OTHER_SURFACES.iter().any(|n| s.find_part(n).is_some())
                         });
                         if let Some(kind) = kind {
                             let name = kind.parts().first().map_or("", |p| p.0).to_string();
                             *out.skipped_faces.entry(name).or_insert(0) += 1;
                             continue;
                         }
-                        match reader.face(id, tf) {
-                            Ok(t) => out.trimmed.push(t),
+                        match reader.face(id, tf, turned) {
+                            Ok(t) => body.push(t),
                             Err(why) => {
                                 // Better the whole surface than a hole in the model.
                                 let whole = on.and_then(|s| reader.surface(s, tf));
@@ -485,6 +519,9 @@ pub fn import_step_nurbs(step_text: &str) -> Result<StepNurbsImport, StepImportE
                 if read.is_none() {
                     out.warnings.push(format!("#{id} is not valid NURBS geometry"));
                 }
+            }
+            if !body.is_empty() {
+                out.bodies.push(body);
             }
         }
     }

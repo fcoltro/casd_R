@@ -1,37 +1,28 @@
-//! Options of the tools that create, copy and cut bodies.
+//! Options of the tools that create and copy objects, and of those that change curves.
 //!
 //! The name of an option is also its name in the document command, so that the same list makes
 //! the dialog, writes the command and reads it back from the history.
 
 use eframe::egui::{self, CursorIcon, Key, Modifiers, Pos2, Rect, RichText};
+use kernel_geom::ParametricCurve;
 use kernel_math::DVec3;
 
 use crate::app::{CreateTool, StudioApp, ToolParams};
-use crate::camera::pick_surface_point;
-use crate::document::{json_bool, json_f64, json_find_val, json_str, target_ids_from_json};
+use crate::camera::{pick_curve_body, pick_surface_point, project_to_screen};
+use crate::document::{BodyKind, SceneBody, json_bool, json_f64, json_fields, json_find_val, json_str, target_ids_from_json};
 use crate::live_command::{Handle, Kind, Param, Spec};
 use crate::measure::{MeasurePoint, MeasureSnapKind, snap_3d_object_point};
 use crate::theme::{GOLD, StudioTheme, TEAL};
 
 const XYZ: &[&str] = &["x", "y", "z"];
 const PLANES: &[&str] = &["yz", "xz", "xy"];
-const KEEP: &[&str] = &["both", "neg", "pos"];
 const CURVES: &[&str] = &["line", "rect", "polygon", "arc", "ellipse", "helix", "polyline"];
-const BLENDS: &[&str] = &["g2", "setback", "boss"];
-const HOLES: &[&str] = &["simple", "counterbore", "countersink"];
 /// Limits of the measures of a curve.
 const TINY: f64 = 1e-3;
 const HUGE: f64 = 1e4;
 const LEVELS: &[&str] = &["RAW", "G0", "G1", "G2", "G3"];
-/// Name, bore, counterbore width and depth, countersink width.
-const SCREWS: [(&str, [f64; 4]); 4] = [
-    ("M4", [0.45, 0.80, 0.30, 0.84]),
-    ("M6", [0.65, 1.10, 0.42, 1.20]),
-    ("M8", [0.90, 1.45, 0.56, 1.60]),
-    ("M10", [1.10, 1.75, 0.68, 1.95]),
-];
 /// Options that only exist in the dialog.
-const DIALOG_ONLY: [&str; 4] = ["place", "type", "size_of", "middle"];
+const DIALOG_ONLY: [&str; 2] = ["place", "type"];
 
 /// Where the value of an option is kept.
 enum Slot<'a> {
@@ -64,7 +55,7 @@ impl Slot<'_> {
 impl CreateTool {
     /// Whether the tool puts something new at a place that the user can choose.
     pub fn is_placed(self) -> bool {
-        self.is_curve() || matches!(self, Self::Box | Self::Cylinder | Self::Sphere | Self::Revolve)
+        self.is_curve() || matches!(self, Self::Box | Self::Cylinder | Self::Sphere)
     }
 
     fn is_curve(self) -> bool {
@@ -73,7 +64,12 @@ impl CreateTool {
 
     /// Whether the tool changes or copies bodies, so that it does nothing without one.
     pub fn needs_body(self) -> bool {
-        matches!(self, Self::Mirror | Self::Array | Self::PlaneCut | Self::Thicken | Self::HoleWizard)
+        matches!(self, Self::Mirror | Self::Array | Self::Thicken) || self.changes_curves()
+    }
+
+    /// Whether the tool needs curves to work on.
+    fn changes_curves(self) -> bool {
+        matches!(self, Self::Revolve | Self::ExtendCurve | Self::RoundCurves)
     }
 
     /// Whether the tool runs through the selected curves, or shows an example without them.
@@ -97,20 +93,17 @@ impl CreateTool {
             "create_box" => Self::Box,
             "create_cylinder" => Self::Cylinder,
             "create_sphere" => Self::Sphere,
-            "loft" | "loft_solid" => Self::Loft,
+            "loft" => Self::Loft,
             "sweep" => Self::Sweep,
             "square_patch" => Self::Square,
             "xnurbs_patch" => Self::Xnurbs,
-            "create_g2_fillet" | "create_setback_blend" | "create_fillet_boss" => Self::G2Fillet,
-            "create_revolve" => Self::Revolve,
+            "revolve_curve" => Self::Revolve,
+            "extend_curve" => Self::ExtendCurve,
+            "round_curves" => Self::RoundCurves,
             "create_class_a" => Self::ClassA,
-            "create_subd" => Self::Subd,
-            "create_sdf" => Self::Sdf,
             "mirror" if PLANES.contains(&json_str(json, "plane", "yz").as_str()) => Self::Mirror,
             "array_linear" | "array_radial" => Self::Array,
-            "plane_cut" => Self::PlaneCut,
             "thicken" => Self::Thicken,
-            "hole_wizard" => Self::HoleWizard,
             _ => return None,
         })
     }
@@ -119,41 +112,6 @@ impl CreateTool {
 /// The creation tool that made a command.
 pub fn create_tool(json: &str) -> Option<CreateTool> {
     CreateTool::of(json)
-}
-
-/// The names and values at the top level of a JSON object, as they are written there.
-fn json_fields(json: &str) -> Vec<(&str, &str)> {
-    let inner = json.trim().trim_start_matches('{');
-    let inner = inner.strip_suffix('}').unwrap_or(inner);
-    let (mut depth, mut quoted, mut escaped, mut from) = (0, false, false, 0);
-    let mut parts = Vec::new();
-    for (i, c) in inner.char_indices() {
-        match c {
-            _ if escaped => escaped = false,
-            '\\' if quoted => escaped = true,
-            '"' => quoted ^= true,
-            _ if quoted => {}
-            '[' | '{' => depth += 1,
-            ']' | '}' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(&inner[from..i]);
-                from = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&inner[from..]);
-    let field = |p: &'_ str| -> Option<(usize, usize)> {
-        let start = p.find('"')? + 1;
-        Some((start, start + p[start..].find('"')?))
-    };
-    parts
-        .into_iter()
-        .filter_map(|p| {
-            let (a, b) = field(p)?;
-            Some((&p[a..b], p[b + 1..].trim_start().strip_prefix(':')?.trim()))
-        })
-        .collect()
 }
 
 impl ToolParams {
@@ -194,58 +152,33 @@ impl ToolParams {
             (T::Xnurbs, "continuity") => Word(&mut self.xnurbs_cont, &LEVELS[1..4]),
             (T::Xnurbs, "bubble") => Number(&mut self.xnurbs_bubble),
             (T::Xnurbs, "tension") => Number(&mut self.xnurbs_tension),
-            (T::G2Fillet, "type") => Word(&mut self.g2_mode, BLENDS),
-            (T::G2Fillet, "r_start" | "radius" | "fillet_r") => Number(&mut self.g2_r0),
-            (T::G2Fillet, "r_end" | "setback" | "cyl_r") => Number(&mut self.g2_r1),
-            (T::G2Fillet, "fullness") => Number(&mut self.g2_full),
-            (T::G2Fillet, "angle_deg") => Number(&mut self.g2_angle),
-            (T::G2Fillet, "length") => Number(&mut self.g2_len),
-            (T::Revolve, "base_r") => Number(&mut self.rev_base_r),
-            (T::Revolve, "neck_r") => Number(&mut self.rev_neck_r),
-            (T::Revolve, "h") => Number(&mut self.rev_h),
-            (T::Revolve, "sweep_deg") => Number(&mut self.rev_sweep),
             (T::ClassA, "crown_a") => Number(&mut self.ca_crown_a),
             (T::ClassA, "crown_b") => Number(&mut self.ca_crown_b),
             (T::ClassA, "continuity") => Word(&mut self.ca_cont, LEVELS),
             (T::ClassA, "fair") => Switch(&mut self.ca_fair),
-            (T::Subd, "topo") => Word(&mut self.subd_topo, &["bipyramid", "cube"]),
-            (T::Subd, "valence") => Count(&mut self.subd_valence),
-            (T::Subd, "levels") => Count(&mut self.subd_levels),
-            (T::Subd, "polynomial") => Switch(&mut self.subd_poly),
-            (T::Sdf, "mode") => Word(&mut self.sdf_mode, &["sharp", "gyroid"]),
-            (T::Sdf, "size") => Number(&mut self.sdf_size),
-            (T::Sdf, "blend_k") => Number(&mut self.sdf_k),
-            (T::Sdf, "res") => Count(&mut self.sdf_res),
             (T::Mirror, "plane") => Word(&mut self.mirror_plane, PLANES),
             (T::Mirror, "keep_original") => Switch(&mut self.mirror_keep),
-            (T::Mirror, "union") => Switch(&mut self.mirror_union),
             (T::Array, "count") => Count(&mut self.array_count),
             (T::Array, "total_deg") => Number(&mut self.array_deg),
             (T::Array, "axis") => Word(&mut self.array_axis, XYZ),
             (T::Array, "dx") => Number(&mut self.array_step),
             (T::Array, "dy") => Number(&mut self.array_dy),
             (T::Array, "dz") => Number(&mut self.array_dz),
-            (T::PlaneCut, "axis") => Word(&mut self.plane_cut_axis, XYZ),
-            (T::PlaneCut, "keep") => Word(&mut self.plane_cut_keep, KEEP),
             (T::Thicken, "thickness") => Number(&mut self.thicken_val),
-            (T::HoleWizard, "hole_type") => Word(&mut self.hole_type, HOLES),
-            (T::HoleWizard, "diameter") => Number(&mut self.hole_diameter),
-            (T::HoleWizard, "through_all") => Switch(&mut self.hole_through_all),
-            (T::HoleWizard, "depth") => Number(&mut self.hole_depth),
-            (T::HoleWizard, "cbore_diameter") => Number(&mut self.hole_cbore_d),
-            (T::HoleWizard, "cbore_depth") => Number(&mut self.hole_cbore_depth),
-            (T::HoleWizard, "csink_diameter") => Number(&mut self.hole_csink_d),
-            (T::HoleWizard, "csink_angle_deg") => Number(&mut self.hole_csink_angle),
-            (T::HoleWizard, "offset_u") => Number(&mut self.hole_offset_u),
-            (T::HoleWizard, "offset_v") => Number(&mut self.hole_offset_v),
+            (T::Revolve, "axis") => Word(&mut self.rev_axis, XYZ),
+            (T::Revolve, "angle_deg") => Number(&mut self.rev_deg),
+            (T::Revolve, "solid") => Switch(&mut self.rev_ends),
+            (T::Revolve, "px") => Number(&mut self.rev_at[0]),
+            (T::Revolve, "py") => Number(&mut self.rev_at[1]),
+            (T::Revolve, "pz") => Number(&mut self.rev_at[2]),
+            (T::ExtendCurve, "length") => Number(&mut self.ext_len),
+            (T::ExtendCurve, "shape") => Word(&mut self.ext_shape, &["natural", "line", "arc"]),
+            (T::ExtendCurve, "end") => Word(&mut self.ext_end, &["end", "start", "both"]),
+            (T::RoundCurves, "radius") => Number(&mut self.round_r),
+            (T::RoundCurves, "section") => Word(&mut self.round_section, &["arc", "g2"]),
+            (T::RoundCurves, "join") => Switch(&mut self.round_join),
             _ => return None,
         })
-    }
-
-    /// The screw that the hole has the measures of, counted from 1.
-    fn screw(&self) -> usize {
-        let now = [self.hole_diameter, self.hole_cbore_d, self.hole_cbore_depth, self.hole_csink_d];
-        SCREWS.iter().position(|s| s.1 == now).map_or(0, |i| i + 1)
     }
 }
 
@@ -269,7 +202,7 @@ impl StudioApp {
         }
         self.drawn = Default::default();
         self.params.curve_closed = false;
-        self.params.cut_pos = None;
+        self.params.trim_at = None;
     }
 
     /// Bodies of the step that is changed, or else the selected ones that `tool` can use.
@@ -278,30 +211,13 @@ impl StudioApp {
             return target_ids_from_json(&json);
         }
         match tool {
-            CreateTool::HoleWizard => self.active_hole_frame().map(|f| f.0).into_iter().collect(),
-            CreateTool::PlaneCut | CreateTool::Thicken => self.selected_ids.first().copied().into_iter().collect(),
+            CreateTool::Thicken => self.selected_ids.first().copied().into_iter().collect(),
+            CreateTool::Revolve | CreateTool::ExtendCurve => self.selected_curve_ids().into_iter().take(1).collect(),
+            CreateTool::RoundCurves => self.selected_curve_ids().into_iter().take(2).collect(),
             _ if tool.uses_curves() => self.selected_curve_ids(),
             _ if tool.needs_body() => self.selected_ids.clone(),
             _ => Vec::new(),
         }
-    }
-
-    /// Place of the cut along its axis.
-    pub fn cut_position(&self) -> f64 {
-        self.params.cut_pos.unwrap_or_else(|| {
-            let mut ids = self.create_ids(CreateTool::PlaneCut);
-            if let Some(step) = self.tool_feature {
-                // The other half belongs to what was cut.
-                let made = |id: u64| self.doc.features.iter().any(|f| f.id == step && f.effect.made.contains(&id));
-                ids.extend(self.doc.bodies.iter().map(|b| b.id).filter(|id| made(*id)));
-            }
-            let c = self.compute_selection_pivot(&ids);
-            match self.params.plane_cut_axis.as_str() {
-                "y" => c.y,
-                "z" => c.z,
-                _ => c.x,
-            }
-        })
     }
 
     /// The dialog of a creation tool.
@@ -434,7 +350,7 @@ impl StudioApp {
                 "Loft",
                 "Select two or more curves in order. Without them it shows an example.",
                 "Create Loft",
-                vec![p("solid", "Solid", Key::S, Toggle).help("Closed curves only. Closes both ends")],
+                vec![p("solid", "Close ends", Key::E, Toggle).help("Closed curves only")],
             ),
             T::Sweep => (
                 "sweep",
@@ -468,39 +384,40 @@ impl StudioApp {
                     params,
                 )
             }
-            T::G2Fillet => {
-                let mut params = vec![p("type", "Type", Key::T, Choice(&["Edge fillet", "Box corner", "Round boss"]))];
-                match now.g2_mode.as_str() {
-                    "setback" => params.extend([
-                        len("radius", "Radius", Key::R, 0.2, 1.4).quick(&[0.25, 0.5, 1.0]),
-                        len("setback", "Setback", Key::S, now.g2_r0.clamp(0.2, 1.4), 2.2),
-                    ]),
-                    "boss" => params.extend([
-                        len("fillet_r", "Fillet", Key::R, 0.12, 1.2).quick(&[0.25, 0.5, 1.0]),
-                        len("cyl_r", "Boss radius", Key::B, 0.5, 4.0).quick(&[0.5, 1.0, 2.0]),
-                    ]),
-                    _ => params.extend([
-                        len("r_start", "Radius", Key::R, 0.15, 2.5).quick(&[0.25, 0.5, 1.0, 2.0]),
-                        len("r_end", "End radius", Key::E, 0.15, 2.5).quick(&[0.25, 0.5, 1.0, 2.0]),
-                        p("fullness", "Fullness", Key::F, Number).range(0.4, 1.3),
-                        p("angle_deg", "Angle", Key::A, Angle).range(45.0, 145.0).quick(&[60.0, 90.0, 120.0]),
-                        len("length", "Length", Key::L, 1.0, 12.0).quick(&[2.0, 5.0, 10.0]),
-                    ]),
-                }
-                ("blend_sample", "G2 Blend", "A blend surface on its own, between two planes.", "Create Blend", params)
+            T::Revolve => {
+                let at = |id, label, key| len(id, label, key, -HUGE, HUGE);
+                let params = vec![
+                    p("angle_deg", "Angle", Key::D, Angle).range(-360.0, 360.0).quick(&[90.0, 180.0, 270.0, 360.0]),
+                    p("axis", "Axis", Key::A, Choice(&["X", "Y", "Z"])),
+                    p("solid", "Close ends", Key::E, Toggle).help("Closed curves only, if it does not go all around"),
+                    at("px", "Through X", Key::X),
+                    at("py", "Through Y", Key::Y),
+                    at("pz", "Through Z", Key::Z),
+                ];
+                ("revolve", "Revolve", "Select a curve. It turns around the axis.", "Revolve", params)
             }
-            T::Revolve => (
-                "revolve",
-                "Turned Shape",
-                "Turns a stepped profile. For your own, use Revolve in a sketch.",
-                "Create Shape",
+            T::TrimCurve => ("trim", "Trim", "Point at the piece to cut off and click. Curves that cross it are the limits.", "Trim", vec![]),
+            T::ExtendCurve => (
+                "extend",
+                "Extend",
+                "Select an open curve.",
+                "Extend",
                 vec![
-                    len("base_r", "Base radius", Key::B, 0.4, 8.0).quick(&[1.0, 2.0, 4.0]),
-                    len("neck_r", "Neck radius", Key::N, 0.2, (now.rev_base_r * 0.95).clamp(0.2, 8.0)),
-                    len("h", "Height", Key::H, 0.8, 12.0).quick(&[1.0, 2.0, 5.0, 10.0]),
-                    p("sweep_deg", "Angle", Key::A, Angle).range(45.0, 360.0).quick(&[90.0, 180.0, 270.0, 360.0]),
+                    len("length", "Length", Key::D, TINY, HUGE).quick(&[0.5, 1.0, 2.0, 5.0]),
+                    p("shape", "Shape", Key::S, Choice(&["Natural", "Line", "Arc"])).help("How it goes on"),
+                    p("end", "At", Key::E, Choice(&["End", "Start", "Both"])),
                 ],
             ),
+            T::RoundCurves => {
+                let mut params = vec![
+                    len("radius", "Radius", Key::R, TINY, HUGE).quick(&[0.1, 0.25, 0.5, 1.0]),
+                    p("section", "Shape", Key::S, Choice(&["Arc", "G2"])).help("G2 also keeps the curvature even"),
+                ];
+                if self.create_ids(tool).len() == 2 {
+                    params.push(p("join", "Join", Key::J, Toggle).help("Makes one curve of them"));
+                }
+                ("round", "Round Corners", "Select a curve with corners, or two curves that meet.", "Round", params)
+            }
             T::ClassA => (
                 "class_a",
                 "Class-A Pair",
@@ -513,36 +430,11 @@ impl StudioApp {
                     p("fair", "Smooth", Key::S, Toggle).help("Evens out the second surface"),
                 ],
             ),
-            T::Subd => {
-                let mut params = vec![
-                    p("topo", "Cage", Key::T, Choice(&["Pyramids", "Cube"])),
-                    p("levels", "Levels", Key::L, Count).range(0.0, 2.0),
-                    p("polynomial", "STEP-ready", Key::S, Toggle).help("Plain patches that STEP can hold, instead of exact ones"),
-                ];
-                if now.subd_topo != "cube" {
-                    params.insert(1, p("valence", "Sides", Key::N, Count).range(3.0, 8.0));
-                }
-                ("subd", "SubD Cage", "A smooth body from a coarse cage.", "Create SubD", params)
-            }
-            T::Sdf => {
-                let mut params = vec![
-                    len("size", "Size", Key::D, 0.7, 3.0).quick(&[1.0, 1.5, 2.0, 3.0]),
-                    p("mode", "Shape", Key::T, Choice(&["Sharp", "Gyroid"])),
-                    p("res", "Fineness", Key::F, Count).range(16.0, 48.0).help("Higher takes longer"),
-                ];
-                if now.sdf_mode != "gyroid" {
-                    params.push(p("blend_k", "Softness", Key::S, Number).range(0.0, 0.45));
-                }
-                ("sdf", "Field Mesh", "A mesh from a distance field.", "Create Mesh", params)
-            }
             T::Mirror => {
-                let mut params = vec![
+                let params = vec![
                     p("plane", "Plane", Key::P, Choice(&["YZ", "XZ", "XY"])).help("Through the origin"),
                     p("keep_original", "Keep both", Key::K, Toggle),
                 ];
-                if now.mirror_keep {
-                    params.push(p("union", "Join", Key::J, Toggle).help("Joins both halves into one solid"));
-                }
                 ("mirror", "Mirror", "Mirrors the selected bodies. Ctrl+click adds more.", "Mirror", params)
             }
             T::Array => {
@@ -566,20 +458,6 @@ impl StudioApp {
                 }
                 ("pattern", "Pattern", "Repeats the selected bodies. Ctrl+click adds more.", "Create Pattern", params)
             }
-            T::PlaneCut => {
-                let middle = now.cut_pos.is_none();
-                let mut params = vec![
-                    p("axis", "Across", Key::A, Choice(&["X", "Y", "Z"])).help("The direction that the cut stands on"),
-                    Param::toggle("middle", "In the middle", Key::M, middle).help("Stays in the middle if the body changes"),
-                    p("keep", "Keep", Key::K, Choice(&["Both", "−", "+"])),
-                ];
-                // An old cut in the middle has no number to show.
-                if !(middle && self.tool_feature.is_some()) {
-                    let pos = Param::new("pos", "Position", Key::D, Length, self.cut_position());
-                    params.insert(1, pos.range(-1000.0, 1000.0));
-                }
-                ("plane_cut", "Split", "Cuts the first selected body. Drag the yellow dot.", "Split", params)
-            }
             T::Thicken => (
                 "thicken",
                 "Thicken",
@@ -587,35 +465,6 @@ impl StudioApp {
                 "Thicken",
                 vec![len("thickness", "Thickness", Key::D, 0.03, 3.0).quick(&[0.1, 0.2, 0.5, 1.0])],
             ),
-            T::HoleWizard => {
-                let wider = (now.hole_diameter + 0.12).clamp(0.12, 24.0);
-                let size = Choice(&["Own", "M4", "M6", "M8", "M10"]);
-                let mut params = vec![
-                    len("diameter", "Bore Ø", Key::D, 0.08, 20.0).quick(&[0.25, 0.5, 1.0, 2.0]),
-                    p("hole_type", "Type", Key::H, Choice(&["Plain", "Counterbore", "Countersink"])),
-                    Param::new("size_of", "Screw", Key::S, size, now.screw() as f64),
-                    p("through_all", "All through", Key::T, Toggle),
-                ];
-                if !now.hole_through_all {
-                    params.push(len("depth", "Depth", Key::E, 0.05, 50.0).quick(&[0.5, 1.0, 2.0, 5.0]));
-                }
-                match now.hole_type.as_str() {
-                    "counterbore" => params.extend([
-                        len("cbore_diameter", "Head Ø", Key::B, wider, 24.0),
-                        len("cbore_depth", "Head depth", Key::N, 0.03, 20.0),
-                    ]),
-                    "countersink" => params.extend([
-                        len("csink_diameter", "Head Ø", Key::B, wider, 24.0),
-                        p("csink_angle_deg", "Head angle", Key::A, Angle).range(30.0, 150.0).quick(&[82.0, 90.0, 100.0]),
-                    ]),
-                    _ => {}
-                }
-                params.extend([
-                    len("offset_u", "Across", Key::U, -1000.0, 1000.0).quick(&[0.0]).help("From the middle of the face"),
-                    len("offset_v", "Along", Key::V, -1000.0, 1000.0).quick(&[0.0]).help("From the middle of the face"),
-                ]);
-                ("hole", "Hole", "Click a flat face to put the hole there.", "Drill Hole", params)
-            }
             _ => return None,
         };
         if tool.is_curve() {
@@ -665,16 +514,6 @@ impl StudioApp {
                 }
             }
             "type" if tool == CreateTool::Array => p.array_radial = v < 0.5,
-            "size_of" => {
-                if let Some((_, [bore, head, depth, sink])) = (v as usize).checked_sub(1).and_then(|i| SCREWS.get(i)) {
-                    (p.hole_diameter, p.hole_cbore_d, p.hole_cbore_depth, p.hole_csink_d) = (*bore, *head, *depth, *sink);
-                }
-            }
-            "middle" => {
-                let here = self.cut_position();
-                self.params.cut_pos = (v < 0.5).then_some(here);
-            }
-            "pos" => p.cut_pos = Some(v),
             _ => {
                 // A new sphere goes on lying where it was put.
                 if tool == CreateTool::Sphere && id == "r" && self.tool_feature.is_none() {
@@ -688,9 +527,6 @@ impl StudioApp {
                 }
                 if matches!(id, "x" | "y" | "z") {
                     self.place_on_canvas = false;
-                }
-                if tool == CreateTool::PlaneCut && id == "axis" {
-                    self.params.cut_pos = None;
                 }
             }
         }
@@ -721,21 +557,15 @@ impl StudioApp {
             CreateTool::Sweep => "sweep",
             CreateTool::Square => "square_patch",
             CreateTool::Xnurbs => "xnurbs_patch",
-            CreateTool::G2Fillet => match p.g2_mode.as_str() {
-                "setback" => "create_setback_blend",
-                "boss" => "create_fillet_boss",
-                _ => "create_g2_fillet",
-            },
-            CreateTool::Revolve => "create_revolve",
+            CreateTool::Revolve => "revolve_curve",
             CreateTool::ClassA => "create_class_a",
-            CreateTool::Subd => "create_subd",
-            CreateTool::Sdf => "create_sdf",
             CreateTool::Mirror => "mirror",
             CreateTool::Array if p.array_radial => "array_radial",
             CreateTool::Array => "array_linear",
-            CreateTool::PlaneCut => "plane_cut",
             CreateTool::Thicken => "thicken",
-            CreateTool::HoleWizard => "hole_wizard",
+            CreateTool::TrimCurve => return self.trim_json(),
+            CreateTool::ExtendCurve => "extend_curve",
+            CreateTool::RoundCurves => "round_curves",
             _ if tool.is_curve() => "create_curve",
             _ => return None,
         };
@@ -751,7 +581,7 @@ impl StudioApp {
         for o in self.create_spec(tool)?.params {
             let value = match (o.kind, words.slot(tool, o.id)) {
                 _ if o.id == "len" && self.is_by_points() => continue,
-                _ if DIALOG_ONLY.contains(&o.id) || (o.id == "pos" && p.cut_pos.is_none()) => continue,
+                _ if DIALOG_ONLY.contains(&o.id) => continue,
                 (_, Some(Slot::Word(word, _))) => format!("{word:?}"),
                 (Kind::Toggle, _) => (o.value > 0.5).to_string(),
                 (Kind::Count, _) => format!("{:.0}", o.value),
@@ -769,11 +599,7 @@ impl StudioApp {
         }
         if let Some(old) = self.changed_json() {
             // What the dialog does not show stays as it was: bodies, faces, planes.
-            let replaced = |name: &str| match tool {
-                _ if tool.is_curve() => matches!(name, "ox" | "oy" | "oz"),
-                CreateTool::PlaneCut => name == "pos",
-                _ => false,
-            };
+            let replaced = |name: &str| tool.is_curve() && matches!(name, "ox" | "oy" | "oz");
             for (name, value) in json_fields(&old) {
                 if !replaced(name) && fields.iter().all(|f| f.0 != name) {
                     fields.push((name.into(), value.into()));
@@ -781,12 +607,7 @@ impl StudioApp {
             }
         } else {
             match tool {
-                CreateTool::HoleWizard => {
-                    let (id, face, ..) = self.active_hole_frame()?;
-                    add("id", id.to_string());
-                    add("face_index", face.to_string());
-                }
-                CreateTool::PlaneCut | CreateTool::Thicken => add("id", ids[0].to_string()),
+                CreateTool::Thicken | CreateTool::Revolve | CreateTool::ExtendCurve => add("id", ids[0].to_string()),
                 _ if tool.needs_body() || tool.uses_curves() => add("ids", Self::ids_json(&ids)),
                 _ => {}
             }
@@ -814,14 +635,6 @@ impl StudioApp {
         let (mut standard, op) = (ToolParams::default(), json_str(json, "op", ""));
         let from = &mut self.params;
         from.array_radial = op == "array_radial";
-        from.g2_mode = match op.as_str() {
-            "create_setback_blend" => "setback",
-            "create_fillet_boss" => "boss",
-            _ => "g2",
-        }
-        .into();
-        from.loft_solid = op == "loft_solid";
-        from.cut_pos = json_find_val(json, "pos").map(|_| json_f64(json, "pos", 0.0));
         // Twice, because some options only exist once others are set.
         for _ in 0..2 {
             for o in self.create_spec(tool).into_iter().flat_map(|s| s.params) {
@@ -832,7 +645,7 @@ impl StudioApp {
                     id => id,
                 };
                 // The name of the command says these.
-                if o.id == "type" || op == "loft_solid" {
+                if o.id == "type" {
                     continue;
                 }
                 if json_find_val(json, name).is_none() {
@@ -856,17 +669,11 @@ impl StudioApp {
         let ids = self.create_ids(tool);
         let many = |n: usize, one: &str| format!("Selected: {n} {one}{}", if n == 1 { "" } else { "s" });
         let text = match tool {
-            CreateTool::HoleWizard if self.tool_feature.is_some() => {
-                ids.first().map_or_else(String::new, |id| format!("On body #{id}"))
-            }
-            CreateTool::HoleWizard => match self.active_hole_frame() {
-                Some((id, face, ..)) => format!("On body #{id}, face #{face}"),
-                None => "No flat face to drill into".into(),
-            },
             _ if tool.uses_curves() => many(ids.len(), "curve"),
+            _ if tool.changes_curves() => many(ids.len(), "curve"),
             _ if tool.needs_body() && ids.is_empty() => "Select a body first".into(),
             CreateTool::Mirror | CreateTool::Array => many(ids.len(), "body").replace("bodys", "bodies"),
-            CreateTool::PlaneCut | CreateTool::Thicken => format!("On body #{}", ids[0]),
+            CreateTool::Thicken => format!("On body #{}", ids[0]),
             _ => return,
         };
         let color = if ids.is_empty() { GOLD } else { TEAL };
@@ -911,11 +718,6 @@ impl StudioApp {
                 out("h", at + up(p.cyl_h), DVec3::Z),
             ],
             CreateTool::Sphere => vec![out("r", at + DVec3::X * p.sph_r, DVec3::X)],
-            CreateTool::Revolve => vec![
-                out("base_r", at + DVec3::X * p.rev_base_r + up(p.rev_h * 0.11), DVec3::X),
-                out("neck_r", at + DVec3::X * p.rev_neck_r + up(p.rev_h * 0.5), DVec3::X),
-                out("h", at + up(p.rev_h), DVec3::Z),
-            ],
             CreateTool::CurveSpline => vec![wide("len", u * (p.curve_len * 0.5))],
             CreateTool::CurveCircle => vec![out("r", at + u * p.curve_r, u)],
             CreateTool::CurveSlot => vec![wide("len", u * (p.curve_len * 0.5)), wide("w", v * (p.curve_w * 0.5))],
@@ -930,10 +732,6 @@ impl StudioApp {
                 "line" => vec![wide("len", u * (p.curve_len * 0.5))],
                 _ => vec![wide("w", u * (p.rect_w * 0.5)), wide("h", v * (p.rect_h * 0.5))],
             },
-            CreateTool::PlaneCut if !self.create_ids(tool).is_empty() => {
-                let (centre, dir) = self.cut_plane();
-                vec![out("pos", centre, dir)]
-            }
             CreateTool::Array if !p.array_radial && !self.create_ids(tool).is_empty() => {
                 let c = self.compute_selection_pivot(&self.create_ids(tool));
                 let step = [("dx", DVec3::X, p.array_step), ("dy", DVec3::Y, p.array_dy), ("dz", DVec3::Z, p.array_dz)];
@@ -948,28 +746,52 @@ impl StudioApp {
                 }
                 handles
             }
-            // A drilled body no longer has the face that the hole was put on.
-            CreateTool::HoleWizard if self.tool_feature.is_none() => {
-                let Some((_, _, at, u, _, normal, _)) = self.active_hole_frame() else { return Vec::new() };
-                let mut handles = vec![Handle::along("diameter", at + u * (p.hole_diameter * 0.5), u, 2.0)];
-                if !p.hole_through_all {
-                    handles.push(Handle { foot: Some(at), ..out("depth", at - normal * p.hole_depth, -normal) });
-                }
-                handles
-            }
             _ => Vec::new(),
         }
     }
 
-    /// A point on the plane of the cut, and the direction it stands on.
-    pub fn cut_plane(&self) -> (DVec3, DVec3) {
-        let c = self.compute_selection_pivot(&self.create_ids(CreateTool::PlaneCut));
-        let pos = self.cut_position();
-        match self.params.plane_cut_axis.as_str() {
-            "y" => (DVec3::new(c.x, pos, c.z), DVec3::Y),
-            "z" => (DVec3::new(c.x, c.y, pos), DVec3::Z),
-            _ => (DVec3::new(pos, c.y, c.z), DVec3::X),
+    /// The place on a curve that the cursor is at, from 0 to 1.
+    fn curve_under(&self, rect: Rect, pos: Pos2) -> Option<(u64, f64)> {
+        let id = pick_curve_body(&self.doc, &self.last_vp, rect, pos)?;
+        let BodyKind::Curve3D { curve, .. } = &self.doc.bodies.iter().find(|b| b.id == id)?.kind else { return None };
+        let (from, to) = curve.domain();
+        let far = |t: f64| {
+            let p = curve.evaluate(from + (to - from) * t).point;
+            project_to_screen(p, &self.last_vp, rect).map_or(f32::INFINITY, |(at, _)| at.distance(pos))
+        };
+        let steps = 40 * curve.control_points_hom().len().max(8);
+        let at = (0..=steps).map(|i| i as f64 / steps as f64).min_by(|a, b| far(*a).total_cmp(&far(*b)))?;
+        Some((id, at))
+    }
+
+    /// Cuts off the piece of a curve that the cursor points at. All other visible curves limit it.
+    fn trim_json(&self) -> Option<(Vec<u64>, String)> {
+        let (id, at) = self.params.trim_at?;
+        let is_curve = |b: &&SceneBody| matches!(b.kind, BodyKind::Curve3D { .. }) && self.doc.shown(b);
+        let by: Vec<u64> = self.doc.bodies.iter().filter(is_curve).map(|b| b.id).filter(|b| *b != id).collect();
+        let json = format!(r#"{{"op":"trim_curve","id":{id},"by":{},"t":{at:.6}}}"#, Self::ids_json(&by));
+        Some((vec![id], json))
+    }
+
+    /// Shows what would be cut off under the cursor, and cuts it with a click. Goes on until Esc.
+    pub fn trim_with_pointer(&mut self, ctx: &egui::Context, rect: Rect, resp: &egui::Response, pos: Pos2) -> bool {
+        if resp.dragged() || !resp.hovered() {
+            return false;
         }
+        ctx.set_cursor_icon(CursorIcon::Crosshair);
+        // Where the preview hides the curve it is still found, so that it does not flicker.
+        self.params.trim_at = self.curve_under(rect, pos);
+        if resp.clicked_by(egui::PointerButton::Primary) {
+            match self.trim_json() {
+                Some((_, json)) => {
+                    self.exec_cmd(&json, false);
+                    self.params.trim_at = None;
+                }
+                None => self.set_toast("Point at a curve", true),
+            }
+            return true;
+        }
+        false
     }
 
     /// The point that the cursor means: a corner or middle nearby, a surface, or else the floor.
@@ -983,7 +805,7 @@ impl StudioApp {
         if let Some(p) = pick_surface_point(&self.doc, &self.cam, rect, pos) {
             let round = |v: f64| (v * 1e3).round() / 1e3;
             let pos = DVec3::new(round(p.x), round(p.y), round(p.z));
-            return Some(MeasurePoint { pos, kind: MeasureSnapKind::Surface, body_id: None });
+            return Some(MeasurePoint { pos, kind: MeasureSnapKind::Surface });
         }
         let (o, u, v, n) =
             self.cplane.as_ref().map_or((DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z), |c| (c.origin, c.u, c.v, c.n));
@@ -995,7 +817,7 @@ impl StudioApp {
                 let d = d.dot(axis);
                 if snap.snap_grid { snap.quantize_linear(d, false) } else { d }
             });
-            MeasurePoint { pos: o + u * a + v * b, kind: MeasureSnapKind::Grid, body_id: None }
+            MeasurePoint { pos: o + u * a + v * b, kind: MeasureSnapKind::Grid }
         })
     }
 
@@ -1039,7 +861,7 @@ mod tests {
     use crate::live_command::can_reopen;
     use eframe::egui::{Event, PointerButton};
 
-    const TOOLS: [CreateTool; 20] = [
+    const TOOLS: [CreateTool; 17] = [
         CreateTool::CurveSpline,
         CreateTool::CurveCircle,
         CreateTool::CurveSlot,
@@ -1051,15 +873,12 @@ mod tests {
         CreateTool::Sweep,
         CreateTool::Square,
         CreateTool::Xnurbs,
-        CreateTool::G2Fillet,
-        CreateTool::Revolve,
         CreateTool::ClassA,
-        CreateTool::Subd,
-        CreateTool::Sdf,
         CreateTool::Mirror,
         CreateTool::Array,
-        CreateTool::PlaneCut,
-        CreateTool::HoleWizard,
+        CreateTool::Revolve,
+        CreateTool::ExtendCurve,
+        CreateTool::RoundCurves,
     ];
 
     /// A box beside the origin, selected.
@@ -1068,6 +887,24 @@ mod tests {
         app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false);
         app.exec_cmd(r#"{"op":"create_box","w":4,"d":4,"h":3,"x":6,"y":1,"z":0}"#, false);
         app.selected_ids = vec![app.doc.bodies[0].id];
+        app
+    }
+
+    /// The box, and what the tool works on is selected.
+    fn with_things_for(tool: CreateTool) -> StudioApp {
+        let mut app = with_box();
+        let line = |a: [f64; 3], b: [f64; 3]| format!(r#"{{"op":"create_curve","kind":"polyline","points3":{:?}}}"#, [a, b].concat());
+        let [a, b, c, d] = [[0.0, 0.0, 0.0], [4.0, 0.0, 1.0], [4.0, 3.0, 0.0], [0.0, 3.0, 1.0]];
+        let curves = match tool {
+            CreateTool::Loft => [0.0, 2.0].map(|z| format!(r#"{{"op":"create_curve","kind":"circle","r":1,"oz":{z}}}"#)).to_vec(),
+            CreateTool::Sweep => vec![line(a, b), r#"{"op":"create_curve","kind":"circle","r":0.3}"#.to_owned()],
+            CreateTool::Square => vec![line(a, b), line(d, c), line(a, d), line(b, c)],
+            CreateTool::Revolve => vec![line([1.0, 0.0, 0.0], [2.0, 0.0, 3.0])],
+            CreateTool::ExtendCurve => vec![line(a, b)],
+            CreateTool::RoundCurves => vec![r#"{"op":"create_curve","kind":"rect","w":4,"h":3}"#.to_owned()],
+            _ => return app,
+        };
+        app.selected_ids = curves.iter().map(|json| { app.exec_cmd(json, false); app.doc.bodies.last().unwrap().id }).collect();
         app
     }
 
@@ -1087,18 +924,9 @@ mod tests {
         let each = |id, n: usize| (0..n).map(|i| vec![(id, i as f64)]).collect();
         match tool {
             CreateTool::CurveLine => each("kind", 6),
-            CreateTool::G2Fillet => each("type", 3),
             CreateTool::Array => each("type", 2),
-            CreateTool::Subd => each("topo", 2),
-            CreateTool::Sdf => each("mode", 2),
             CreateTool::Mirror => each("keep_original", 2),
             CreateTool::Loft => each("solid", 2),
-            CreateTool::PlaneCut => vec![vec![("middle", 1.0)], vec![("middle", 0.0), ("pos", 6.5)]],
-            CreateTool::HoleWizard => vec![
-                vec![],
-                vec![("hole_type", 1.0), ("through_all", 1.0)],
-                vec![("hole_type", 2.0), ("depth", 1.5)],
-            ],
             _ => vec![vec![]],
         }
     }
@@ -1107,7 +935,7 @@ mod tests {
     fn every_creation_tool_runs_and_opens_again_with_its_values() {
         for tool in TOOLS {
             for variant in variants(tool) {
-                let mut app = with_box();
+                let mut app = with_things_for(tool);
                 app.open_tool(tool);
                 app.set_command_value("place", 0.0);
                 for (id, v) in &variant {
@@ -1118,7 +946,7 @@ mod tests {
                     assert_eq!(spec.params.iter().filter(|q| q.key == p.key).count(), 1, "{} {:?}", spec.tool, p.key);
                     assert!(p.quick.iter().all(|q| p.clamp(*q) == *q), "{} {}", spec.tool, p.id);
                     // Other values than the standard ones.
-                    if matches!(p.kind, Kind::Length | Kind::Number | Kind::Angle) && p.id != "pos" {
+                    if matches!(p.kind, Kind::Length | Kind::Number | Kind::Angle) {
                         app.set_command_value(p.id, p.clamp(p.value - 0.05));
                     }
                 }
@@ -1129,7 +957,7 @@ mod tests {
                 assert_eq!(app.doc.features.len(), steps + 1);
                 let step = app.doc.features.last().unwrap();
                 assert!(can_reopen(step), "{tool:?}");
-                let (step, json) = (step.id, step.recipe.to_command_json().unwrap());
+                let (step, json) = (step.id, step.recipe.command().map(str::to_owned).unwrap());
                 let shape = shapes(&app);
 
                 // Something else in between must not matter.
@@ -1139,9 +967,8 @@ mod tests {
                 assert_eq!(app.create_tool, Some(tool));
                 for (id, v) in before {
                     let now = app.live_spec().unwrap().params.iter().find(|p| p.id == id).map(|p| p.value);
-                    // An unchanged cut in the middle has no number.
                     assert!(
-                        id == "place" || now.map_or(id == "pos", |now| (now - v).abs() < 1e-5),
+                        id == "place" || now.is_some_and(|now| (now - v).abs() < 1e-5),
                         "{tool:?} {id}: {v} {now:?}"
                     );
                 }
@@ -1160,7 +987,7 @@ mod tests {
     fn every_option_of_a_creation_tool_can_be_set() {
         for tool in TOOLS {
             for variant in variants(tool) {
-                let mut app = with_box();
+                let mut app = with_things_for(tool);
                 app.open_tool(tool);
                 app.set_command_value("place", 0.0);
                 for (id, v) in variant {
@@ -1282,7 +1109,7 @@ mod tests {
         app.set_command_value("count", 4.0);
         app.confirm_live_command();
         assert!(!app.toast_err, "{}", app.toast);
-        let json = app.doc.features.last().unwrap().recipe.to_command_json().unwrap();
+        let json = app.doc.features.last().unwrap().recipe.command().map(str::to_owned).unwrap();
         assert_eq!((json_f64(&json, "cx", 0.0), json_f64(&json, "count", 0.0)), (2.5, 4.0));
         assert_eq!(json_fields(r#"{"a":"x,}y", "b":[1,{"c":2}] ,"d":-1.5}"#), [("a", r#""x,}y""#), ("b", r#"[1,{"c":2}]"#), ("d", "-1.5")]);
     }

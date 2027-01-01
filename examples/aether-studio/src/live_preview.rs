@@ -156,7 +156,7 @@ fn build(mut doc: StudioDoc, formulas: &FormulaSheetState, request: &Request) ->
     };
     let old_edges: HashSet<_> = before
         .iter()
-        .flat_map(|b| b.cache.edge_lines.iter().chain(&b.cache.tangent_edge_lines))
+        .flat_map(|b| b.cache.edge_lines.iter().chain(&b.cache.seam_lines))
         .map(edge_key)
         .collect();
     let mut ghost = Ghost {
@@ -182,7 +182,7 @@ fn build(mut doc: StudioDoc, formulas: &FormulaSheetState, request: &Request) ->
         let fresh: Vec<_> = cache
             .edge_lines
             .iter()
-            .chain(&cache.tangent_edge_lines)
+            .chain(&cache.seam_lines)
             .filter(|e| !old_edges.contains(&edge_key(e)))
             .copied()
             .collect();

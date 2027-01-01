@@ -9,7 +9,7 @@ use kernel_geom::{
 };
 use kernel_math::{DVec2, DVec3, DVec4, IntervalBox3, bspline_basis_derivs_stack, find_knot_span};
 
-use crate::rolling_ball::FilletError;
+use crate::error::FilletError;
 
 /// Accuracy a blend is refined to, and the limit on its size.
 #[derive(Debug, Clone, Copy)]
@@ -564,6 +564,84 @@ pub(crate) struct Joint<'a> {
     pub continuity: Continuity,
 }
 
+/// Where two line segments cross, as shares of both.
+fn crossing(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Option<(f64, f64)> {
+    let (r, s, q) = (b - a, d - c, c - a);
+    let cross = |x: DVec2, y: DVec2| x.x * y.y - x.y * y.x;
+    let det = cross(r, s);
+    if det.abs() < 1e-300 {
+        return None;
+    }
+    let (t, u) = (cross(q, s) / det, cross(q, r) / det);
+    // With one end of each segment, so that a crossing at a corner counts once.
+    ((0.0..1.0).contains(&t) && (0.0..1.0).contains(&u)).then_some((t, u))
+}
+
+/// Cuts a counter-clockwise loop along a path and keeps the parts on its left. `None` if the path
+/// does not cross it.
+fn cut_loop(rim: &[DVec2], path: &[DVec2]) -> Option<Vec<Vec<DVec2>>> {
+    struct Hit {
+        rim: f64,
+        path: f64,
+        point: DVec2,
+        /// Whether the rim goes from the left of the path to the right.
+        leaves: bool,
+    }
+    let n = rim.len();
+    let mut hits = Vec::new();
+    for i in 0..n {
+        let (a, b) = (rim[i], rim[(i + 1) % n]);
+        for (k, w) in path.windows(2).enumerate() {
+            if let Some((t, u)) = crossing(a, b, w[0], w[1]) {
+                let (r, s) = (b - a, w[1] - w[0]);
+                let leaves = s.x * r.y - s.y * r.x < 0.0;
+                hits.push(Hit { rim: i as f64 + t, path: k as f64 + u, point: a + r * t, leaves });
+            }
+        }
+    }
+    if hits.is_empty() || !hits.len().is_multiple_of(2) {
+        return None;
+    }
+    hits.sort_by(|a, b| a.path.total_cmp(&b.path));
+    // Along the path, each part inside the loop goes from a crossing where the rim leaves the left
+    // side to the next one, where it comes back.
+    if hits.chunks(2).any(|h| h[0].leaves == h[1].leaves) {
+        return None;
+    }
+    let mut open: Vec<usize> = (0..hits.len()).filter(|k| !hits[*k].leaves).collect();
+    let mut loops = Vec::new();
+    while let Some(first) = open.pop() {
+        let mut points = Vec::new();
+        let mut at = first;
+        loop {
+            // Along the rim to the next crossing, which leaves the left side.
+            let ahead = |k: usize| (hits[k].rim - hits[at].rim).rem_euclid(n as f64);
+            let next = (0..hits.len()).filter(|k| *k != at).min_by(|a, b| ahead(*a).total_cmp(&ahead(*b)))?;
+            if !hits[next].leaves {
+                return None;
+            }
+            points.push(hits[at].point);
+            let corners = (ahead(next) + hits[at].rim.fract()).floor() as usize;
+            points.extend((1..=corners).map(|k| rim[(hits[at].rim as usize + k) % n]));
+            points.push(hits[next].point);
+            // Along the path to where the rim comes back.
+            let back = if next % 2 == 0 { next + 1 } else { next - 1 };
+            let (from, to) = (hits[next].path, hits[back].path);
+            let between: Vec<DVec2> =
+                (0..path.len()).filter(|k| (*k as f64) > from.min(to) && (*k as f64) < from.max(to)).map(|k| path[k]).collect();
+            if from < to { points.extend(between) } else { points.extend(between.iter().rev()) }
+            at = back;
+            if at == first {
+                break;
+            }
+            open.retain(|k| *k != at);
+        }
+        points.dedup_by(|a, b| (*a - *b).length() < 1e-12);
+        loops.push(points);
+    }
+    Some(loops)
+}
+
 /// A blend's contact curve on one of the surfaces it joins.
 #[derive(Debug, Clone)]
 pub struct BlendRail {
@@ -623,6 +701,68 @@ impl BlendRail {
             max_distance,
             max_orthogonality_err: 0.0,
         }
+    }
+
+    /// Cuts a face that can have trims already along the rail. What is left can be several faces.
+    pub fn trim_face(&self, face: &TrimmedNurbsSurface) -> Result<Vec<TrimmedNurbsSurface>, FilletError> {
+        let kept = self.trim(&face.surface);
+        if face.is_whole() {
+            return kept.map(|t| vec![t]);
+        }
+        let host = Host::new(&face.surface);
+        let (u, v) = (face.surface.domain_u(), face.surface.domain_v());
+        let (lo, hi) = (DVec2::new(u.0, v.0), DVec2::new(u.1, v.1));
+        let mut path = vec![self.uv[0]];
+        for q in &self.uv[1..] {
+            path.push(host.nearest_copy(path[path.len() - 1], *q));
+        }
+        if self.is_closed {
+            let kept = kept?;
+            if !path.iter().all(|p| face.contains_uv(p.x, p.y)) {
+                return Err(FilletError::RailDoesNotDivideSurface);
+            }
+            let (mut out, holes) = if kept.inner_loops.is_empty() {
+                (kept, face.inner_loops.clone())
+            } else {
+                (face.clone(), kept.inner_loops)
+            };
+            for h in holes {
+                if out.contains_uv(h.points_uv[0].x, h.points_uv[0].y) {
+                    out.add_hole_loop(h)?;
+                }
+            }
+            return Ok(vec![out]);
+        }
+        // Keep the part on the left of the path, and let it cross the border of the surface.
+        if self.blend_on_left {
+            path.reverse();
+        }
+        let n = path.len();
+        let past = |end: DVec2, before: DVec2| {
+            let d = end - before;
+            let end = snap_to_edge(end, lo, hi).unwrap_or(end);
+            end + d * (1e-6 * (hi - lo).length() / d.length().max(1e-300))
+        };
+        (path[0], path[n - 1]) = (past(path[0], path[1]), past(path[n - 1], path[n - 2]));
+        let cut = cut_loop(&face.outer_loop.points_uv, &path).ok_or(FilletError::RailDoesNotDivideSurface)?;
+        let mut faces = Vec::new();
+        for outer in cut {
+            let rim = TrimLoop2D::new(outer, true)?;
+            faces.push(TrimmedNurbsSurface::with_trim_loops(face.surface.clone(), rim, Vec::new())?);
+        }
+        for hole in &face.inner_loops {
+            let p = &hole.points_uv;
+            let crossed = (0..p.len()).any(|i| {
+                path.windows(2).any(|w| crossing(p[i], p[(i + 1) % p.len()], w[0], w[1]).is_some())
+            });
+            if crossed {
+                return Err(FilletError::RailDoesNotDivideSurface);
+            }
+            if let Some(f) = faces.iter_mut().find(|f| f.contains_uv(p[0].x, p[0].y)) {
+                f.add_hole_loop(hole.clone())?;
+            }
+        }
+        Ok(faces)
     }
 
     /// Alias **Auto Trim**: cuts `surface` along the rail and drops the part under the blend.

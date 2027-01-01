@@ -1,20 +1,19 @@
 //! Multi-Variant Design Configurations & Part Families Table Engine
 //! (`#![forbid(unsafe_code)]`, pure Rust).
 //!
-//! Enables SolidWorks/Onshape-style multi-configuration mechanical part families driven by:
+//! Enables several configurations of a part driven by:
 //! - Per-configuration `fx` symbolic formula expression overrides (`formula_overrides`)
 //! - Per-configuration parametric feature suppression matrices (`suppressed_features`)
-//! - Live persistent-TNP rebuilds, exact volume/mass comparison across all variants,
+//! - Live rebuilds, volume/mass comparison across all variants,
 //!   spreadsheet-compatible CSV import/export, and batch STEP AP242 / binary STL export.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use kernel_io::{export_brep_solid_step, export_mesh_stl_binary, export_trimmed_brep_step};
 use kernel_mesh::compute_mass_properties;
 
-use crate::document::{BodyKind, StudioDoc};
+use crate::document::StudioDoc;
 use crate::features::ParametricFeature;
 use crate::workbenches::{FormulaRow, FormulaSheetState};
 
@@ -52,7 +51,7 @@ pub struct PartConfiguration {
     pub formula_overrides: BTreeMap<String, String>,
     /// Per-feature suppression overrides keyed by `ParametricFeature::id` (`true` = suppressed).
     pub suppressed_features: BTreeMap<u64, bool>,
-    /// Cached exact solid volume (model cubic units) computed on last activation / Evaluate All.
+    /// Cached volume (model cubic units) computed on last activation / Evaluate All.
     pub cached_volume: Option<f64>,
     /// Cached mass in grams (`volume * density_g_cm3`).
     pub cached_mass_g: Option<f64>,
@@ -130,23 +129,10 @@ impl ConfigurationTableState {
         self.configs.iter().find(|c| c.id == self.active_id)
     }
 
-    #[allow(dead_code)]
-    pub fn active_config_mut(&mut self) -> Option<&mut PartConfiguration> {
-        let aid = self.active_id;
-        self.configs.iter_mut().find(|c| c.id == aid)
-    }
-
     pub fn active_name(&self) -> &str {
         self.active_config()
             .map(|c| c.name.as_str())
             .unwrap_or("Default")
-    }
-
-    #[allow(dead_code)]
-    pub fn active_part_number(&self) -> &str {
-        self.active_config()
-            .map(|c| c.part_number.as_str())
-            .unwrap_or("AETH-100-STD")
     }
 
     /// Snapshots any formula variable currently present in `formulas` that isn't yet tracked in `base_formulas`.
@@ -237,7 +223,7 @@ impl ConfigurationTableState {
     }
 
     /// Activates `cfg_id`, applies its `fx` formula overrides & feature suppression matrix,
-    /// rebuilds the parametric feature tree using Persistent Topological Naming (`ProvenanceDag`),
+    /// rebuilds the parametric feature tree,
     /// and caches exact mass/volume metrics.
     pub fn apply_to_workspace(
         &mut self,
@@ -290,7 +276,7 @@ impl ConfigurationTableState {
             }
         }
 
-        // 3. Deterministically rebuild parametric feature tree with 4-tier Persistent TNP!
+        // 3. Deterministically rebuild history.
         let (ok_cnt, err_cnt) = doc.rebuild_features(formulas);
         let vol = compute_scene_total_volume(doc);
         let mass_g = vol * self.density_g_cm3;
@@ -340,7 +326,6 @@ impl ConfigurationTableState {
     /// scaling numeric baseline `fx` parameters cleanly.
     pub fn generate_three_size_family(
         &mut self,
-        doc: &StudioDoc,
         formulas: &FormulaSheetState,
     ) -> String {
         self.sync_next_id();
@@ -372,10 +357,6 @@ impl ConfigurationTableState {
             if let Some(c) = self.configs.iter_mut().find(|c| c.id == id) {
                 c.description = "0.75× compact light-duty variant".into();
                 c.formula_overrides = scale_overrides(0.75);
-                // If there's a secondary fillet/chamfer feature, optionally suppress in Compact preview
-                if let Some(f) = doc.features.iter().find(|f| f.op == "chamfer_edges") {
-                    c.suppressed_features.insert(f.id, true);
-                }
             }
             added += 1;
         }
@@ -608,43 +589,14 @@ impl ConfigurationTableState {
             let fname = format!("{stem}.{}", format.ext());
             let path = out_dir.join(&fname);
 
-            match format {
-                BatchExportFormat::StepAp242 => {
-                    let step_opt = doc.bodies.iter().find_map(|b| match &b.kind {
-                        BodyKind::SolidBRep { brep, solid } => {
-                            Some(export_brep_solid_step(&stem, brep, *solid))
-                        }
-                        BodyKind::CurvedTrimmed { tbrep, solid } => {
-                            Some(export_trimmed_brep_step(&stem, tbrep, &solid.faces))
-                        }
-                        _ => None,
-                    });
-                    if let Some(step_txt) = step_opt {
-                        std::fs::write(&path, step_txt)
-                            .map_err(|e| format!("Failed writing {fname}: {e}"))?;
-                        written.push(fname);
-                    }
-                }
-                BatchExportFormat::BinaryStl => {
-                    let mut all_pos = Vec::new();
-                    let mut all_tris = Vec::new();
-                    for b in &doc.bodies {
-                        if !b.visible || b.cache.triangles.is_empty() {
-                            continue;
-                        }
-                        let off = all_pos.len() as u32;
-                        all_pos.extend_from_slice(&b.cache.positions);
-                        for &[a, bb, cc] in &b.cache.triangles {
-                            all_tris.push([a + off, bb + off, cc + off]);
-                        }
-                    }
-                    if !all_tris.is_empty() {
-                        let stl_bytes = export_mesh_stl_binary(&stem, &all_pos, &all_tris);
-                        std::fs::write(&path, stl_bytes)
-                            .map_err(|e| format!("Failed writing {fname}: {e}"))?;
-                        written.push(fname);
-                    }
-                }
+            let file = match format {
+                BatchExportFormat::StepAp242 => doc.export_step(None).map(|(_, text)| text.into_bytes()),
+                BatchExportFormat::BinaryStl => doc.export_stl(None).map(|(_, bytes)| bytes),
+            };
+            // A variant without such geometry has no file.
+            if let Ok(bytes) = file {
+                std::fs::write(&path, bytes).map_err(|e| format!("Failed writing {fname}: {e}"))?;
+                written.push(fname);
             }
         }
 
@@ -659,21 +611,17 @@ impl ConfigurationTableState {
     }
 }
 
-/// Computes exact total signed volume across all visible solid/closed bodies in `doc`.
+/// Computes exact total signed volume across all visible closed objects in `doc`.
 pub fn compute_scene_total_volume(doc: &StudioDoc) -> f64 {
     let mut total = 0.0;
     for b in &doc.bodies {
         if !b.visible {
             continue;
         }
-        let v = match &b.kind {
-            BodyKind::SolidBRep { brep, solid } => brep.solid_volume(*solid).abs(),
-            _ if !b.cache.triangles.is_empty() => {
-                compute_mass_properties(&b.cache.positions, &b.cache.triangles, 1.0)
-                    .volume
-                    .abs()
-            }
-            _ => 0.0,
+        let v = if b.cache.closed {
+            compute_mass_properties(&b.cache.positions, &b.cache.triangles, 1.0).volume.abs()
+        } else {
+            0.0
         };
         total += v;
     }

@@ -20,13 +20,12 @@
 
 #![allow(clippy::excessive_precision)]
 
-use std::f64::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, PI};
+use std::f64::consts::{FRAC_2_PI, FRAC_PI_4};
 
 const SIGN_MASK: u64 = 1 << 63;
 const FRACTION_MASK: u64 = (1 << 52) - 1;
 const IMPLICIT_BIT: u64 = 1 << 52;
 const EXPONENT_SPECIAL: i64 = 0x7ff;
-const EXPONENT_HALF: i64 = 1022;
 
 /// Largest `|x|` reduced by Cody–Waite (`rem_pio2_medium`): `2^20 * pi / 2`.
 const REDUCE_LIMIT: f64 = 1_647_099.329_165_285_5;
@@ -71,18 +70,6 @@ pub fn cmax(a: f64, b: f64) -> f64 {
     if a < b { b } else { a }
 }
 
-/// Deterministic `clamp` (`lo` if `v < lo`, else `hi` if `hi < v`, else `v`).
-#[inline]
-pub fn cclamp(v: f64, lo: f64, hi: f64) -> f64 {
-    if v < lo {
-        lo
-    } else if hi < v {
-        hi
-    } else {
-        v
-    }
-}
-
 /// Bit-exact `x * 2^e` with single round-to-nearest-even, including subnormals.
 pub fn ldexp(x: f64, e: i32) -> f64 {
     let Some((significand, exponent)) = decompose(x) else {
@@ -111,16 +98,6 @@ pub fn ldexp(x: f64, e: i32) -> f64 {
     f64::from_bits(sign | kept)
 }
 
-/// Splits `x` into `(m, e)` with `x == m * 2^e` and `0.5 <= |m| < 1`.
-pub fn frexp(x: f64) -> (f64, i32) {
-    let Some((significand, exponent)) = decompose(x) else {
-        return (x, 0);
-    };
-    let sign = x.to_bits() & SIGN_MASK;
-    let m = f64::from_bits(sign | ((EXPONENT_HALF as u64) << 52) | (significand & FRACTION_MASK));
-    (m, (exponent - EXPONENT_HALF) as i32)
-}
-
 fn decompose(x: f64) -> Option<(u64, i64)> {
     let bits = x.to_bits();
     let exponent = ((bits >> 52) as i64) & EXPONENT_SPECIAL;
@@ -134,11 +111,6 @@ fn decompose(x: f64) -> Option<(u64, i64)> {
         }
         _ => Some((fraction | IMPLICIT_BIT, exponent)),
     }
-}
-
-#[inline]
-fn high_word(x: f64) -> u32 {
-    (x.to_bits() >> 32) as u32
 }
 
 #[inline]
@@ -392,165 +364,3 @@ pub fn det_cos(x: f64) -> f64 {
     }
 }
 
-/// Platform-independent `tan(x)` as `det_sin(x) / det_cos(x)`, within 3 ULP.
-pub fn det_tan(x: f64) -> f64 {
-    det_sin(x) / det_cos(x)
-}
-
-/// Platform-independent `atan(x)` within 1 ULP.
-pub fn det_atan(x: f64) -> f64 {
-    const ATAN_HI: [f64; 4] = [
-        4.63647609000806093515e-01,
-        FRAC_PI_4,
-        9.82793723247329054082e-01,
-        FRAC_PI_2,
-    ];
-    const ATAN_LO: [f64; 4] = [
-        2.26987774529616870924e-17,
-        3.06161699786838301793e-17,
-        1.39033110312309984516e-17,
-        6.12323399573676603587e-17,
-    ];
-    const AT: [f64; 11] = [
-        3.33333333333329318027e-01,
-        -1.99999999998764832476e-01,
-        1.42857142725034663711e-01,
-        -1.11111104054623557880e-01,
-        9.09088713343650656196e-02,
-        -7.69187620504482999495e-02,
-        6.66107313738753120669e-02,
-        -5.83357013379057348645e-02,
-        4.97687799461593236017e-02,
-        -3.65315727442169155270e-02,
-        1.62858201153657823623e-02,
-    ];
-    let hx = high_word(x);
-    let ix = hx & 0x7fff_ffff;
-    let negative = (hx >> 31) != 0;
-    if ix >= 0x4410_0000 {
-        if x.is_nan() {
-            return x + x;
-        }
-        let right_angle = ATAN_HI[3] + ATAN_LO[3];
-        return if negative { -right_angle } else { right_angle };
-    }
-    let (id, x) = if ix < 0x3fdc_0000 {
-        if ix < 0x3e40_0000 {
-            return x;
-        }
-        (None, x)
-    } else {
-        let x = x.abs();
-        let (id, x) = if ix < 0x3ff3_0000 {
-            if ix < 0x3fe6_0000 {
-                (0, (2.0 * x - 1.0) / (2.0 + x))
-            } else {
-                (1, (x - 1.0) / (x + 1.0))
-            }
-        } else if ix < 0x4003_8000 {
-            (2, (x - 1.5) / (1.0 + 1.5 * x))
-        } else {
-            (3, -1.0 / x)
-        };
-        (Some(id), x)
-    };
-    let z = x * x;
-    let w = z * z;
-    let s1 = z * (AT[0] + w * (AT[2] + w * (AT[4] + w * (AT[6] + w * (AT[8] + w * AT[10])))));
-    let s2 = w * (AT[1] + w * (AT[3] + w * (AT[5] + w * (AT[7] + w * AT[9]))));
-    let Some(id) = id else {
-        return x - x * (s1 + s2);
-    };
-    let r = ATAN_HI[id] - ((x * (s1 + s2) - ATAN_LO[id]) - x);
-    if negative { -r } else { r }
-}
-
-/// Platform-independent `atan2(y, x)` within 2 ULP.
-pub fn det_atan2(y: f64, x: f64) -> f64 {
-    const PI_LO: f64 = 1.2246467991473531772e-16;
-    if x.is_nan() || y.is_nan() {
-        return x + y;
-    }
-    if x == 1.0 {
-        return det_atan(y);
-    }
-    let hx = high_word(x);
-    let hy = high_word(y);
-    let m = ((hy >> 31) & 1) | ((hx >> 30) & 2);
-    let y_negative = (hy >> 31) != 0;
-    if y == 0.0 {
-        return match m {
-            0 | 1 => y,
-            2 => PI,
-            _ => -PI,
-        };
-    }
-    if x == 0.0 {
-        return if y_negative { -FRAC_PI_2 } else { FRAC_PI_2 };
-    }
-    if x.is_infinite() {
-        if y.is_infinite() {
-            return match m {
-                0 => FRAC_PI_4,
-                1 => -FRAC_PI_4,
-                2 => 3.0 * FRAC_PI_4,
-                _ => -3.0 * FRAC_PI_4,
-            };
-        }
-        return match m {
-            0 => 0.0,
-            1 => -0.0,
-            2 => PI,
-            _ => -PI,
-        };
-    }
-    if y.is_infinite() {
-        return if y_negative { -FRAC_PI_2 } else { FRAC_PI_2 };
-    }
-    let k = ((hy & 0x7fff_ffff) >> 20) as i32 - ((hx & 0x7fff_ffff) >> 20) as i32;
-    let mut quadrant = m;
-    let z = if k > 60 {
-        quadrant &= 1;
-        FRAC_PI_2 + 0.5 * PI_LO
-    } else if (hx >> 31) != 0 && k < -60 {
-        0.0
-    } else {
-        det_atan((y / x).abs())
-    };
-    match quadrant {
-        0 => z,
-        1 => -z,
-        2 => PI - (z - PI_LO),
-        _ => (z - PI_LO) - PI,
-    }
-}
-
-/// Platform-independent integer power `x^n` (handles `n == i32::MIN` without overflow).
-pub fn det_ipow(x: f64, n: i32) -> f64 {
-    let mut power = x;
-    let mut remaining = n.unsigned_abs();
-    let mut r = 1.0;
-    while remaining > 0 {
-        if remaining & 1 != 0 {
-            r *= power;
-        }
-        remaining >>= 1;
-        if remaining > 0 {
-            power *= power;
-        }
-    }
-    if n < 0 { 1.0 / r } else { r }
-}
-
-/// Nearest integer to `log2(x)`, decided exactly; `None` unless `x` is finite and positive.
-pub fn det_round_log2(x: f64) -> Option<i32> {
-    const BELOW_SQRT_HALF: f64 = 0.70710678118654746;
-    let (m, e) = (x > 0.0 && x.is_finite()).then(|| frexp(x))?;
-    Some(if m > BELOW_SQRT_HALF { e } else { e - 1 })
-}
-
-/// Smallest integer `k` with `2^k >= x`, decided exactly; `None` unless `x` is finite and positive.
-pub fn det_ceil_log2(x: f64) -> Option<i32> {
-    let (m, e) = (x > 0.0 && x.is_finite()).then(|| frexp(x))?;
-    Some(if m == 0.5 { e - 1 } else { e })
-}

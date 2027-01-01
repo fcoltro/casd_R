@@ -146,8 +146,6 @@ impl MeasureSnapKind {
 pub struct MeasurePoint {
     pub pos: DVec3,
     pub kind: MeasureSnapKind,
-    #[allow(dead_code)]
-    pub body_id: Option<u64>,
 }
 
 /// A completed (pinned) point-to-point 3D caliper measurement.
@@ -383,9 +381,9 @@ pub fn snap_measure_point(
     rect: Rect,
     screen_pos: Pos2,
 ) -> Option<MeasurePoint> {
-    let mut best_vtx: Option<(f32, f32, DVec3, u64)> = None; // (px_dist, ndc_z, pos, bid)
-    let mut best_mid: Option<(f32, f32, DVec3, u64)> = None;
-    let mut best_fc: Option<(f32, f32, DVec3, u64)> = None;
+    let mut best_vtx: Option<(f32, f32, DVec3)> = None; // distance in pixels, depth, position
+    let mut best_mid: Option<(f32, f32, DVec3)> = None;
+    let mut best_fc: Option<(f32, f32, DVec3)> = None;
 
     for b in &doc.bodies {
         if !doc.shown(b) {
@@ -396,24 +394,24 @@ pub fn snap_measure_point(
             if let Some((sp, z)) = project_to_screen(pt, vp, rect) {
                 let d = sp.distance(screen_pos);
                 if d <= 12.0 && best_vtx.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
-                    best_vtx = Some((d, z, pt, b.id));
+                    best_vtx = Some((d, z, pt));
                 }
             }
         }
         for em in &b.cache.edges_meta {
-            for pt in [em.start, em.end] {
+            for pt in [em.start(), em.end()] {
                 if let Some((sp, z)) = project_to_screen(pt, vp, rect) {
                     let d = sp.distance(screen_pos);
                     if d <= 12.0 && best_vtx.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
-                        best_vtx = Some((d, z, pt, b.id));
+                        best_vtx = Some((d, z, pt));
                     }
                 }
             }
-            let mid = (em.start + em.end) * 0.5;
+            let mid = em.middle();
             if let Some((sp, z)) = project_to_screen(mid, vp, rect) {
                 let d = sp.distance(screen_pos);
                 if d <= 11.0 && best_mid.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
-                    best_mid = Some((d, z, mid, b.id));
+                    best_mid = Some((d, z, mid));
                 }
             }
         }
@@ -421,37 +419,34 @@ pub fn snap_measure_point(
             if let Some((sp, z)) = project_to_screen(fm.centroid, vp, rect) {
                 let d = sp.distance(screen_pos);
                 if d <= 12.0 && best_fc.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
-                    best_fc = Some((d, z, fm.centroid, b.id));
+                    best_fc = Some((d, z, fm.centroid));
                 }
             }
         }
     }
 
-    if let Some((_, _, pos, bid)) = best_vtx {
+    if let Some((_, _, pos)) = best_vtx {
         return Some(MeasurePoint {
             pos,
             kind: MeasureSnapKind::Vertex,
-            body_id: Some(bid),
         });
     }
-    if let Some((_, _, pos, bid)) = best_mid {
+    if let Some((_, _, pos)) = best_mid {
         return Some(MeasurePoint {
             pos,
             kind: MeasureSnapKind::EdgeMidpoint,
-            body_id: Some(bid),
         });
     }
-    if let Some((_, _, pos, bid)) = best_fc {
+    if let Some((_, _, pos)) = best_fc {
         return Some(MeasurePoint {
             pos,
             kind: MeasureSnapKind::FaceCenter,
-            body_id: Some(bid),
         });
     }
 
     // 2. Exact triangle ray hit on visible surfaces
     let (ro, rd) = cam.ray(rect, screen_pos);
-    let mut best_hit: Option<(f64, u64)> = None;
+    let mut best_hit: Option<f64> = None;
     for b in &doc.bodies {
         if !doc.shown(b) || b.cache.triangles.is_empty() {
             continue;
@@ -465,17 +460,16 @@ pub fn snap_measure_point(
                 continue;
             };
             if let Some(t) = ray_tri_mt(ro, rd, v0, v1, v2)
-                && best_hit.is_none_or(|cur| t < cur.0)
+                && best_hit.is_none_or(|cur| t < cur)
             {
-                best_hit = Some((t, b.id));
+                best_hit = Some(t);
             }
         }
     }
-    if let Some((t, bid)) = best_hit {
+    if let Some(t) = best_hit {
         return Some(MeasurePoint {
             pos: ro + rd * t,
             kind: MeasureSnapKind::Surface,
-            body_id: Some(bid),
         });
     }
 
@@ -488,7 +482,6 @@ pub fn snap_measure_point(
             return Some(MeasurePoint {
                 pos: snapped,
                 kind: MeasureSnapKind::Grid,
-                body_id: None,
             });
         }
     }
@@ -510,9 +503,9 @@ pub fn snap_3d_object_point(
     if !settings.enabled {
         return None;
     }
-    let mut best_vtx: Option<(f32, f32, DVec3, u64)> = None;
-    let mut best_mid: Option<(f32, f32, DVec3, u64)> = None;
-    let mut best_fc: Option<(f32, f32, DVec3, u64)> = None;
+    let mut best_vtx: Option<(f32, f32, DVec3)> = None;
+    let mut best_mid: Option<(f32, f32, DVec3)> = None;
+    let mut best_fc: Option<(f32, f32, DVec3)> = None;
 
     for b in &doc.bodies {
         if !doc.shown(b) || exclude_body_id == Some(b.id) {
@@ -523,16 +516,16 @@ pub fn snap_3d_object_point(
                 if let Some((sp, z)) = project_to_screen(pt, vp, rect) {
                     let d = sp.distance(screen_pos);
                     if d <= 14.0 && best_vtx.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
-                        best_vtx = Some((d, z, pt, b.id));
+                        best_vtx = Some((d, z, pt));
                     }
                 }
             }
             for em in &b.cache.edges_meta {
-                for pt in [em.start, em.end] {
+                for pt in [em.start(), em.end()] {
                     if let Some((sp, z)) = project_to_screen(pt, vp, rect) {
                         let d = sp.distance(screen_pos);
                         if d <= 14.0 && best_vtx.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
-                            best_vtx = Some((d, z, pt, b.id));
+                            best_vtx = Some((d, z, pt));
                         }
                     }
                 }
@@ -540,11 +533,11 @@ pub fn snap_3d_object_point(
         }
         if settings.snap_midpoint {
             for em in &b.cache.edges_meta {
-                let mid = (em.start + em.end) * 0.5;
+                let mid = em.middle();
                 if let Some((sp, z)) = project_to_screen(mid, vp, rect) {
                     let d = sp.distance(screen_pos);
                     if d <= 13.0 && best_mid.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
-                        best_mid = Some((d, z, mid, b.id));
+                        best_mid = Some((d, z, mid));
                     }
                 }
             }
@@ -554,32 +547,29 @@ pub fn snap_3d_object_point(
                 if let Some((sp, z)) = project_to_screen(fm.centroid, vp, rect) {
                     let d = sp.distance(screen_pos);
                     if d <= 13.0 && best_fc.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
-                        best_fc = Some((d, z, fm.centroid, b.id));
+                        best_fc = Some((d, z, fm.centroid));
                     }
                 }
             }
         }
     }
 
-    if let Some((_, _, pos, bid)) = best_vtx {
+    if let Some((_, _, pos)) = best_vtx {
         return Some(MeasurePoint {
             pos,
             kind: MeasureSnapKind::Vertex,
-            body_id: Some(bid),
         });
     }
-    if let Some((_, _, pos, bid)) = best_mid {
+    if let Some((_, _, pos)) = best_mid {
         return Some(MeasurePoint {
             pos,
             kind: MeasureSnapKind::EdgeMidpoint,
-            body_id: Some(bid),
         });
     }
-    if let Some((_, _, pos, bid)) = best_fc {
+    if let Some((_, _, pos)) = best_fc {
         return Some(MeasurePoint {
             pos,
             kind: MeasureSnapKind::FaceCenter,
-            body_id: Some(bid),
         });
     }
 
@@ -598,7 +588,6 @@ pub fn snap_3d_object_point(
                 return Some(MeasurePoint {
                     pos: snapped,
                     kind: MeasureSnapKind::Grid,
-                    body_id: None,
                 });
             }
         }
@@ -733,7 +722,6 @@ pub fn paint_modern_3d_gizmo(
         {
             match &gd.handle.kind {
                 GizmoKind::TranslateAxis | GizmoKind::TranslatePlane { .. } => gd.delta_vec,
-                GizmoKind::PushPullFace => gd.handle.axis * gd.value,
                 _ => DVec3::ZERO,
             }
         } else {
@@ -774,8 +762,6 @@ pub fn paint_modern_3d_gizmo(
                 GizmoKind::RotateRing { .. } => 1,
                 GizmoKind::TranslateAxis
                 | GizmoKind::ScaleAxis
-                | GizmoKind::PushPullFace
-                | GizmoKind::EdgeBevel { .. }
                 | GizmoKind::ExtrudeCurve => 2,
                 GizmoKind::ScaleUniform { .. } => 3,
             };
@@ -941,7 +927,6 @@ pub fn paint_modern_3d_gizmo(
                 }
             }
             GizmoKind::TranslateAxis
-            | GizmoKind::PushPullFace
             | GizmoKind::ExtrudeCurve => {
                 let Some((p1, _)) = project_to_screen(tip, vp, rect) else {
                     continue;
@@ -953,10 +938,7 @@ pub fn paint_modern_3d_gizmo(
                 }
                 let dir = delta / slen;
                 let perp = Vec2::new(-dir.y, dir.x);
-                let is_feature_arrow = matches!(
-                    h.kind,
-                    GizmoKind::PushPullFace | GizmoKind::ExtrudeCurve
-                );
+                let is_feature_arrow = matches!(h.kind, GizmoKind::ExtrudeCurve);
                 let start_off: f32 = if is_feature_arrow { 2.0 } else { 5.2 };
                 let head_len: f32 = if is_hot { 12.5 } else { 10.8 };
                 let half_w: f32 = if is_hot { 5.0 } else { 4.3 };
@@ -1046,32 +1028,6 @@ pub fn paint_modern_3d_gizmo(
                 );
                 painter.circle_stroke(p0, rad, Stroke::new(2.1, fg));
                 painter.circle_filled(p0, 2.4, fg);
-            }
-            GizmoKind::EdgeBevel { .. } => {
-                let Some((p1, _)) = project_to_screen(tip, vp, rect) else {
-                    continue;
-                };
-                let delta = p1 - p0;
-                let slen = delta.length();
-                if slen < 8.0 {
-                    continue;
-                }
-                let dir = delta / slen;
-                let stem_w = if is_hot { 2.9 } else { 2.2 };
-                painter.line_segment([p0, p1 - dir * 5.0], Stroke::new(stem_w + 2.0, halo));
-                painter.line_segment([p0, p1 - dir * 5.0], Stroke::new(stem_w, fg));
-                // Sleek modern round bevel / diameter knob at tip
-                let knob_r = if is_hot { 6.4 } else { 5.4 };
-                painter.circle_filled(p1, knob_r + 1.2, halo);
-                painter.circle_filled(p1, knob_r, fg);
-                painter.circle_stroke(
-                    p1,
-                    knob_r - 1.6,
-                    Stroke::new(1.1, Color32::from_rgba_unmultiplied(20, 24, 34, 180)),
-                );
-                // Small anchor dot on the edge / hole rim
-                painter.circle_filled(p0, 3.0, halo);
-                painter.circle_filled(p0, 2.1, fg);
             }
             GizmoKind::SectionPlane { center, u_axis, v_axis, half_u, half_v, .. } => {
                 // Translucent 3D section cutaway frame rectangle
@@ -1375,20 +1331,17 @@ pub fn select_edges_in_marquee(
         let mut matched: Vec<usize> = Vec::new();
         let mut depth_sum = 0.0_f32;
         for em in &b.cache.edges_meta {
-            let (Some((pa, da)), Some((pb, db))) = (
-                project_to_screen(em.start, vp, rect),
-                project_to_screen(em.end, vp, rect),
-            ) else {
+            let Some(on): Option<Vec<_>> = em.points.iter().map(|p| project_to_screen(*p, vp, rect)).collect() else {
                 continue;
             };
             let hit = if crossing {
-                seg_intersects_rect_2d(pa, pb, mrect)
+                on.windows(2).any(|w| seg_intersects_rect_2d(w[0].0, w[1].0, mrect))
             } else {
-                mrect.contains(pa) && mrect.contains(pb)
+                on.iter().all(|(p, _)| mrect.contains(*p))
             };
             if hit {
                 matched.push(em.edge_index);
-                depth_sum += 0.5 * (da + db);
+                depth_sum += 0.5 * (on[0].1 + on[on.len() - 1].1);
             }
         }
         if !matched.is_empty() {
@@ -1417,7 +1370,7 @@ pub fn select_edges_in_marquee(
 }
 
 /// Evaluates Window (`L -> R`: full boundary enclosed) or Crossing (`R -> L`: centroid or boundary touches box)
-/// 3D Marquee Box Selection over planar B-Rep faces (`SelectMode::Face`).
+/// 3D Marquee Box Selection over faces (`SelectMode::Face`).
 /// Returns `(body_id, sorted_face_indices)` preferring `prefer_body_id` when it has matches.
 pub fn select_faces_in_marquee(
     doc: &StudioDoc,

@@ -9,12 +9,11 @@ use kernel_diag::{
     locate_curve_continuity, locate_surface_continuity, min_curve_radius, min_surface_radius,
     shade_face, surface_surface_deviation,
 };
-use kernel_geom::{NurbsCurve, ParametricSurface};
+use kernel_geom::{NurbsCurve, ParametricSurface, TrimmedNurbsSurface};
 use kernel_math::{DVec2, DVec3};
 
 use crate::camera::MAT4_IDENTITY;
 use crate::document::{BodyKind, StudioDoc};
-use crate::surface_tools::{NurbsFace, nurbs_faces};
 use crate::viewport::{DynamicLineBatch, DynamicPointBatch};
 use crate::workbenches::LengthUnit;
 
@@ -165,7 +164,7 @@ impl EvaluateState {
 
 struct Target {
     name: String,
-    faces: Vec<NurbsFace>,
+    faces: Vec<TrimmedNurbsSurface>,
     curve: Option<NurbsCurve>,
 }
 
@@ -181,7 +180,7 @@ fn targets(doc: &StudioDoc, selected: &[u64]) -> Result<Vec<Target>, String> {
     for b in bodies {
         let t = Target {
             name: b.name.clone(),
-            faces: nurbs_faces(&b.kind)?,
+            faces: b.kind.faces(),
             curve: match &b.kind {
                 BodyKind::Curve3D { curve, .. } => Some(curve.clone()),
                 _ => None,
@@ -226,7 +225,7 @@ fn labelled_faces(targets: &[Target]) -> Vec<(String, EvalFace<'_>)> {
             t.faces.iter().enumerate().map(|(i, f)| {
                 let many = t.faces.len() > 1;
                 let name = if many { format!("{}·{}", t.name, i + 1) } else { t.name.clone() };
-                (name, f.eval_face())
+                (name, EvalFace::from(f))
             })
         })
         .collect()
@@ -318,8 +317,8 @@ fn deviation(
     }
     let report = match (&a.curve, a.faces.first(), &b.curve, b.faces.first()) {
         (Some(c), _, Some(r), _) => curve_curve_deviation(c, r, &o),
-        (Some(c), _, _, Some(r)) => curve_surface_deviation(c, r.eval_face(), &o),
-        (_, Some(s), _, Some(r)) => surface_surface_deviation(s.eval_face(), r.eval_face(), &o),
+        (Some(c), _, _, Some(r)) => curve_surface_deviation(c, EvalFace::from(r), &o),
+        (_, Some(s), _, Some(r)) => surface_surface_deviation(EvalFace::from(s), EvalFace::from(r), &o),
         _ => return Err("A surface cannot be measured against a curve: select the curve first".into()),
     }
     .ok_or("The two bodies do not lie over each other")?;
@@ -524,7 +523,7 @@ mod tests {
         let panel = doc.bodies.iter().find(|b| b.name == "Panel A").unwrap();
         let o = EvaluateOptions { highlight_lines: 40, ..Default::default() };
         let e = evaluate(&doc, &[panel.id], Measurement::Highlight, &o, LengthUnit::default()).unwrap();
-        let NurbsFace::Whole(s) = &nurbs_faces(&panel.kind).unwrap()[0] else { panic!() };
+        let s = &panel.kind.faces()[0].surface;
         let b = s.bounding_box();
         let (centre, size) = ((b.min() + b.max()) * 0.5, (b.max() - b.min()).length());
         let spacing = 2.0 * size / 40.0;

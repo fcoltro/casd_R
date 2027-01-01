@@ -9,12 +9,12 @@ use kernel_geom::{
 use kernel_math::{DVec2, DVec3};
 use kernel_ssi::{IntersectionPoint, SsiConfig, intersect_surfaces};
 
-use crate::curved_fillet::OffsetSurface;
+use crate::offset::OffsetSurface;
 use crate::rail::{
     ArcLength, BlendRail, BlendTolerances, Host, Joint, Section, Takeoff, fit_blend, lift, polynomial_section,
     reject, solve_dense, valid_range,
 };
-use crate::rolling_ball::FilletError;
+use crate::error::FilletError;
 
 /// Size of a blend along its rail, as a function of the rail fraction `0..=1`.
 #[derive(Debug, Clone, PartialEq)]

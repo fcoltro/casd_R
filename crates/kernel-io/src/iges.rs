@@ -215,16 +215,6 @@ fn plane_normal(pts: &[DVec3], tol: f64) -> Option<DVec3> {
     pts.iter().all(|&p| (p - pts[0]).dot(n).abs() <= tol).then_some(n)
 }
 
-/// Exports untrimmed surfaces (type 128) and curves (type 126) as IGES 5.3.
-pub fn export_nurbs_iges(
-    model_name: &str,
-    surfaces: &[&NurbsSurface],
-    curves: &[&NurbsCurve],
-) -> String {
-    let trimmed = &[];
-    export_nurbs_model_iges(model_name, &NurbsModelRef { surfaces, trimmed, curves })
-}
-
 /// Exports a pure NURBS model, including trimmed surfaces (type 144), as IGES 5.3 in millimetres.
 ///
 /// Numbers are written in full, so control points, weights, knots and trim loops read back exactly.
@@ -702,7 +692,10 @@ mod tests {
         )
         .unwrap();
 
-        let iges = export_nurbs_iges("class_a_part", &[&surf], &[&arc]);
+        let iges = export_nurbs_model_iges(
+            "class_a_part",
+            &NurbsModelRef { surfaces: &[&surf], curves: &[&arc], ..Default::default() },
+        );
         // Every card line MUST be strictly 80 ASCII characters!
         for line in iges.lines() {
             assert_eq!(line.len(), 80, "IGES card violates 80-col spec: '{line}'");

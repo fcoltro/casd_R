@@ -16,7 +16,8 @@ use crate::app::{CreateTool, ModalAxis, ModalKind, ModalOp, StudioApp};
 use crate::camera::{pick_curve_body, pick_edge, pick_surface, project_to_screen};
 use crate::create_tools::create_tool;
 use crate::nodes::Node;
-use crate::document::{json_bool, json_f64, json_find_val, json_str, json_u64, json_usize, json_usize_array, target_ids_from_json};
+use crate::curve_ops;
+use crate::document::{BodyKind, json_bool, json_f64, json_str, json_u64, target_ids_from_json};
 use crate::features::ParametricFeature;
 use crate::surface_panels::SurfaceToolParams;
 use crate::live_preview::{Request, Status};
@@ -356,56 +357,32 @@ fn surface_tool(json: &str) -> Option<CreateTool> {
 /// The modal that makes a command. `None` also if the modal lacks some of its options.
 fn modal_from_json(json: &str) -> Option<ModalKind> {
     let body_id = json_u64(json, "id", 0);
-    let face_index = json_usize(json, "face_index", 0);
     let num = |key: &str| json_f64(json, key, 0.0);
     Some(match json_str(json, "op", "").as_str() {
-        "fillet_edges" => ModalKind::Bevel {
+        "extrude_curve" => ModalKind::ExtrudeCurve {
             body_id,
-            edges: json_usize_array(json, "edges"),
-            value: num("radius"),
-            end_value: json_find_val(json, "radius_end").map(|_| num("radius_end")),
-            segments: json_usize(json, "segments", 14),
+            depth: num("depth"),
+            draft_deg: num("draft_deg"),
+            both: json_bool(json, "symmetric", false),
+            ends: json_bool(json, "solid", true),
         },
-        "chamfer_edges" => {
-            let d = json_f64(json, "d1", num("distance"));
-            if (json_f64(json, "d2", d) - d).abs() > 1e-9 {
-                return None;
-            }
-            ModalKind::Bevel { body_id, edges: json_usize_array(json, "edges"), value: -d, end_value: None, segments: 14 }
-        }
-        "push_pull" => ModalKind::PushPull { body_id, face_index, normal: DVec3::Z, value: num("distance") },
-        "shell" => ModalKind::Shell {
-            body_id,
-            face_indices: json_usize_array(json, "face_indices"),
-            thickness: num("thickness"),
+        "pipe" => ModalKind::Pipe {
+            body_id: json_u64(json, "curve_id", body_id),
+            radius: num("radius"),
+            ends: json_bool(json, "solid", true),
         },
-        "draft_face" => ModalKind::Draft {
-            body_id,
-            face_index,
-            pull_axis: match json_str(json, "axis", "z").as_str() {
-                "x" => ModalAxis::X,
-                "y" => ModalAxis::Y,
-                _ => ModalAxis::Z,
-            },
-            angle_deg: num("angle_deg"),
-        },
-        "extrude_curve" if !json_bool(json, "symmetric", false) => {
-            ModalKind::ExtrudeCurve { body_id, depth: num("depth"), draft_deg: num("draft_deg") }
-        }
         "offset_curve" => ModalKind::OffsetCurve { body_id, distance: num("distance") },
         _ => return None,
     })
 }
 
-/// The name of a command, such as "Plane cut" for `plane_cut`.
+/// The name of a command, such as "Trim curve" for `trim_curve`.
 fn op_title(op: &str) -> String {
     let plain = match op {
         "translate" => "move",
         "move_cv" => "move points",
         "array_linear" | "array_radial" => "pattern",
         "apply" => "fixed shape",
-        "hole_wizard" => "hole",
-        "sheet_metal" => "solid",
         op => op.strip_prefix("create_").unwrap_or(op),
     };
     let mut text = plain.replace('_', " ");
@@ -417,7 +394,7 @@ fn op_title(op: &str) -> String {
 
 /// The name of the tool that made this step.
 pub fn step_title(feature: &ParametricFeature) -> String {
-    let json = feature.recipe.to_command_json().unwrap_or_default();
+    let json = feature.recipe.command().unwrap_or_default().to_owned();
     if let Some(kind) = modal_from_json(&json) {
         return kind.spec().title;
     }
@@ -433,13 +410,13 @@ pub fn can_reopen(feature: &ParametricFeature) -> bool {
         && !feature.suppressed
         && feature
             .recipe
-            .to_command_json()
+            .command().map(str::to_owned)
             .is_some_and(|j| modal_from_json(&j).is_some() || surface_tool(&j).is_some() || create_tool(&j).is_some())
 }
 
 impl ModalKind {
     fn spec(&self) -> Spec {
-        use Kind::{Angle, Choice, Count, Length, Number};
+        use Kind::{Angle, Length, Number};
         let (tool, title, hint, apply, params): (_, String, _, _, _) = match self {
             Self::Move { axis, value, .. } | Self::MoveCv { axis, value, .. } => {
                 let cv = matches!(self, Self::MoveCv { .. });
@@ -479,86 +456,28 @@ impl ModalKind {
                     axis_param(&SCALE_AXES, &["All", "X", "Y", "Z"], *axis),
                 ],
             ),
-            Self::Bevel { edges, value, end_value, segments, .. } => {
-                let fillet = *value >= 0.0;
-                let mut params = vec![
-                    Param::new("size", if fillet { "Radius" } else { "Distance" }, Key::D, Length, *value)
-                        .range(-5.0, 5.0)
-                        .quick(&[0.1, 0.25, 0.5, 1.0, -0.2, -0.4])
-                        .help("Positive rounds the edge, negative cuts it off"),
-                    Param::new("type", "Type", Key::C, Choice(&["Fillet", "Chamfer"]), f64::from(u8::from(!fillet))),
-                ];
-                if fillet {
-                    params.push(Param::toggle("variable", "Two radii", Key::V, end_value.is_some()));
-                    if let Some(end) = end_value {
-                        params.push(Param::new("end", "End radius", Key::E, Length, *end).range(0.02, 5.0));
-                    }
-                    params.push(
-                        Param::new("segments", "Arc steps", Key::S, Count, *segments as f64).range(8.0, 24.0),
-                    );
-                }
-                let n = edges.len();
-                (
-                    "bevel",
-                    format!("{} · {n} edge{}", if fillet { "Fillet" } else { "Chamfer" }, if n == 1 { "" } else { "s" }),
-                    "Drag the yellow dot. Ctrl+click adds edges.",
-                    if fillet { "Create Fillet" } else { "Create Chamfer" },
-                    params,
-                )
-            }
-            Self::PushPull { value, .. } => (
-                "push_pull",
-                "Push / Pull".into(),
-                "Drag the yellow dot on the face.",
-                "Move Face",
-                vec![
-                    Param::new("distance", "Distance", Key::D, Length, *value)
-                        .range(-10.0, 10.0)
-                        .quick(&[-1.0, -0.5, 0.5, 1.0, 2.0]),
-                ],
-            ),
-            Self::Shell { face_indices, thickness, .. } => (
-                "shell",
-                format!("Shell · {} open", face_indices.len()),
-                "Drag the yellow dot. Ctrl+click opens more faces.",
-                "Hollow Out",
-                vec![
-                    Param::new("thickness", "Wall", Key::T, Length, *thickness)
-                        .range(0.05, 2.0)
-                        .quick(&[0.1, 0.2, 0.3, 0.5, 1.0]),
-                ],
-            ),
-            Self::Draft { pull_axis, angle_deg, .. } => (
-                "draft",
-                "Draft Face".into(),
-                "Tilts the face for taking it out of a mould.",
-                "Tilt Face",
-                vec![
-                    Param::new("angle", "Angle", Key::D, Angle, *angle_deg)
-                        .range(-45.0, 45.0)
-                        .quick(&[-5.0, 1.0, 2.0, 5.0, 10.0]),
-                    axis_param(&XYZ, &["X", "Y", "Z"], *pull_axis),
-                ],
-            ),
-            Self::ExtrudeCurve { depth, draft_deg, .. } => (
+            Self::ExtrudeCurve { depth, draft_deg, both, ends, .. } => (
                 "extrude",
                 "Extrude".into(),
                 "Drag the yellow dot to set the depth.",
                 "Extrude",
                 vec![
-                    Param::new("depth", "Depth", Key::D, Length, *depth).range(0.05, 25.0).quick(&[0.5, 1.0, 2.0, 4.0]),
-                    Param::new("draft", "Taper", Key::A, Angle, *draft_deg).range(0.0, 20.0).quick(&[0.0, 2.0, 5.0]),
+                    Param::new("depth", "Depth", Key::D, Length, *depth).range(-1e4, 1e4).quick(&[0.5, 1.0, 2.0, 4.0]),
+                    Param::new("draft", "Taper", Key::A, Angle, *draft_deg).range(0.0, 80.0).quick(&[0.0, 2.0, 5.0]),
+                    Param::toggle("both", "Both ways", Key::B, *both).help("Half of the depth to each side"),
+                    Param::toggle("ends", "Close ends", Key::E, *ends).help("Closed curves only"),
                 ],
             ),
-            Self::Pipe { radius, .. } => (
+            Self::Pipe { radius, ends, .. } => (
                 "pipe",
                 "Pipe".into(),
                 "A tube along the curve.",
                 "Create Pipe",
                 vec![
                     Param::new("radius", "Radius", Key::D, Length, *radius)
-                        .range(0.04, 4.0)
+                        .range(0.001, 1e3)
                         .quick(&[0.15, 0.25, 0.4, 0.75]),
+                    Param::toggle("ends", "Close ends", Key::E, *ends),
                 ],
             ),
             Self::OffsetCurve { distance, .. } => (
@@ -568,7 +487,7 @@ impl ModalKind {
                 "Create Offset",
                 vec![
                     Param::new("distance", "Distance", Key::D, Length, *distance)
-                        .range(-8.0, 8.0)
+                        .range(-1e4, 1e4)
                         .quick(&[-0.5, -0.25, 0.25, 0.5, 1.0]),
                 ],
             ),
@@ -600,24 +519,16 @@ impl ModalKind {
                 "axis" => *axis = SCALE_AXES.get(at).copied().unwrap_or(ModalAxis::Xyz),
                 _ => *factor = v,
             },
-            Self::Bevel { value, end_value, segments, .. } => match id {
-                "type" => *value = if v < 0.5 { value.abs() } else { -value.abs() },
-                "variable" => *end_value = (v > 0.5).then(|| (value.abs() * 1.8).clamp(0.02, 5.0)),
-                "end" => *end_value = Some(v),
-                "segments" => *segments = at,
-                _ => *value = v,
-            },
-            Self::PushPull { value, .. } => *value = v,
-            Self::Shell { thickness, .. } => *thickness = v,
-            Self::Draft { pull_axis, angle_deg, .. } => match id {
-                "axis" => *pull_axis = XYZ.get(at).copied().unwrap_or(ModalAxis::Z),
-                _ => *angle_deg = v,
-            },
-            Self::ExtrudeCurve { depth, draft_deg, .. } => match id {
+            Self::ExtrudeCurve { depth, draft_deg, both, ends, .. } => match id {
                 "draft" => *draft_deg = v,
+                "both" => *both = v > 0.5,
+                "ends" => *ends = v > 0.5,
                 _ => *depth = v,
             },
-            Self::Pipe { radius, .. } => *radius = v,
+            Self::Pipe { radius, ends, .. } => match id {
+                "ends" => *ends = v > 0.5,
+                _ => *radius = v,
+            },
             Self::OffsetCurve { distance, .. } => *distance = v,
         }
     }
@@ -627,10 +538,6 @@ impl ModalKind {
         match self {
             Self::Move { ids, .. } | Self::Rotate { ids, .. } | Self::Scale { ids, .. } => ids.clone(),
             Self::MoveCv { body_id, .. }
-            | Self::Bevel { body_id, .. }
-            | Self::PushPull { body_id, .. }
-            | Self::Shell { body_id, .. }
-            | Self::Draft { body_id, .. }
             | Self::ExtrudeCurve { body_id, .. }
             | Self::Pipe { body_id, .. }
             | Self::OffsetCurve { body_id, .. } => vec![*body_id],
@@ -681,7 +588,7 @@ impl StudioApp {
 
     /// The command of the step that the running one changes.
     pub fn changed_json(&self) -> Option<String> {
-        self.doc.features[self.changed_step()?].recipe.to_command_json()
+        self.doc.features[self.changed_step()?].recipe.command().map(str::to_owned)
     }
 
     /// Opens the tool of a step in the history again, with the values it was made with.
@@ -691,7 +598,7 @@ impl StudioApp {
             self.open_feature_editor(id);
             return;
         }
-        let Some(json) = feature.recipe.to_command_json() else { return };
+        let Some(json) = feature.recipe.command().map(str::to_owned) else { return };
         self.cancel_modal(true);
         self.create_tool = None;
         self.measure.active = false;
@@ -1102,11 +1009,9 @@ impl StudioApp {
                 self.active_snap_pt = None;
                 self.drawn = Default::default();
             }
-            if tool == Some(CreateTool::HoleWizard) {
-                self.picked_face = self.picked_face.take_if(|_| !ok);
-            } else if ok
+            if ok
                 && step.is_none()
-                && !matches!(tool, Some(CreateTool::Mirror | CreateTool::Array | CreateTool::PlaneCut))
+                && !matches!(tool, Some(CreateTool::Mirror | CreateTool::Array | CreateTool::ExtendCurve | CreateTool::RoundCurves))
                 && let Some(last) = self.doc.bodies.last()
             {
                 self.select_body(last.id, false);
@@ -1173,6 +1078,9 @@ impl StudioApp {
             }
             return true;
         }
+        if self.create_tool == Some(CreateTool::TrimCurve) && !modal {
+            return self.trim_with_pointer(ctx, rect, resp, pos);
+        }
         let orbiting = resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary);
         if orbiting {
             if !modal {
@@ -1211,11 +1119,6 @@ impl StudioApp {
             return true;
         }
         if resp.clicked_by(egui::PointerButton::Primary) {
-            let picks = matches!(spec.tool, "bevel" | "shell") && self.changed_feature().is_none();
-            if picks && (mods.ctrl || mods.command) {
-                self.change_modal_selection(rect, pos);
-                return true;
-            }
             if self.live.typing.is_some() {
                 self.finish_typing();
                 return true;
@@ -1334,35 +1237,6 @@ impl StudioApp {
         self.set_command_value(armed.id, (value / step).round() * step);
     }
 
-    /// Adds the clicked edge or face to the running command, or takes it out.
-    fn change_modal_selection(&mut self, rect: Rect, pos: Pos2) {
-        use crate::app::SelectMode;
-        let (mode, edges) = match self.modal.as_ref().map(|m| &m.kind) {
-            Some(ModalKind::Bevel { .. }) => (SelectMode::Edge, true),
-            Some(ModalKind::Shell { .. }) => (SelectMode::Face, false),
-            _ => return,
-        };
-        let before = (self.picked_edges.clone(), self.picked_face.clone(), self.selected_ids.clone());
-        let shown = std::mem::replace(&mut self.select_mode, mode);
-        self.handle_viewport_click(rect, pos, true);
-        self.select_mode = shown;
-        let Some(m) = &mut self.modal else { return };
-        let taken = match &mut m.kind {
-            ModalKind::Bevel { body_id, edges: list, .. } if edges => {
-                self.picked_edges.as_ref().filter(|p| p.body_id == *body_id && !p.edge_indices.is_empty()).map(|p| {
-                    *list = p.edge_indices.clone();
-                })
-            }
-            ModalKind::Shell { body_id, face_indices, .. } => {
-                self.picked_face.as_ref().filter(|p| p.body_id == *body_id).map(|p| *face_indices = p.all_indices())
-            }
-            _ => None,
-        };
-        if taken.is_none() {
-            (self.picked_edges, self.picked_face, self.selected_ids) = before;
-        }
-    }
-
     // ------------------------------------------------------------------------------- viewport
 
     /// The handles of the running command, the main one first.
@@ -1388,8 +1262,6 @@ impl StudioApp {
         let scale = 1.0;
         let body = |id: u64| self.doc.bodies.iter().find(|b| b.id == id);
         let middle = |id: u64| body(id).map(|b| (b.cache.aabb_min + b.cache.aabb_max) * 0.5);
-        let unit = |v: DVec3| (v.length() > 1e-9).then(|| v.normalize());
-        let h = self.last_viewport_rect.height().max(240.0);
         let free = |tip: DVec3| Some(Handle { id, scale, foot: None, tip, dir: None });
         let shown = || self.live_preview.shown(self.doc_rev, self.live_tool()?).and_then(|s| s.1.anchor);
         let Some(m) = &self.modal else { return free(shown()?) };
@@ -1400,35 +1272,12 @@ impl StudioApp {
         match &m.kind {
             ModalKind::Move { pivot, vec, .. } | ModalKind::MoveCv { pivot, vec, .. } => free(*pivot + *vec),
             ModalKind::Rotate { pivot, .. } | ModalKind::Scale { pivot, .. } => free(*pivot),
-            ModalKind::PushPull { body_id, face_index, normal, value } => {
-                let f = body(*body_id)?.cache.faces_meta.iter().find(|f| f.face_index == *face_index)?;
-                Some(Handle { id, scale, foot: Some(f.centroid), tip: f.centroid + *normal * *value, dir: Some(*normal) })
-            }
-            ModalKind::ExtrudeCurve { body_id, depth, .. } => {
-                let c = middle(*body_id)?;
-                Some(Handle { id, scale, foot: Some(c), tip: c + DVec3::Z * *depth, dir: Some(DVec3::Z) })
-            }
-            ModalKind::Shell { body_id, face_indices, thickness } => {
-                let first = face_indices.first()?;
-                let f = body(*body_id)?.cache.faces_meta.iter().find(|f| f.face_index == *first)?;
-                let [a, b] = *f.boundary_segments.first()?;
-                let foot = (a + b) * 0.5;
-                let dir = unit(f.centroid - foot)?;
-                Some(Handle { id, scale, foot: Some(foot), tip: foot + dir * *thickness, dir: Some(dir) })
-            }
-            ModalKind::Draft { body_id, face_index, .. } => {
-                free(body(*body_id)?.cache.faces_meta.iter().find(|f| f.face_index == *face_index)?.centroid)
-            }
-            ModalKind::Bevel { body_id, edges, value, .. } => {
-                let b = body(*body_id)?;
-                let e = b.cache.edges_meta.iter().find(|e| Some(&e.edge_index) == edges.first())?;
-                let foot = (e.start + e.end) * 0.5;
-                let along = unit(e.end - e.start).unwrap_or(DVec3::ZERO);
-                let out = foot - middle(*body_id)?;
-                let dir = unit(out - along * out.dot(along))?;
-                // Off the edge, so that it stays visible at small sizes.
-                let clear = self.cam.world_length_for_px(foot, 30.0, h);
-                Some(Handle { id, scale, foot: Some(foot), tip: foot + dir * (clear + *value), dir: Some(dir) })
+            ModalKind::ExtrudeCurve { body_id, depth, both, .. } => {
+                let BodyKind::Curve3D { curve, .. } = &body(*body_id)?.kind else { return None };
+                let (c, way) = (middle(*body_id)?, curve_ops::natural_way(curve));
+                let part = if *both { 0.5 } else { 1.0 };
+                let tip = c + way * (*depth * part);
+                Some(Handle { foot: Some(c), ..Handle::along(id, tip, way, 1.0 / part) })
             }
             ModalKind::Pipe { body_id, .. } | ModalKind::OffsetCurve { body_id, .. } => {
                 free(shown().or(middle(*body_id))?)
@@ -1937,7 +1786,6 @@ impl StudioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{PickedEdges, PickedFace};
     use crate::document::StudioDoc;
 
     fn key(k: Key) -> Event {
@@ -1963,84 +1811,90 @@ mod tests {
         app.live_spec().unwrap().get(id).unwrap_or_else(|| panic!("no option {id}")).value
     }
 
-    /// A box with its first edge picked and a fillet running on it.
-    fn filleting() -> (StudioApp, u64) {
+    /// A box, selected.
+    fn with_box() -> (StudioApp, u64) {
         let mut app = StudioApp::new_headless();
         app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false);
         app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":3.0,"x":0,"y":0,"z":0}"#, false);
         let id = app.doc.bodies[0].id;
         app.selected_ids = vec![id];
-        app.picked_edges = Some(PickedEdges { body_id: id, edge_indices: vec![0] });
-        app.start_modal_bevel();
+        (app, id)
+    }
+
+    /// A circle that is being extruded.
+    fn extruding() -> (StudioApp, u64) {
+        let mut app = StudioApp::new_headless();
+        app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false);
+        app.exec_cmd(r#"{"op":"create_curve","kind":"circle","r":1.0}"#, false);
+        let id = app.doc.bodies[0].id;
+        app.selected_ids = vec![id];
+        app.start_modal_extrude_curve(id);
         (app, id)
     }
 
     #[test]
     fn typing_sets_exact_values_and_formulas() {
-        let (mut app, _) = filleting();
+        let (mut app, _) = extruding();
         typed(&mut app, "0.4");
-        assert_eq!(value(&app, "size"), 0.25, "not before it is finished");
+        assert_eq!(value(&app, "depth"), 2.0, "not before it is finished");
         assert!(press(&mut app, vec![key(Key::Enter)]).is_empty());
-        assert_eq!(value(&app, "size"), 0.4);
+        assert_eq!(value(&app, "depth"), 0.4);
         assert!(app.modal.is_some(), "the first Enter only takes the value");
         press(&mut app, vec![key(Key::Tab)]);
         typed(&mut app, "1/4 + 0.1x");
         press(&mut app, vec![key(Key::Enter)]);
         assert!(app.live.typing.as_ref().unwrap().error);
         press(&mut app, vec![key(Key::Backspace), key(Key::Enter)]);
-        assert!((value(&app, "size") - 0.35).abs() < 1e-9);
+        assert!((value(&app, "depth") - 0.35).abs() < 1e-9);
         // In the unit of the document.
         app.eng.unit = LengthUnit::Cm;
         typed(&mut app, "0.05");
         press(&mut app, vec![key(Key::Enter)]);
-        assert!((value(&app, "size") - 0.05 / LengthUnit::Cm.factor()).abs() < 1e-9);
+        assert!((value(&app, "depth") - 0.05 / LengthUnit::Cm.factor()).abs() < 1e-9);
         // Escape only leaves the typing.
         typed(&mut app, "9");
         assert!(press(&mut app, vec![key(Key::Escape)]).is_empty());
         assert!(app.live.typing.is_none() && app.modal.is_some());
-        app.set_command_value("size", 0.3);
+        app.set_command_value("depth", 0.3);
         press(&mut app, vec![key(Key::Enter)]);
         assert!(app.modal.is_none() && !app.toast_err, "{}", app.toast);
     }
 
     #[test]
     fn letters_step_choices_and_arm_numbers() {
-        let (mut app, _) = filleting();
-        press(&mut app, vec![key(Key::V)]);
-        assert!(value(&app, "end") > 0.25);
-        press(&mut app, vec![key(Key::E)]);
-        assert_eq!(app.live.armed.as_ref().unwrap().id, "end");
-        app.set_command_value("end", 1.0);
+        let (mut app, _) = extruding();
+        press(&mut app, vec![key(Key::B)]);
+        assert_eq!(value(&app, "both"), 1.0);
+        press(&mut app, vec![key(Key::A)]);
+        assert_eq!(app.live.armed.as_ref().unwrap().id, "draft");
+        app.set_command_value("draft", 5.0);
         // Leaving a number without a click restores it.
         press(&mut app, vec![key(Key::Escape)]);
-        assert!((value(&app, "end") - 0.45).abs() < 1e-9 && app.modal.is_some());
-        press(&mut app, vec![key(Key::C)]);
-        assert_eq!(value(&app, "size"), -0.25);
-        assert!(app.live_spec().unwrap().get("segments").is_none(), "a chamfer has no arc");
+        assert!(value(&app, "draft") == 0.0 && app.modal.is_some());
         assert_eq!(press(&mut app, vec![key(Key::Escape)]), [Key::Escape]);
     }
 
     #[test]
     fn a_number_follows_the_cursor_only_while_armed() {
-        let (mut app, _) = filleting();
+        let (mut app, _) = extruding();
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
         app.build_viewport_frame(rect);
         press(&mut app, vec![]);
-        assert!(app.live.armed.is_none(), "the way to the dialog must not change the radius");
+        assert!(app.live.armed.is_none(), "the way to the dialog must not change the depth");
         let go = |app: &mut StudioApp, fine: bool| {
-            press(app, vec![key(Key::V), key(Key::V), key(Key::D)]);
+            press(app, vec![key(Key::D)]);
             let spec = app.live_spec().unwrap();
             let handle = app.handles().remove(0);
             let on = |p| project_to_screen(p, &app.last_vp, rect).unwrap().0;
             let (tip, foot) = (on(handle.tip), on(handle.foot.unwrap()));
             let out = (tip - foot).normalized();
             app.follow_pointer(&spec, tip, fine, rect);
-            assert_eq!(value(app, "size"), 0.25, "nothing until the cursor moves");
+            assert_eq!(value(app, "depth"), 2.0, "nothing until the cursor moves");
             app.follow_pointer(&spec, tip + out * 40.0, fine, rect);
-            let size = value(app, "size");
+            let size = value(app, "depth");
             press(app, vec![key(Key::Escape)]);
-            assert_eq!(value(app, "size"), 0.25);
-            size - 0.25
+            assert_eq!(value(app, "depth"), 2.0);
+            size - 2.0
         };
         let (coarse, fine) = (go(&mut app, false), go(&mut app, true));
         assert!(coarse > 0.1 && fine > 0.0 && fine < 0.2 * coarse, "{coarse} {fine}");
@@ -2048,36 +1902,30 @@ mod tests {
 
     #[test]
     fn a_step_of_the_history_opens_again_and_later_steps_follow() {
-        let (mut app, id) = filleting();
-        app.set_command_value("size", 0.3);
+        let (mut app, id) = extruding();
+        app.set_command_value("depth", 0.3);
         app.confirm_live_command();
-        app.exec_cmd(&format!(r#"{{"op":"translate","ids":[{id}],"dx":5.0,"dy":0,"dz":0}}"#), false);
-        let step = app.doc.features.iter().find(|f| f.op == "fillet_edges").unwrap().id;
-        assert!(app.doc.nodes_of(id).iter().any(|n| app.doc.features[n.index].id == step));
-        let before = app.doc.bodies[0].cache.positions.clone();
+        let made = app.doc.bodies.last().unwrap().id;
+        app.exec_cmd(&format!(r#"{{"op":"translate","ids":[{made}],"dx":5.0,"dy":0,"dz":0}}"#), false);
+        let step = app.doc.features.iter().find(|f| f.op == "extrude_curve").unwrap().id;
+        assert!(app.doc.nodes_of(made).iter().any(|n| app.doc.features[n.index].id == step));
+        let before = app.doc.bodies.last().unwrap().cache.positions.clone();
 
         app.reopen_feature(step);
-        assert_eq!(value(&app, "size"), 0.3);
+        assert_eq!(value(&app, "depth"), 0.3);
         assert!(app.live_spec().unwrap().title.contains("node 2"));
-        app.set_command_value("size", 0.8);
+        app.set_command_value("depth", 0.8);
         app.confirm_live_command();
         assert!(app.modal.is_none() && !app.toast_err, "{}", app.toast);
         assert_eq!(app.doc.features.len(), 3, "the step is changed, not repeated");
-        assert_ne!(app.doc.bodies[0].cache.positions, before);
-        assert!(app.doc.bodies[0].cache.aabb_min.x > 2.9, "the move after it still applies");
+        assert_ne!(app.doc.bodies.last().unwrap().cache.positions, before);
+        assert!(app.doc.bodies.last().unwrap().cache.aabb_min.x > 2.9, "the move after it still applies");
         app.exec_cmd(r#"{"op":"undo"}"#, false);
-        assert_eq!(app.doc.bodies[0].cache.positions, before);
-
-        // A chamfer in place of the fillet.
-        app.reopen_feature(step);
-        app.set_command_value("type", 1.0);
-        app.confirm_live_command();
-        assert_eq!(app.doc.features[1].op, "chamfer_edges", "{}", app.toast);
+        assert_eq!(app.doc.bodies.last().unwrap().cache.positions, before);
 
         // A new command of the same kind does not change the old step.
         app.reopen_feature(step);
-        app.picked_edges = Some(PickedEdges { body_id: id, edge_indices: vec![0] });
-        app.start_modal_bevel();
+        app.start_modal_extrude_curve(id);
         assert!(app.changed_feature().is_none());
     }
 
@@ -2110,9 +1958,7 @@ mod tests {
 
     #[test]
     fn turning_keeps_the_chosen_pivot_in_place() {
-        let (mut app, id) = filleting();
-        app.modal = None;
-        app.picked_edges = None;
+        let (mut app, id) = with_box();
         app.start_modal_rotate();
         app.pivot_custom = Some(DVec3::new(10.0, 0.0, 0.0));
         app.pivot_mode = 4;
@@ -2130,8 +1976,7 @@ mod tests {
 
     #[test]
     fn digits_lock_axes_with_skeema_keys() {
-        let (mut app, _) = filleting();
-        app.picked_edges = None;
+        let (mut app, _) = with_box();
         app.prefs.skeema_keys = true;
         app.start_modal_move();
         let digit = |app: &mut StudioApp, k: Key, t: &str, modifiers: Modifiers| {
@@ -2154,8 +1999,7 @@ mod tests {
 
     #[test]
     fn axis_keys_lock_a_move() {
-        let (mut app, _) = filleting();
-        app.picked_edges = None;
+        let (mut app, _) = with_box();
         app.start_modal_move();
         press(&mut app, vec![key(Key::Z)]);
         typed(&mut app, "-1.5");
@@ -2166,28 +2010,26 @@ mod tests {
 
     #[test]
     fn a_failed_command_stays_open() {
-        let (mut app, id) = filleting();
-        let before = app.doc.bodies[0].cache.positions.clone();
-        let edges = |app: &mut StudioApp, list: Vec<usize>| {
-            let Some(ModalKind::Bevel { edges, .. }) = app.modal.as_mut().map(|m| &mut m.kind) else { panic!() };
-            *edges = list;
+        let (mut app, _) = extruding();
+        let curve = |app: &mut StudioApp, id: u64| {
+            let Some(ModalKind::ExtrudeCurve { body_id, .. }) = app.modal.as_mut().map(|m| &mut m.kind) else { panic!() };
+            std::mem::replace(body_id, id)
         };
-        edges(&mut app, vec![9999]);
+        let id = curve(&mut app, 9999);
         app.confirm_live_command();
         assert!(app.modal.is_some() && app.toast_err, "{}", app.toast);
-        assert_eq!(app.doc.bodies[0].cache.positions, before);
-        edges(&mut app, vec![0]);
-        app.set_command_value("size", 0.2);
+        assert!(matches!(app.doc.bodies[0].kind, BodyKind::Curve3D { .. }));
+        curve(&mut app, id);
+        app.set_command_value("depth", 0.2);
         app.confirm_live_command();
         assert!(app.modal.is_none() && !app.toast_err, "{}", app.toast);
-        assert_eq!(app.doc.bodies[0].id, id);
         // The values are offered again.
-        assert!(app.live.last.iter().any(|(t, v)| *t == "bevel" && v.contains(&("size", 0.2))));
+        assert!(app.live.last.iter().any(|(t, v)| *t == "extrude" && v.contains(&("depth", 0.2))));
     }
 
     #[test]
     fn every_option_of_every_command_can_be_set() {
-        let (mut app, id) = filleting();
+        let (mut app, id) = with_box();
         let curve = {
             app.exec_cmd(r#"{"op":"create_curve","kind":"circle","r":1.0}"#, false);
             app.doc.bodies.last().unwrap().id
@@ -2204,21 +2046,13 @@ mod tests {
             Box::new(StudioApp::start_modal_move),
             Box::new(StudioApp::start_modal_rotate),
             Box::new(StudioApp::start_modal_scale),
-            Box::new(StudioApp::start_modal_push_pull),
-            Box::new(StudioApp::start_modal_shell),
-            Box::new(StudioApp::start_modal_draft),
             Box::new(move |a| a.start_modal_extrude_curve(curve)),
             Box::new(move |a| a.start_modal_pipe(curve)),
             Box::new(move |a| a.start_modal_offset_curve(curve)),
-            Box::new(move |a| {
-                a.picked_edges = Some(PickedEdges { body_id: id, edge_indices: vec![0] });
-                a.start_modal_bevel();
-            }),
         ];
         let start = start.into_iter().chain(tools.map(|t| Box::new(move |a: &mut StudioApp| a.open_tool(t)) as _));
         for begin in start {
             app.selected_ids = vec![id];
-            app.picked_face = Some(PickedFace::single(id, 0));
             begin(&mut app);
             let spec = app.live_spec().expect("the command has a dialog");
             assert!(spec.main().is_some(), "{}", spec.tool);
@@ -2242,19 +2076,19 @@ mod tests {
 
     #[test]
     fn arrangement_survives_the_preferences_file() {
-        let (mut app, _) = filleting();
+        let (mut app, _) = extruding();
         let spec = app.live_spec().unwrap();
         let prefs = &mut app.prefs.commands;
-        prefs.hidden.push(("bevel".into(), "segments".into()));
-        prefs.rebind(&spec, "size", Key::C);
-        prefs.move_up(&spec, "type");
-        prefs.presets.push(Preset { tool: "bevel".into(), name: "Soft = 1".into(), values: vec![("size".into(), 0.75)] });
+        prefs.hidden.push(("extrude".into(), "ends".into()));
+        prefs.rebind(&spec, "depth", Key::A);
+        prefs.move_up(&spec, "draft");
+        prefs.presets.push(Preset { tool: "extrude".into(), name: "Soft = 1".into(), values: vec![("depth".into(), 0.75)] });
         let read = crate::workspace::StudioPrefs::from_text(&app.prefs.to_text());
         assert_eq!(read.commands, app.prefs.commands);
         let spec = app.live_spec().unwrap();
-        assert_eq!(spec.params[0].id, "type");
+        assert_eq!(spec.params[0].id, "draft");
         // The two options have swapped their letters.
-        assert_eq!((spec.get("size").unwrap().key, spec.get("type").unwrap().key), (Key::C, Key::D));
+        assert_eq!((spec.get("depth").unwrap().key, spec.get("draft").unwrap().key), (Key::A, Key::D));
         let mut odd = CommandPrefs::default();
         for (k, v) in [("cmd.key", "a/b"), ("cmd.key", "a/b/??"), ("cmd.preset", "a"), ("cmd.what", "x/y")] {
             odd.read_line(k, v);
@@ -2264,7 +2098,7 @@ mod tests {
 
     #[test]
     fn dialog_draws_in_both_modes_for_modals_and_surface_tools() {
-        let (mut app, _) = filleting();
+        let (mut app, _) = extruding();
         let ctx = egui::Context::default();
         crate::theme::install_studio_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 700.0));

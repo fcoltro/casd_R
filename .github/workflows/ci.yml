@@ -33,4 +33,4 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release CLI & Aether Studio
-        run: cargo build --release -p kernel-cli -p aether-studio
+        run: cargo build --release -p aether-studio

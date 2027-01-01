@@ -1,4 +1,4 @@
-//! Alias AutoStudio-style pure-NURBS **Primary Surfaces** & **Surface Edit** toolset (zero B-Rep):
+//! Alias AutoStudio-style pure-NURBS **Primary Surfaces** & **Surface Edit** toolset:
 //! - **Square** (`square_surface`): 4-sided Class-A surface from 4 boundary curves with per-edge
 //!   `Free` / `G0` / `G1` / `G2` continuity to an adjacent surface or an explicit cross-tangent
 //!   (+ normal curvature), under Alias *Explicit Control* `(deg_u, deg_v, spans_u, spans_v)`

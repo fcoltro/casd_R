@@ -3,7 +3,7 @@ use kernel_math::{
     DVec3, LocalFrame, SparseTripletBuilder, bspline_basis_derivs_stack, find_knot_span,
 };
 
-use crate::xnurbs::VariationalError;
+use crate::error::VariationalError;
 
 /// Geometric constraint for the adaptive multi-span XNurbs B-spline solver.
 #[derive(Debug, Clone, Copy)]

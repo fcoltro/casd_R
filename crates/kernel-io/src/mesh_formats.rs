@@ -334,15 +334,14 @@ pub fn import_mesh_ply(bytes: &[u8]) -> Result<IndexedMeshData, String> {
 
 #[cfg(test)]
 mod tests {
-    use kernel_brep::{BRep, FeatureId};
+    use kernel_geom::{box_faces, tessellate_faces};
 
     use super::*;
 
     #[test]
     fn obj_and_ply_ascii_binary_round_trip_preserve_vertices_colors_and_faces() {
-        let mut brep = BRep::new();
-        let bx = brep.create_box(DVec3::ZERO, DVec3::new(5.0, 4.0, 3.0), FeatureId(1));
-        let (pos, nrm, tris) = brep.tessellate_solid(bx);
+        let mesh = tessellate_faces(&box_faces(DVec3::ZERO, DVec3::new(5.0, 4.0, 3.0)).unwrap(), 4, 4);
+        let (pos, nrm, tris) = (mesh.positions, mesh.normals, mesh.triangles);
         let cols: Vec<[u8; 3]> = (0..pos.len()).map(|i| [(i * 17) as u8, 120, 220]).collect();
 
         // 1. Wavefront OBJ round-trip

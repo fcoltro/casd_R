@@ -356,9 +356,8 @@ impl StudioApp {
         let (mut surfaces, mut curves, mut other) = (0, 0, 0);
         for b in self.doc.bodies.iter().filter(|b| self.selected_ids.contains(&b.id)) {
             match &b.kind {
-                BodyKind::NurbsGroup { surfaces: s, .. } => surfaces += s.len(),
+                BodyKind::Surfaces { faces } => surfaces += faces.len(),
                 BodyKind::BezierGroup { patches, .. } => surfaces += patches.len(),
-                BodyKind::CurvedTrimmed { solid, .. } => surfaces += solid.faces.len(),
                 BodyKind::Curve3D { .. } => curves += 1,
                 _ => other += 1,
             }

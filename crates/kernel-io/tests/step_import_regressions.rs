@@ -1,15 +1,10 @@
 //! Regression tests for STEP constructs written by mainstream CAD exporters.
 //! Each test checks an analytically known volume, area, or extent.
 
-#![cfg(feature = "brep")]
-
 use std::f64::consts::PI;
 
-use kernel_brep::{
-    FeatureId, SolidOracle, TrimmedBRep, TrimmedSolid, create_trimmed_sphere, mesh_signed_volume,
-    tessellate_trimmed_solid,
-};
-use kernel_io::{StepImportResult, export_trimmed_solid_step, import_step_ap242};
+use kernel_geom::{BasicSurface, Sphere, SurfaceMesh, tessellate_faces};
+use kernel_io::{NurbsModelRef, StepNurbsImport, export_nurbs_model_step, import_step_nurbs};
 use kernel_math::DVec3;
 
 /// Minimal Part 21 writer: each call appends one entity and returns its id.
@@ -118,12 +113,12 @@ impl Step {
         self.shell(&faces)
     }
 
-    fn import(&self) -> StepImportResult {
+    fn import(&self) -> StepNurbsImport {
         let text = format!(
             "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21;\n",
             self.body
         );
-        import_step_ap242(&text).expect("synthetic STEP parses")
+        import_step_nurbs(&text).expect("synthetic STEP parses")
     }
 }
 
@@ -132,22 +127,18 @@ const Y: [f64; 3] = [0.0, 1.0, 0.0];
 const Z: [f64; 3] = [0.0, 0.0, 1.0];
 const O: [f64; 3] = [0.0; 3];
 
-fn mesh(imp: &StepImportResult) -> kernel_brep::TrimmedFaceMesh {
-    let solid = TrimmedSolid {
-        faces: imp.trimmed_faces.clone(),
-        oracle: SolidOracle::Box {
-            min: DVec3::ZERO,
-            max: DVec3::splat(1.0),
-        },
-    };
-    tessellate_trimmed_solid(&imp.trimmed_brep, &solid, 48, 48)
+fn mesh(imp: &StepNurbsImport) -> SurfaceMesh {
+    assert!(imp.warnings.is_empty() && imp.skipped_faces.is_empty(), "{:?}", imp.warnings);
+    tessellate_faces(&imp.bodies.concat(), 48, 48)
 }
 
-fn volume(imp: &StepImportResult) -> f64 {
-    mesh_signed_volume(&mesh(imp))
+fn volume(imp: &StepNurbsImport) -> f64 {
+    let m = mesh(imp);
+    let corners = m.triangles.iter().map(|t| t.map(|i| m.positions[i as usize]));
+    corners.map(|[a, b, c]| a.dot(b.cross(c)) / 6.0).sum()
 }
 
-fn area(imp: &StepImportResult) -> f64 {
+fn area(imp: &StepNurbsImport) -> f64 {
     let m = mesh(imp);
     m.triangles
         .iter()
@@ -158,7 +149,7 @@ fn area(imp: &StepImportResult) -> f64 {
         .sum()
 }
 
-fn bounds(imp: &StepImportResult) -> (DVec3, DVec3) {
+fn bounds(imp: &StepNurbsImport) -> (DVec3, DVec3) {
     mesh(imp).positions.iter().fold(
         (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
         |(lo, hi), &p| (lo.min(p), hi.max(p)),
@@ -192,7 +183,7 @@ fn assembly_placement_follows_plain_shape_representation_relationship() {
              SHAPE_REPRESENTATION_RELATIONSHIP() )"
         ));
         let imp = s.import();
-        assert_eq!(imp.solids.len(), 1);
+        assert_eq!(imp.bodies.len(), 1);
         let (lo, hi) = bounds(&imp);
         assert!((lo.x - 10.0).abs() < 1e-9 && (hi.x - 11.0).abs() < 1e-9, "{lo:?} {hi:?}");
     }
@@ -207,7 +198,6 @@ fn oriented_void_shell_subtracts_from_volume() {
     s.add(&format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
     let imp = s.import();
     assert_rel(volume(&imp), 56.0, 1e-9);
-    assert_rel(imp.brep.solid_volume(imp.solids[0]), 56.0, 1e-9);
 }
 
 /// The extrusion VECTOR only gives a direction; the face bounds give the height.
@@ -433,9 +423,10 @@ fn seamless_torus_band_imports() {
 
 #[test]
 fn exported_sphere_round_trips() {
-    let mut t = TrimmedBRep::new();
-    let sph = create_trimmed_sphere(&mut t, DVec3::new(1.0, 2.0, 3.0), 2.0, FeatureId(1));
-    let imp = import_step_ap242(&export_trimmed_solid_step("s", &t, &sph)).unwrap();
+    let sphere = BasicSurface::Sphere(Sphere::new(DVec3::new(1.0, 2.0, 3.0), 2.0).unwrap());
+    let face = sphere.trimmed(&[], &[], true).unwrap();
+    let model = NurbsModelRef { trimmed: &[&face], ..NurbsModelRef::default() };
+    let imp = import_step_nurbs(&export_nurbs_model_step("s", &model)).unwrap();
     assert_rel(volume(&imp), 4.0 / 3.0 * PI * 8.0, 0.01);
 }
 
@@ -448,7 +439,7 @@ fn unreadable_bound_is_counted_as_dropped_face() {
     let f = s.face(&[b], surf);
     s.solid(&[f]);
     let imp = s.import();
-    assert_eq!((imp.trimmed_faces.len(), imp.dropped_faces), (0, 1));
+    assert_eq!((imp.bodies.len(), imp.warnings.len()), (0, 1));
 }
 
 #[test]
@@ -459,7 +450,6 @@ fn trimmed_faces_are_grouped_per_solid() {
         s.add(&format!("MANIFOLD_SOLID_BREP('',#{sh})"));
     }
     let imp = s.import();
-    assert_eq!(imp.trimmed_bodies.iter().map(Vec::len).collect::<Vec<_>>(), [6, 6]);
-    assert_eq!(imp.trimmed_bodies.concat(), imp.trimmed_faces);
-    assert_eq!(imp.dropped_faces, 0);
+    assert_eq!(imp.bodies.iter().map(Vec::len).collect::<Vec<_>>(), [6, 6]);
+    assert!(imp.warnings.is_empty());
 }

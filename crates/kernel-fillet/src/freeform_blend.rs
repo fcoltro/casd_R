@@ -9,7 +9,7 @@ use kernel_variational::FillBoundary;
 use crate::rail::{
     ArcLength, BlendRail, BlendTolerances, Host, Joint, Section, Takeoff, fit_blend, polynomial_section, reject,
 };
-use crate::rolling_ball::FilletError;
+use crate::error::FilletError;
 
 /// One side of a freeform blend.
 #[derive(Debug, Clone)]

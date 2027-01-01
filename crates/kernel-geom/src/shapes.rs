@@ -6,9 +6,25 @@ use kernel_math::{DVec2, DVec3, DVec4};
 
 use crate::analytic::Axis3;
 use crate::construct::solve_dense_multi_rhs;
-use crate::features::HelixSpec;
 use crate::nurbs::NurbsCurve;
 use crate::traits::{GeomError, ParametricCurve};
+
+/// Specification for a 3D cylindrical or conical helix (springs, bolts, threads, augers).
+#[derive(Debug, Clone, Copy)]
+pub struct HelixSpec {
+    /// Local coordinate frame (`origin` = helix start center, `z_axis` = helix axis, `x_axis` = θ=0).
+    pub axis: Axis3,
+    /// Radius at the start (`t = 0`).
+    pub radius_start: f64,
+    /// Radius at the end (`t = 1`); equal to `radius_start` for a cylindrical helix.
+    pub radius_end: f64,
+    /// Axial advance per full revolution (`2π`).
+    pub pitch: f64,
+    /// Total number of turns (may be fractional, e.g., `3.5`).
+    pub turns: f64,
+    /// `true` for standard right-handed helix; `false` for left-handed.
+    pub right_handed: bool,
+}
 
 impl NurbsCurve {
     /// The same curve with its first and last control points on its ends.
@@ -254,12 +270,21 @@ pub fn join_exact(chain: &[NurbsCurve]) -> Result<NurbsCurve, GeomError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::eval_helix_point;
 
     fn frame() -> Axis3 {
         let x = DVec3::new(1.0, 2.0, 2.0) / 3.0;
         let y = DVec3::new(2.0, 1.0, -2.0) / 3.0;
         Axis3 { origin: DVec3::new(3.0, -1.0, 2.0), x_axis: x, y_axis: y, z_axis: x.cross(y) }
+    }
+
+    /// Evaluates an exact point on a cylindrical or conical 3D helix at normalized parameter `t ∈ [0, 1]`.
+    fn eval_helix_point(spec: HelixSpec, t: f64) -> DVec3 {
+        let dir_sign = if spec.right_handed { 1.0 } else { -1.0 };
+        let theta = dir_sign * std::f64::consts::TAU * spec.turns * t;
+        let r = spec.radius_start + (spec.radius_end - spec.radius_start) * t;
+        let z = spec.pitch * spec.turns * t;
+        let (s, c) = theta.sin_cos();
+        spec.axis.origin + spec.axis.x_axis * (r * c) + spec.axis.y_axis * (r * s) + spec.axis.z_axis * z
     }
 
     fn samples(c: &NurbsCurve, n: usize) -> Vec<DVec3> {

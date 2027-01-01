@@ -78,7 +78,7 @@ impl StudioDoc {
                 continue;
             }
             // Cutting and taking apart go on with the history of the whole.
-            if first && matches!(f.op.as_str(), "plane_cut" | "unjoin_body" | "split_curve") {
+            if first && matches!(f.op.as_str(), "unjoin_body" | "split_curve") {
                 of.extend(&e.changed);
             }
             for id in &e.made {
@@ -157,32 +157,11 @@ impl StudioDoc {
         self.rebuild_features(formulas);
         Ok(format!("{name} keeps its shape and no longer follows the steps before"))
     }
-
-    /// Finds out what the steps of a file from an older version did.
-    pub fn trace_old_steps(&mut self, formulas: &FormulaSheetState) {
-        let traced = |f: &ParametricFeature| f.effect != StepEffect::default();
-        if self.features.is_empty() || self.features.iter().any(traced) {
-            return;
-        }
-        let mut copy = self.without_history();
-        copy.rebuild_features(formulas);
-        let ids = |doc: &Self| doc.bodies.iter().map(|b| b.id).collect::<BTreeSet<_>>();
-        if ids(&copy) == ids(self) {
-            for (f, traced) in self.features.iter_mut().zip(copy.features) {
-                f.effect = traced.effect;
-            }
-            for b in &mut self.bodies {
-                b.inside = copy.bodies.iter().find(|c| c.id == b.id).and_then(|c| c.inside.clone());
-            }
-            self.keep_ids_free();
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kernel_math::DVec3;
 
     fn run(doc: &mut StudioDoc, json: &str) -> u64 {
         doc.execute_command(json).unwrap_or_else(|e| panic!("{json}: {e}"));
@@ -228,11 +207,11 @@ mod tests {
         doc.rebuild_features(&FormulaSheetState::default());
         assert_eq!(ops(&doc, a).len(), 5, "also after running again");
 
-        // Both halves were the same thing before the cut.
-        run(&mut doc, &format!(r#"{{"op":"plane_cut","id":{a},"axis":"y","keep":"both"}}"#));
-        let half = doc.bodies.last().unwrap().id;
-        assert_ne!(half, a);
-        assert_eq!(ops(&doc, half), ops(&doc, a));
+        // The parts were the same thing before they were taken apart.
+        run(&mut doc, &format!(r#"{{"op":"unjoin_body","id":{a}}}"#));
+        let part = doc.bodies.last().unwrap().id;
+        assert_ne!(part, a);
+        assert_eq!(ops(&doc, part), ops(&doc, a));
     }
 
     #[test]
@@ -305,20 +284,10 @@ mod tests {
         assert!(!before.is_empty());
         doc.rebuild_features(&FormulaSheetState::default());
         assert_eq!(doc.bodies.iter().map(|b| (b.id, b.cache.positions.clone())).collect::<Vec<_>>(), before);
-
-        let mut solid = StudioDoc::new();
-        solid.load_preset("empty").unwrap();
-        solid.execute_command(r#"{"op":"create_cylinder","r":1,"h":2}"#).unwrap();
-        let (_, bytes) = solid.export_aetherb(None).unwrap();
-        doc.import_aetherb_bytes("pin", &bytes).unwrap();
-        let count = doc.bodies.len();
-        doc.rebuild_features(&FormulaSheetState::default());
-        assert_eq!(doc.bodies.len(), count);
-        assert!((doc.bodies[count - 1].cache.aabb_max - DVec3::new(1.0, 1.0, 2.0)).length() < 1e-3);
     }
 
     #[test]
-    fn nodes_are_saved_and_found_again_in_older_files() {
+    fn nodes_are_saved() {
         use crate::app::StudioApp;
         let mut app = StudioApp::new_headless();
         app.doc.load_preset("empty").unwrap();
@@ -327,25 +296,12 @@ mod tests {
         let [a, b] = [app.doc.bodies[0].id, app.doc.bodies[1].id];
         run(&mut app.doc, &format!(r#"{{"op":"join_bodies","ids":[{a},{b}]}}"#));
         let steps: Vec<_> = app.doc.features.iter().map(|f| f.effect.clone()).collect();
-        let bytes = crate::project_io::encode_project_v4_bytes(
-            &app.doc,
-            &app.cam,
-            &app.named_views,
-            &app.eng.formulas.rows,
-            Some(&app.eng),
-        )
-        .unwrap();
+        let bytes = crate::project_io::encode_project(&app.doc, &app.cam, &app.named_views, &app.eng);
         let mut again = StudioApp::new_headless();
         again.load_project_bytes("part", &bytes).unwrap();
         assert_eq!(again.doc.features.iter().map(|f| f.effect.clone()).collect::<Vec<_>>(), steps);
         // A new object does not get the number of the one that was joined.
         run(&mut again.doc, &block(20.0));
         assert!(again.doc.bodies.last().unwrap().id > b);
-        // Older files do not say what the steps did.
-        for f in &mut app.doc.features {
-            f.effect = StepEffect::default();
-        }
-        app.doc.trace_old_steps(&app.eng.formulas);
-        assert_eq!(app.doc.features.iter().map(|f| f.effect.clone()).collect::<Vec<_>>(), steps);
     }
 }

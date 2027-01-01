@@ -1,9 +1,9 @@
-//! ISO 10303-21 (STEP) text output that does not depend on the B-Rep crates.
+//! ISO 10303-21 (STEP) text output.
 
 use std::fmt::Write as _;
 
 use kernel_geom::{
-    BezierSurface, NurbsCurve, NurbsSurface, ParametricCurve, TrimLoop2D, TrimmedNurbsSurface,
+    NurbsCurve, NurbsSurface, ParametricCurve, TrimLoop2D, TrimmedNurbsSurface,
 };
 use kernel_math::{DVec2, DVec3};
 
@@ -81,15 +81,6 @@ impl StepWriter {
         ))
     }
 
-    pub fn emit_direction(&mut self, name: &str, d: DVec3) -> usize {
-        let name = step_text(name);
-        let u = d.normalize();
-        self.emit(&format!(
-            "DIRECTION('{name}', ({:.12E}, {:.12E}, {:.12E}))",
-            u.x, u.y, u.z
-        ))
-    }
-
     /// Emits the mandatory ISO 10303 AP242 product, unit (mm / rad / sr), and 3D context block,
     /// returning `(product_def_shape_id, geom_repr_context_id)`.
     pub fn emit_ap242_product_context(&mut self, model_name: &str) -> (usize, usize) {
@@ -127,34 +118,6 @@ impl StepWriter {
             "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{len_unit}, #{ang_unit}, #{sr_unit})) REPRESENTATION_CONTEXT('{model_name}', '3D'))"
         ));
         (pds, geom_ctx)
-    }
-
-    /// Emits an exact single-span `BezierSurface` as a STEP `B_SPLINE_SURFACE_WITH_KNOTS`.
-    pub fn emit_bezier_surface(&mut self, name: &str, surf: &BezierSurface) -> usize {
-        let name = step_text(name);
-        let du = surf.deg_u();
-        let dv = surf.deg_v();
-        let mut rows_str = String::new();
-        for i in 0..=du {
-            if i > 0 {
-                rows_str.push_str(", ");
-            }
-            rows_str.push('(');
-            for j in 0..=dv {
-                if j > 0 {
-                    rows_str.push_str(", ");
-                }
-                let pt_id = self.emit_cartesian_point("", surf.cp(i, j));
-                let _ = write!(rows_str, "#{pt_id}");
-            }
-            rows_str.push(')');
-        }
-
-        let mult_u = du + 1;
-        let mult_v = dv + 1;
-        self.emit(&format!(
-            "B_SPLINE_SURFACE_WITH_KNOTS('{name}', {du}, {dv}, ({rows_str}), .UNSPECIFIED., .F., .F., .F., ({mult_u}, {mult_u}), ({mult_v}, {mult_v}), (0.0, 1.0), (0.0, 1.0), .UNSPECIFIED.)"
-        ))
     }
 
     /// Emits a general rational `NurbsSurface` as a complex STEP entity combining
@@ -206,7 +169,7 @@ impl StepWriter {
         doc.push_str("HEADER;\n");
         let _ = writeln!(
             doc,
-            "FILE_DESCRIPTION(('Aether Kernel Class-A & B-Rep Export'), '2;1');"
+            "FILE_DESCRIPTION(('Aether NURBS export'), '2;1');"
         );
         let _ = writeln!(
             doc,
@@ -220,24 +183,6 @@ impl StepWriter {
         doc.push_str("END-ISO-10303-21;\n");
         doc
     }
-}
-
-/// Exports Class-A `BezierSurface` patches inside a complete AP242 `SHAPE_DEFINITION_REPRESENTATION`.
-pub fn export_bezier_surfaces_step(model_name: &str, surfaces: &[&BezierSurface]) -> String {
-    let mut w = StepWriter::new();
-    let context = w.emit_ap242_product_context(model_name);
-    let emit = |(i, s): (usize, &&BezierSurface)| {
-        w.emit_bezier_surface(&format!("class_a_patch_{i}"), s)
-    };
-    let ids: Vec<usize> = surfaces.iter().enumerate().map(emit).collect();
-    let rep = w.emit_geometric_set(model_name, &ids, context.1);
-    w.emit_shape(model_name, &[rep], context);
-    w.finish(model_name)
-}
-
-/// Exports rational `NurbsSurface` patches inside a complete AP242 `SHAPE_DEFINITION_REPRESENTATION`.
-pub fn export_nurbs_surfaces_step(model_name: &str, surfaces: &[&NurbsSurface]) -> String {
-    export_nurbs_model_step(model_name, &NurbsModelRef { surfaces, ..NurbsModelRef::default() })
 }
 
 /// Exports a pure NURBS model as STEP AP242 in millimetres. Trimmed surfaces become faces with

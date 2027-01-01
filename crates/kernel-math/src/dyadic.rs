@@ -103,30 +103,6 @@ impl Dyadic {
         Some(Self::from_parts(bits >> 63 == 1, vec![significand], exp))
     }
 
-    /// Exact conversion from `i128`.
-    pub fn from_i128(v: i128) -> Self {
-        let m = v.unsigned_abs();
-        Self::from_parts(v < 0, vec![m as u64, (m >> 64) as u64], 0)
-    }
-
-    /// Converts to `i128` if the value is an exact integer within `[i128::MIN, i128::MAX]`.
-    pub fn to_i128(&self) -> Option<i128> {
-        if self.mag.is_empty() {
-            return Some(0);
-        }
-        if self.exp < 0 || i128::from(bit_len(&self.mag)) + i128::from(self.exp) > 128 {
-            return None;
-        }
-        let low = u128::from(self.mag[0]);
-        let high = u128::from(self.mag.get(1).copied().unwrap_or(0));
-        let m = (low | (high << 64)) << self.exp;
-        if self.negative {
-            (m <= 1 << 127).then(|| (m as i128).wrapping_neg())
-        } else {
-            i128::try_from(m).ok()
-        }
-    }
-
     /// Exact sign of the value.
     #[inline]
     pub fn sign(&self) -> Sign {

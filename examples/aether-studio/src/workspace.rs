@@ -1,9 +1,9 @@
 //! Workspace Management for Aether Studio (`#![forbid(unsafe_code)]`, pure `std`):
-//! - Multi-Document Tab snapshots (`DocumentTab`) so users can keep multiple CAD parts/assemblies
+//! - Multi-Document Tab snapshots (`DocumentTab`) so users can keep multiple parts
 //!   open simultaneously with independent undo history, cameras, selections, and workbenches.
 //! - Zero-dependency Persistent User Preferences (`StudioPrefs`: theme preset, units, nav mode,
 //!   and recent CAD/mesh file paths).
-//! - Unified Drag-and-Drop & Recent-File CAD/Mesh Importer (`.aetherb`, `.step`, `.igs`, `.obj`, `.ply`).
+//! - Unified Drag-and-Drop & Recent-File CAD/Mesh Importer (`.step`, `.igs`, `.obj`, `.ply`).
 
 use std::path::{Path, PathBuf};
 
@@ -12,11 +12,11 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Frame, Margin, RichText,
 use crate::app::{ConstructionPlane, SelectMode, StudioApp};
 use crate::camera::Camera;
 use crate::document::StudioDoc;
-use crate::project_io::{NamedCameraView, decode_project_bytes, encode_project_v4_bytes};
+use crate::project_io::{NamedCameraView, decode_project, encode_project};
 use crate::ribbon::RibbonTab;
 use crate::theme::{ORANGE, RED, StudioTheme, ThemeMode, ThemePreset, accent_button, card_header_band};
 use crate::widgets::NavWidgetMode;
-use crate::workbenches::{ActiveWorkbench, EngineeringState, LengthUnit};
+use crate::workbenches::{EngineeringState, LengthUnit};
 
 /// Suspended state of an inactive CAD document tab in Aether Studio.
 #[derive(Debug)]
@@ -460,29 +460,16 @@ impl StudioApp {
         if let Some(path_str) = self.active_file_path.clone()
             && path_str.to_ascii_lowercase().ends_with(".aetherproj")
         {
-            match encode_project_v4_bytes(
-                &self.doc,
-                &self.cam,
-                &self.named_views,
-                &self.eng.formulas.rows,
-                Some(&self.eng),
-            ) {
-                Ok(bytes) => match std::fs::write(&path_str, &bytes) {
-                    Ok(()) => {
-                        let short = Path::new(&path_str)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(&path_str);
-                        self.prefs.record_recent(&path_str);
-                        self.persist_prefs();
-                        self.set_toast(
-                            format!("Saved '{short}' ({} KB)", bytes.len().div_ceil(1024)),
-                            false,
-                        );
-                    }
-                    Err(e) => self.set_toast(format!("Failed saving project: {e}"), true),
-                },
-                Err(e) => self.set_toast(e, true),
+            let bytes = encode_project(&self.doc, &self.cam, &self.named_views, &self.eng);
+            match std::fs::write(&path_str, &bytes) {
+                Ok(()) => {
+                    let short = Path::new(&path_str).file_name().and_then(|s| s.to_str()).unwrap_or(&path_str);
+                    let text = format!("Saved '{short}' ({} KB)", bytes.len().div_ceil(1024));
+                    self.prefs.record_recent(&path_str);
+                    self.persist_prefs();
+                    self.set_toast(text, false);
+                }
+                Err(e) => self.set_toast(format!("Failed saving project: {e}"), true),
             }
             return;
         }
@@ -492,19 +479,7 @@ impl StudioApp {
     /// Saves the complete multi-body workspace, formulas, camera & named views to `.aetherproj`.
     pub fn save_project_dialog(&mut self) {
         self.open_popover = None;
-        let bytes = match encode_project_v4_bytes(
-            &self.doc,
-            &self.cam,
-            &self.named_views,
-            &self.eng.formulas.rows,
-            Some(&self.eng),
-        ) {
-            Ok(b) => b,
-            Err(e) => {
-                self.set_toast(e, true);
-                return;
-            }
-        };
+        let bytes = encode_project(&self.doc, &self.cam, &self.named_views, &self.eng);
         let default_name = format!(
             "{}.aetherproj",
             self.active_tab_title
@@ -549,63 +524,21 @@ impl StudioApp {
 
     /// Applies a decoded `.aetherproj` archive directly to the active document tab.
     pub fn load_project_bytes(&mut self, title: &str, bytes: &[u8]) -> Result<String, String> {
-        let proj = decode_project_bytes(bytes)?;
-        let n_bodies = proj.bodies.len();
-        let n_views = proj.named_views.len();
-        let n_feats = proj.features.len();
-        let has_v4_wb = proj.workbenches.is_some();
-        self.doc.load_project_with_features(
-            proj.bodies,
-            proj.body_ids.as_deref(),
-            proj.feature_seed_bodies,
-            proj.feature_seed_next_id,
-            proj.features,
-            proj.rollback_limit,
-        );
-        if let Some(mats) = proj.body_materials {
-            for (b, m) in self.doc.bodies.iter_mut().zip(mats) {
-                b.material = m;
-            }
-        }
-        for (id, inside) in proj.inside {
-            if let Some(b) = self.doc.bodies.iter_mut().find(|b| b.id == id) {
-                b.inside = Some(inside);
-            }
-        }
-        self.cam = proj.cam;
+        let proj = decode_project(bytes)?;
+        let (n_bodies, n_steps) = (proj.bodies.len(), proj.features.len());
+        self.doc.load_project(proj.bodies, proj.seed, proj.features, proj.rollback_limit);
+        let view = proj.view;
+        (self.cam.yaw, self.cam.pitch, self.cam.dist) = (view.yaw, view.pitch, view.dist);
+        (self.cam.target, self.cam.ortho) = (view.target, view.ortho);
         self.named_views = proj.named_views;
-        if !proj.formulas.is_empty() {
-            self.eng.formulas.rows = proj.formulas;
-            self.eng.formulas.recompute();
-        }
-        self.doc.trace_old_steps(&self.eng.formulas);
-        if let Some(wb) = proj.workbenches {
-            wb.apply_to(&mut self.eng, &self.doc);
-            if wb.workbench != ActiveWorkbench::Modeling {
-                self.ribbon_tab = RibbonTab::from_workbench(wb.workbench);
-                self.insp_collapsed = false;
-            } else {
-                self.ribbon_tab = RibbonTab::Model;
-            }
-        }
+        proj.settings.apply_to(&mut self.eng);
+        self.ribbon_tab = RibbonTab::from_workbench(self.eng.workbench);
         self.active_tab_title = title.to_string();
         self.editing_feature_id = None;
         self.clear_selection();
         self.measure.clear_all();
         self.sync_doc_changed();
-        if has_v4_wb {
-            Ok(format!(
-                "Opened v4 project '{title}' ({n_bodies} bodies, {n_feats} features, {n_views} views, all workbenches)"
-            ))
-        } else if n_feats > 0 {
-            Ok(format!(
-                "Opened project '{title}' ({n_bodies} bodies, {n_feats} features, {n_views} views)"
-            ))
-        } else {
-            Ok(format!(
-                "Opened project '{title}' ({n_bodies} bodies, {n_views} saved views)"
-            ))
-        }
+        Ok(format!("Opened project '{title}' ({n_bodies} objects, {n_steps} steps)"))
     }
 
     /// Imports any supported CAD/Mesh/Project file by path (used by Drag-and-Drop & Recent Files).
@@ -641,9 +574,6 @@ impl StudioApp {
         }
 
         let res: Result<String, String> = match ext.as_str() {
-            "aetherb" => std::fs::read(path)
-                .map_err(|e| format!("Failed reading .aetherb: {e}"))
-                .and_then(|b| self.doc.import_aetherb_bytes(stem, &b)),
             "step" | "stp" => std::fs::read_to_string(path)
                 .map_err(|e| format!("Failed reading STEP: {e}"))
                 .and_then(|t| self.doc.import_step(stem, &t)),
@@ -657,7 +587,7 @@ impl StudioApp {
                 .map_err(|e| format!("Failed reading PLY: {e}"))
                 .and_then(|b| self.doc.import_ply_bytes(stem, &b)),
             _ => Err(format!(
-                "Unsupported drop format '.{ext}' (supported: .aetherproj, .aetherb, .step, .igs, .obj, .ply)"
+                "Unsupported drop format '.{ext}' (supported: .aetherproj, .step, .igs, .obj, .ply)"
             )),
         };
 
@@ -712,7 +642,7 @@ impl StudioApp {
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("Supports .aetherproj · .aetherb · ISO STEP (.step/.stp) · IGES (.igs) · Wavefront OBJ (.obj) · Stanford PLY (.ply)")
+                                    RichText::new("Supports .aetherproj · ISO STEP (.step/.stp) · IGES (.igs) · Wavefront OBJ (.obj) · Stanford PLY (.ply)")
                                         .size(11.0)
                                         .color(theme.muted),
                                 );

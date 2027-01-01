@@ -5,12 +5,11 @@
 //! size on the screen asks for, and works out the points, the normals and the trims of each pixel
 //! from the surface itself. So there are no facets, however close one looks.
 
-use kernel_brep::{SurfaceGeom, TrimmedBRep, TrimmedSolid};
-use kernel_geom::{Axis3, NurbsSurface, ParametricSurface, Plane};
+use kernel_geom::{NurbsSurface, ParametricSurface, TrimmedNurbsSurface};
 use kernel_math::{DVec2, DVec3};
 
 use crate::camera::Mat4;
-use crate::document::{BodyKind, DisplayCache, MULTI_SIDED_RINGS};
+use crate::body::{BodyKind, DisplayCache, MULTI_SIDED_RINGS};
 
 /// The highest degree the shader can do. Anything above is drawn with triangles.
 pub const MAX_DEGREE: usize = 12;
@@ -20,10 +19,6 @@ pub const MAX_LEVEL: u32 = 7;
 const TOLERANCE_PX: f32 = 0.2;
 /// Samples along the sides of a cell, to see how much they bend.
 const SAMPLES: usize = 8;
-
-const BEZIER: u32 = 0;
-const PLANE: u32 = 1;
-const REVOLVED: u32 = 2;
 
 /// A line across a cell.
 #[derive(Debug, Clone, Copy, Default)]
@@ -44,7 +39,7 @@ pub struct Cell {
 /// The surfaces of a body, ready for the graphics card.
 #[derive(Debug, Clone, Default)]
 pub struct ExactSurfaces {
-    /// Control points, and the frames of analytic surfaces.
+    /// Control points.
     pub points: Vec<[f32; 4]>,
     /// Trims, in the coordinates of their cell.
     pub trims: Vec<[f32; 4]>,
@@ -136,7 +131,6 @@ fn stops(knots: &[f64], lo: f64, hi: f64) -> Vec<f64> {
 
 /// What a cell is a part of.
 struct Piece {
-    kind: u32,
     points: u32,
     degrees: [usize; 2],
     /// Where the parameters of the piece start, and how long they are.
@@ -149,128 +143,51 @@ impl ExactSurfaces {
     pub fn of(kind: &BodyKind, cache: &DisplayCache) -> Option<Self> {
         let mut out = Self::default();
         match kind {
-            BodyKind::NurbsGroup { surfaces, extra_mesh } => {
-                for s in surfaces {
-                    out.add_nurbs(s, &[], false)?;
+            BodyKind::Surfaces { .. } | BodyKind::BezierGroup { .. } | BodyKind::MultiSided { .. } => {
+                let tolerance = tolerance(cache.aabb_min, cache.aabb_max);
+                for f in &kind.faces() {
+                    out.add_face(f, tolerance)?;
                 }
-                out.rest = extra_mesh.as_ref().map_or(0, |m| m.2.len());
-            }
-            BodyKind::MultiSided { patch, fillets, .. } => {
-                for p in fillets {
-                    out.add_nurbs(&p.to_nurbs(), &[], false)?;
+                if let BodyKind::MultiSided { patch, .. } = kind {
+                    out.rest = patch.ribbons().len() * MULTI_SIDED_RINGS.pow(2);
                 }
-                out.rest = patch.ribbons().len() * MULTI_SIDED_RINGS.pow(2);
-            }
-            BodyKind::BezierGroup { patches, .. } => {
-                for p in patches {
-                    out.add_nurbs(&p.to_nurbs(), &[], false)?;
-                }
-            }
-            BodyKind::CurvedTrimmed { tbrep, solid } => {
-                out.add_trimmed(tbrep, solid, tolerance(cache.aabb_min, cache.aabb_max))?
             }
             // The region in a closed flat curve.
             BodyKind::Curve3D { closed: true, .. } if !cache.positions.is_empty() => {
                 let (at, normal) = (cache.positions[0], cache.normals[0]);
                 let side = if normal.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
                 let x = side.cross(normal).normalize();
-                let plane = Plane { origin: at, x_axis: x, y_axis: normal.cross(x), u_range: (0.0, 1.0), v_range: (0.0, 1.0) };
-                let on = |p: DVec3| DVec2::new((p - at).dot(plane.x_axis), (p - at).dot(plane.y_axis));
+                let y = normal.cross(x);
+                let on = |p: DVec3| DVec2::new((p - at).dot(x), (p - at).dot(y));
                 let lines: Vec<_> = cache.edge_lines.iter().map(|[a, b]| [on(*a), on(*b)]).filter(|[a, b]| a != b).collect();
-                let surface = SurfaceGeom::Plane(plane);
-                let points = out.add_points(&[plane.origin, plane.x_axis, plane.y_axis], None);
-                out.add_analytic(&surface, PLANE, points, &lines, false, [f64::INFINITY; 2]);
+                let (mut lo, mut hi) = (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY));
+                for p in lines.iter().flatten() {
+                    (lo, hi) = (lo.min(*p), hi.max(*p));
+                }
+                let corner = |u: f64, v: f64| at + x * u + y * v;
+                let corners = [corner(lo.x, lo.y), corner(lo.x, hi.y), corner(hi.x, lo.y), corner(hi.x, hi.y)];
+                let (us, vs) = (vec![lo.x, lo.x, hi.x, hi.x], vec![lo.y, lo.y, hi.y, hi.y]);
+                out.add_nurbs(&NurbsSurface::new(1, 1, us, vs, 2, 2, &corners, &[1.0; 4]).ok()?, &lines)?;
             }
             _ => return None,
         }
         (!out.cells.is_empty()).then_some(out)
     }
 
-    fn add_trimmed(&mut self, tbrep: &TrimmedBRep, solid: &TrimmedSolid, tolerance: f64) -> Option<()> {
-        for &id in &solid.faces {
-            let face = tbrep.faces.get(id)?;
-            let mut lines = Vec::new();
-            for id in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
-                let mut p: Vec<DVec2> = Vec::new();
-                for edge in tbrep.loops.get(id)?.coedges.iter().filter_map(|c| tbrep.coedges.get(*c)) {
-                    let edge = smooth_trim(&face.surface, &edge.pcurve_uv, tolerance);
-                    let known = usize::from(!p.is_empty() && edge.len() >= 2);
-                    p.extend_from_slice(&edge[known..]);
-                }
-                lines.extend((0..p.len()).map(|k| [p[k], p[(k + 1) % p.len()]]).filter(|[a, b]| a != b));
-            }
-            if lines.is_empty() {
-                return None;
-            }
-            let flip = !face.orientation;
-            match &face.surface {
-                SurfaceGeom::Nurbs(s) => self.add_nurbs(s, &lines, flip)?,
-                SurfaceGeom::Bezier(s) => self.add_nurbs(&s.to_nurbs(), &lines, flip)?,
-                SurfaceGeom::Plane(s) => {
-                    let points = self.add_points(&[s.origin, s.x_axis, s.y_axis], None);
-                    self.add_analytic(&face.surface, PLANE, points, &lines, flip, [f64::INFINITY; 2]);
-                }
-                SurfaceGeom::Cylinder(s) => {
-                    self.add_revolved(&face.surface, &s.frame, [s.radius, 0.0, 0.0, 1.0], &lines, flip)
-                }
-                SurfaceGeom::Cone(s) => {
-                    self.add_revolved(&face.surface, &s.frame, [0.0, s.half_angle.tan(), 0.0, 1.0], &lines, flip)
-                }
-                SurfaceGeom::Sphere(s) => {
-                    self.add_revolved(&face.surface, &s.frame, [0.0, 0.0, s.radius, 0.0], &lines, flip)
-                }
-                SurfaceGeom::Torus(s) => {
-                    let profile = [s.major_radius, 0.0, s.minor_radius, 0.0];
-                    self.add_revolved(&face.surface, &s.frame, profile, &lines, flip)
-                }
+    fn add_face(&mut self, face: &TrimmedNurbsSurface, tolerance: f64) -> Option<()> {
+        let mut lines = Vec::new();
+        if !face.is_whole() {
+            for l in face.loops() {
+                let mut p = l.points_uv.clone();
+                p.extend(l.points_uv.first());
+                let p = smooth_trim(&face.surface, &p, tolerance);
+                lines.extend(p.windows(2).map(|w| [w[0], w[1]]).filter(|[a, b]| a != b));
             }
         }
-        Some(())
+        self.add_nurbs(&face.surface, &lines)
     }
 
-    fn add_points(&mut self, points: &[DVec3], last: Option<[f64; 4]>) -> u32 {
-        let first = self.points.len() as u32;
-        self.points.extend(points.iter().map(|p| [p.x as f32, p.y as f32, p.z as f32, 0.0]));
-        self.points.extend(last.map(|p| p.map(|c| c as f32)));
-        first
-    }
-
-    /// A profile turned around an axis. Its distance from the axis is `a + b v + r cos v`, its
-    /// height `c v + r sin v`, for `[a, b, r, c]`.
-    fn add_revolved(
-        &mut self,
-        surface: &SurfaceGeom,
-        frame: &Axis3,
-        profile: [f64; 4],
-        lines: &[[DVec2; 2]],
-        flip: bool,
-    ) {
-        let points = self.add_points(&[frame.origin, frame.x_axis, frame.y_axis, frame.z_axis], Some(profile));
-        let angle = std::f64::consts::FRAC_PI_4;
-        let step_v = if profile[2] == 0.0 { f64::INFINITY } else { angle };
-        self.add_analytic(surface, REVOLVED, points, lines, flip, [angle, step_v]);
-    }
-
-    fn add_analytic(
-        &mut self,
-        surface: &SurfaceGeom,
-        kind: u32,
-        points: u32,
-        lines: &[[DVec2; 2]],
-        flip: bool,
-        step: [f64; 2],
-    ) {
-        let (mut lo, mut hi) = (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY));
-        for p in lines.iter().flatten() {
-            (lo, hi) = (lo.min(*p), hi.max(*p));
-        }
-        let along = |lo: f64, hi: f64, step: f64| refine(&[lo, hi], ((hi - lo) / step).ceil().clamp(1.0, 64.0) as usize);
-        let grid = [along(lo.x, hi.x, step[0]), along(lo.y, hi.y, step[1])];
-        let piece = |_: usize, _: usize| Piece { kind, points, degrees: [0; 2], from: [0.0; 2], size: [1.0; 2] };
-        self.add_cells(grid, piece, |u, v| surface.eval(u, v).point, lines, flip);
-    }
-
-    fn add_nurbs(&mut self, s: &NurbsSurface, lines: &[[DVec2; 2]], flip: bool) -> Option<()> {
+    fn add_nurbs(&mut self, s: &NurbsSurface, lines: &[[DVec2; 2]]) -> Option<()> {
         let (p, q) = (s.deg_u(), s.deg_v());
         if p > MAX_DEGREE || q > MAX_DEGREE {
             return None;
@@ -292,13 +209,12 @@ impl ExactSurfaces {
         let size = ((p + 1) * (q + 1)) as u32;
         let (wide, at) = (vs.len() - 1, (us.clone(), vs.clone()));
         let piece = move |i: usize, j: usize| Piece {
-            kind: BEZIER,
             points: first + size * (i * wide + j) as u32,
             degrees: [p, q],
             from: [at.0[i], at.1[j]],
             size: [at.0[i + 1] - at.0[i], at.1[j + 1] - at.1[j]],
         };
-        self.add_cells([us, vs], piece, |u, v| s.evaluate(u, v).point, lines, flip);
+        self.add_cells([us, vs], piece, |u, v| s.evaluate(u, v).point, lines);
         Some(())
     }
 
@@ -309,7 +225,6 @@ impl ExactSurfaces {
         piece: impl Fn(usize, usize) -> Piece,
         at: impl Fn(f64, f64) -> DVec3,
         lines: &[[DVec2; 2]],
-        flip: bool,
     ) {
         let ends = grid.each_ref().map(|g| (g[0], g[g.len() - 1]));
         let on_sides = |[a, b]: &[DVec2; 2]| {
@@ -380,14 +295,14 @@ impl ExactSurfaces {
                     rect[1],
                     rect[2],
                     rect[3],
-                    p.kind,
+                    0,
                     p.points,
                     p.degrees[0] as u32,
                     p.degrees[1] as u32,
                     first,
                     local.len() as u32,
                     u32::from(is_in),
-                    u32::from(flip),
+                    0,
                     (known.x as f32).to_bits(),
                     (known.y as f32).to_bits(),
                     0,
@@ -435,7 +350,7 @@ pub fn tolerance(lo: DVec3, hi: DVec3) -> f64 {
 
 /// Trims are stored as points. This gives the smooth line through them, as points that are so near
 /// to each other that the straight lines between them stay within `tolerance` of it. Corners stay.
-pub fn smooth_trim(surface: &SurfaceGeom, points: &[DVec2], tolerance: f64) -> Vec<DVec2> {
+pub fn smooth_trim(surface: &NurbsSurface, points: &[DVec2], tolerance: f64) -> Vec<DVec2> {
     let n = points.len();
     if n < 4 {
         return points.to_vec();
@@ -462,7 +377,7 @@ pub fn smooth_trim(surface: &SurfaceGeom, points: &[DVec2], tolerance: f64) -> V
         })
         .collect();
     fn split(
-        surface: &SurfaceGeom,
+        surface: &NurbsSurface,
         at: &dyn Fn(f64) -> DVec2,
         (a, b): ((f64, DVec2), (f64, DVec2)),
         tolerance: f64,
@@ -471,7 +386,7 @@ pub fn smooth_trim(surface: &SurfaceGeom, points: &[DVec2], tolerance: f64) -> V
     ) {
         let t = (a.0 + b.0) * 0.5;
         let (m, straight) = (at(t), (a.1 + b.1) * 0.5);
-        let off = (surface.eval(m.x, m.y).point - surface.eval(straight.x, straight.y).point).length();
+        let off = (surface.evaluate(m.x, m.y).point - surface.evaluate(straight.x, straight.y).point).length();
         if deep > 0 && off > tolerance {
             split(surface, at, (a, (t, m)), tolerance, deep - 1, out);
             split(surface, at, ((t, m), b), tolerance, deep - 1, out);
@@ -594,8 +509,8 @@ pub fn follow_curve(at: impl Fn(f64) -> DVec3, stops: &[f64], tolerance: f64) ->
 pub const WGSL: &str = r#"
 struct Cell {
     rect: vec4<f32>,    // where it starts and ends on its piece
-    piece: vec4<u32>,   // kind, first point, degrees
-    trims: vec4<u32>,   // first, count, whether `known` is inside, whether the normal is turned
+    piece: vec4<u32>,   // unused, first point, degrees
+    trims: vec4<u32>,   // first, count, whether `known` is inside
     known: vec4<f32>,
 };
 
@@ -662,31 +577,6 @@ fn place(c: Cell, at: vec2<f32>) -> Place {
     let uv = c.rect.xy * (1.0 - at) + c.rect.zw * at;
     let o = c.piece.y;
     var r: Place;
-    if (c.piece.x == 1u) {
-        r.pu = points[o + 1u].xyz;
-        r.pv = points[o + 2u].xyz;
-        r.p = points[o].xyz + uv.x * r.pu + uv.y * r.pv;
-        return r;
-    }
-    if (c.piece.x == 2u) {
-        let x = points[o + 1u].xyz;
-        let y = points[o + 2u].xyz;
-        let z = points[o + 3u].xyz;
-        let f = points[o + 4u];
-        let out = cos(uv.x) * x + sin(uv.x) * y;
-        let side = cos(uv.x) * y - sin(uv.x) * x;
-        let cv = cos(uv.y) * f.z;
-        let sv = sin(uv.y) * f.z;
-        let a = f.x + f.y * uv.y + cv;
-        let da = f.y - sv;
-        r.p = points[o].xyz + a * out + (f.w * uv.y + sv) * z;
-        r.pu = a * side;
-        r.pv = da * out + (f.w + cv) * z;
-        r.puu = -a * out;
-        r.puv = da * side;
-        r.pvv = -cv * out - sv * z;
-        return r;
-    }
     let n = i32(c.piece.z);
     let m = i32(c.piece.w);
     let t = uv.x;
@@ -807,9 +697,7 @@ fn fs_exact(in: ExactOut, @builtin(front_facing) front: bool) -> ExactPixel {
     let m = dot(q.puv, own);
     let n = dot(q.pvv, own);
     let kh = vec2<f32>((l * n - m * m) / det, (e * n - 2.0 * f * m + g * l) / (2.0 * det));
-    var nrm = normalize(cross(m3 * q.pu, m3 * q.pv));
-    let turned = c.trims.w == 1u;
-    if (turned) { nrm = -nrm; }
+    let nrm = normalize(cross(m3 * q.pu, m3 * q.pv));
     let w_pos = (u.model * vec4<f32>(q.p, 1.0)).xyz;
     // Which side is seen. At the outline the triangles know it better.
     var to_eye = u.cam_alpha.xyz - w_pos;
@@ -817,9 +705,9 @@ fn fs_exact(in: ExactOut, @builtin(front_facing) front: bool) -> ExactPixel {
         to_eye = -vec3<f32>(u.vp[0].z, u.vp[1].z, u.vp[2].z);
     }
     let facing = dot(nrm, normalize(to_eye));
-    let is_front = select(facing > 0.0, front != turned, abs(facing) < 0.05);
+    let is_front = select(facing > 0.0, front, abs(facing) < 0.05);
     var out: ExactPixel;
-    out.color = shade(w_pos, nrm, kh * vec2<f32>(1.0, select(1.0, -1.0, turned)), is_front);
+    out.color = shade(w_pos, nrm, kh, is_front);
     out.samples = 15u;
     if (c.trims.y > 0u) {
         out.samples = 0u;

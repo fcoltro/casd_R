@@ -1,50 +1,73 @@
-//! Curvature-Adaptive Watertight Curved Mesher, Mesh Repair & Exact Mass-Inertia Tensor Engine
+//! Mesh Repair, Decimation & Exact Mass-Inertia Tensor Engine
 //! for Aether Kernel (pure Rust Edition 2024, `#![forbid(unsafe_code)]`, zero external deps):
 //! - Exact Mirtich/Eberly polyhedral divergence-theorem Mass, Centroid, 3x3 Inertia Tensor &
-//!   cyclic Jacobi Principal Moments / Principal Axes (`compute_mass_properties`, `compute_brep_mass_properties`)
-//! - Curvature-driven adaptive `TrimmedSolid` mesher with seam vertex welding (`tessellate_trimmed_solid_adaptive`)
+//!   cyclic Jacobi Principal Moments / Principal Axes (`compute_mass_properties`)
 //! - Mesh diagnostics & automated watertight repair (`inspect_mesh`, `repair_mesh`: welding,
 //!   degeneracy removal, BFS winding harmonization, and ear-clipping hole filling)
 
-pub mod adaptive;
 pub mod decimate;
 pub mod inertia;
+pub mod query;
 pub mod repair;
 
-pub use adaptive::{
-    AdaptiveMeshConfig, AdaptiveMeshOutput, estimate_adaptive_uv_steps,
-    tessellate_trimmed_solid_adaptive,
-};
 pub use decimate::{min_triangle_angle_deg, remesh_isotropic, simplify_mesh_qem};
 pub use inertia::{
-    MassProperties, compute_brep_mass_properties, compute_mass_properties, jacobi_eig_3x3,
+    MassProperties, compute_mass_properties, jacobi_eig_3x3,
 };
+pub use query::{DistanceQueryResult, SectionSlice, section_slice_mesh, shortest_distance_meshes};
 pub use repair::{MeshDiagnostics, inspect_mesh, repair_mesh};
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::PI;
-
-    use kernel_brep::{
-        BRep, BooleanOp, FeatureId, TrimmedBRep, create_trimmed_box, create_trimmed_cylinder,
-        curved_boolean_op,
-    };
+    use kernel_geom::{BasicSurface, Sphere};
     use kernel_math::DVec3;
-    use kernel_ssi::SsiConfig;
 
     use super::*;
+
+    type Mesh = (Vec<DVec3>, Vec<[u32; 3]>);
+
+    /// A closed box of two triangles a side.
+    fn block(min: DVec3, max: DVec3) -> Mesh {
+        let pick = |bit: u32, a: f64, b: f64| if bit == 0 { a } else { b };
+        let corner = |i: u32| {
+            DVec3::new(pick(i & 1, min.x, max.x), pick(i & 2, min.y, max.y), pick(i & 4, min.z, max.z))
+        };
+        let sides = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        let halves = |[a, b, c, d]: [u32; 4]| [[a, b, c], [a, c, d]];
+        ((0..8).map(corner).collect(), sides.into_iter().flat_map(halves).collect())
+    }
+
+    fn ball(r: f64) -> Mesh {
+        let s = BasicSurface::Sphere(Sphere::new(DVec3::ZERO, r).unwrap());
+        let m = s.trimmed(&[], &[], true).unwrap().tessellate(36, 24);
+        let (p, t, _) = repair_mesh(&m.positions, &m.triangles, 1e-5);
+        (p, t)
+    }
+
+    #[test]
+    fn distances_and_cuts_of_boxes() {
+        let (a, ta) = block(DVec3::ZERO, DVec3::splat(4.0));
+        let (b, tb) = block(DVec3::new(7.0, 8.0, 0.0), DVec3::new(9.0, 10.0, 4.0));
+        let d = shortest_distance_meshes(&a, &ta, &b, &tb).unwrap();
+        assert!((d.distance - 5.0).abs() < 1e-9 && ((d.point_a - d.point_b).length() - 5.0).abs() < 1e-9);
+        let cut = section_slice_mesh(&a, &ta, DVec3::splat(2.0), DVec3::new(1.0, 1.0, 0.0));
+        assert_eq!(cut.loops_3d.len(), 1);
+        assert!((cut.total_area - 16.0 * std::f64::consts::SQRT_2).abs() < 1e-6);
+        // A hole, as triangles that look inwards, is not part of the area.
+        let (mut p, mut t) = (a, ta);
+        let (hole, th) = block(DVec3::new(1.0, 1.0, -1.0), DVec3::new(3.0, 3.0, 5.0));
+        t.extend(th.iter().map(|k| [k[0] + 8, k[2] + 8, k[1] + 8]));
+        p.extend(hole);
+        let cut = section_slice_mesh(&p, &t, DVec3::splat(2.0), DVec3::Z);
+        assert!(cut.loops_3d.len() == 2 && (cut.total_area - 12.0).abs() < 1e-5);
+    }
 
     #[test]
     fn exact_mass_inertia_tensor_and_jacobi_principal_axes_match_closed_form_physics() {
         // 1. Off-origin rectangular prism: a=4, b=2, c=6, density=2.5 -> m = 120.0
-        let mut brep = BRep::new();
-        let bx = brep.create_box(
-            DVec3::new(10.0, -5.0, 3.0),
-            DVec3::new(14.0, -3.0, 9.0),
-            FeatureId(1),
-        );
+        let (pos, tris) = block(DVec3::new(10.0, -5.0, 3.0), DVec3::new(14.0, -3.0, 9.0));
         let density = 2.5;
-        let mp = compute_brep_mass_properties(&brep, bx, density);
+        let mp = compute_mass_properties(&pos, &tris, density);
         let m = 4.0 * 2.0 * 6.0 * density;
         assert!((mp.volume - 48.0).abs() < 1e-10);
         assert!((mp.mass - m).abs() < 1e-10);
@@ -62,7 +85,6 @@ mod tests {
         assert!((mp.principal_moments[2] - 520.0).abs() < 1e-8);
 
         // 2. Rotated off-axis prism (rotated 35° around Z) MUST preserve exact principal moments!
-        let (pos, _, tris) = brep.tessellate_solid(bx);
         let ang = 35.0_f64.to_radians();
         let (s, c) = ang.sin_cos();
         let rot_pos: Vec<DVec3> = pos
@@ -76,8 +98,8 @@ mod tests {
         assert!((mp_rot.principal_moments[2] - 520.0).abs() < 1e-7);
 
         // 3. Solid sphere R=2.0 -> I = 0.4 * m * R^2
-        let sph = brep.create_sphere(DVec3::ZERO, 2.0, 36, 24, FeatureId(2)).unwrap();
-        let mp_s = compute_brep_mass_properties(&brep, sph, 1.0);
+        let (pos, tris) = ball(2.0);
+        let mp_s = compute_mass_properties(&pos, &tris, 1.0);
         let i_sph = 0.4 * mp_s.mass * 4.0;
         for &pm in &mp_s.principal_moments {
             assert!(
@@ -88,47 +110,8 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_curved_mesher_refines_cylinder_and_keeps_planes_coarse() {
-        let mut tbrep = TrimmedBRep::new();
-        let bx = create_trimmed_box(
-            &mut tbrep,
-            DVec3::new(-2.0, -2.0, 0.0),
-            DVec3::new(2.0, 2.0, 2.0),
-            FeatureId(1),
-        );
-        let cyl = create_trimmed_cylinder(
-            &mut tbrep,
-            DVec3::new(0.0, 0.0, -1.0),
-            0.9,
-            4.0,
-            FeatureId(2),
-        );
-        let drilled = curved_boolean_op(
-            &mut tbrep,
-            &bx,
-            &cyl,
-            BooleanOp::Difference,
-            SsiConfig::default(),
-            FeatureId(3),
-        );
-
-        let out = tessellate_trimmed_solid_adaptive(&tbrep, &drilled, AdaptiveMeshConfig::default());
-        assert!(out.welded_vertex_count < out.raw_vertex_count);
-        // Planar faces stay at min_steps (4x4), cylinder bore refines u >> 4!
-        assert_eq!(out.per_face_subdivisions[0], (4, 4));
-        let cyl_sub = out.per_face_subdivisions.last().unwrap();
-        assert!(cyl_sub.0 >= 16, "Curved cylinder u should adaptively refine, got {:?}", cyl_sub);
-
-        let mp = compute_mass_properties(&out.mesh.positions, &out.mesh.triangles, 1.0);
-        let exact = 32.0 - PI * 0.9 * 0.9 * 2.0;
-        assert!((mp.volume - exact).abs() / exact < 0.015);
-    }
-
-    #[test]
     fn mesh_repair_welds_harmonizes_flipped_winding_and_fills_missing_face_hole() {
-        let mut brep = BRep::new();
-        let bx = brep.create_box(DVec3::ZERO, DVec3::new(4.0, 4.0, 4.0), FeatureId(1));
-        let (pos, _, mut tris) = brep.tessellate_solid(bx);
+        let (pos, mut tris) = block(DVec3::ZERO, DVec3::splat(4.0));
 
         // Corrupt the mesh deliberately:
         // 1) Delete 2 triangles forming a square hole (open boundary loop!)
@@ -166,10 +149,7 @@ mod tests {
 
     #[test]
     fn qem_decimation_preserves_sphere_volume_and_isotropic_remesh_refines_long_edges() {
-        let mut brep = BRep::new();
-        let sph = brep.create_sphere(DVec3::ZERO, 3.0, 28, 18, FeatureId(1)).unwrap();
-        let (pos, _, tris) = brep.tessellate_solid(sph);
-        let (w_pos, w_tris, _) = repair_mesh(&pos, &tris, 1e-5);
+        let (w_pos, w_tris) = ball(3.0);
         let orig_mp = compute_mass_properties(&w_pos, &w_tris, 1.0);
         assert!(w_tris.len() >= 800);
 
@@ -185,9 +165,7 @@ mod tests {
         );
 
         // 2. Isotropic remeshing on elongated box splits all edges cleanly with zero T-junctions!
-        let bx = brep.create_box(DVec3::ZERO, DVec3::new(8.0, 2.0, 2.0), FeatureId(2));
-        let (bp, _, bt) = brep.tessellate_solid(bx);
-        let (wbp, wbt, _) = repair_mesh(&bp, &bt, 1e-5);
+        let (wbp, wbt) = block(DVec3::ZERO, DVec3::new(8.0, 2.0, 2.0));
         let (r_pos, r_tris) = remesh_isotropic(&wbp, &wbt, 2.0, 2);
         assert!(r_tris.len() > wbt.len() * 2);
         let r_diag = inspect_mesh(&r_pos, &r_tris);

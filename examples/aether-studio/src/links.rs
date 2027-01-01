@@ -17,7 +17,7 @@ use crate::document::{
 use crate::features::{FeatureRecipe, FeatureStatus, ParametricFeature};
 use crate::inside::bodies_in;
 use crate::nodes::is_fixed_shape;
-use crate::surface_tools::{OPS, nurbs_faces};
+use crate::surface_tools::OPS;
 use crate::workbenches::FormulaSheetState;
 
 /// A step whose result follows the objects it was made from.
@@ -88,11 +88,7 @@ fn for_one(json: &str, id: u64) -> String {
 
 /// Whether a step has given the body other surfaces, and not only left it as it was.
 fn recut(before: &BodyKind, after: &BodyKind) -> bool {
-    let points = |k: &BodyKind| -> Vec<_> {
-        let faces = nurbs_faces(k).unwrap_or_default();
-        faces.iter().flat_map(|f| f.surface().control_points_hom().to_vec()).collect()
-    };
-    std::mem::discriminant(before) != std::mem::discriminant(after) || points(before) != points(after)
+    before.faces() != after.faces()
 }
 
 impl StudioDoc {
@@ -107,8 +103,8 @@ impl StudioDoc {
     /// What the step `at` links, if it is such a step.
     fn link(&self, at: usize) -> Option<Link> {
         let f = &self.features[at];
-        let FeatureRecipe::RawCommand { op, json } = &f.recipe else { return None };
-        if f.suppressed || !OPS.contains(&op.as_str()) {
+        let FeatureRecipe::Command(json) = &f.recipe else { return None };
+        if f.suppressed || !OPS.contains(&f.op.as_str()) {
             return None;
         }
         // One that was switched off keeps what it had followed until then.
@@ -135,9 +131,9 @@ impl StudioDoc {
             if is_fixed_shape(f) {
                 return f.effect.ids.iter().any(|id| made.contains(id));
             }
-            matches!(f.op.as_str(), "boolean" | "join_bodies" | "join_curves")
-                && f.recipe.to_command_json().is_some_and(|json| {
-                    let named: BTreeSet<u64> = bodies_in(&json).into_iter().collect();
+            matches!(f.op.as_str(), "join_bodies" | "join_curves")
+                && f.recipe.command().is_some_and(|json| {
+                    let named: BTreeSet<u64> = bodies_in(json).into_iter().collect();
                     named.iter().filter(|id| sources.contains(id) || made.contains(id)).count() > 1
                 })
         };
@@ -270,7 +266,7 @@ impl StudioDoc {
 
     fn face_count(&self, id: u64) -> usize {
         let body = self.bodies.iter().find(|b| b.id == id);
-        body.and_then(|b| nurbs_faces(&b.kind).ok()).map_or(0, |f| f.len())
+        body.map_or(0, |b| b.kind.faces().len())
     }
 
     /// Runs the step `at`. A linked one takes its sources as they are before the step `until`.
@@ -284,7 +280,7 @@ impl StudioDoc {
         let later = self.later_shapes(at, until, formulas);
         if later.is_empty() {
             self.held = Vec::new();
-            if let Some(ids) = recipe.to_command_json().map(|json| reshaped(&json)).filter(|ids| !ids.is_empty()) {
+            if let Some(ids) = recipe.command().map(reshaped).filter(|ids| !ids.is_empty()) {
                 let held = self.held_at(at);
                 self.refuse_held(&ids, &held)?;
                 self.held = held;
@@ -411,7 +407,7 @@ impl StudioDoc {
             }
             let e = &f.effect;
             let mut of: Vec<u64> = [&e.ids[..], &e.made, &e.changed, &e.removed, &e.used].concat();
-            of.extend(f.recipe.to_command_json().iter().flat_map(|json| bodies_in(json)));
+            of.extend(f.recipe.command().iter().flat_map(|json| bodies_in(json)));
             if links.iter().any(|(i, _)| *i == k) || of.iter().any(|id| need.contains(id)) {
                 need.extend(of);
                 steps.push(k);
@@ -425,11 +421,11 @@ impl StudioDoc {
 /// The command of a step with the values of its formulas.
 fn command_of(f: &ParametricFeature, formulas: &FormulaSheetState) -> Option<String> {
     if !f.has_fx_bindings() {
-        return f.recipe.to_command_json();
+        return f.recipe.command().map(str::to_owned);
     }
     let mut f = f.clone();
     f.apply_formula_bindings(formulas).ok()?;
-    f.recipe.to_command_json()
+    f.recipe.command().map(str::to_owned)
 }
 
 /// A link that is switched off: `new` is the changed command of the step `old`. What followed
@@ -438,8 +434,8 @@ pub(crate) fn keep_what_followed(new: &mut String, old: &ParametricFeature, last
     if !OPS.contains(&old.op.as_str()) || json_bool(new, "live", false) || json_find_val(new, "until").is_some() {
         return;
     }
-    let Some(json) = old.recipe.to_command_json() else { return };
-    let until = if json_bool(&json, "live", false) { last } else { json_u64(&json, "until", 0) };
+    let Some(json) = old.recipe.command() else { return };
+    let until = if json_bool(json, "live", false) { last } else { json_u64(json, "until", 0) };
     if until > 0 && let Some(rest) = new.trim_end().strip_suffix('}') {
         *new = format!(r#"{rest},"until":{until}}}"#);
     }
@@ -482,8 +478,8 @@ mod tests {
 
     fn points(doc: &StudioDoc, id: u64) -> Vec<DVec3> {
         let b = doc.bodies.iter().find(|b| b.id == id).unwrap_or_else(|| panic!("#{id} is gone"));
-        let faces = nurbs_faces(&b.kind).unwrap();
-        faces.iter().flat_map(|f| f.surface().control_points_hom()).map(|h| h.truncate() / h.w).collect()
+        let faces = b.kind.faces();
+        faces.iter().flat_map(|f| f.surface.control_points_hom()).map(|h| h.truncate() / h.w).collect()
     }
 
     /// The largest distance between the control points of two bodies.
@@ -493,7 +489,7 @@ mod tests {
     }
 
     fn is_trimmed(doc: &StudioDoc, id: u64) -> bool {
-        doc.bodies.iter().any(|b| b.id == id && matches!(b.kind, BodyKind::CurvedTrimmed { .. }))
+        doc.bodies.iter().any(|b| b.id == id && b.kind.faces().iter().any(|f| !f.is_whole()))
     }
 
     /// What comes out if the surfaces are put in place first.
@@ -654,7 +650,7 @@ mod tests {
         run(&mut doc, r#"{"op":"create_box","w":1,"d":1,"h":1,"x":20,"y":0,"z":0}"#);
         run(&mut doc, &format!(r#"{{"op":"rename","id":{f},"name":"Bridge"}}"#));
         run(&mut doc, &format!(r#"{{"op":"rotate","ids":[{a}],"axis":"z","deg":5}}"#));
-        let json = doc.features.last().unwrap().recipe.to_command_json().unwrap();
+        let json = doc.features.last().unwrap().recipe.command().map(str::to_owned).unwrap();
         assert!(json.contains("\"px\""), "turned around a fixed point: {json}");
         let wanted = expected(&[json], &[blend]);
         assert!(off(&points(&doc, f), &points(&wanted, last(&wanted))) < 1e-9);
@@ -719,14 +715,7 @@ mod tests {
         let mut app = crate::app::StudioApp::new_headless();
         app.doc = doc;
         let want = expected(&[shift(&[a], [0.0, 0.2, 0.2])], &[fillet(a, b, "")]);
-        let bytes = crate::project_io::encode_project_v4_bytes(
-            &app.doc,
-            &app.cam,
-            &app.named_views,
-            &app.eng.formulas.rows,
-            Some(&app.eng),
-        )
-        .unwrap();
+        let bytes = crate::project_io::encode_project(&app.doc, &app.cam, &app.named_views, &app.eng);
         let mut again = crate::app::StudioApp::new_headless();
         again.load_project_bytes("corner", &bytes).unwrap();
         run(&mut again.doc, &shift(&[a], [0.0, 0.1, 0.1]));

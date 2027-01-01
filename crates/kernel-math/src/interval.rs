@@ -92,14 +92,6 @@ impl Interval {
         self.min.is_finite() && self.max.is_finite() && self.min <= self.max
     }
 
-    /// Returns `true` if this interval covers `[-∞, +∞]` (or contains a `NaN` bound).
-    #[inline]
-    pub fn is_entire(self) -> bool {
-        self.min.is_nan()
-            || self.max.is_nan()
-            || (self.min == f64::NEG_INFINITY && self.max == f64::INFINITY)
-    }
-
     #[inline]
     fn normalized(self) -> Self {
         sanitize(self.min, self.max)
@@ -578,12 +570,6 @@ impl IntervalBox3 {
         }
     }
 
-    /// Interval dot product `self · other`.
-    #[inline]
-    pub fn dot_box(&self, other: &Self) -> Interval {
-        self.x * other.x + self.y * other.y + self.z * other.z
-    }
-
     /// Interval cross product `self × other`.
     #[inline]
     pub fn cross_box(&self, other: &Self) -> Self {
@@ -594,11 +580,6 @@ impl IntervalBox3 {
         }
     }
 
-    /// Interval squared norm `||self||^2`.
-    #[inline]
-    pub fn length_squared_interval(&self) -> Interval {
-        self.x.sqr() + self.y.sqr() + self.z.sqr()
-    }
 }
 
 #[cfg(test)]
@@ -618,16 +599,16 @@ mod tests {
     #[test]
     fn interval_nan_and_zero_times_inf_become_entire() {
         let nan_iv = Interval::new(f64::NAN, 1.0);
-        assert!(nan_iv.is_entire());
+        assert!(nan_iv == Interval::ENTIRE);
         assert_eq!(nan_iv.sign(), None);
 
         let zero = Interval::point(0.0);
         let inf = Interval::new(1.0, f64::INFINITY);
         let prod = zero * inf;
-        assert!(prod.is_entire());
+        assert!(prod == Interval::ENTIRE);
 
         let div_zero = Interval::new(1.0, 2.0) / Interval::new(-1.0, 1.0);
-        assert!(div_zero.is_entire());
+        assert!(div_zero == Interval::ENTIRE);
     }
 
     #[test]

@@ -2,7 +2,6 @@
 //! corner blend and fill surface. They run as `StudioDoc` commands, so undo, the feature history
 //! and the command palette treat them like every other operation.
 
-use kernel_brep::{FeatureId, ProvenanceOp, SurfaceGeom, TrimmedBRep, TrimmedSolid};
 use kernel_class_a::Continuity;
 use kernel_diag::EvalFace;
 use kernel_fillet::{
@@ -17,8 +16,8 @@ use kernel_math::{DVec2, DVec3};
 use kernel_variational::{FillBoundary, FillOptions, FillSide, fill_surface};
 
 use crate::document::{
-    BodyKind, StudioDoc, build_display_cache, imported_solid, json_bool, json_f64, json_str,
-    json_usize, target_ids_from_json, trimmed_nurbs_faces,
+    BodyKind, StudioDoc, build_display_cache, json_bool, json_f64, json_str, json_usize,
+    target_ids_from_json,
 };
 
 /// Commands handled by [`run`].
@@ -27,72 +26,49 @@ pub const OPS: [&str; 5] =
 
 const EDGES: [EdgeSide; 4] = [EdgeSide::U0, EdgeSide::U1, EdgeSide::V0, EdgeSide::V1];
 
-/// A NURBS face of a body.
-#[derive(Debug, Clone)]
-pub enum NurbsFace {
-    Whole(NurbsSurface),
-    Trimmed(Box<TrimmedNurbsSurface>),
-}
-
-impl NurbsFace {
-    pub fn surface(&self) -> &NurbsSurface {
-        match self {
-            Self::Whole(s) => s,
-            Self::Trimmed(t) => &t.surface,
-        }
+/// The natural edges of the surface. Where the trim cuts a part of an edge off, the longest
+/// remaining part counts.
+fn edges(f: &TrimmedNurbsSurface) -> Vec<FaceEdge> {
+    const N: u32 = 64;
+    let whole = |side| FaceEdge { side, from: 0.0, to: 1.0 };
+    if f.is_whole() {
+        return EDGES.map(whole).to_vec();
     }
-
-    pub fn eval_face(&self) -> EvalFace<'_> {
-        match self {
-            Self::Whole(s) => s.into(),
-            Self::Trimmed(t) => t.as_ref().into(),
-        }
-    }
-
-    /// The natural edges of the surface. Where the trim cuts a part of an edge off, the longest
-    /// remaining part counts.
-    fn edges(&self) -> Vec<FaceEdge> {
-        const N: u32 = 64;
-        let whole = |side| FaceEdge { side, from: 0.0, to: 1.0 };
-        if matches!(self, Self::Whole(_)) {
-            return EDGES.map(whole).to_vec();
-        }
-        let face = self.eval_face();
-        let kept = |side: EdgeSide| {
-            let on = |f: f64| {
-                face.contains(edge_uv(self.surface(), side, f.clamp(1e-6, 1.0 - 1e-6), 1e-6))
-            };
-            // Where the trim crosses the edge between a kept point and a removed one.
-            let border = |mut inside: f64, mut outside: f64| {
-                for _ in 0..40 {
-                    let mid = 0.5 * (inside + outside);
-                    if on(mid) { inside = mid } else { outside = mid }
-                }
-                inside
-            };
-            let at = |k: u32| f64::from(k) / f64::from(N);
-            let mut best: Option<FaceEdge> = None;
-            let mut k = 0;
-            while k <= N {
-                if !on(at(k)) {
-                    k += 1;
-                    continue;
-                }
-                let first = k;
-                while k < N && on(at(k + 1)) {
-                    k += 1;
-                }
-                let from = if first == 0 { 0.0 } else { border(at(first), at(first - 1)) };
-                let to = if k == N { 1.0 } else { border(at(k), at(k + 1)) };
-                if to - from > best.map_or(1e-3, |b| b.to - b.from) {
-                    best = Some(FaceEdge { side, from, to });
-                }
+    let face = EvalFace::from(f);
+    let kept = |side: EdgeSide| {
+        let on = |x: f64| {
+            face.contains(edge_uv(&f.surface, side, x.clamp(1e-6, 1.0 - 1e-6), 1e-6))
+        };
+        // Where the trim crosses the edge between a kept point and a removed one.
+        let border = |mut inside: f64, mut outside: f64| {
+            for _ in 0..40 {
+                let mid = 0.5 * (inside + outside);
+                if on(mid) { inside = mid } else { outside = mid }
+            }
+            inside
+        };
+        let at = |k: u32| f64::from(k) / f64::from(N);
+        let mut best: Option<FaceEdge> = None;
+        let mut k = 0;
+        while k <= N {
+            if !on(at(k)) {
+                k += 1;
+                continue;
+            }
+            let first = k;
+            while k < N && on(at(k + 1)) {
                 k += 1;
             }
-            best
-        };
-        EDGES.into_iter().filter_map(kept).collect()
-    }
+            let from = if first == 0 { 0.0 } else { border(at(first), at(first - 1)) };
+            let to = if k == N { 1.0 } else { border(at(k), at(k + 1)) };
+            if to - from > best.map_or(1e-3, |b| b.to - b.from) {
+                best = Some(FaceEdge { side, from, to });
+            }
+            k += 1;
+        }
+        best
+    };
+    EDGES.into_iter().filter_map(kept).collect()
 }
 
 /// A part of an edge, given as fractions of it.
@@ -120,23 +96,6 @@ impl FaceEdge {
             range: (self.to - self.from < 1.0).then(|| (at(self.from), at(self.to))),
         }
     }
-}
-
-/// NURBS faces of a body, empty for bodies without any.
-pub fn nurbs_faces(kind: &BodyKind) -> Result<Vec<NurbsFace>, String> {
-    Ok(match kind {
-        BodyKind::NurbsGroup { surfaces, .. } => {
-            surfaces.iter().cloned().map(NurbsFace::Whole).collect()
-        }
-        BodyKind::BezierGroup { patches, .. } => {
-            patches.iter().map(|p| NurbsFace::Whole(p.to_nurbs())).collect()
-        }
-        BodyKind::CurvedTrimmed { tbrep, solid } => trimmed_nurbs_faces(tbrep, solid)?
-            .into_iter()
-            .map(|t| NurbsFace::Trimmed(Box::new(t)))
-            .collect(),
-        _ => Vec::new(),
-    })
 }
 
 /// Point of the parameter plane at fraction `f` along an edge, moved inwards by the share `inset`.
@@ -195,7 +154,7 @@ fn verdict(converged: bool) -> &'static str {
 struct Picked {
     id: u64,
     name: String,
-    faces: Vec<NurbsFace>,
+    faces: Vec<TrimmedNurbsSurface>,
     curve: Option<NurbsCurve>,
 }
 
@@ -206,7 +165,7 @@ fn picked(doc: &StudioDoc, json: &str) -> Result<Vec<Picked>, String> {
             continue;
         }
         let body = &doc.bodies[doc.find_idx(id)?];
-        let faces = nurbs_faces(&body.kind)?;
+        let faces = body.kind.faces();
         let curve = match &body.kind {
             BodyKind::Curve3D { curve, .. } => Some(curve.clone()),
             _ => None,
@@ -222,79 +181,25 @@ fn picked(doc: &StudioDoc, json: &str) -> Result<Vec<Picked>, String> {
 /// A face by its body and its place in that body.
 type FaceAt = (u64, usize);
 
-fn faces_of(picks: &[Picked]) -> Vec<(FaceAt, &NurbsFace)> {
+fn faces_of(picks: &[Picked]) -> Vec<(FaceAt, &TrimmedNurbsSurface)> {
     picks
         .iter()
         .flat_map(|p| p.faces.iter().enumerate().map(|(i, f)| ((p.id, i), f)))
         .collect()
 }
 
-fn surface_body(surfaces: Vec<NurbsSurface>) -> BodyKind {
-    BodyKind::NurbsGroup { surfaces, extra_mesh: None }
-}
-
-fn trimmed_body(faces: Vec<TrimmedNurbsSurface>) -> BodyKind {
-    let mut tbrep = TrimmedBRep::new();
-    let ids = faces
-        .into_iter()
-        .map(|t| {
-            tbrep.add_trimmed_face_with_loops(
-                SurfaceGeom::Nurbs(t.surface),
-                t.outer_loop.points_uv,
-                t.inner_loops.into_iter().map(|l| l.points_uv).collect(),
-                true,
-                FeatureId(1),
-                ProvenanceOp::Created,
-                Vec::new(),
-                "trimmed_nurbs_face",
-            )
-        })
-        .collect();
-    let solid = imported_solid(&tbrep, ids);
-    BodyKind::CurvedTrimmed { tbrep, solid }
-}
-
-/// The same trimmed surfaces with a change to their shape. `None` if the body has other faces.
-pub(crate) fn with_surfaces(
-    tbrep: &TrimmedBRep,
-    solid: &TrimmedSolid,
-    mut change: impl FnMut(&mut NurbsSurface),
-) -> Option<BodyKind> {
-    let mut faces = trimmed_nurbs_faces(tbrep, solid).ok()?;
-    if faces.is_empty() || faces.len() != solid.faces.len() {
-        return None;
-    }
-    faces.iter_mut().for_each(|t| change(&mut t.surface));
-    Some(trimmed_body(faces))
-}
-
-/// Puts `with` in the place of each face. A body that has other faces keeps them, and the
-/// replacement becomes a body of its own.
+/// Puts `with` in the place of each face. The other faces of the body stay as they are.
 fn replace_faces(
     doc: &mut StudioDoc,
-    mut edits: Vec<(FaceAt, BodyKind)>,
+    mut edits: Vec<(FaceAt, Vec<TrimmedNurbsSurface>)>,
 ) -> Result<(), String> {
     // From the back, so that the places of the faces still to come stay valid.
     edits.sort_by_key(|((_, face), _)| std::cmp::Reverse(*face));
     for ((id, face), with) in edits {
         let idx = doc.find_idx(id)?;
-        let left = match &mut doc.bodies[idx].kind {
-            BodyKind::NurbsGroup { surfaces, .. } if surfaces.len() > 1 => {
-                surfaces.remove(face);
-                true
-            }
-            BodyKind::BezierGroup { patches, .. } if patches.len() > 1 => {
-                patches.remove(face);
-                true
-            }
-            _ => false,
-        };
-        if left {
-            let name = format!("{} (trimmed)", doc.bodies[idx].name);
-            doc.add_body(name, with);
-        } else {
-            doc.bodies[idx].kind = with;
-        }
+        let mut faces = doc.bodies[idx].kind.faces();
+        faces.splice(face..=face, with);
+        doc.bodies[idx].kind = BodyKind::Surfaces { faces };
         doc.bodies[idx].cache = build_display_cache(&doc.bodies[idx].kind);
     }
     Ok(())
@@ -302,26 +207,21 @@ fn replace_faces(
 
 /// Trims faces back to their rails, as far as that is possible, and says what was not.
 fn trim_to_rails(
-    faces: &[(FaceAt, &NurbsFace, &BlendRail)],
-) -> (Vec<(FaceAt, BodyKind)>, String) {
+    faces: &[(FaceAt, &TrimmedNurbsSurface, &BlendRail)],
+) -> (Vec<(FaceAt, Vec<TrimmedNurbsSurface>)>, String) {
     let mut edits = Vec::new();
     let mut notes = String::new();
     for (k, (at, face, rail)) in faces.iter().enumerate() {
         let side = if k == 0 { "first" } else { "second" };
-        match face {
-            NurbsFace::Trimmed(_) => {
-                notes += &format!(" · {side} surface is already trimmed and was left as it is");
+        match rail.trim_face(face) {
+            Ok(t) => edits.push((*at, t)),
+            Err(FilletError::RailDoesNotDivideSurface) => {
+                notes += &format!(
+                    " · {side} surface not trimmed: the fillet ends inside it, because the other \
+                     surface is too short there"
+                );
             }
-            NurbsFace::Whole(s) => match rail.trim(s) {
-                Ok(t) => edits.push((*at, trimmed_body(vec![t]))),
-                Err(FilletError::RailDoesNotDivideSurface) => {
-                    notes += &format!(
-                        " · {side} surface not trimmed: the fillet ends inside it, because the other \
-                         surface is too short there"
-                    );
-                }
-                Err(e) => notes += &format!(" · {side} surface not trimmed: {e}"),
-            },
+            Err(e) => notes += &format!(" · {side} surface not trimmed: {e}"),
         }
     }
     (edits, notes)
@@ -373,14 +273,23 @@ fn run_surface_fillet(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Resu
     'search: for (i, j) in pairs {
         for (k, &(flip_a, flip_b)) in sides.iter().enumerate() {
             (options.flip_a, options.flip_b) = (flip_a, flip_b);
-            match surface_fillet(faces[i].1.surface(), faces[j].1.surface(), &options) {
+            match surface_fillet(&faces[i].1.surface, &faces[j].1.surface, &options) {
                 Ok(r) => {
                     let side = if sides.len() == 1 { json_usize(json, "side", 0) } else { k + 1 };
-                    found = Some((i, j, side, r));
-                    break 'search;
+                    // Of the fillets between two surfaces, one that reaches across both of them.
+                    let across = [(i, &r.rail_a), (j, &r.rail_b)].iter().all(|(f, rail)| rail.trim_face(faces[*f].1).is_ok());
+                    if across || found.is_none() {
+                        found = Some((i, j, side, r));
+                    }
+                    if across {
+                        break 'search;
+                    }
                 }
                 Err(e) => failure = e,
             }
+        }
+        if found.is_some() {
+            break;
         }
     }
     let Some((i, j, side, r)) = found else {
@@ -394,7 +303,7 @@ fn run_surface_fillet(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Resu
     let size = if r0 == r1 { format!("{r0:.3}") } else { format!("{r0:.3} to {r1:.3}") };
     doc.push_undo();
     replace_faces(doc, edits)?;
-    let id = doc.add_body("Surface Fillet", surface_body(vec![r.surface]));
+    let id = doc.add_body("Surface Fillet", BodyKind::surface(r.surface));
     Ok(format!(
         "Surface Fillet #{id} (size {size}, side {side}){}{notes}",
         verdict(r.converged)
@@ -434,9 +343,9 @@ fn run_freeform_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Resu
         }
         let mut out = Vec::new();
         for (i, f) in p.faces.iter().enumerate() {
-            for edge in f.edges() {
+            for edge in edges(f) {
                 if wanted[k].is_none_or(|w| w == edge.side) {
-                    let s = f.surface();
+                    let s = &f.surface;
                     out.push(Candidate {
                         body: i,
                         points: (0..=8).map(|i| edge.point(s, f64::from(i) / 8.0)).collect(),
@@ -477,7 +386,7 @@ fn run_freeform_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Resu
         a.label, sa.continuity, b.label, sb.continuity, verdict(r.converged)
     );
     doc.push_undo();
-    let id = doc.add_body("Freeform Blend", surface_body(vec![r.surface]));
+    let id = doc.add_body("Freeform Blend", BodyKind::surface(r.surface));
     Ok(format!("Freeform Blend #{id} ({text})"))
 }
 
@@ -490,11 +399,11 @@ fn run_tube_offset(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result<
     let (at, face) = faces
         .iter()
         .min_by(|a, b| {
-            let d = |f: &NurbsFace| f.surface().closest_point(mid).3;
+            let d = |f: &TrimmedNurbsSurface| f.surface.closest_point(mid).3;
             d(a.1).total_cmp(&d(b.1))
         })
         .ok_or(hint)?;
-    let r = tubular_offset(face.surface(), curve, radius, &BlendTolerances::default())
+    let r = tubular_offset(&face.surface, curve, radius, &BlendTolerances::default())
         .map_err(|e| format!("Tubular Offset failed: {e}"))?;
     let rails: Vec<_> = r.left.iter().chain(&r.right).collect();
     if rails.is_empty() {
@@ -504,15 +413,11 @@ fn run_tube_offset(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result<
     let mut note = verdict(converged).to_string();
     let mut edits = Vec::new();
     if json_bool(json, "trim", false) {
-        match face {
-            NurbsFace::Trimmed(_) => note += " · surface is already trimmed and was left as it is",
-            NurbsFace::Whole(s) => {
-                let pieces: Result<Vec<_>, _> = rails.iter().map(|x| x.rail.trim(s)).collect();
-                match pieces {
-                    Ok(p) => edits.push((*at, trimmed_body(p))),
-                    Err(e) => note += &format!(" · surface not trimmed: {e}"),
-                }
-            }
+        // The strip between two rails goes, so that each side stays as a face of its own.
+        let pieces: Result<Vec<_>, _> = rails.iter().map(|x| x.rail.trim_face(face)).collect();
+        match pieces {
+            Ok(p) => edits.push((*at, p.concat())),
+            Err(e) => note += &format!(" · surface not trimmed: {e}"),
         }
     }
     doc.push_undo();
@@ -528,7 +433,7 @@ fn run_tube_offset(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result<
         }
     }
     if json_bool(json, "keep_tube", false) {
-        doc.add_body("Offset Tube", surface_body(vec![r.tube]));
+        doc.add_body("Offset Tube", BodyKind::surface(r.tube));
     }
     Ok(format!("Tubular Offset R={radius:.3}: {} rail(s){note}", rails.len()))
 }
@@ -549,7 +454,7 @@ fn run_corner_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result
     let ends: Vec<[[DVec3; 3]; 2]> = fillets
         .iter()
         .map(|(_, f)| {
-            [EdgeSide::V0, EdgeSide::V1].map(|e| [0.0, 0.5, 1.0].map(|t| edge_point(f.surface(), e, t)))
+            [EdgeSide::V0, EdgeSide::V1].map(|e| [0.0, 0.5, 1.0].map(|t| edge_point(&f.surface, e, t)))
         })
         .collect();
     let end_of = |i: usize| -> usize {
@@ -566,11 +471,11 @@ fn run_corner_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result
     let at: Vec<usize> = (0..n).map(end_of).collect();
     // Between fillets `i` and `i + 1` lies the surface that both touch. That is looked up half-way
     // along the fillets, as at the corner they also end on a surface they do not touch.
-    let touch = |i: usize, f: &NurbsFace| -> f64 {
-        let fillet = fillets[i].1.surface();
+    let touch = |i: usize, f: &TrimmedNurbsSurface| -> f64 {
+        let fillet = &fillets[i].1.surface;
         [EdgeSide::U0, EdgeSide::U1]
             .into_iter()
-            .map(|e| f.surface().closest_point(edge_point(fillet, e, 0.5)).3)
+            .map(|e| f.surface.closest_point(edge_point(fillet, e, 0.5)).3)
             .fold(f64::INFINITY, f64::min)
     };
     let mut free: Vec<usize> = (0..n).collect();
@@ -578,13 +483,13 @@ fn run_corner_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result
     for i in 0..n {
         let cost = |k: usize| touch(i, between[k].1) + touch((i + 1) % n, between[k].1);
         let best = (0..free.len()).min_by(|&x, &y| cost(free[x]).total_cmp(&cost(free[y])));
-        ordered.push(between[free.remove(best.unwrap_or(0))].1.surface().clone());
+        ordered.push(between[free.remove(best.unwrap_or(0))].1.surface.clone());
     }
     let specs: Vec<CornerFillet> = fillets
         .iter()
         .zip(&at)
         .map(|((_, f), &e)| CornerFillet {
-            surface: f.surface().clone(),
+            surface: f.surface.clone(),
             end: [EdgeSide::V0, EdgeSide::V1][e],
             setback,
         })
@@ -594,14 +499,14 @@ fn run_corner_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result
     let r = corner_blend(&specs, &ordered, &options).map_err(|e| format!("Corner Blend failed: {e}"))?;
     let text = verdict(r.patch.converged);
     let patch = if r.patch.is_four_sided {
-        surface_body(vec![r.patch.surface.surface])
+        BodyKind::surface(r.patch.surface.surface)
     } else {
-        trimmed_body(vec![r.patch.surface])
+        BodyKind::Surfaces { faces: vec![r.patch.surface] }
     };
     let edits = fillets
         .iter()
         .zip(r.fillets)
-        .map(|((at, _), cut)| (*at, surface_body(vec![cut])))
+        .map(|((at, _), cut)| (*at, vec![TrimmedNurbsSurface::untrimmed(cut)]))
         .collect();
     doc.push_undo();
     replace_faces(doc, edits)?;
@@ -694,9 +599,8 @@ fn run_fill_surface(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result
             })]);
         }
         for f in &p.faces {
-            let s = f.surface();
-            let segments: Vec<_> = f
-                .edges()
+            let s = &f.surface;
+            let segments: Vec<_> = edges(f)
                 .into_iter()
                 .map(|edge| Segment::new(edge.boundary(s), |t| edge.point(s, t)))
                 .collect();
@@ -750,12 +654,12 @@ fn run_fill_surface(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result
     let r = fill_surface(&sides, &options).map_err(|e| format!("Fill Surface failed: {e}"))?;
     let text = verdict(r.converged);
     let kind = if r.is_four_sided {
-        surface_body(vec![r.surface.surface])
+        BodyKind::surface(r.surface.surface)
     } else if json_bool(json, "patches", false) {
         let p = r.to_patches(1e-3).map_err(|e| format!("Fill Surface failed: {e}"))?;
-        surface_body(p.patches)
+        BodyKind::surfaces(p.patches)
     } else {
-        trimmed_body(vec![r.surface])
+        BodyKind::Surfaces { faces: vec![r.surface] }
     };
     let n = sides.len();
     doc.push_undo();
@@ -784,7 +688,7 @@ pub fn sample_scene() -> Vec<(String, BodyKind)> {
     let mut out = Vec::new();
     let mut add = |name: &str, s: &Result<NurbsSurface, _>| {
         if let Ok(s) = s {
-            out.push((name.to_string(), surface_body(vec![s.clone()])));
+            out.push((name.to_string(), BodyKind::surface(s.clone())));
         }
     };
     let o = v(-6.0, -2.0, 0.0);
@@ -841,7 +745,7 @@ mod tests {
     }
 
     fn add(doc: &mut StudioDoc, s: NurbsSurface) -> u64 {
-        doc.add_body("Sheet", surface_body(vec![s]))
+        doc.add_body("Sheet", BodyKind::surface(s))
     }
 
     fn add_curve(doc: &mut StudioDoc, curve: NurbsCurve) -> u64 {
@@ -853,8 +757,8 @@ mod tests {
         doc.execute_command(&format!(r#"{{"op":"{op}","ids":{ids}{rest}}}"#))
     }
 
-    fn faces(doc: &StudioDoc, id: u64) -> Vec<NurbsFace> {
-        nurbs_faces(&doc.bodies[doc.find_idx(id).unwrap()].kind).unwrap()
+    fn faces(doc: &StudioDoc, id: u64) -> Vec<TrimmedNurbsSurface> {
+        doc.bodies[doc.find_idx(id).unwrap()].kind.faces()
     }
 
     fn last(doc: &StudioDoc) -> u64 {
@@ -883,7 +787,7 @@ mod tests {
             let msg = command(&mut doc, "surface_fillet", &ids, &rest).unwrap();
             assert!(!msg.contains("WARNING") && !msg.contains("not trimmed"), "{msg}");
             for id in ids {
-                assert!(matches!(faces(&doc, id)[..], [NurbsFace::Trimmed(_)]));
+                assert!(matches!(&faces(&doc, id)[..], [f] if !f.is_whole()));
             }
             let fillet = last(&doc);
             for id in ids {
@@ -892,7 +796,7 @@ mod tests {
             }
             doc.execute_command(r#"{"op":"undo"}"#).unwrap();
             assert_eq!(doc.bodies.len(), 2);
-            assert!(matches!(faces(&doc, ids[0])[..], [NurbsFace::Whole(_)]));
+            assert!(matches!(&faces(&doc, ids[0])[..], [f] if f.is_whole()));
         }
     }
 
@@ -937,17 +841,16 @@ mod tests {
         let mut doc = empty();
         let group = doc.add_body(
             "Group",
-            surface_body(vec![
+            BodyKind::surfaces(vec![
                 flat(DVec3::ZERO, v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0)),
                 flat(DVec3::ZERO, v(0.0, 4.0, 0.0), v(0.0, 0.0, 4.0)),
                 flat(v(20.0, 0.0, 0.0), v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0)),
             ]),
         );
         command(&mut doc, "surface_fillet", &[group], r#","r_start":0.5"#).unwrap();
-        // The untouched surface, two trimmed ones and the fillet.
-        assert_eq!(doc.bodies.len(), 4);
-        let rest = faces(&doc, group);
-        assert!(matches!(&rest[..], [NurbsFace::Whole(s)] if s.evaluate(0.0, 0.0).point.x == 20.0));
+        assert_eq!(doc.bodies.len(), 2);
+        let whole: Vec<bool> = faces(&doc, group).iter().map(TrimmedNurbsSurface::is_whole).collect();
+        assert_eq!(whole, [false, false, true]);
     }
 
     #[test]
@@ -980,7 +883,7 @@ mod tests {
         let pieces = faces(&doc, s);
         assert_eq!(pieces.len(), 2);
         let covers = |x: f64| {
-            pieces.iter().any(|f| f.eval_face().contains(DVec2::new(x / 4.0, 0.5)))
+            pieces.iter().any(|f| EvalFace::from(f).contains(DVec2::new(x / 4.0, 0.5)))
         };
         assert!(covers(1.0) && covers(3.0) && !covers(1.6) && !covers(2.4));
         // Without a curve there is nothing to follow.
@@ -1032,7 +935,7 @@ mod tests {
             let msg = command(&mut doc, "fill_surface", &walls, &rest).unwrap();
             assert!(msg.contains("4 sides") && msg.contains("of 2)") && !msg.contains("WARNING"), "{msg}");
             let f = &faces(&doc, last(&doc))[0];
-            let s = f.surface();
+            let s = &f.surface;
             let (u, v) = (s.domain_u(), s.domain_v());
             heights.push(s.evaluate(0.5 * (u.0 + u.1), 0.5 * (v.0 + v.1)).point.z);
         }
@@ -1052,7 +955,7 @@ mod tests {
         let ids: Vec<u64> =
             [3, 0, 2, 4, 1].map(|k| add_curve(&mut doc, polyline(p[k], p[(k + 1) % 5]))).to_vec();
         command(&mut doc, "fill_surface", &ids, "").unwrap();
-        assert!(matches!(faces(&doc, last(&doc))[..], [NurbsFace::Trimmed(_)]));
+        assert!(matches!(&faces(&doc, last(&doc))[..], [f] if !f.is_whole()));
         command(&mut doc, "fill_surface", &ids, r#","patches":true"#).unwrap();
         assert_eq!(faces(&doc, last(&doc)).len(), 5);
         let err = command(&mut doc, "fill_surface", &ids[..4], "").unwrap_err();
@@ -1065,7 +968,7 @@ mod tests {
         let [floor, wall] = floor_and_wall(&mut doc);
         command(&mut doc, "surface_fillet", &[floor, wall], r#","r_start":0.5"#).unwrap();
         let fillet = last(&doc);
-        let edges = faces(&doc, floor)[0].edges();
+        let edges = edges(&faces(&doc, floor)[0]);
         assert_eq!(edges.iter().map(|e| e.side).collect::<Vec<_>>(), [EdgeSide::U1, EdgeSide::V0, EdgeSide::V1]);
         for e in &edges[1..] {
             assert!((e.from - 0.125).abs() < 1e-4 && e.to == 1.0, "{e:?}");
@@ -1077,7 +980,7 @@ mod tests {
             command(&mut doc, "fill_surface", &[a, wall, floor, b, fillet], r#","continuity":"G0""#).unwrap();
         assert!(msg.contains("5 sides") && !msg.contains("WARNING"), "{msg}");
         let cap = &faces(&doc, last(&doc))[0];
-        assert!(cap.eval_face().samples(4).iter().all(|p| cap.eval_face().eval(*p).point.y.abs() < 1e-3));
+        assert!(EvalFace::from(cap).samples(4).iter().all(|p| EvalFace::from(cap).eval(*p).point.y.abs() < 1e-3));
     }
 
     /// Number of lines and points drawn on top of the model.
@@ -1125,13 +1028,21 @@ mod tests {
     }
 
     #[test]
-    fn trimmed_results_survive_saving_the_body() {
+    fn a_cylinder_gets_a_round_edge_and_stays_closed() {
         let mut doc = empty();
-        let [floor, wall] = floor_and_wall(&mut doc);
-        command(&mut doc, "surface_fillet", &[floor, wall], r#","r_start":0.5"#).unwrap();
-        let (_, bytes) = doc.export_aetherb(Some(floor)).unwrap();
-        doc.import_aetherb_bytes("again", &bytes).unwrap();
-        let again = faces(&doc, last(&doc));
-        assert!(matches!(&again[..], [NurbsFace::Trimmed(t)] if t.surface == *faces(&doc, floor)[0].surface()));
+        doc.execute_command(r#"{"op":"create_cylinder","r":2,"h":3}"#).unwrap();
+        let id = last(&doc);
+        let msg = command(&mut doc, "surface_fillet", &[id], r#","section":"circular","r_start":0.5"#).unwrap();
+        assert!(!msg.contains("WARNING") && !msg.contains("not trimmed"), "{msg}");
+        let fillet = last(&doc);
+        command(&mut doc, "join_bodies", &[id, fillet], "").unwrap();
+        assert_eq!(faces(&doc, id).len(), 4);
+        // Both ends are trimmed by circles, one of them by that of the fillet.
+        let radii: Vec<f64> = faces(&doc, id).iter().filter(|f| !f.is_whole()).map(|f| {
+            let p = f.outer_loop.points_uv[0];
+            let p = f.surface.evaluate(p.x, p.y).point;
+            p.x.hypot(p.y)
+        }).collect();
+        assert!(radii.iter().any(|r| (r - 1.5).abs() < 1e-3) && radii.iter().any(|r| (r - 2.0).abs() < 1e-3), "{radii:?}");
     }
 }

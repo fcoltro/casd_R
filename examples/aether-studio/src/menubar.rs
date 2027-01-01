@@ -64,7 +64,7 @@ impl StudioApp {
                             ("/ · Home · ⇧F", "Frame Scene / Selection (or MMB×2)"),
                             ("V", "Box Select Lock (Ignore Gizmos)"),
                             ("M / N", "3D Caliper Measure / Toggle 3D Snaps"),
-                            ("2×Click 3D", "Face Push/Pull · Edge Bevel · Body Fit"),
+                            ("2×Click 3D", "Edit the Curves Inside an Object"),
                             ("Click Gizmo", "Type Exact Value (Drag for Freehand)"),
                             ("Space", "Align / Clear CPlane"),
                             ("[  /  ]", "Toggle Browser / Inspector"),
@@ -89,17 +89,17 @@ impl StudioApp {
                         c[1].add_space(3.0);
                         for (k, v) in [
                             ("1 / 2 / 3 / 4 / 5", "CV / Edge / Face / Body / All"),
-                            ("K", "2D Parametric Sketch / On Face"),
+                            ("E / P / O", "Extrude / Pipe / Offset a Curve"),
                             ("G / R / S", "Modal Move / Rotate / Scale"),
                             ("Hold A  S  D", "Curve / Surface / Edit Tools Pie"),
                             ("Hold T  C", "What a Click Picks / Pivot Pie"),
-                            ("B / E / O", "Fillet / Push-Pull / Shell"),
-                            ("Q / C / L / ⇧P", "Boolean Cut / Split / Loft / Sweep"),
+                            ("B", "Fillet Between Two Surfaces"),
+                            ("L / ⇧P", "Loft / Sweep"),
                             ("T / W", "Rep Colors / Wireframe Overlay"),
                             ("F2 / Dbl-Click", "Inline Rename Body"),
-                            ("Alt+1 .. Alt+4", "Switch CAD Workbench"),
+                            ("Alt+1 / Alt+2", "Curves & Surfaces / Inspect"),
                             ("Ctrl+T / Ctrl+W", "New Document Tab / Close Tab"),
-                            ("Ctrl+S / Ctrl+O", "Save / Open .aetherproj v4"),
+                            ("Ctrl+S / Ctrl+O", "Save / Open .aetherproj"),
                             ("Ctrl+Z / Ctrl+Y", "Undo / Redo Timeline"),
                         ] {
                             c[1].horizontal(|ui| {
@@ -134,7 +134,7 @@ impl StudioApp {
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(
-                        RichText::new("Aether Studio · Pure-Rust Parametric & Direct CAD")
+                        RichText::new("Aether Studio · NURBS Curves & Surfaces")
                             .size(14.5)
                             .strong()
                             .color(theme.accent),
@@ -146,12 +146,12 @@ impl StudioApp {
                     );
                     hairline(ui, &theme);
                     for (tag, desc, col) in [
-                        ("Geometry & B-Rep", "Exact NURBS, Class-A G0–G3 + Isophotes, xNURBS, SubD, SSI, Curved Booleans, Fillets", ACCENT),
-                        ("Parametric Sketch", "Live Feature Tree & Replay, 3D Projection, Marquee Select, Patterns, =fx Smart Dimensions", GREEN),
-                        ("Sheet Metal", "DIN 6935 Gauge/K-Factor Flange Tree, 2D Flat Pattern Unfold, Multi-Qty Nesting & Bend Tables", TEAL),
-                        ("Assembly & Motion", "SE(3) Mates, Gear/Rack-Pinion, Joint Limits, Rigid Sub-Assemblies, 60 FPS BVH Playback", GOLD),
-                        ("Inspect & Mesh", "Mass/Inertia, Shortest Distance, Section Slices, Mold Draft/Split, Feature Recognition & QEM", ORANGE),
-                        ("Interchange & SDK", "STEP AP242 Sub-Assemblies+PMI, IGES 5.3, 3MF, GLB, STL, OBJ, PLY, .aetherproj v4 & C-ABI", VIOLET),
+                        ("Curves", "Lines, arcs, splines, helices and more as exact NURBS, each one an object of its own", ACCENT),
+                        ("Surfaces", "Loft, sweep, revolve, pipe, patches over any number of sides, trims", GREEN),
+                        ("Blends", "Fillets between two surfaces: round, chordal, G2 or G3, and corners between them", TEAL),
+                        ("Class A", "Single-span Bézier surfaces, matching up to G3, fairing, zebra and isophotes", GOLD),
+                        ("History", "Every step can be changed again, and its numbers can follow formulas", ORANGE),
+                        ("Files", "STEP, IGES, DXF, SVG, and meshes as OBJ, PLY, STL, 3MF and GLB", VIOLET),
                     ] {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(

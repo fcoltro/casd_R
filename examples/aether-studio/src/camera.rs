@@ -105,6 +105,7 @@ impl Camera {
         mat4_mul(proj, view)
     }
 
+    #[cfg(test)]
     pub fn snap_view(&mut self, view: &str) {
         self.anim = None;
         if let Some((y, p)) = Self::preset_angles(view) {
@@ -331,25 +332,6 @@ impl Camera {
         }
     }
 
-    /// Snaps the camera face-on ("Look At") perpendicular to a 3D sketch plane `(origin, normal)`.
-    pub fn look_at_plane(&mut self, origin: DVec3, normal: DVec3, dist: Option<f64>) {
-        let n = if normal.length_squared() > 1e-12 {
-            normal.normalize()
-        } else {
-            DVec3::Z
-        };
-        self.target = origin;
-        self.pitch = n.z.clamp(-1.0, 1.0).asin().clamp(-1.52, 1.52);
-        self.yaw = if n.x.hypot(n.y) > 1e-4 {
-            n.y.atan2(n.x)
-        } else {
-            -std::f64::consts::FRAC_PI_2
-        };
-        if let Some(d) = dist {
-            self.dist = d.clamp(2.5, 60.0);
-        }
-        self.ortho = true;
-    }
 }
 
 pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
@@ -481,7 +463,7 @@ pub enum GizmoMode {
     Rotate,
     /// XYZ directional scale handles + center uniform scale diamond.
     Scale,
-    /// Hide body transform gizmos (Face Push/Pull and Edge Bevel handles still work).
+    /// No gizmo.
     Off,
 }
 
@@ -537,11 +519,7 @@ pub enum GizmoKind {
     ScaleAxis,
     /// Uniform 3D center scale diamond.
     ScaleUniform { radius: f64 },
-    /// Face Push/Pull normal arrow.
-    PushPullFace,
-    /// Direct Edge Fillet (+R) / Chamfer (-d) drag handle on picked sharp edge(s).
-    EdgeBevel { edge_indices: Vec<usize> },
-    /// Direct 3D Curve Extrude normal drag arrow (pull to extrude curve into solid/sheet).
+    /// The arrow that extrudes a curve.
     ExtrudeCurve,
     /// Interactive draggable 3D Section Cutaway Plane frame & directional slider arrow.
     SectionPlane {
@@ -559,19 +537,11 @@ pub enum GizmoKind {
 pub struct GizmoHandle {
     pub kind: GizmoKind,
     pub body_id: u64,
-    pub face_index: usize,
     pub axis_name: &'static str,
     pub origin: DVec3,
     pub axis: DVec3,
     pub tip: DVec3,
     pub color: [f32; 4],
-}
-
-impl GizmoHandle {
-    pub fn is_push_pull(&self) -> bool {
-        matches!(self.kind, GizmoKind::PushPullFace)
-    }
-
 }
 
 fn dist_point_to_seg_2d(pos: Pos2, pa: Pos2, pb: Pos2, t_min: f32, t_max: f32) -> f32 {
@@ -654,8 +624,6 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
             }
             GizmoKind::TranslateAxis
             | GizmoKind::ScaleAxis
-            | GizmoKind::PushPullFace
-            | GizmoKind::EdgeBevel { .. }
             | GizmoKind::ExtrudeCurve
             | GizmoKind::SectionPlane { .. } => {
                 if let (Some((pa, _)), Some((pb, _))) = (
@@ -784,6 +752,18 @@ fn is_point_occluded_by_scene(doc: &StudioDoc, cam: &Camera, pt: DVec3) -> bool 
     false
 }
 
+/// The place on a line of points that looks nearest to the cursor: how far it is on the screen, its
+/// depth, and where it is.
+fn near_line(points: &[DVec3], vp: &Mat4, rect: Rect, pos: Pos2) -> Option<(f32, f32, DVec3)> {
+    let near = points.windows(2).filter_map(|w| {
+        let ((pa, da), (pb, db)) = (project_to_screen(w[0], vp, rect)?, project_to_screen(w[1], vp, rect)?);
+        let v = pb - pa;
+        let t = if v.length_sq() > 1e-6 { ((pos - pa).dot(v) / v.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+        Some((pos.distance(pa + v * t), da + t * (db - da), w[0] + (w[1] - w[0]) * f64::from(t)))
+    });
+    near.min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
 pub fn pick_edge(
     doc: &StudioDoc,
     cam: &Camera,
@@ -797,29 +777,10 @@ pub fn pick_edge(
             continue;
         }
         for em in &b.cache.edges_meta {
-            let (Some((pa, da)), Some((pb, db))) = (
-                project_to_screen(em.start, vp, rect),
-                project_to_screen(em.end, vp, rect),
-            ) else {
-                continue;
-            };
-            let v = pb - pa;
-            let l2 = v.length_sq();
-            let t = if l2 > 1e-6 {
-                ((pos - pa).dot(v) / l2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let d = (pos - (pa + v * t)).length();
+            let Some((d, depth, p)) = near_line(&em.points, vp, rect, pos) else { continue };
             if d <= 13.0 {
-                let depth = da + t * (db - da);
-                let p_world = em.start + (em.end - em.start) * f64::from(t);
-                let occ_penalty = if is_point_occluded_by_scene(doc, cam, p_world) {
-                    60.0
-                } else {
-                    0.0
-                };
-                let score = d + depth * 6.0 + occ_penalty;
+                let hidden = if is_point_occluded_by_scene(doc, cam, p) { 60.0 } else { 0.0 };
+                let score = d + depth * 6.0 + hidden;
                 if best.as_ref().is_none_or(|(bs, _, _)| score < *bs) {
                     best = Some((score, b.id, em.edge_index));
                 }
@@ -950,12 +911,12 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, eframe::egui::Vec2::new(1280.0, 800.0));
         let vp = cam.view_proj(rect.width() / rect.height());
 
-        // Pick a face of the starter B-Rep block by projecting its first face centroid
+        // Pick a face of the starter scene by projecting its first face centroid
         let block = doc
             .bodies
             .iter()
             .find(|b| !b.cache.faces_meta.is_empty())
-            .expect("starter scene has B-Rep body");
+            .expect("starter scene has a surface");
         let face = &block.cache.faces_meta[0];
         let centroid = face.centroid;
         let (pt, depth) = project_to_screen(centroid, &vp, rect).expect("face visible");
@@ -965,7 +926,7 @@ mod tests {
 
         // Pick a sharp edge by projecting its midpoint
         let edge = &block.cache.edges_meta[0];
-        let mid = (edge.start + edge.end) * 0.5;
+        let mid = edge.middle();
         let (ep, _) = project_to_screen(mid, &vp, rect).expect("edge visible");
         let ehit = pick_edge(&doc, &cam, &vp, rect, ep);
         assert!(ehit.is_some(), "edge picker should hit sharp edge");
@@ -1001,7 +962,7 @@ mod tests {
             "TOP-view vertical pan must shift target along Y, got delta={delta:?}"
         );
 
-        // 2. Occluded back edge behind a solid box must NOT beat a front visible edge!
+        // 2. Occluded back edge behind a box must NOT beat a front visible edge!
         let mut doc = StudioDoc::new();
         doc.execute_command(r#"{"op":"preset","preset":"empty"}"#).unwrap();
         doc.execute_command(r#"{"op":"create_box","w":4.0,"d":4.0,"h":4.0,"x":0.0,"y":0.0,"z":0.0}"#)
@@ -1021,17 +982,17 @@ mod tests {
             .cache
             .edges_meta
             .iter()
-            .find(|e| (e.start.x - 2.0).abs() < 0.1 && (e.start.y - 2.0).abs() < 0.1 && (e.end.x - 2.0).abs() < 0.1)
+            .find(|e| (e.start().x - 2.0).abs() < 0.1 && (e.start().y - 2.0).abs() < 0.1 && (e.end().x - 2.0).abs() < 0.1)
             .expect("front vertical edge");
         let back_edge = bx
             .cache
             .edges_meta
             .iter()
-            .find(|e| (e.start.x + 2.0).abs() < 0.1 && (e.start.y + 2.0).abs() < 0.1 && (e.end.x + 2.0).abs() < 0.1)
+            .find(|e| (e.start().x + 2.0).abs() < 0.1 && (e.start().y + 2.0).abs() < 0.1 && (e.end().x + 2.0).abs() < 0.1)
             .expect("back occluded vertical edge");
 
-        let f_mid = (front_edge.start + front_edge.end) * 0.5;
-        let b_mid = (back_edge.start + back_edge.end) * 0.5;
+        let f_mid = (front_edge.start() + front_edge.end()) * 0.5;
+        let b_mid = back_edge.middle();
         assert!(!is_point_occluded_by_scene(&doc, &cam2, f_mid), "front edge must not be occluded");
         assert!(is_point_occluded_by_scene(&doc, &cam2, b_mid), "back edge behind box must be occluded");
 

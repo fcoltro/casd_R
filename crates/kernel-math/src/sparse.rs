@@ -107,11 +107,6 @@ impl CsrMatrix {
         self.dim
     }
 
-    #[inline]
-    pub fn nnz(&self) -> usize {
-        self.values.len()
-    }
-
     /// Computes `y = A * x`.
     pub fn matvec(&self, x: &[f64], y: &mut [f64]) {
         for (i, yi) in y.iter_mut().enumerate().take(self.dim) {

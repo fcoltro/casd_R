@@ -47,7 +47,7 @@ pub fn pie(key: Key) -> Option<(&'static str, &'static [PieItem])> {
     ];
     const SURFACES: &[PieItem] = &[
         item("Blend", "tool_blend"),
-        item("Fillet", "tool_surf_fillet"),
+        item("Fillet", "fillet"),
         item("Sweep", "sweep"),
         item("Fill", "tool_fill"),
         item("Extrude", "extrude_curve"),
@@ -56,12 +56,12 @@ pub fn pie(key: Key) -> Option<(&'static str, &'static [PieItem])> {
         item("Loft", "loft"),
     ];
     const EDIT: &[PieItem] = &[
-        item("Fillet Edge", "bevel"),
-        item("Push / Pull", "push_pull"),
-        item("Shell", "shell"),
-        item("Cut", "tool_cut"),
-        item("Subtract", "bool_diff"),
-        item("Unite", "bool_union"),
+        item("Trim", "tool_trim"),
+        item("Extend", "tool_extend"),
+        item("Round", "tool_round"),
+        item("Join", "join"),
+        item("Unjoin", "unjoin"),
+        item("Thicken", "tool_thicken"),
         item("Mirror", "tool_mirror"),
         item("Array", "tool_array"),
     ];

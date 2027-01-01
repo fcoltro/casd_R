@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Pos2, Rect, Sense, Vec2};
-use kernel_geom::{Axis3, ParametricCurve};
+use kernel_geom::ParametricCurve;
 use kernel_math::DVec3;
 
 use crate::camera::{
@@ -20,7 +20,6 @@ use crate::measure::{
 };
 use crate::project_io::NamedCameraView;
 use crate::ribbon::RibbonTab;
-use crate::sketch_ui::{FinishAs, SketchModalState, SketchSubmitAction, show_sketch_hud};
 use crate::theme::{
     StudioTheme, ThemeMode, ThemePreset, apply_studio_preset, install_studio_fonts,
 };
@@ -58,10 +57,8 @@ pub enum TimelineMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepFilter {
     All,
-    Solid,
     Curve,
     Nurbs,
-    Subd,
     Polygon,
 }
 
@@ -85,21 +82,19 @@ pub enum CreateTool {
     Sweep,
     Square,
     Xnurbs,
-    G2Fillet,
     Revolve,
     ClassA,
-    Subd,
-    Sdf,
     Mirror,
     Array,
-    PlaneCut,
     Thicken,
-    HoleWizard,
     SurfaceFillet,
     FreeformBlend,
     TubeOffset,
     CornerBlend,
     FillSurface,
+    TrimCurve,
+    ExtendCurve,
+    RoundCurves,
     Evaluate,
 }
 
@@ -120,8 +115,10 @@ impl CreateTool {
                 | Self::Xnurbs
                 | Self::Mirror
                 | Self::Array
-                | Self::PlaneCut
                 | Self::Thicken
+                | Self::Revolve
+                | Self::ExtendCurve
+                | Self::RoundCurves
         )
     }
 }
@@ -271,12 +268,8 @@ pub enum ModalKind {
     MoveCv { body_id: u64, cv_index: usize, extra_indices: Vec<usize>, pivot: DVec3, axis: ModalAxis, vec: DVec3, value: f64 },
     Rotate { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, deg: f64 },
     Scale { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, factor: f64 },
-    Bevel { body_id: u64, edges: Vec<usize>, value: f64, end_value: Option<f64>, segments: usize },
-    PushPull { body_id: u64, face_index: usize, normal: DVec3, value: f64 },
-    Shell { body_id: u64, face_indices: Vec<usize>, thickness: f64 },
-    Draft { body_id: u64, face_index: usize, pull_axis: ModalAxis, angle_deg: f64 },
-    ExtrudeCurve { body_id: u64, depth: f64, draft_deg: f64 },
-    Pipe { body_id: u64, radius: f64 },
+    ExtrudeCurve { body_id: u64, depth: f64, draft_deg: f64, both: bool, ends: bool },
+    Pipe { body_id: u64, radius: f64, ends: bool },
     OffsetCurve { body_id: u64, distance: f64 },
 }
 
@@ -333,66 +326,40 @@ pub struct ToolParams {
     pub xnurbs_cont: String,
     pub xnurbs_bubble: f64,
     pub xnurbs_tension: f64,
-    pub g2_mode: String,
-    pub g2_r0: f64,
-    pub g2_r1: f64,
-    pub rev_base_r: f64,
-    pub rev_neck_r: f64,
-    pub rev_h: f64,
-    pub rev_sweep: f64,
     pub ca_crown_a: f64,
     pub ca_crown_b: f64,
     pub ca_cont: String,
-    pub subd_topo: String,
-    pub subd_valence: usize,
-    pub subd_levels: usize,
-    pub sdf_mode: String,
-    pub sdf_k: f64,
-    pub sdf_res: usize,
     pub mirror_plane: String,
-    pub mirror_union: bool,
     pub array_radial: bool,
     pub array_count: usize,
     pub array_step: f64,
-    pub plane_cut_axis: String,
-    pub plane_cut_keep: String,
     pub thicken_val: f64,
-    pub keep_tool_bool: bool,
-    pub quick_fillet_r: f64,
-    pub quick_fillet_segs: usize,
-    pub quick_pp_dist: f64,
-    pub quick_shell_t: f64,
     pub curve_array_count: usize,
     pub ms_bubble: f64,
     pub ms_fullness: f64,
-    pub hole_type: String,
-    pub hole_diameter: f64,
-    pub hole_depth: f64,
-    pub hole_through_all: bool,
-    pub hole_cbore_d: f64,
-    pub hole_cbore_depth: f64,
-    pub hole_csink_d: f64,
-    pub hole_csink_angle: f64,
-    pub hole_offset_u: f64,
-    pub hole_offset_v: f64,
     pub rect_w: f64,
     pub rect_h: f64,
     pub curve_sweep: f64,
     pub curve_pitch: f64,
     pub loft_solid: bool,
-    pub g2_full: f64,
-    pub g2_angle: f64,
-    pub g2_len: f64,
     pub ca_fair: bool,
-    pub subd_poly: bool,
-    pub sdf_size: f64,
     pub mirror_keep: bool,
     pub array_axis: String,
     pub array_deg: f64,
     pub array_dy: f64,
     pub array_dz: f64,
-    /// Place of the cut along its axis. `None` keeps it in the middle of the body.
-    pub cut_pos: Option<f64>,
+    pub rev_axis: String,
+    pub rev_deg: f64,
+    pub rev_at: [f64; 3],
+    pub rev_ends: bool,
+    pub ext_len: f64,
+    pub ext_shape: String,
+    pub ext_end: String,
+    pub round_r: f64,
+    pub round_section: String,
+    pub round_join: bool,
+    /// The curve under the cursor and where on it, from 0 to 1. What lies there is cut off.
+    pub trim_at: Option<(u64, f64)>,
     pub surf: crate::surface_panels::SurfaceToolParams,
 }
 
@@ -427,65 +394,39 @@ impl Default for ToolParams {
             xnurbs_cont: "G2".into(),
             xnurbs_bubble: 0.60,
             xnurbs_tension: 0.55,
-            g2_mode: "g2".into(),
-            g2_r0: 0.60,
-            g2_r1: 1.05,
-            rev_base_r: 1.8,
-            rev_neck_r: 0.9,
-            rev_h: 3.8,
-            rev_sweep: 300.0,
             ca_crown_a: 0.4,
             ca_crown_b: -0.8,
             ca_cont: "G3".into(),
-            subd_topo: "bipyramid".into(),
-            subd_valence: 5,
-            subd_levels: 1,
-            sdf_mode: "sharp".into(),
-            sdf_k: 0.0,
-            sdf_res: 32,
             mirror_plane: "yz".into(),
-            mirror_union: false,
             array_radial: true,
             array_count: 6,
             array_step: 3.8,
-            plane_cut_axis: "x".into(),
-            plane_cut_keep: "both".into(),
             thicken_val: 0.25,
-            keep_tool_bool: false,
-            quick_fillet_r: 0.20,
-            quick_fillet_segs: 14,
-            quick_pp_dist: 0.60,
-            quick_shell_t: 0.30,
             curve_array_count: 5,
             ms_bubble: 0.50,
             ms_fullness: 0.50,
-            hole_type: "simple".into(),
-            hole_diameter: 0.60,
-            hole_depth: 1.40,
-            hole_through_all: false,
-            hole_cbore_d: 1.05,
-            hole_cbore_depth: 0.35,
-            hole_csink_d: 1.10,
-            hole_csink_angle: 90.0,
-            hole_offset_u: 0.0,
-            hole_offset_v: 0.0,
             rect_w: 3.6,
             rect_h: 2.4,
             curve_sweep: 120.0,
             curve_pitch: 1.2,
             loft_solid: false,
-            g2_full: 0.85,
-            g2_angle: 90.0,
-            g2_len: 4.5,
             ca_fair: true,
-            subd_poly: true,
-            sdf_size: 1.5,
             mirror_keep: true,
             array_axis: "z".into(),
             array_deg: 360.0,
             array_dy: 0.0,
             array_dz: 0.0,
-            cut_pos: None,
+            rev_axis: "z".into(),
+            rev_deg: 360.0,
+            rev_at: [0.0; 3],
+            rev_ends: true,
+            ext_len: 1.0,
+            ext_shape: "natural".into(),
+            ext_end: "end".into(),
+            round_r: 0.3,
+            round_section: "arc".into(),
+            round_join: true,
+            trim_at: None,
             surf: Default::default(),
         }
     }
@@ -514,7 +455,6 @@ pub struct StudioApp {
     pub last_viewport_rect: Rect,
     pub last_pointer: Pos2,
     pub start_time: Instant,
-    pub last_frame_time: Instant,
     pub live_section_area: f64,
 
     // Selection & Modes
@@ -525,7 +465,6 @@ pub struct StudioApp {
     pub dragging_cv: bool,
     pub picked_face: Option<PickedFace>,
     pub picked_edges: Option<PickedEdges>,
-    pub tangent_prop: bool,
 
     // UI State
     pub theme_mode: ThemeMode,
@@ -614,7 +553,6 @@ pub struct StudioApp {
     pub palette_sel: usize,
     pub pie_open: bool,
     pub pie_center: Pos2,
-    pub sketch: SketchModalState,
     pub eng: EngineeringState,
 }
 
@@ -652,7 +590,6 @@ impl StudioApp {
             last_viewport_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)),
             last_pointer: Pos2::new(640.0, 400.0),
             start_time: Instant::now(),
-            last_frame_time: Instant::now(),
             live_section_area: 0.0,
             select_mode: SelectMode::Body,
             selected_ids: Vec::new(),
@@ -660,7 +597,6 @@ impl StudioApp {
             dragging_cv: false,
             picked_face: None,
             picked_edges: None,
-            tangent_prop: true,
             theme_mode: ThemeMode::Dark,
             theme_preset: ThemePreset::DarkSlate,
             theme_dirty: false,
@@ -675,7 +611,7 @@ impl StudioApp {
             bg_tabs: Vec::new(),
             tab_order: vec![1],
             active_tab_id: 1,
-            active_tab_title: "Starter Mechanical".into(),
+            active_tab_title: "Starter Scene".into(),
             active_file_path: None,
             next_tab_id: 2,
             pending_close_tab: None,
@@ -736,7 +672,6 @@ impl StudioApp {
             palette_sel: 0,
             pie_open: false,
             pie_center: Pos2::new(640.0, 400.0),
-            sketch: SketchModalState::default(),
             eng: EngineeringState::default(),
             live_preview: Default::default(),
             live: Default::default(),
@@ -766,8 +701,7 @@ impl StudioApp {
     }
 
     /// Activates a named Design Configuration from the Part Family Table, applying its `fx`
-    /// formula overrides & feature suppression matrix, rebuilding via Persistent Topological
-    /// Naming (`ProvenanceDag`), and refreshing the 3D scene.
+    /// formula overrides & feature suppression matrix, rebuilding, and refreshing the 3D scene.
     pub fn activate_configuration(&mut self, cfg_id: u64) {
         match self
             .eng
@@ -870,7 +804,7 @@ impl StudioApp {
         self.insp_collapsed = false;
     }
 
-    /// Switches the active CAD/CAE/CAM desktop workbench and syncs the contextual Ribbon tab.
+    /// Switches the active workbench and syncs the contextual Ribbon tab.
     pub fn set_workbench(&mut self, wb: ActiveWorkbench) {
         self.eng.workbench = wb;
         self.open_popover = None;
@@ -886,7 +820,7 @@ impl StudioApp {
         self.set_toast(format!("Workbench: {}", wb.title()), false);
     }
 
-    /// Selects a contextual Ribbon tab and synchronizes the active CAD/CAE/CAM workbench.
+    /// Selects a contextual Ribbon tab and synchronizes the active workbench.
     pub fn select_ribbon_tab(&mut self, tab: RibbonTab) {
         self.ribbon_tab = tab;
         let wb = tab.to_workbench();
@@ -1070,7 +1004,7 @@ impl StudioApp {
             }
             Err(_) => {
                 self.set_toast(
-                    "Kernel operation aborted safely (geometry limit reached — try smaller radius)",
+                    "Kernel operation aborted safely (try other values)",
                     true,
                 );
                 self.trigger_fail_flash_from_selection();
@@ -1204,11 +1138,11 @@ impl StudioApp {
             self.picked_edges = None;
         }
         let msg = match mode {
-            SelectMode::Cv => "CV Mode (1): Click any Curve/NURBS/Bézier/SubD control vertex → press G to drag live in 3D!",
-            SelectMode::Edge => "Edge Mode (2): Click sharp edge (Tangent Propagation ON) → press B to drag Fillet (+) or Chamfer (−)",
-            SelectMode::Face => "Face Mode (3): Click planar face → Push/Pull (E), Shell (O), Sketch (K), or CPlane (Space)",
-            SelectMode::Body => "Body Mode (4): Move (G), Rotate (R), Scale (S), Mirror (Alt+X), Boolean (Q), Loft (L), Pipe (P)",
-            SelectMode::All => "Smart All Mode (5): Auto-picks sharp Edges, 3D Curves, Faces & Bodies",
+            SelectMode::Cv => "CV Mode (1): Click a control point of a curve or surface → press G to drag it",
+            SelectMode::Edge => "Edge Mode (2): Click an edge → extract it as a curve, or use it for a blend",
+            SelectMode::Face => "Face Mode (3): Click a face → put the construction plane on it (Space)",
+            SelectMode::Body => "Body Mode (4): Move (G), Rotate (R), Scale (S), Mirror (Alt+X), Fillet (B), Loft (L), Pipe (P)",
+            SelectMode::All => "Smart All Mode (5): Picks edges, curves, faces and objects",
         };
         self.set_toast(msg, false);
     }
@@ -1217,12 +1151,12 @@ impl StudioApp {
         if target == SelectMode::Edge {
             if let Some(pf) = &self.picked_face
                 && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
-                && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
-                && !fm.edge_indices.is_empty()
+                && let edges = b.cache.edges_meta.iter().filter(|e| e.face_index == pf.face_index)
+                && let edges = edges.map(|e| e.edge_index).collect::<Vec<_>>()
+                && !edges.is_empty()
             {
-                let edges = fm.edge_indices.clone();
                 let bid = b.id;
-                let fi = fm.face_index;
+                let fi = pf.face_index;
                 self.picked_face = None;
                 self.picked_edges = Some(PickedEdges { body_id: bid, edge_indices: edges.clone() });
                 self.set_select_mode(SelectMode::Edge);
@@ -1238,7 +1172,7 @@ impl StudioApp {
                 self.picked_face = None;
                 self.picked_edges = Some(PickedEdges { body_id: bid, edge_indices: edges.clone() });
                 self.set_select_mode(SelectMode::Edge);
-                self.set_toast(format!("Converted Body → {} sharp edges", edges.len()), false);
+                self.set_toast(format!("Converted Object → {} edges", edges.len()), false);
                 return;
             }
         } else if target == SelectMode::Body {
@@ -1329,58 +1263,6 @@ impl StudioApp {
         if tool.picks_bodies() {
             self.set_select_mode(SelectMode::Body);
         }
-        if tool == CreateTool::HoleWizard {
-            self.params.hole_offset_u = 0.0;
-            self.params.hole_offset_v = 0.0;
-            if self.picked_face.is_none()
-                && let Some((bid, fidx, _, _, _, _, _)) = self.active_hole_frame()
-            {
-                self.selected_ids = vec![bid];
-                self.picked_face = Some(PickedFace::single(bid, fidx));
-            }
-            self.select_mode = SelectMode::Face;
-        }
-    }
-
-    /// Resolves the active planar face coordinate frame for the Parametric Hole Wizard:
-    /// `(body_id, face_index, hole_origin, u_axis, v_axis, face_normal, through_depth)`.
-    pub fn active_hole_frame(&self) -> Option<(u64, usize, DVec3, DVec3, DVec3, DVec3, f64)> {
-        let (bid, fidx) = if let Some(pf) = &self.picked_face {
-            (pf.body_id, pf.face_index)
-        } else {
-            let pref = self.selected_ids.first().copied();
-            let body = pref
-                .and_then(|id| self.doc.bodies.iter().find(|b| b.id == id && !b.cache.faces_meta.is_empty()))
-                .or_else(|| self.doc.bodies.iter().find(|b| b.visible && !b.locked && !b.cache.faces_meta.is_empty()))?;
-            let top = body
-                .cache
-                .faces_meta
-                .iter()
-                .max_by(|a, b| {
-                    let a_up = a.normal.z > 0.9;
-                    let b_up = b.normal.z > 0.9;
-                    a_up.cmp(&b_up)
-                        .then_with(|| a.centroid.z.total_cmp(&b.centroid.z))
-                        .then_with(|| a.normal.z.total_cmp(&b.normal.z))
-                })?;
-            (body.id, top.face_index)
-        };
-        let b = self.doc.bodies.iter().find(|x| x.id == bid)?;
-        let fm = b.cache.faces_meta.iter().find(|f| f.face_index == fidx)?;
-        let n = fm.normal.normalize();
-        let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
-        let u_ax = ref_v.cross(n).normalize();
-        let v_ax = n.cross(u_ax);
-        let hole_origin = fm.centroid + u_ax * self.params.hole_offset_u + v_ax * self.params.hole_offset_v;
-        let drill_dir = -n;
-        let mut max_proj = 0.25_f64;
-        for &pt in &b.cache.positions {
-            let p = (pt - hole_origin).dot(drill_dir);
-            if p > max_proj {
-                max_proj = p;
-            }
-        }
-        Some((bid, fidx, hole_origin, u_ax, v_ax, n, max_proj + 0.14))
     }
 
     // ===================== Modal Command Lifecycle =====================
@@ -1501,118 +1383,11 @@ impl StudioApp {
         });
     }
 
-    pub fn start_modal_bevel(&mut self) {
-        let Some(pe) = self.picked_edges.clone() else {
-            self.set_toast("Select sharp edges in Edge Mode (2) first", true);
-            return;
-        };
-        if pe.edge_indices.is_empty() {
-            return;
-        }
-        self.create_tool = None;
-        self.insp_collapsed = false;
-        self.modal = Some(ModalOp {
-            kind: ModalKind::Bevel {
-                body_id: pe.body_id,
-                edges: pe.edge_indices,
-                value: 0.25,
-                end_value: None,
-                segments: self.params.quick_fillet_segs.clamp(8, 24),
-            },
-            start_pos: self.last_pointer,
-            focus_num: false,
-            feature: None,
-        });
-    }
-
-    pub fn start_modal_push_pull(&mut self) {
-        let Some(pf) = self.picked_face.clone() else {
-            self.set_toast("Click a planar face in Face Mode (3) first", true);
-            return;
-        };
-        let Some(normal) = self
-            .doc
-            .bodies
-            .iter()
-            .find(|b| b.id == pf.body_id)
-            .and_then(|b| b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index))
-            .map(|f| f.normal)
-        else {
-            return;
-        };
-        self.create_tool = None;
-        self.insp_collapsed = false;
-        self.modal = Some(ModalOp {
-            kind: ModalKind::PushPull {
-                body_id: pf.body_id,
-                face_index: pf.face_index,
-                normal,
-                value: 0.50,
-            },
-            start_pos: self.last_pointer,
-            focus_num: false,
-            feature: None,
-        });
-    }
-
-    pub fn start_modal_shell(&mut self) {
-        let Some(pf) = self.picked_face.clone() else {
-            self.set_toast("Click an opening face in Face Mode (3) first", true);
-            return;
-        };
-        self.create_tool = None;
-        self.insp_collapsed = false;
-        self.modal = Some(ModalOp {
-            kind: ModalKind::Shell {
-                body_id: pf.body_id,
-                face_indices: pf.all_indices(),
-                thickness: 0.30,
-            },
-            start_pos: self.last_pointer,
-            focus_num: false,
-            feature: None,
-        });
-    }
-
-    pub fn start_modal_draft(&mut self) {
-        let Some(pf) = self.picked_face.clone() else {
-            self.set_toast("Pick a side planar face in Face Mode (3) first", true);
-            return;
-        };
-        let pull_axis = self
-            .doc
-            .bodies
-            .iter()
-            .find(|b| b.id == pf.body_id)
-            .and_then(|b| b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index))
-            .map(|fm| {
-                if fm.normal.z.abs() > 0.85 {
-                    ModalAxis::X
-                } else {
-                    ModalAxis::Z
-                }
-            })
-            .unwrap_or(ModalAxis::Z);
-        self.create_tool = None;
-        self.insp_collapsed = false;
-        self.modal = Some(ModalOp {
-            kind: ModalKind::Draft {
-                body_id: pf.body_id,
-                face_index: pf.face_index,
-                pull_axis,
-                angle_deg: 5.0,
-            },
-            start_pos: self.last_pointer,
-            focus_num: false,
-            feature: None,
-        });
-    }
-
     pub fn start_modal_extrude_curve(&mut self, body_id: u64) {
         self.create_tool = None;
         self.insp_collapsed = false;
         self.modal = Some(ModalOp {
-            kind: ModalKind::ExtrudeCurve { body_id, depth: 2.0, draft_deg: 0.0 },
+            kind: ModalKind::ExtrudeCurve { body_id, depth: 2.0, draft_deg: 0.0, both: false, ends: true },
             start_pos: self.last_pointer,
             focus_num: false,
             feature: None,
@@ -1623,7 +1398,7 @@ impl StudioApp {
         self.create_tool = None;
         self.insp_collapsed = false;
         self.modal = Some(ModalOp {
-            kind: ModalKind::Pipe { body_id, radius: 0.35 },
+            kind: ModalKind::Pipe { body_id, radius: 0.35, ends: true },
             start_pos: self.last_pointer,
             focus_num: false,
             feature: None,
@@ -1667,8 +1442,6 @@ impl StudioApp {
         }
         match m.kind {
             _ if m.feature.is_some() => {}
-            ModalKind::Bevel { .. } => self.picked_edges = None,
-            ModalKind::PushPull { .. } | ModalKind::Shell { .. } | ModalKind::Draft { .. } => self.picked_face = None,
             ModalKind::ExtrudeCurve { .. } | ModalKind::Pipe { .. } | ModalKind::OffsetCurve { .. } => {
                 if let Some(last) = self.doc.bodies.last() {
                     self.select_body(last.id, false);
@@ -1728,43 +1501,13 @@ impl StudioApp {
                     )
                 })
             }
-            ModalKind::Bevel { body_id, edges, value, end_value, segments } => {
-                let mag = value.abs();
-                let edges = Self::usize_json(edges);
-                let end = end_value.map(|r| r.abs().clamp(0.02, 5.0)).filter(|r| (r - mag).abs() > 1e-4);
-                (mag >= 0.02).then(|| match end {
-                    _ if *value < 0.0 => {
-                        format!(r#"{{"op":"chamfer_edges","id":{body_id},"edges":{edges},"distance":{mag:.4}}}"#)
-                    }
-                    Some(end) => format!(
-                        r#"{{"op":"fillet_edges","id":{body_id},"edges":{edges},"radius":{mag:.4},"radius_end":{end:.4},"segments":{segments}}}"#
-                    ),
-                    None => format!(
-                        r#"{{"op":"fillet_edges","id":{body_id},"edges":{edges},"radius":{mag:.4},"segments":{segments}}}"#
-                    ),
-                })
-            }
-            ModalKind::PushPull { body_id, face_index, value, .. } => (value.abs() >= 0.01).then(|| {
-                format!(r#"{{"op":"push_pull","id":{body_id},"face_index":{face_index},"distance":{value:.4}}}"#)
-            }),
-            ModalKind::Shell { body_id, face_indices, thickness } => {
-                let first = face_indices.first().filter(|_| *thickness >= 0.05)?;
-                Some(format!(
-                    r#"{{"op":"shell","id":{body_id},"face_index":{first},"face_indices":{},"thickness":{thickness:.4}}}"#,
-                    Self::usize_json(face_indices)
-                ))
-            }
-            ModalKind::Draft { body_id, face_index, pull_axis, angle_deg } => (angle_deg.abs() >= 0.1).then(|| {
+            ModalKind::ExtrudeCurve { body_id, depth, draft_deg, both, ends } => (depth.abs() >= 0.01).then(|| {
                 format!(
-                    r#"{{"op":"draft_face","id":{body_id},"face_index":{face_index},"angle_deg":{angle_deg:.3},"axis":"{}"}}"#,
-                    axis_name(pull_axis)
+                    r#"{{"op":"extrude_curve","id":{body_id},"depth":{depth:.4},"draft_deg":{draft_deg:.2},"symmetric":{both},"solid":{ends}}}"#
                 )
             }),
-            ModalKind::ExtrudeCurve { body_id, depth, draft_deg } => Some(format!(
-                r#"{{"op":"extrude_curve","id":{body_id},"depth":{depth:.4},"draft_deg":{draft_deg:.2}}}"#
-            )),
-            ModalKind::Pipe { body_id, radius } => {
-                Some(format!(r#"{{"op":"pipe","id":{body_id},"radius":{radius:.4}}}"#))
+            ModalKind::Pipe { body_id, radius, ends } => {
+                Some(format!(r#"{{"op":"pipe","curve_id":{body_id},"radius":{radius:.4},"solid":{ends}}}"#))
             }
             ModalKind::OffsetCurve { body_id, distance } => (distance.abs() >= 0.01)
                 .then(|| format!(r#"{{"op":"offset_curve","id":{body_id},"distance":{distance:.4}}}"#)),
@@ -1803,29 +1546,6 @@ impl StudioApp {
         }
     }
 
-    pub fn import_aetherb_dialog(&mut self) {
-        self.open_popover = None;
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Aether Binary Solid (.aetherb)", &["aetherb"])
-            .pick_file()
-        {
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("solid");
-                    match self.doc.import_aetherb_bytes(fname, &bytes) {
-                        Ok(msg) => {
-                            self.sync_doc_changed();
-                            self.cam.frame_scene(&self.doc, &[]);
-                            self.set_toast(msg, false);
-                        }
-                        Err(e) => self.set_toast(e, true),
-                    }
-                }
-                Err(e) => self.set_toast(format!("Failed reading .aetherb: {e}"), true),
-            }
-        }
-    }
-
     pub fn import_iges_dialog(&mut self) {
         self.open_popover = None;
         if let Some(path) = rfd::FileDialog::new()
@@ -1846,6 +1566,22 @@ impl StudioApp {
                 }
                 Err(e) => self.set_toast(format!("Failed reading IGES file: {e}"), true),
             }
+        }
+    }
+
+    pub fn import_drawing_dialog(&mut self) {
+        self.open_popover = None;
+        let Some(path) = rfd::FileDialog::new().add_filter("2D drawing", &["dxf", "svg"]).pick_file() else { return };
+        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("drawing").to_owned();
+        let svg = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+        let text = std::fs::read(&path).map_err(|e| format!("The drawing cannot be read: {e}"));
+        match text.and_then(|t| self.doc.import_drawing(&name, &String::from_utf8_lossy(&t), svg)) {
+            Ok(msg) => {
+                self.sync_doc_changed();
+                self.cam.frame_scene(&self.doc, &[]);
+                self.set_toast(msg, false);
+            }
+            Err(e) => self.set_toast(e, true),
         }
     }
 
@@ -1895,34 +1631,6 @@ impl StudioApp {
         }
     }
 
-    pub fn export_sheet_metal_dxf_dialog(&mut self) {
-        match self.eng.sheet_metal.export_dxf() {
-            Ok((stem, text)) => self.save_bytes_dialog(&stem, "dxf", text.into_bytes()),
-            Err(e) => self.set_toast(e, true),
-        }
-    }
-
-    pub fn export_sheet_metal_svg_dialog(&mut self) {
-        match self.eng.sheet_metal.export_svg() {
-            Ok((stem, text)) => self.save_bytes_dialog(&stem, "svg", text.into_bytes()),
-            Err(e) => self.set_toast(e, true),
-        }
-    }
-
-    pub fn export_bend_table_csv_dialog(&mut self) {
-        match self.eng.sheet_metal.export_bend_table_csv() {
-            Ok((stem, text)) => self.save_bytes_dialog(&stem, "csv", text.into_bytes()),
-            Err(e) => self.set_toast(e, true),
-        }
-    }
-
-    pub fn export_assembly_step_dialog(&mut self) {
-        match self.eng.assembly.export_step() {
-            Ok((stem, text)) => self.save_bytes_dialog(&stem, "step", text.into_bytes()),
-            Err(e) => self.set_toast(e, true),
-        }
-    }
-
     fn save_bytes_dialog(&mut self, stem: &str, ext: &str, bytes: Vec<u8>) {
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name(format!("{stem}.{ext}"))
@@ -1946,7 +1654,6 @@ impl StudioApp {
         let prepared: Result<(String, Vec<u8>, &str), String> = match fmt {
             "step" => self.doc.export_step(sel_id).map(|(s, t)| (s, t.into_bytes(), "step")),
             "igs" => self.doc.export_iges(sel_id).map(|(s, t)| (s, t.into_bytes(), "igs")),
-            "aetherb" => self.doc.export_aetherb(sel_id).map(|(s, b)| (s, b, "aetherb")),
             "3mf" => self.doc.export_3mf(sel_id).map(|(s, b)| (s, b, "3mf")),
             "svg" => self
                 .doc
@@ -1956,11 +1663,6 @@ impl StudioApp {
             "stl" => self.doc.export_stl(sel_id).map(|(s, b)| (s, b, "stl")),
             "obj" => self.doc.export_obj(sel_id).map(|(s, t)| (s, t.into_bytes(), "obj")),
             "ply" => self.doc.export_ply(sel_id, true).map(|(s, b)| (s, b, "ply")),
-            "h" => Ok((
-                "aether_kernel".into(),
-                kernel_sdk::generate_aether_c_header().into_bytes(),
-                "h",
-            )),
             _ => Err("Unknown export format".into()),
         };
         match prepared {
@@ -2048,7 +1750,6 @@ impl StudioApp {
                     half_v,
                 },
                 body_id: 0,
-                face_index: 0,
                 axis_name,
                 origin: anchor,
                 axis: dir,
@@ -2062,68 +1763,12 @@ impl StudioApp {
     fn active_selection_gizmo_handles(&self) -> Vec<GizmoHandle> {
         let vp_h = self.last_viewport_rect.height().max(240.0);
 
-        // 1. Face picked -> Compact Modern Push/Pull Normal Arrow (~50 px)
-        if let Some(pf) = &self.picked_face
-            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
-            && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
-        {
-            let len = self.cam.world_length_for_px(fm.centroid, 50.0, vp_h);
-            return vec![GizmoHandle {
-                kind: GizmoKind::PushPullFace,
-                body_id: b.id,
-                face_index: fm.face_index,
-                axis_name: "Normal",
-                origin: fm.centroid,
-                axis: fm.normal,
-                tip: fm.centroid + fm.normal * len,
-                color: [1.0, 0.54, 0.17, 1.0],
-            }];
-        }
-
-        // 2. Sharp Edge(s) picked -> Compact Golden Direct Fillet (+R) / Chamfer (-d) Handle (~42 px)
-        if let Some(pe) = &self.picked_edges
-            && !pe.edge_indices.is_empty()
-            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pe.body_id)
-            && b.visible
-            && !b.locked
-            && let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == pe.edge_indices[0])
-        {
-            let mid = (em.start + em.end) * 0.5;
-            let body_c = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
-            let edge_raw = em.end - em.start;
-            let edge_dir = if edge_raw.length_squared() > 1e-12 {
-                edge_raw.normalize()
-            } else {
-                DVec3::X
-            };
-            let radial_raw = mid - body_c;
-            let ortho = radial_raw - edge_dir * radial_raw.dot(edge_dir);
-            let out_dir = if ortho.length_squared() > 1e-6 {
-                ortho.normalize()
-            } else {
-                let fallback = if edge_dir.z.abs() < 0.85 { DVec3::Z } else { DVec3::X };
-                edge_dir.cross(fallback).normalize()
-            };
-            let hlen = self.cam.world_length_for_px(mid, 42.0, vp_h);
-            return vec![GizmoHandle {
-                kind: GizmoKind::EdgeBevel {
-                    edge_indices: pe.edge_indices.clone(),
-                },
-                body_id: b.id,
-                face_index: pe.edge_indices[0],
-                axis_name: "Bevel",
-                origin: mid,
-                axis: out_dir,
-                tip: mid + out_dir * hlen,
-                color: [0.97, 0.78, 0.19, 1.0],
-            }];
-        }
-
-        // 3. Single Body Selected -> Compact Constant-Screen-Size Modern 3D Gizmo (~56 px arm)
+        // Single object selected: gizmo of constant size on the screen (~56 px arm)
         if self.gizmo_mode != GizmoMode::Off
             && matches!(self.select_mode, SelectMode::Body | SelectMode::All)
             && self.selected_ids.len() == 1
             && self.picked_edges.is_none()
+            && self.picked_face.is_none()
             && let Some(b) = self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0])
             && b.visible
             && !b.locked
@@ -2144,7 +1789,6 @@ impl StudioApp {
                     out.push(GizmoHandle {
                         kind: GizmoKind::TranslateAxis,
                         body_id: b.id,
-                        face_index: 0,
                         axis_name: name,
                         origin: c,
                         axis,
@@ -2168,7 +1812,6 @@ impl StudioApp {
                             size: p_sz,
                         },
                         body_id: b.id,
-                        face_index: 0,
                         axis_name: name,
                         origin: c,
                         axis: normal,
@@ -2200,7 +1843,6 @@ impl StudioApp {
                             end_rad,
                         },
                         body_id: b.id,
-                        face_index: 0,
                         axis_name: name,
                         origin: c,
                         axis,
@@ -2220,7 +1862,6 @@ impl StudioApp {
                     out.push(GizmoHandle {
                         kind: GizmoKind::ScaleAxis,
                         body_id: b.id,
-                        face_index: 0,
                         axis_name: name,
                         origin: c,
                         axis,
@@ -2231,7 +1872,6 @@ impl StudioApp {
                 out.push(GizmoHandle {
                     kind: GizmoKind::ScaleUniform { radius: len * 0.16 },
                     body_id: b.id,
-                    face_index: 0,
                     axis_name: "Scale XYZ",
                     origin: c,
                     axis: DVec3::Z,
@@ -2252,7 +1892,6 @@ impl StudioApp {
                 out.push(GizmoHandle {
                     kind: GizmoKind::ExtrudeCurve,
                     body_id: b.id,
-                    face_index: 0,
                     axis_name: "Extrude",
                     origin: anchor,
                     axis: DVec3::Z,
@@ -2289,9 +1928,7 @@ impl StudioApp {
                     let s = gd.value.clamp(0.1, 10.0);
                     return mat4_scale_pivot(gd.handle.origin, DVec3::splat(s));
                 }
-                GizmoKind::PushPullFace
-                | GizmoKind::EdgeBevel { .. }
-                | GizmoKind::ExtrudeCurve
+                GizmoKind::ExtrudeCurve
                 | GizmoKind::SectionPlane { .. } => {}
             }
         }
@@ -2320,7 +1957,7 @@ impl StudioApp {
                 _ => {}
             }
         }
-        self.eng.assembly.body_assembly_transform(&self.doc, id)
+        MAT4_IDENTITY
     }
 
     /// Assembles the complete immutable `ViewportFrame` for `wgpu` rendering!
@@ -2340,7 +1977,7 @@ impl StudioApp {
         let rep_mode = self.shader_mode == 6;
         let xray = self.shader_mode == 5;
         let sel_curves = self.selected_curve_ids();
-        // The sketched previews below are only needed until the exact one is there.
+        // The simple previews below are only needed until the exact one is there.
         let exact_preview =
             self.live_tool().is_some_and(|t| self.live_preview.shown(self.doc_rev, t).is_some());
 
@@ -2380,7 +2017,7 @@ impl StudioApp {
             let (in_edit, inside) = (self.doc.in_edit(b), b.inside.is_some());
             let s_idx = self.selected_ids.iter().position(|&id| id == b.id);
             let is_curve = matches!(b.kind, BodyKind::Curve3D { .. });
-            let is_poly = matches!(b.kind, BodyKind::SdfField(_) | BodyKind::PolygonMesh { .. });
+            let is_poly = matches!(b.kind, BodyKind::PolygonMesh { .. });
             let rep = b.kind.rep_info();
             let model = self.body_model_matrix(b.id);
             let sel_state = if rep_mode {
@@ -2412,16 +2049,12 @@ impl StudioApp {
             } else {
                 b.material.pbr_params()
             };
-            let is_asm_colliding = self.eng.workbench == ActiveWorkbench::Assembly
-                && self.eng.assembly.is_body_colliding(b.id);
             let edge_color = if is_curve {
                 if s_idx.is_some() {
                     [1.0, 0.85, 0.24, 1.0]
                 } else {
                     [0.14, 0.78, 0.86, 0.96]
                 }
-            } else if is_asm_colliding {
-                [1.0, 0.18, 0.24, 1.0]
             } else if self.select_mode == SelectMode::Edge {
                 match self.theme_mode {
                     ThemeMode::Dark => [0.26, 0.62, 0.96, 0.90],
@@ -2434,7 +2067,7 @@ impl StudioApp {
             } else {
                 theme.edge_unselected
             };
-            let edge_width = if is_curve || is_asm_colliding { 2.4 } else { 1.45 };
+            let edge_width = if is_curve { 2.4 } else { 1.45 };
             let tan_edge_color = if s_idx == Some(0) {
                 theme.tan_edge_selected
             } else if s_idx.is_some() {
@@ -2483,7 +2116,7 @@ impl StudioApp {
                 cv_size: if self.select_mode == SelectMode::Cv { 9.0 } else { 6.5 },
             });
 
-            // Picked face boundary (primary + extra multi-selected faces) + live Push/Pull ghost loop
+            // Picked face boundary (primary + extra multi-selected faces)
             if let Some(pf) = &self.picked_face
                 && pf.body_id == b.id
             {
@@ -2503,117 +2136,12 @@ impl StudioApp {
                         });
                     }
                 }
-                if let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index) {
-                    let ghost = if let Some(gd) = &self.gizmo_drag
-                        && gd.handle.is_push_pull()
-                        && gd.handle.body_id == b.id
-                    {
-                        Some(gd.handle.axis * gd.value)
-                    } else if let Some(m) = self.modal.as_ref().filter(|_| !exact_preview)
-                        && let ModalKind::PushPull { body_id, normal, value, .. } = &m.kind
-                        && *body_id == b.id
-                    {
-                        Some(*normal * *value)
-                    } else {
-                        None
-                    };
-                    if let Some(shift) = ghost {
-                        dyn_lines.push(DynamicLineBatch {
-                            segments: fm.boundary_segments.clone(),
-                            model: mat4_translate(shift),
-                            color: [0.22, 0.92, 0.99, 1.0],
-                            width_px: 2.4,
-                            depth_test: false,
-                        });
-                        // Connecting extrusion side-rails between original face and ghost cap
-                        let mut rails = Vec::new();
-                        for (k, &[s0, _]) in fm.boundary_segments.iter().enumerate() {
-                            if fm.boundary_segments.len() <= 16 || k % 2 == 0 {
-                                rails.push([s0, s0 + shift]);
-                            }
-                        }
-                        if !rails.is_empty() {
-                            dyn_lines.push(DynamicLineBatch {
-                                segments: rails,
-                                model: MAT4_IDENTITY,
-                                color: [0.22, 0.92, 0.99, 0.62],
-                                width_px: 1.5,
-                                depth_test: false,
-                            });
-                        }
-                    }
-                }
             }
 
-            // Live 3D Ghost Preview for Active Shell, Draft, ExtrudeCurve, and Pipe Modals / Drags!
+            // Live 3D Ghost Preview for the running extrude and pipe
             if let Some(m) = self.modal.as_ref().filter(|_| !exact_preview) {
                 match &m.kind {
-                    ModalKind::Shell { body_id, face_indices, thickness } if *body_id == b.id => {
-                        let mut inset_segs = Vec::new();
-                        for &fi in face_indices {
-                            if let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == fi) {
-                                let c = fm.centroid;
-                                let avg_r = fm
-                                    .boundary_segments
-                                    .iter()
-                                    .map(|[a, _]| (*a - c).length())
-                                    .sum::<f64>()
-                                    / (fm.boundary_segments.len().max(1) as f64);
-                                let frac = if avg_r > 1e-4 {
-                                    ((avg_r - *thickness) / avg_r).clamp(0.08, 0.95)
-                                } else {
-                                    0.75
-                                };
-                                for &[s0, s1] in &fm.boundary_segments {
-                                    inset_segs.push([c + (s0 - c) * frac, c + (s1 - c) * frac]);
-                                }
-                            }
-                        }
-                        if !inset_segs.is_empty() {
-                            dyn_lines.push(DynamicLineBatch {
-                                segments: inset_segs,
-                                model,
-                                color: [0.16, 0.90, 0.88, 1.0],
-                                width_px: 2.5,
-                                depth_test: false,
-                            });
-                        }
-                    }
-                    ModalKind::Draft { body_id, face_index, pull_axis, angle_deg } if *body_id == b.id => {
-                        if let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == *face_index) {
-                            let pull = match pull_axis {
-                                ModalAxis::X => DVec3::X,
-                                ModalAxis::Y => DVec3::Y,
-                                _ => DVec3::Z,
-                            };
-                            let min_h = fm
-                                .boundary_segments
-                                .iter()
-                                .flat_map(|s| s.iter())
-                                .map(|p| p.dot(pull))
-                                .fold(f64::INFINITY, f64::min);
-                            let tan_a = angle_deg.to_radians().tan();
-                            let tilt = |p: DVec3| {
-                                let h = (p.dot(pull) - min_h).max(0.0);
-                                p + fm.normal * (h * tan_a)
-                            };
-                            let tilted: Vec<[DVec3; 2]> = fm
-                                .boundary_segments
-                                .iter()
-                                .map(|&[a, b]| [tilt(a), tilt(b)])
-                                .collect();
-                            if !tilted.is_empty() {
-                                dyn_lines.push(DynamicLineBatch {
-                                    segments: tilted,
-                                    model,
-                                    color: [1.0, 0.82, 0.20, 1.0],
-                                    width_px: 2.6,
-                                    depth_test: false,
-                                });
-                            }
-                        }
-                    }
-                    ModalKind::ExtrudeCurve { body_id, depth, draft_deg } if *body_id == b.id => {
+                    ModalKind::ExtrudeCurve { body_id, depth, draft_deg, .. } if *body_id == b.id => {
                         let shift = DVec3::Z * *depth;
                         let cen = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
                         let shrink = (1.0 - depth * draft_deg.to_radians().tan() * 0.25).clamp(0.25, 1.0);
@@ -2642,7 +2170,7 @@ impl StudioApp {
                             });
                         }
                     }
-                    ModalKind::Pipe { body_id, radius } if *body_id == b.id => {
+                    ModalKind::Pipe { body_id, radius, .. } if *body_id == b.id => {
                         if let BodyKind::Curve3D { curve, .. } = &b.kind {
                             let (u0, u1) = curve.domain();
                             let mut ring_segs = Vec::new();
@@ -2714,115 +2242,16 @@ impl StudioApp {
                 let mut segs = Vec::with_capacity(pe.edge_indices.len());
                 for &ei in &pe.edge_indices {
                     if let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == ei) {
-                        segs.push([em.start, em.end]);
+                        segs.extend(em.segments());
                     }
                 }
-                let bevel_preview = if let Some(m) = self.modal.as_ref().filter(|_| !exact_preview)
-                    && let ModalKind::Bevel { value, end_value, .. } = &m.kind
-                {
-                    Some((*value, *end_value))
-                } else if let Some(gd) = &self.gizmo_drag
-                    && matches!(gd.handle.kind, GizmoKind::EdgeBevel { .. })
-                    && gd.value.abs() >= 0.02
-                {
-                    Some((gd.value, None))
-                } else {
-                    None
-                };
-                let col = if let Some((v, _)) = bevel_preview {
-                    if v >= 0.0 { [0.22, 0.90, 1.0, 1.0] } else { [1.0, 0.62, 0.16, 1.0] }
-                } else {
-                    [1.0, 0.82, 0.20, 1.0]
-                };
                 dyn_lines.push(DynamicLineBatch {
                     segments: segs,
                     model,
-                    color: col,
+                    color: [1.0, 0.82, 0.20, 1.0],
                     width_px: 3.0,
                     depth_test: false,
                 });
-                // Live tapered dual tangent rails + circular rolling-ball cross-section ribs during Fillet/Chamfer!
-                if let Some((v, end_opt)) = bevel_preview
-                    && v.abs() >= 0.02
-                {
-                    let is_fillet = v >= 0.0;
-                    let r0 = v.abs().min(1.8);
-                    let r1 = if is_fillet {
-                        end_opt.map(|e| e.abs().clamp(0.02, 1.8)).unwrap_or(r0)
-                    } else {
-                        r0
-                    };
-                    let body_c = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
-                    let metas: Vec<_> = pe
-                        .edge_indices
-                        .iter()
-                        .filter_map(|&ei| b.cache.edges_meta.iter().find(|e| e.edge_index == ei))
-                        .collect();
-                    let total_l: f64 = metas.iter().map(|e| e.length.max(1e-5)).sum::<f64>().max(1e-5);
-                    let is_closed_loop = metas.len() >= 3
-                        && (metas.last().unwrap().end - metas[0].start).length() < 1e-2;
-                    let eval_r = |u: f64| -> f64 {
-                        if (r1 - r0).abs() <= 1e-4 {
-                            r0
-                        } else if is_closed_loop {
-                            let w = 0.5 * (1.0 - (std::f64::consts::TAU * u.clamp(0.0, 1.0)).cos());
-                            r0 + (r1 - r0) * w
-                        } else {
-                            r0 + (r1 - r0) * u.clamp(0.0, 1.0)
-                        }
-                    };
-                    let mut rail_segs = Vec::with_capacity(metas.len() * 10);
-                    let safe_norm = |vec: DVec3| {
-                        if vec.length_squared() > 1e-12 { vec.normalize() } else { DVec3::ZERO }
-                    };
-                    let mut acc_l = 0.0_f64;
-                    for em in metas {
-                        let u0 = acc_l / total_l;
-                        acc_l += em.length.max(1e-5);
-                        let u1 = acc_l / total_l;
-                        let rs = eval_r(u0);
-                        let re = eval_r(u1);
-                        let ed = safe_norm(em.end - em.start);
-                        let mid = (em.start + em.end) * 0.5;
-                        let rad = mid - body_c;
-                        let out = safe_norm(rad - ed * rad.dot(ed));
-                        let side = safe_norm(ed.cross(out));
-                        if out.length_squared() > 0.5 && side.length_squared() > 0.5 {
-                            let dir_a = -out * 0.707 + side * 0.707;
-                            let dir_b = -out * 0.707 - side * 0.707;
-                            rail_segs.push([em.start + dir_a * rs, em.end + dir_a * re]);
-                            rail_segs.push([em.start + dir_b * rs, em.end + dir_b * re]);
-                            // Intermediate circular arc / chamfer bevel cross-section ribs
-                            let rib_ts: &[f64] = if em.length > 0.8 { &[0.2, 0.5, 0.8] } else { &[0.5] };
-                            for &t in rib_ts {
-                                let p_edge = em.start + (em.end - em.start) * t;
-                                let rt = rs + (re - rs) * t;
-                                let pa = p_edge + dir_a * rt;
-                                let pb = p_edge + dir_b * rt;
-                                if is_fillet {
-                                    let p_mid = p_edge - out * (rt * 0.414);
-                                    let p_q1 = (pa + p_mid) * 0.5 + out * (rt * 0.05);
-                                    let p_q2 = (pb + p_mid) * 0.5 + out * (rt * 0.05);
-                                    rail_segs.push([pa, p_q1]);
-                                    rail_segs.push([p_q1, p_mid]);
-                                    rail_segs.push([p_mid, p_q2]);
-                                    rail_segs.push([p_q2, pb]);
-                                } else {
-                                    rail_segs.push([pa, pb]);
-                                }
-                            }
-                        }
-                    }
-                    if !rail_segs.is_empty() {
-                        dyn_lines.push(DynamicLineBatch {
-                            segments: rail_segs,
-                            model,
-                            color: [col[0], col[1], col[2], 0.84],
-                            width_px: 1.9,
-                            depth_test: false,
-                        });
-                    }
-                }
             }
 
             // Pulsing red visual failure highlight
@@ -2835,7 +2264,7 @@ impl StudioApp {
                         .edges
                         .iter()
                         .filter_map(|&ei| b.cache.edges_meta.iter().find(|e| e.edge_index == ei))
-                        .map(|e| [e.start, e.end])
+                        .flat_map(|e| e.segments())
                         .collect();
                     dyn_lines.push(DynamicLineBatch {
                         segments: segs,
@@ -2943,15 +2372,11 @@ impl StudioApp {
             }
         }
 
-        // Live 3D Engineering Workbench Overlays (CAM playback + spindle marker, 3D Print layers + nozzle,
-        // Shaded FEA/Thermal contour meshes, Real-Scene Assembly Explode/BVH/Mates, Principal Axes, Distance & Mold)
         let mut dyn_color_tris = Vec::new();
         self.eng.emit_3d_overlays(
             &self.doc,
-            &mut dyn_color_tris,
             &mut dyn_lines,
             &mut dyn_points,
-            elapsed,
         );
 
         if self.create_tool == Some(CreateTool::Evaluate) {
@@ -2999,7 +2424,7 @@ impl StudioApp {
             });
         }
 
-        // Live 3D Section Cutaway Plane: Solid Cross-Section Caps, 45° ANSI Hatching, Contour Rim & 3D Frame
+        // Live 3D Section Cutaway Plane: Cross-Section Caps, 45° ANSI Hatching, Contour Rim & 3D Frame
         if self.section_axis != 0 {
             let sec = crate::workbenches::compute_live_section_data(
                 &self.doc,
@@ -3053,7 +2478,7 @@ impl StudioApp {
         // Live 3D Hover Pre-Selection Highlight (Edge / Face / Body)
         self.append_hover_preselect(&mut dyn_lines);
 
-        // Live 3D Wireframe Ghost Preview for active Create / Modify Tools (Box, Cyl, Sphere, Cut, Mirror, Array)
+        // Live 3D Wireframe Ghost Preview for active Create / Modify Tools (Box, Cyl, Sphere, Mirror, Array)
         self.append_tool_ghost_preview(&mut dyn_lines, exact_preview && !self.place_on_canvas);
 
         // Compute soft ground contact shadow footprint on z = 0 from visible scene bodies
@@ -3110,7 +2535,7 @@ impl StudioApp {
     }
 
     fn append_hover_preselect(&self, dyn_lines: &mut Vec<DynamicLineBatch>) {
-        if self.modal.is_some() || self.sketch.open {
+        if self.modal.is_some() {
             return;
         }
         if let Some((bid, eidx)) = self.hover_edge
@@ -3118,7 +2543,7 @@ impl StudioApp {
             && let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == eidx)
         {
             dyn_lines.push(DynamicLineBatch {
-                segments: vec![[em.start, em.end]],
+                segments: em.segments().collect(),
                 model: self.body_model_matrix(bid),
                 color: [1.0, 0.90, 0.35, 0.92],
                 width_px: 3.0,
@@ -3175,7 +2600,6 @@ impl StudioApp {
             return;
         };
         let ghost_cyan = [0.20, 0.92, 0.96, 0.84];
-        let ghost_orange = [1.0, 0.62, 0.18, 0.88];
         let push_box_wire = |segs: &mut Vec<[DVec3; 2]>, mn: DVec3, mx: DVec3| {
             let c = [
                 DVec3::new(mn.x, mn.y, mn.z),
@@ -3274,21 +2698,11 @@ impl StudioApp {
                     depth_test: true,
                 });
             }
-            CreateTool::PlaneCut | CreateTool::Mirror => {
-                let is_mirror = tool == CreateTool::Mirror;
-                let (origin, u, v) = if is_mirror {
-                    match self.params.mirror_plane.as_str() {
-                        "xz" => (DVec3::ZERO, DVec3::X, DVec3::Z),
-                        "xy" => (DVec3::ZERO, DVec3::X, DVec3::Y),
-                        _ => (DVec3::ZERO, DVec3::Y, DVec3::Z),
-                    }
-                } else {
-                    let c = self.cut_plane().0;
-                    match self.params.plane_cut_axis.as_str() {
-                        "y" => (c, DVec3::X, DVec3::Z),
-                        "z" => (c, DVec3::X, DVec3::Y),
-                        _ => (c, DVec3::Y, DVec3::Z),
-                    }
+            CreateTool::Mirror => {
+                let (origin, u, v) = match self.params.mirror_plane.as_str() {
+                    "xz" => (DVec3::ZERO, DVec3::X, DVec3::Z),
+                    "xy" => (DVec3::ZERO, DVec3::X, DVec3::Y),
+                    _ => (DVec3::ZERO, DVec3::Y, DVec3::Z),
                 };
                 let s = 3.2;
                 let mut segs = Vec::with_capacity(14);
@@ -3300,7 +2714,7 @@ impl StudioApp {
                 dyn_lines.push(DynamicLineBatch {
                     segments: segs,
                     model: MAT4_IDENTITY,
-                    color: if is_mirror { ghost_cyan } else { ghost_orange },
+                    color: ghost_cyan,
                     width_px: 2.0,
                     depth_test: false,
                 });
@@ -3342,81 +2756,6 @@ impl StudioApp {
                     }
                 }
             }
-            CreateTool::HoleWizard => {
-                if let Some((_bid, _fidx, origin, u_ax, v_ax, normal, through_d)) = self.active_hole_frame() {
-                    let drill_dir = -normal;
-                    let eff_d = if self.params.hole_through_all {
-                        through_d
-                    } else {
-                        self.params.hole_depth.clamp(0.05, 50.0)
-                    };
-                    let r_bore = (self.params.hole_diameter * 0.5).max(0.04);
-                    let mut segs: Vec<[DVec3; 2]> = Vec::with_capacity(96);
-                    let push_ring = |segs: &mut Vec<[DVec3; 2]>, center: DVec3, r: f64| {
-                        let n = 28usize;
-                        for k in 0..n {
-                            let a0 = std::f64::consts::TAU * (k as f64) / (n as f64);
-                            let a1 = std::f64::consts::TAU * ((k + 1) as f64) / (n as f64);
-                            segs.push([
-                                center + (u_ax * a0.cos() + v_ax * a0.sin()) * r,
-                                center + (u_ax * a1.cos() + v_ax * a1.sin()) * r,
-                            ]);
-                        }
-                    };
-                    let top_off = origin + normal * 0.004;
-                    let bot_c = origin + drill_dir * eff_d;
-                    push_ring(&mut segs, bot_c, r_bore);
-                    match self.params.hole_type.as_str() {
-                        "counterbore" => {
-                            let r_cb = (self.params.hole_cbore_d * 0.5).max(r_bore + 0.04);
-                            let d_cb = self.params.hole_cbore_depth.clamp(0.03, (eff_d - 0.03).max(0.04));
-                            let step_c = origin + drill_dir * d_cb;
-                            push_ring(&mut segs, top_off, r_cb);
-                            push_ring(&mut segs, step_c, r_cb);
-                            push_ring(&mut segs, step_c, r_bore);
-                            for k in 0..4 {
-                                let ang = std::f64::consts::FRAC_PI_2 * (k as f64);
-                                let dir_r = u_ax * ang.cos() + v_ax * ang.sin();
-                                segs.push([top_off + dir_r * r_cb, step_c + dir_r * r_cb]);
-                                segs.push([step_c + dir_r * r_bore, bot_c + dir_r * r_bore]);
-                            }
-                        }
-                        "countersink" => {
-                            let r_cs = (self.params.hole_csink_d * 0.5).max(r_bore + 0.04);
-                            let half_rad = (self.params.hole_csink_angle.clamp(30.0, 150.0) * 0.5).to_radians();
-                            let d_cone = ((r_cs - r_bore) / half_rad.tan()).clamp(0.02, (eff_d - 0.03).max(0.03));
-                            let cone_c = origin + drill_dir * d_cone;
-                            push_ring(&mut segs, top_off, r_cs);
-                            push_ring(&mut segs, cone_c, r_bore);
-                            for k in 0..6 {
-                                let ang = std::f64::consts::TAU * (k as f64) / 6.0;
-                                let dir_r = u_ax * ang.cos() + v_ax * ang.sin();
-                                segs.push([top_off + dir_r * r_cs, cone_c + dir_r * r_bore]);
-                                segs.push([cone_c + dir_r * r_bore, bot_c + dir_r * r_bore]);
-                            }
-                        }
-                        _ => {
-                            push_ring(&mut segs, top_off, r_bore);
-                            for k in 0..4 {
-                                let ang = std::f64::consts::FRAC_PI_2 * (k as f64);
-                                let dir_r = u_ax * ang.cos() + v_ax * ang.sin();
-                                segs.push([top_off + dir_r * r_bore, bot_c + dir_r * r_bore]);
-                            }
-                        }
-                    }
-                    let ch = (r_bore * 1.45).max(0.25);
-                    segs.push([top_off - u_ax * ch, top_off + u_ax * ch]);
-                    segs.push([top_off - v_ax * ch, top_off + v_ax * ch]);
-                    segs.push([origin + normal * 0.18, bot_c + drill_dir * 0.10]);
-                    dyn_lines.push(DynamicLineBatch {
-                        segments: segs,
-                        model: MAT4_IDENTITY,
-                        color: ghost_orange,
-                        width_px: 2.2,
-                        depth_test: false,
-                    });
-                }
-            }
             _ => {}
         }
     }
@@ -3452,23 +2791,6 @@ impl StudioApp {
             if scroll_y.abs() > 0.01 {
                 self.cam.zoom(scroll_y);
             }
-        }
-
-        // Active On-Viewport 2D Sketch Mode: RMB/MMB pan & orbit, LMB draws/selects/drags on sketch plane!
-        if self.sketch.open {
-            if resp.dragged_by(egui::PointerButton::Secondary)
-                || (resp.dragged_by(egui::PointerButton::Middle) && mods.shift)
-                || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt)
-            {
-                let d = resp.drag_delta();
-                self.cam.pan(d.x, d.y);
-            } else if resp.dragged_by(egui::PointerButton::Middle) {
-                let d = resp.drag_delta();
-                self.cam.orbit(d.x, d.y);
-            }
-            self.sketch
-                .handle_viewport_interaction(ctx, &self.doc, &self.cam, &self.last_vp, rect, resp);
-            return;
         }
 
         if self.pivot_picking && resp.clicked_by(egui::PointerButton::Primary) {
@@ -3748,25 +3070,6 @@ impl StudioApp {
                             gd.value = self.snap.quantize_scale(raw, mods.shift);
                             live_msg = Some(format!("Drag Uniform Scale: {:.2}×", gd.value));
                         }
-                        GizmoKind::PushPullFace => {
-                            let raw = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
-                            gd.value = self.snap.quantize_linear(raw, mods.shift);
-                            live_msg = Some(format!(
-                                "Drag Push/Pull Face #{}: {:+.2} {u_lbl}",
-                                gd.handle.face_index,
-                                gd.value * u_scale
-                            ));
-                        }
-                        GizmoKind::EdgeBevel { .. } => {
-                            let raw = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y) * 0.45;
-                            let step = if mods.shift { 0.01 } else { 0.02 };
-                            gd.value = ((raw / step).round() * step).clamp(-1.2, 1.2);
-                            let tag = if gd.value >= 0.0 { "Fillet R" } else { "Chamfer d" };
-                            live_msg = Some(format!(
-                                "Drag Edge {tag}: {:.2} {u_lbl}",
-                                gd.value.abs() * u_scale
-                            ));
-                        }
                         GizmoKind::ExtrudeCurve => {
                             let raw = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
                             let step = if mods.shift { 0.05 } else { 0.10 };
@@ -3861,47 +3164,6 @@ impl StudioApp {
                             );
                         }
                     }
-                    GizmoKind::PushPullFace => {
-                        if gd.value.abs() >= 0.01
-                            && self.exec_cmd(
-                                &format!(
-                                    r#"{{"op":"push_pull","id":{},"face_index":{},"distance":{:.4}}}"#,
-                                    gd.handle.body_id, gd.handle.face_index, gd.value
-                                ),
-                                false,
-                            )
-                        {
-                            self.picked_face = None;
-                        }
-                    }
-                    GizmoKind::EdgeBevel { edge_indices } => {
-                        let mag = gd.value.abs();
-                        if mag >= 0.02 {
-                            let ok = if gd.value >= 0.0 {
-                                self.exec_cmd(
-                                    &format!(
-                                        r#"{{"op":"fillet_edges","id":{},"edges":{},"radius":{mag:.4},"segments":{}}}"#,
-                                        gd.handle.body_id,
-                                        Self::usize_json(edge_indices),
-                                        self.params.quick_fillet_segs
-                                    ),
-                                    false,
-                                )
-                            } else {
-                                self.exec_cmd(
-                                    &format!(
-                                        r#"{{"op":"chamfer_edges","id":{},"edges":{},"distance":{mag:.4}}}"#,
-                                        gd.handle.body_id,
-                                        Self::usize_json(edge_indices)
-                                    ),
-                                    false,
-                                )
-                            };
-                            if ok {
-                                self.picked_edges = None;
-                            }
-                        }
-                    }
                     GizmoKind::ExtrudeCurve => {
                         if gd.value >= 0.08
                             && self.exec_cmd(
@@ -3967,7 +3229,7 @@ impl StudioApp {
             }
         }
 
-        // Clean Right-Click (without drag) -> SolidCraft-style 3D Viewport Context Menu!
+        // A right click without a drag opens the context menu.
         if resp.clicked_by(egui::PointerButton::Secondary)
             && let Some(pos) = ptr_pos
         {
@@ -3977,7 +3239,7 @@ impl StudioApp {
             self.context_menu_opened_this_frame = true;
         }
 
-        // Primary Double-Click Smart Direct-Modeling Shortcuts (Face -> Push/Pull, Edge -> Bevel, Body -> Fit)
+        // Double click: edit an object, or fit the view
         if resp.double_clicked_by(egui::PointerButton::Primary)
             && !mods.alt
             && let Some(pos) = ptr_pos
@@ -4070,18 +3332,6 @@ impl StudioApp {
                     }
                 }
             }
-            GizmoKind::PushPullFace => {
-                self.start_modal_push_pull();
-                if let Some(m) = &mut self.modal {
-                    m.focus_num = true;
-                }
-            }
-            GizmoKind::EdgeBevel { .. } => {
-                self.start_modal_bevel();
-                if let Some(m) = &mut self.modal {
-                    m.focus_num = true;
-                }
-            }
             GizmoKind::ExtrudeCurve => {
                 self.start_modal_extrude_curve(gh.body_id);
                 if let Some(m) = &mut self.modal {
@@ -4100,37 +3350,15 @@ impl StudioApp {
         }
     }
 
-    /// Instant direct-modeling double-click actions on 3D geometry:
-    /// - Edge -> Expand Tangent Chain & open live Fillet/Chamfer (`B`)
-    /// - Face -> Open live Push/Pull (`E`)
-    /// - Body -> Select & zoom-fit smoothly
-    /// - Empty space -> Fit entire scene
+    /// A double click opens an object to edit what is in it. Otherwise it fits the view to the
+    /// object, or to the scene if there is none.
     fn handle_viewport_double_click(&mut self, rect: Rect, pos: Pos2) {
         if self.double_click_edits(rect, pos) {
             return;
         }
-        if matches!(self.select_mode, SelectMode::Edge | SelectMode::All)
-            && let Some((bid, ei)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos)
-        {
-            let group = self.edge_chain_for(bid, ei);
-            self.selected_ids = vec![bid];
-            self.picked_face = None;
-            self.picked_cv = None;
-            self.picked_edges = Some(PickedEdges { body_id: bid, edge_indices: group });
-            self.start_modal_bevel();
-            return;
-        }
-        if let Some((bid, fidx)) = pick_surface(&self.doc, &self.cam, rect, pos) {
-            if matches!(self.select_mode, SelectMode::Face | SelectMode::All) && fidx >= 0 {
-                self.selected_ids = vec![bid];
-                self.picked_edges = None;
-                self.picked_cv = None;
-                self.picked_face = Some(PickedFace::single(bid, fidx as usize));
-                self.start_modal_push_pull();
-            } else {
-                self.select_body(bid, false);
-                self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
-            }
+        if let Some((id, _)) = pick_surface(&self.doc, &self.cam, rect, pos) {
+            self.select_body(id, false);
+            self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
         } else {
             self.cam.frame_scene_animated(&self.doc, &[]);
         }
@@ -4302,7 +3530,7 @@ impl StudioApp {
                         edge_indices: edges,
                     });
                     self.set_toast(
-                        format!("{mode_name} selected {count} edge(s) on #{bid} — drag bevel handle or press B"),
+                        format!("{mode_name} selected {count} edge(s) on #{bid}"),
                         false,
                     );
                 } else if !additive {
@@ -4406,42 +3634,6 @@ impl StudioApp {
     }
 
     pub(crate) fn handle_viewport_click(&mut self, rect: Rect, pos: Pos2, shift: bool) {
-        // Click-on-Face interactive hole placement when Hole Wizard is open!
-        if self.create_tool == Some(CreateTool::HoleWizard) {
-            if let Some((bid, fidx)) = pick_surface(&self.doc, &self.cam, rect, pos)
-                && fidx >= 0
-                && let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid)
-                && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == fidx as usize)
-            {
-                let n = fm.normal.normalize();
-                let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
-                let u_ax = ref_v.cross(n).normalize();
-                let v_ax = n.cross(u_ax);
-                let (ro, rd) = self.cam.ray(rect, pos);
-                let denom = rd.dot(n);
-                if denom.abs() > 1e-6 {
-                    let t = (fm.centroid - ro).dot(n) / denom;
-                    if t > 0.0 && t < 1e4 {
-                        let hit = ro + rd * t;
-                        let rel = hit - fm.centroid;
-                        self.params.hole_offset_u = self.snap.quantize_linear(rel.dot(u_ax), shift);
-                        self.params.hole_offset_v = self.snap.quantize_linear(rel.dot(v_ax), shift);
-                    }
-                }
-                self.selected_ids = vec![bid];
-                self.picked_face = Some(PickedFace::single(bid, fidx as usize));
-                self.picked_edges = None;
-                self.picked_cv = None;
-                self.set_toast(
-                    format!(
-                        "Hole positioned on #{bid} Face #{fidx} at ({:+.2}, {:+.2})",
-                        self.params.hole_offset_u, self.params.hole_offset_v
-                    ),
-                    false,
-                );
-            }
-            return;
-        }
         if self.select_mode == SelectMode::Cv || self.inner_cv_at(rect, pos).is_some() {
             if let Some((bid, idx, pt)) = self.inner_cv_at(rect, pos).or_else(|| pick_cv(&self.doc, &self.last_vp, rect, pos)) {
                 if shift
@@ -4472,29 +3664,17 @@ impl StudioApp {
         }
         if matches!(self.select_mode, SelectMode::Edge | SelectMode::All) {
             if let Some((bid, ei)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos) {
-                let group = self.edge_chain_for(bid, ei);
-                if shift
-                    && let Some(pe) = &mut self.picked_edges
-                    && pe.body_id == bid
-                {
-                    if group.iter().all(|g| pe.edge_indices.contains(g)) {
-                        pe.edge_indices.retain(|x| !group.contains(x));
-                    } else {
-                        for g in group {
-                            if !pe.edge_indices.contains(&g) {
-                                pe.edge_indices.push(g);
-                            }
-                        }
+                self.selected_ids = vec![bid];
+                match &mut self.picked_edges {
+                    Some(pe) if shift && pe.body_id == bid => match pe.edge_indices.iter().position(|e| *e == ei) {
+                        Some(k) => _ = pe.edge_indices.remove(k),
+                        None => pe.edge_indices.push(ei),
+                    },
+                    _ => {
+                        self.picked_face = None;
+                        self.picked_cv = None;
+                        self.picked_edges = Some(PickedEdges { body_id: bid, edge_indices: vec![ei] });
                     }
-                    self.selected_ids = vec![bid];
-                } else {
-                    self.selected_ids = vec![bid];
-                    self.picked_face = None;
-                    self.picked_cv = None;
-                    if group.len() > 1 {
-                        self.set_toast(format!("Tangent Propagation selected {}-edge smooth chain", group.len()), false);
-                    }
-                    self.picked_edges = Some(PickedEdges { body_id: bid, edge_indices: group });
                 }
                 return;
             } else if self.select_mode == SelectMode::Edge {
@@ -4549,21 +3729,10 @@ impl StudioApp {
         }
     }
 
-    pub fn edge_chain_for(&self, body_id: u64, edge_index: usize) -> Vec<usize> {
-        if self.tangent_prop
-            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == body_id)
-            && let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == edge_index)
-            && em.tangent_chain.len() > 1
-        {
-            return em.tangent_chain.clone();
-        }
-        vec![edge_index]
-    }
-
     // ===================== Global Keyboard Shortcuts =====================
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.palette_open || self.sketch.open || ctx.egui_wants_keyboard_input() {
+        if self.palette_open || ctx.egui_wants_keyboard_input() {
             return;
         }
         if self.held_pie_keys(ctx) {
@@ -4588,7 +3757,6 @@ impl StudioApp {
                 self.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true);
                 continue;
             }
-            if mods.ctrl && mods.shift && key == egui::Key::O { self.import_aetherb_dialog(); continue; }
             if mods.ctrl && mods.shift && key == egui::Key::S { self.save_project_dialog(); continue; }
             if mods.ctrl && key == egui::Key::O { self.open_project_dialog(); continue; }
             if mods.ctrl && key == egui::Key::S { self.save_project_quick(); continue; }
@@ -4627,9 +3795,7 @@ impl StudioApp {
             if mods.alt {
                 let wb_opt = match key {
                     egui::Key::Num1 => Some(ActiveWorkbench::Modeling),
-                    egui::Key::Num2 => Some(ActiveWorkbench::SheetMetal),
-                    egui::Key::Num3 => Some(ActiveWorkbench::Assembly),
-                    egui::Key::Num4 => Some(ActiveWorkbench::Inspect),
+                    egui::Key::Num2 => Some(ActiveWorkbench::Inspect),
                     _ => None,
                 };
                 if let Some(wb) = wb_opt {
@@ -4765,23 +3931,9 @@ impl StudioApp {
                 else { self.cam.frame_scene(&self.doc, &self.selected_ids); }
             }
             egui::Key::S if !self.selected_ids.is_empty() => self.start_modal_scale(),
-            egui::Key::B if self.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty()) => {
-                self.start_modal_bevel();
-            }
-            egui::Key::E => {
-                if self.picked_face.is_some() {
-                    self.start_modal_push_pull();
-                } else if let Some(&cid) = self.selected_curve_ids().first() {
-                    self.start_modal_extrude_curve(cid);
-                }
-            }
-            egui::Key::O => {
-                if self.picked_face.is_some() {
-                    self.start_modal_shell();
-                } else if let Some(&cid) = self.selected_curve_ids().first() {
-                    self.start_modal_offset_curve(cid);
-                }
-            }
+            egui::Key::B => self.open_tool(CreateTool::SurfaceFillet),
+            egui::Key::E => self.run_action("extrude_curve"),
+            egui::Key::O => self.run_action("offset_curve"),
             egui::Key::P => {
                 if let Some(&cid) = self.selected_curve_ids().first() {
                     self.start_modal_pipe(cid);
@@ -4790,9 +3942,6 @@ impl StudioApp {
                 }
             }
             egui::Key::L => self.open_tool(CreateTool::Loft),
-            egui::Key::C if self.selected_ids.len() == 1 => self.open_tool(CreateTool::PlaneCut),
-            egui::Key::K => self.open_sketch_context(),
-            egui::Key::Q if self.selected_ids.len() == 2 => self.do_boolean("difference"),
             egui::Key::H if !self.selected_ids.is_empty() => {
                 self.exec_cmd(&format!(r#"{{"op":"hide_selected","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
             }
@@ -4870,336 +4019,6 @@ impl StudioApp {
         self.picked_edges = None;
         self.picked_cv = None;
     }
-
-    pub fn open_sketch_context(&mut self) {
-        self.open_popover = None;
-        self.create_tool = None;
-        self.modal = None;
-        if let Some(pf) = &self.picked_face
-            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
-            && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
-        {
-            self.sketch.open_on_face(
-                &self.cam,
-                b.id,
-                fm.face_index,
-                b.name.clone(),
-                fm.centroid,
-                fm.normal,
-                fm.poly_2d.clone(),
-            );
-            return;
-        }
-        let cp_axis = self.cplane.as_ref().map(|cp| Axis3 {
-            origin: cp.origin,
-            x_axis: cp.u,
-            y_axis: cp.v,
-            z_axis: cp.n,
-        });
-        self.sketch.open_world(&self.cam, cp_axis);
-    }
-
-    pub fn do_boolean(&mut self, bool_op: &str) {
-        if self.selected_ids.len() != 2 {
-            return;
-        }
-        let target_id = self.selected_ids[0];
-        let tool_id = self.selected_ids[1];
-        let keep = self.params.keep_tool_bool;
-        if self.exec_cmd(
-            &format!(
-                r#"{{"op":"boolean","target_id":{target_id},"tool_id":{tool_id},"bool_op":"{bool_op}","keep_tool":{keep}}}"#
-            ),
-            false,
-        ) {
-            self.selected_ids = vec![target_id];
-        }
-    }
-
-    /// Re-opens an existing Sketch feature from the Parametric Feature Tree directly in the
-    /// on-viewport 2D Sketcher so geometry, constraints, projected references, and `=fx` Smart
-    /// Dimensions can be edited and regenerated downstream.
-    pub fn edit_sketch_feature(&mut self, feat_id: u64) -> bool {
-        let Some(feat) = self.doc.features.iter().find(|f| f.id == feat_id).cloned() else {
-            return false;
-        };
-        let Some(snap) = feat.recipe.sketch_snapshot().cloned() else {
-            self.set_toast("This feature has no embedded editable 2D sketch snapshot", true);
-            return false;
-        };
-        self.open_popover = None;
-        self.create_tool = None;
-        self.modal = None;
-        self.editing_feature_id = None;
-
-        match feat.recipe {
-            crate::features::FeatureRecipe::SketchExtrude {
-                plane,
-                depth,
-                draft_deg,
-                symmetric,
-                ..
-            } => {
-                self.sketch.open_edit_feature(
-                    &self.cam,
-                    feat.id,
-                    &feat.name,
-                    plane,
-                    None,
-                    &snap,
-                    depth,
-                    draft_deg,
-                    symmetric,
-                    false,
-                    360.0,
-                );
-                self.sketch.finish_as = FinishAs::Extrude;
-                true
-            }
-            crate::features::FeatureRecipe::SketchOnFace {
-                body_id,
-                face_index,
-                depth,
-                draft_deg,
-                boss,
-                ..
-            } => {
-                let (plane, ref_poly) = self
-                    .doc
-                    .bodies
-                    .iter()
-                    .find(|b| b.id == body_id)
-                    .and_then(|b| b.cache.faces_meta.iter().find(|f| f.face_index == face_index))
-                    .map(|fm| {
-                        let n = fm.normal.normalize();
-                        let ref_v = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
-                        let u = ref_v.cross(n).normalize();
-                        let v = n.cross(u).normalize();
-                        (
-                            Axis3 {
-                                origin: fm.centroid,
-                                x_axis: u,
-                                y_axis: v,
-                                z_axis: n,
-                            },
-                            fm.poly_2d.clone(),
-                        )
-                    })
-                    .unwrap_or_else(|| (Axis3::world(DVec3::ZERO), Vec::new()));
-                let tf = crate::sketch_ui::SketchTargetFace {
-                    body_id,
-                    face_index,
-                    ref_poly,
-                };
-                self.sketch.open_edit_feature(
-                    &self.cam,
-                    feat.id,
-                    &feat.name,
-                    plane,
-                    Some(tf),
-                    &snap,
-                    depth,
-                    draft_deg,
-                    false,
-                    boss,
-                    360.0,
-                );
-                self.sketch.finish_as = FinishAs::Extrude;
-                true
-            }
-            crate::features::FeatureRecipe::SketchRevolve {
-                plane, angle_deg, ..
-            } => {
-                self.sketch.open_edit_feature(
-                    &self.cam,
-                    feat.id,
-                    &feat.name,
-                    plane,
-                    None,
-                    &snap,
-                    1.8,
-                    0.0,
-                    false,
-                    false,
-                    angle_deg,
-                );
-                self.sketch.finish_as = FinishAs::Revolve;
-                true
-            }
-            crate::features::FeatureRecipe::SketchCurves { plane, .. } => {
-                self.sketch.open_edit_feature(
-                    &self.cam,
-                    feat.id,
-                    &feat.name,
-                    plane,
-                    None,
-                    &snap,
-                    1.8,
-                    0.0,
-                    false,
-                    false,
-                    360.0,
-                );
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub fn apply_sketch_submit(&mut self, act: SketchSubmitAction) {
-        let edit_fid = match &act {
-            SketchSubmitAction::ExtrudeProfiles { editing_feature_id, .. }
-            | SketchSubmitAction::SketchOnFace { editing_feature_id, .. }
-            | SketchSubmitAction::RevolveProfile { editing_feature_id, .. }
-            | SketchSubmitAction::CommitCurves { editing_feature_id, .. } => *editing_feature_id,
-        };
-
-        if let Some(fid) = edit_fid {
-            let new_recipe = match act {
-                SketchSubmitAction::ExtrudeProfiles {
-                    plane,
-                    profiles,
-                    depth,
-                    draft_deg,
-                    symmetric,
-                    sketch,
-                    ..
-                } => crate::features::FeatureRecipe::SketchExtrude {
-                    plane,
-                    profiles,
-                    depth,
-                    draft_deg,
-                    symmetric,
-                    sketch: Some(sketch),
-                },
-                SketchSubmitAction::SketchOnFace {
-                    body_id,
-                    face_index,
-                    profiles,
-                    depth,
-                    draft_deg,
-                    boss,
-                    sketch,
-                    ..
-                } => crate::features::FeatureRecipe::SketchOnFace {
-                    body_id,
-                    face_index,
-                    profiles,
-                    depth,
-                    draft_deg,
-                    boss,
-                    sketch: Some(sketch),
-                },
-                SketchSubmitAction::RevolveProfile {
-                    plane,
-                    profile,
-                    axis_origin_2d,
-                    axis_dir_2d,
-                    angle_deg,
-                    sketch,
-                    ..
-                } => crate::features::FeatureRecipe::SketchRevolve {
-                    plane,
-                    profile,
-                    axis_origin_2d,
-                    axis_dir_2d,
-                    angle_deg,
-                    sketch: Some(sketch),
-                },
-                SketchSubmitAction::CommitCurves { plane, sketch, .. } => crate::features::FeatureRecipe::SketchCurves {
-                    plane,
-                    closed_loops: Vec::new(),
-                    open_polylines: Vec::new(),
-                    sketch: Some(sketch),
-                },
-            };
-            self.sketch.editing_feature_id = None;
-            match self.doc.update_sketch_feature(fid, new_recipe, &self.eng.formulas) {
-                Ok((_, err)) => {
-                    self.sync_doc_changed();
-                    if let Some(prev) = self.sketch.saved_cam.take() {
-                        self.cam = prev;
-                    } else {
-                        self.cam.ortho = false;
-                        self.cam.snap_view("iso");
-                    }
-                    self.set_toast(self.doc.last_message.clone(), err > 0);
-                }
-                Err(e) => self.set_toast(e, true),
-            }
-            return;
-        }
-
-        let (res, snap) = match act {
-            SketchSubmitAction::ExtrudeProfiles {
-                plane,
-                profiles,
-                depth,
-                draft_deg,
-                symmetric,
-                sketch,
-                ..
-            } => (
-                self.doc
-                    .extrude_sketch_profiles(plane, &profiles, depth, draft_deg, symmetric),
-                sketch,
-            ),
-            SketchSubmitAction::SketchOnFace {
-                body_id,
-                face_index,
-                profiles,
-                depth,
-                draft_deg,
-                boss,
-                sketch,
-                ..
-            } => {
-                let r = self
-                    .doc
-                    .sketch_profiles_on_face(body_id, face_index, &profiles, depth, draft_deg, boss);
-                if r.is_ok() {
-                    self.picked_face = None;
-                }
-                (r, sketch)
-            }
-            SketchSubmitAction::RevolveProfile {
-                plane,
-                profile,
-                axis_origin_2d,
-                axis_dir_2d,
-                angle_deg,
-                sketch,
-                ..
-            } => (
-                self.doc
-                    .revolve_sketch_profile(plane, &profile, axis_origin_2d, axis_dir_2d, angle_deg),
-                sketch,
-            ),
-            SketchSubmitAction::CommitCurves { plane, sketch, .. } => {
-                (self.doc.commit_sketch_curves(plane, sketch.clone()), sketch)
-            }
-        };
-        match res {
-            Ok(msg) => {
-                self.doc.attach_sketch_snapshot_to_last_feature(snap);
-                self.sync_doc_changed();
-                if let Some(last) = self.doc.bodies.last()
-                    && self.picked_face.is_none()
-                {
-                    self.select_body(last.id, false);
-                }
-                // Restore 3D perspective/isometric orientation so user immediately sees the new 3D solid!
-                if let Some(prev) = self.sketch.saved_cam.take() {
-                    self.cam = prev;
-                } else {
-                    self.cam.ortho = false;
-                    self.cam.snap_view("iso");
-                }
-                self.set_toast(msg, false);
-            }
-            Err(e) => self.set_toast(e, true),
-        }
-    }
 }
 
 impl eframe::App for StudioApp {
@@ -5218,39 +4037,11 @@ impl eframe::App for StudioApp {
             apply_studio_preset(&ctx, self.theme_preset);
             self.theme_dirty = false;
         }
-        let now = Instant::now();
-        let dt_sec = now.duration_since(self.last_frame_time).as_secs_f64().clamp(0.0, 0.1);
-        self.last_frame_time = now;
         let cam_animating = self.cam.step_animation();
-        let asm_anim_active = if self.eng.assembly.anim_playing {
-            if let Some(msg) = self.eng.assembly.step_kinematic_animation(&self.doc, dt_sec) {
-                self.set_toast(msg, self.eng.assembly.collision_stopped);
-            }
-            self.eng.assembly.anim_playing
-        } else {
-            false
-        };
-        if self.sketch.open {
-            if self.sketch.request_look_at {
-                let dist = if self.sketch.target_face.is_some() {
-                    Some(self.cam.dist.clamp(6.0, 14.0))
-                } else {
-                    Some(13.5)
-                };
-                self.cam
-                    .look_at_plane(self.sketch.plane.origin, self.sketch.plane.z_axis, dist);
-                self.sketch.request_look_at = false;
-            }
-            self.sketch.handle_keyboard(&ctx);
-        } else {
-            self.handle_shortcuts(&ctx);
-        }
+        self.handle_shortcuts(&ctx);
 
-        // SolidCraft-Style 2-Tier Desktop Top Shell & Bottom Feature/Undo History Timeline
-        self.show_solidcraft_app_bar(&ctx);
-        if !self.sketch.open {
-            self.show_solidcraft_ribbon(&ctx);
-        }
+        self.show_app_bar(&ctx);
+        self.show_ribbon(&ctx);
         self.show_history_timeline_bar(&ctx);
 
         // Full-bleed wgpu 3D CAD Viewport Canvas
@@ -5259,7 +4050,6 @@ impl eframe::App for StudioApp {
             let rect = ui.max_rect();
             self.last_viewport_rect = rect;
             let resp = ui.allocate_rect(rect, Sense::click_and_drag());
-            // Keep `last_vp` fresh before sketch ray-snapping so Look At snaps immediately on frame 0!
             self.last_vp = self
                 .cam
                 .view_proj((rect.width() / rect.height().max(1.0)).max(0.05));
@@ -5267,12 +4057,7 @@ impl eframe::App for StudioApp {
 
             let vp_frame = self.build_viewport_frame(rect);
             ui.painter().add(viewport_paint_callback(rect, vp_frame));
-            if self.sketch.open {
-                self.sketch
-                    .paint_viewport_overlay(ui.painter(), &self.last_vp, rect, &theme);
-            } else {
-                paint_live_viewport_hud(self, ui.painter(), &self.last_vp, rect, &theme);
-            }
+            paint_live_viewport_hud(self, ui.painter(), &self.last_vp, rect, &theme);
         });
 
         // Dynamic Metric Scale Bar (bottom-left architectural ruler; shifts right if Rep or Contour Legend is open)
@@ -5288,58 +4073,33 @@ impl eframe::App for StudioApp {
         );
         self.show_engineering_contour_legend(&ctx);
 
-        // Floating HUD Panels (swap Ribbon for dedicated Sketch Ribbon & Palette while Sketching)
-        if self.sketch.open {
-            self.show_outliner(&ctx);
-            self.show_top_right_rig(&ctx);
-            self.show_top_popovers(&ctx);
-            self.show_viewport_nav_bar(&ctx);
-            let was_open = self.sketch.open;
-            let cp_axis = self.cplane.as_ref().map(|cp| Axis3 {
-                origin: cp.origin,
-                x_axis: cp.u,
-                y_axis: cp.v,
-                z_axis: cp.n,
-            });
-            if let Some(act) = show_sketch_hud(&ctx, &mut self.sketch, cp_axis, &theme, self.eng.unit, &self.eng.formulas) {
-                self.apply_sketch_submit(act);
-            } else if was_open && !self.sketch.open {
-                // User clicked Cancel Sketch -> restore previous 3D camera cleanly!
-                if let Some(prev) = self.sketch.saved_cam.take() {
-                    self.cam = prev;
-                }
-                self.set_toast("Canceled 2D sketch", false);
-            }
-        } else {
-            self.show_viewport_status_bar(&ctx);
-            self.show_command_assist_bar(&ctx);
-            self.show_live_command(&ctx);
-            self.show_outliner(&ctx);
-            self.show_top_right_rig(&ctx);
-            self.show_top_popovers(&ctx);
-            self.show_inspector(&ctx);
-            self.show_contextual_action_bar(&ctx);
-            self.show_viewport_nav_bar(&ctx);
-            self.show_viewport_context_menu(&ctx);
-            self.show_command_palette(&ctx);
-            self.show_pie_menu(&ctx);
-            self.show_held_pie(&ctx);
-            self.show_engineering_windows(&ctx);
-        }
+        // Floating panels
+        self.show_viewport_status_bar(&ctx);
+        self.show_command_assist_bar(&ctx);
+        self.show_live_command(&ctx);
+        self.show_outliner(&ctx);
+        self.show_top_right_rig(&ctx);
+        self.show_top_popovers(&ctx);
+        self.show_inspector(&ctx);
+        self.show_contextual_action_bar(&ctx);
+        self.show_viewport_nav_bar(&ctx);
+        self.show_viewport_context_menu(&ctx);
+        self.show_command_palette(&ctx);
+        self.show_pie_menu(&ctx);
+        self.show_held_pie(&ctx);
+        self.show_engineering_windows(&ctx);
         self.handle_file_drops(&ctx);
         self.show_close_tab_confirm_modal(&ctx);
         self.show_help_modals(&ctx);
 
-        // Keep camera easing, pulsing failure highlight, live modals, assembly motion & sketch preview smooth
+        // Keep camera easing, pulsing failure highlight, and live modals smooth
         let zebra_animating =
             self.eng.class_a.zebra_animate && matches!(self.shader_mode, 1 | 12);
         if cam_animating
             || self.cam.is_animating()
-            || asm_anim_active
             || zebra_animating
             || self.fail_flash.is_some()
             || self.modal.is_some()
-            || self.sketch.open
         {
             ctx.request_repaint();
         } else if self.toast_until.is_some() && !self.toast.is_empty() {
@@ -5357,13 +4117,13 @@ mod tests {
         let mut app = StudioApp::new_headless();
         assert!(!app.doc.bodies.is_empty());
 
-        // Select starter B-Rep solid, convert selection to edges, launch Bevel modal & confirm
+        // Select the starter object, convert selection to edges, 
         let brep_id = app
             .doc
             .bodies
             .iter()
             .find(|b| !b.cache.edges_meta.is_empty())
-            .expect("starter B-Rep")
+            .expect("an object with edges")
             .id;
         app.select_body(brep_id, false);
         app.convert_selection(SelectMode::Edge);
@@ -5403,7 +4163,6 @@ mod tests {
         let mut app = StudioApp::new_headless();
         assert_eq!(app.theme_mode, ThemeMode::Dark);
         assert_eq!(app.nav_mode, NavWidgetMode::Cube);
-        assert_eq!(app.params.quick_fillet_segs, 14);
 
         let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
         let dark_frame = app.build_viewport_frame(vp_rect);
@@ -5444,15 +4203,21 @@ mod tests {
         install_studio_fonts(&ctx);
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             app.theme_mode = mode;
-            crate::theme::apply_studio_theme(&ctx, mode);
+            crate::theme::apply_studio_preset(
+                &ctx,
+                match mode {
+                    ThemeMode::Dark => crate::theme::ThemePreset::DarkSlate,
+                    ThemeMode::Light => crate::theme::ThemePreset::DaylightStudio,
+                },
+            );
             let input = egui::RawInput {
                 screen_rect: Some(vp_rect),
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
                 let c = ui.ctx().clone();
-                app.show_solidcraft_app_bar(&c);
-                app.show_solidcraft_ribbon(&c);
+                app.show_app_bar(&c);
+                app.show_ribbon(&c);
                 app.show_viewport_status_bar(&c);
                 app.show_outliner(&c);
                 app.show_top_right_rig(&c);
@@ -5473,170 +4238,55 @@ mod tests {
     }
 
     #[test]
-    fn on_viewport_2d_sketcher_extrude_with_holes_revolve_and_headless_ui_pass() {
-        let mut app = StudioApp::new_headless();
-        app.doc.execute_command(r#"{"op":"preset","preset":"empty"}"#).unwrap();
-
-        // 1. Open on-viewport 2D sketch on World XY, load Plate + Bolt Hole preset (1 profile, 1 hole!)
-        app.open_sketch_context();
-        assert!(app.sketch.open);
-        assert!(app.sketch.request_look_at);
-        app.cam.look_at_plane(app.sketch.plane.origin, app.sketch.plane.z_axis, Some(13.5));
-        app.sketch.request_look_at = false;
-        app.sketch.load_preset_shape("plate_hole");
-        assert_eq!(app.sketch.profiles.len(), 1);
-        assert_eq!(app.sketch.profiles[0].holes.len(), 1);
-
-        // 2. Render full headless egui Sketch Ribbon + Sketch Palette + 3D Viewport Sketch Overlay!
-        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
-        app.last_vp = app.cam.view_proj(vp_rect.width() / vp_rect.height());
-        let ctx = egui::Context::default();
-        install_studio_fonts(&ctx);
-        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
-        let theme = app.theme();
-        let input = egui::RawInput {
-            screen_rect: Some(vp_rect),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            let c = ui.ctx().clone();
-            app.sketch.paint_viewport_overlay(ui.painter(), &app.last_vp, vp_rect, &theme);
-            let _ = show_sketch_hud(&c, &mut app.sketch, None, &theme, app.eng.unit, &app.eng.formulas);
-        });
-        assert!(!out.shapes.is_empty(), "sketch ribbon, palette & overlay must paint cleanly");
-        out.textures_delta.clear();
-
-        // 3. Commit Plate + Hole into 3D -> watertight genus-1 solid (χ = 0) with exact holed volume!
-        let profiles = app.sketch.profiles.clone();
-        let plane = app.sketch.plane;
-        let snap = app.sketch.to_snapshot();
-        app.apply_sketch_submit(SketchSubmitAction::ExtrudeProfiles {
-            plane,
-            profiles,
-            depth: 2.0,
-            draft_deg: 0.0,
-            symmetric: false,
-            sketch: snap,
-            editing_feature_id: None,
-        });
-        assert!(!app.toast_err, "plate+hole extrude failed: {}", app.toast);
-        let plate_body = app.doc.bodies.last().expect("extruded plate with hole");
-        if let BodyKind::SolidBRep { brep, solid } = &plate_body.kind {
-            let rep = brep.validate_solid(*solid);
-            assert!(
-                rep.is_closed_manifold && rep.unmatched_half_edges == 0,
-                "holed plate must be watertight: {rep:?}"
-            );
-            assert_eq!(rep.euler_characteristic, 0, "plate with 1 through-hole must have χ = 0");
-            assert!(
-                !brep.contains_point(*solid, DVec3::new(0.0, 0.0, 1.0)),
-                "center bolt hole must be hollow!"
-            );
-        } else {
-            panic!("expected SolidBRep");
-        }
-
-        // 4. Commit a revolved 2D sketch profile directly into a watertight 3D solid!
-        app.sketch.load_preset_shape("rect");
-        for pt in app.sketch.sketch.points.iter_mut().skip(1) {
-            pt.pos.x += 4.0;
-        }
-        app.sketch.recompute();
-        let rev_prof = app.sketch.profiles[0].outer.clone();
-        let rev_snap = app.sketch.to_snapshot();
-        app.apply_sketch_submit(SketchSubmitAction::RevolveProfile {
-            plane: Axis3::world(DVec3::ZERO),
-            profile: rev_prof,
-            axis_origin_2d: kernel_math::DVec2::ZERO,
-            axis_dir_2d: kernel_math::DVec2::new(0.0, 1.0),
-            angle_deg: 360.0,
-            sketch: rev_snap,
-            editing_feature_id: None,
-        });
-        assert!(!app.toast_err, "sketch revolve failed: {}", app.toast);
-        let rev_body = app.doc.bodies.last().expect("revolved sketch solid");
-        if let BodyKind::SolidBRep { brep, solid } = &rev_body.kind {
-            let rep = brep.validate_solid(*solid);
-            assert!(rep.is_closed_manifold && rep.unmatched_half_edges == 0);
-        } else {
-            panic!("expected SolidBRep from sketch revolve");
-        }
-
-        // 5. Phase 10 Sketch curves presets: Ellipse, Arc Slot, Filleted Rect Plate
-        for preset in ["ellipse", "arc_slot", "filleted_rect"] {
-            app.sketch.load_preset_shape(preset);
-            assert!(
-                !app.sketch.profiles.is_empty(),
-                "Sketch preset '{preset}' must produce a valid closed profile"
-            );
-        }
-    }
-
-    #[test]
-    fn desktop_chrome_all_seven_workbenches_2d_viewers_3d_overlays_and_multiformat_io() {
+    fn files_inspection_and_both_workbenches() {
         let mut app = StudioApp::new_headless();
         let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 920.0));
         app.last_viewport_rect = vp_rect;
         app.last_vp = app.cam.view_proj(vp_rect.width() / vp_rect.height());
 
-        let brep_id = app
-            .doc
-            .bodies
-            .iter()
-            .find(|b| matches!(b.kind, BodyKind::SolidBRep { .. }))
-            .expect("starter B-Rep")
-            .id;
-        app.select_body(brep_id, false);
-        let target_body = app.doc.bodies.iter().find(|b| b.id == brep_id).unwrap().clone();
+        let [vase, block, curve] = [0, 1, 2].map(|i| app.doc.bodies[i].clone());
+        app.select_body(block.id, false);
 
         // 1. Symbolic Formula Sheet (`ParamSheet`)
         assert!(app.eng.formulas.error.is_none());
         assert!((app.eng.formulas.evaluated["flange_h"] - 20.0).abs() < 1e-9);
         app.eng.formulas.open = true;
 
-        // 2. Sheet Metal Fold 3D + Unfold 2D + Concave Nesting + DXF
-        let (sm_id, _) = app.eng.sheet_metal.fold_into_doc(&mut app.doc).expect("sheet metal fold");
-        app.sync_doc_changed();
-        assert!(app.doc.bodies.iter().any(|b| b.id == sm_id));
-        app.eng.sheet_metal.unfold_now().expect("sheet metal unfold");
-        let _ = app.eng.sheet_metal.run_nesting();
-        assert!(app.eng.sheet_metal.export_dxf().unwrap().1.contains("PART_CONTOURS"));
-
-        // 3. Assembly Gearbox SE(3) + BVH + Tolerance Stack-Up + STEP Assembly
-        let _ = app.eng.assembly.solve_gearbox();
-        let _ = app.eng.assembly.run_tolerance_analysis();
-        assert!(app.eng.assembly.export_step().unwrap().1.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE"));
-
-        // 4. Inspect, Mold, QEM Decimation, Isotropic Remeshing & Mass/Distance/Section
-        app.set_workbench(ActiveWorkbench::Inspect);
-        let _ = app.eng.inspect.compute_mass(&target_body);
-        let _ = app.eng.inspect.compute_section(&target_body);
-        app.eng.inspect.analyze_features_and_mold(&target_body).expect("features + mold");
-        let sm_body = app.doc.bodies.iter().find(|b| b.id == sm_id).unwrap().clone();
-        app.eng.inspect.measure_between(&target_body, &sm_body).expect("shortest distance");
-        let insp_frame = app.build_viewport_frame(vp_rect);
-        assert!(!insp_frame.dyn_lines.is_empty() && !insp_frame.dyn_points.is_empty());
-
-        app.eng.inspect.run_qem_decimate(&mut app.doc, sm_id).expect("QEM decimate");
-        app.eng.inspect.run_isotropic_remesh(&mut app.doc, sm_id).expect("isotropic remesh");
-        app.sync_doc_changed();
-
-        // 5. Multi-Format StudioDoc I/O Round-Trips (.aetherb, IGES 5.3, .3mf, .obj, .ply Binary)
-        let (_, aeth_bytes) = app.doc.export_aetherb(Some(brep_id)).expect("export .aetherb");
-        app.doc.import_aetherb_bytes("reopened", &aeth_bytes).expect("import .aetherb");
-        let (_, iges_txt) = app.doc.export_iges(Some(brep_id)).expect("export IGES");
-        app.doc.import_iges_text("reopened_igs", &iges_txt).expect("import IGES");
-        let (_, tm_bytes) = app.doc.export_3mf(Some(brep_id)).expect("export 3MF");
+        // 2. Exact files keep the surfaces and curves, mesh files the triangles
+        for iges in [false, true] {
+            let text = if iges { app.doc.export_iges(None) } else { app.doc.export_step(None) }.expect("export").1;
+            let mut doc = StudioDoc::new();
+            doc.load_preset("empty").unwrap();
+            if iges { doc.import_iges_text("again", &text) } else { doc.import_step("again", &text) }.expect("import");
+            let count = |d: &StudioDoc| {
+                let faces: usize = d.bodies.iter().map(|b| b.kind.faces().len()).sum();
+                (faces, d.bodies.iter().filter(|b| matches!(b.kind, BodyKind::Curve3D { .. })).count())
+            };
+            assert_eq!(count(&doc), count(&app.doc), "iges: {iges}");
+        }
+        let (_, tm_bytes) = app.doc.export_3mf(Some(block.id)).expect("export 3MF");
         assert_eq!(&tm_bytes[0..4], b"PK\x03\x04");
-        let (_, obj_txt) = app.doc.export_obj(Some(sm_id)).expect("export OBJ");
-        app.doc.import_obj_text("reopened_obj", &obj_txt).expect("import OBJ");
-        let (_, ply_bytes) = app.doc.export_ply(Some(sm_id), true).expect("export PLY binary");
-        app.doc.import_ply_bytes("reopened_ply", &ply_bytes).expect("import PLY binary");
-        app.sync_doc_changed();
+        assert_eq!(&app.doc.export_glb(None).expect("export GLB").1[0..4], b"glTF");
+        assert!(app.doc.export_stl(None).expect("export STL").1.len() > 84);
+        let (_, obj) = app.doc.export_obj(Some(block.id)).expect("export OBJ");
+        app.doc.import_obj_text("obj", &obj).expect("import OBJ");
+        let (_, ply) = app.doc.export_ply(Some(vase.id), true).expect("export PLY");
+        app.doc.import_ply_bytes("ply", &ply).expect("import PLY");
+        let mesh = app.doc.bodies.last().unwrap().id;
+        assert!(app.doc.export_step(Some(mesh)).is_err(), "a mesh has no surfaces");
 
-        // 6. Headless egui rendering pass across ALL 4 workbenches, 2-Tier App Bar + CAD Ribbon,
-        //    Floating Browser, View Compass, Nav Pill, History Timeline, Formula Sheet,
-        //    Sheet Metal 2D Canvas, Tolerance Histogram & Modals!
+        // 3. Mass, sections, distances and mesh tools
+        app.set_workbench(ActiveWorkbench::Inspect);
+        let _ = app.eng.inspect.compute_mass(&block);
+        let _ = app.eng.inspect.compute_section(&block);
+        app.eng.inspect.measure_between(&block, &vase).expect("shortest distance");
+        assert!(!app.build_viewport_frame(vp_rect).dyn_lines.is_empty());
+        app.eng.inspect.run_qem_decimate(&mut app.doc, mesh).expect("decimate");
+        app.eng.inspect.run_isotropic_remesh(&mut app.doc, mesh).expect("remesh");
+        app.sync_doc_changed();
+        assert!(app.doc.bodies.iter().any(|b| b.id == curve.id));
+
+        // 4. The whole window in both workbenches
         app.eng.shortcuts_open = true;
         app.eng.about_open = true;
         let ctx = egui::Context::default();
@@ -5650,8 +4300,8 @@ mod tests {
             };
             let mut out = ctx.run_ui(input, |ui| {
                 let c = ui.ctx().clone();
-                app.show_solidcraft_app_bar(&c);
-                app.show_solidcraft_ribbon(&c);
+                app.show_app_bar(&c);
+                app.show_ribbon(&c);
                 app.show_outliner(&c);
                 app.show_top_right_rig(&c);
                 app.show_inspector(&c);
@@ -5666,11 +4316,10 @@ mod tests {
     }
 
     #[test]
-    fn solidcraft_shell_65_hidpi_icons_fonts_four_themes_ribbon_tabs_and_auto_inspector() {
+    fn hidpi_icons_fonts_four_themes_ribbon_tabs_and_auto_inspector() {
         use crate::svg_icons::{StudioIcon, rasterize_icon};
 
-        // 1. Verify all 100 tiny-skia CAD & monochrome icons rasterize cleanly in Dark & Light
-        assert_eq!(StudioIcon::ALL.len(), 100);
+        // 1. Every icon has a picture in dark and light
         for icon in StudioIcon::ALL {
             for dark in [false, true] {
                 let img = rasterize_icon(icon, icon.default_accent(), dark, 64);
@@ -5682,22 +4331,6 @@ mod tests {
                 );
             }
         }
-        // Verify previously-shared & newly dedicated CAD icons render distinct artwork
-        for (a, b) in [
-            (StudioIcon::AetherMark, StudioIcon::WorkspaceDesign),
-            (StudioIcon::ClassA, StudioIcon::CoonsSquare),
-            (StudioIcon::CamMill, StudioIcon::CamPocket),
-            (StudioIcon::CamMill, StudioIcon::CamFiveAxis),
-            (StudioIcon::FeaMesh, StudioIcon::FeaThermal),
-            (StudioIcon::ZebraStripes, StudioIcon::Isophotes),
-            (StudioIcon::SketchRect, StudioIcon::Box),
-            (StudioIcon::SketchArc, StudioIcon::Spline),
-        ] {
-            let ia = rasterize_icon(a, a.default_accent(), true, 64);
-            let ib = rasterize_icon(b, b.default_accent(), true, 64);
-            assert_ne!(ia.pixels(), ib.pixels(), "Icons {a:?} and {b:?} must render distinct artwork");
-        }
-
         // 2. Auto-hiding Right Inspector stays hidden when idle in Modeling, pops open on selection/tool/workbench
         let mut app = StudioApp::new_headless();
         assert!(!app.inspector_visible(), "Inspector should auto-hide when idle in Modeling");
@@ -5708,12 +4341,12 @@ mod tests {
         app.open_tool(CreateTool::Box);
         assert!(app.inspector_visible(), "Inspector should appear when a creation tool is opened");
         app.create_tool = None;
-        app.set_workbench(ActiveWorkbench::SheetMetal);
+        app.set_workbench(ActiveWorkbench::Inspect);
         assert!(app.inspector_visible(), "Inspector should appear in Engineering workbenches");
         app.set_workbench(ActiveWorkbench::Modeling);
         assert!(!app.inspector_visible());
 
-        // 3. Render complete SolidCraft shell across all 4 ThemePresets & all 8 RibbonTabs + Dropdowns
+        // 3. Render complete The window across all 4 ThemePresets & all 8 RibbonTabs + Dropdowns
         let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 920.0));
         let ctx = egui::Context::default();
         install_studio_fonts(&ctx);
@@ -5735,8 +4368,8 @@ mod tests {
                 };
                 let mut out = ctx.run_ui(input, |ui| {
                     let c = ui.ctx().clone();
-                    app.show_solidcraft_app_bar(&c);
-                    app.show_solidcraft_ribbon(&c);
+                    app.show_app_bar(&c);
+                    app.show_ribbon(&c);
                     app.show_outliner(&c);
                     app.show_top_right_rig(&c);
                     app.show_inspector(&c);
@@ -5745,7 +4378,7 @@ mod tests {
                 });
                 assert!(
                     !out.shapes.is_empty(),
-                    "SolidCraft shell failed for preset {preset:?} / tab {tab:?}"
+                    "The window failed for preset {preset:?} / tab {tab:?}"
                 );
                 out.textures_delta.clear();
             }
@@ -5765,7 +4398,7 @@ mod tests {
             ..Default::default()
         };
         prefs.record_recent("C:\\parts\\gearbox.step");
-        prefs.record_recent("C:\\parts\\bracket.aetherb");
+        prefs.record_recent("C:\\parts\\bracket.aetherproj");
         prefs.record_recent("C:\\parts\\gearbox.step");
         assert_eq!(prefs.recent_files.len(), 2);
         assert_eq!(prefs.recent_files[0], "C:\\parts\\gearbox.step");
@@ -5821,7 +4454,6 @@ mod tests {
             CreateTool::Box,
             CreateTool::Cylinder,
             CreateTool::Sphere,
-            CreateTool::PlaneCut,
             CreateTool::Mirror,
             CreateTool::Array,
         ] {
@@ -5847,8 +4479,8 @@ mod tests {
         let mut out = ctx.run_ui(input, |ui| {
             let c = ui.ctx().clone();
             let t = app.theme();
-            app.show_solidcraft_app_bar(&c);
-            app.show_solidcraft_ribbon(&c);
+            app.show_app_bar(&c);
+            app.show_ribbon(&c);
             app.show_outliner(&c);
             app.show_inspector(&c);
             app.show_viewport_nav_bar(&c);
@@ -5868,7 +4500,7 @@ mod tests {
     #[test]
     fn measure_caliper_marquee_box_select_named_views_and_aetherproj_roundtrip() {
         use crate::measure::{MeasurePoint, MeasureSnapKind};
-        use crate::project_io::{decode_project_bytes, encode_project_bytes};
+        use crate::project_io::{decode_project, encode_project};
 
         let mut app = StudioApp::new_headless();
         let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 920.0));
@@ -5881,12 +4513,10 @@ mod tests {
         let p_a = MeasurePoint {
             pos: DVec3::new(0.0, 0.0, 0.0),
             kind: MeasureSnapKind::Vertex,
-            body_id: Some(1),
         };
         let p_b = MeasurePoint {
             pos: DVec3::new(3.0, 4.0, 0.0),
             kind: MeasureSnapKind::EdgeMidpoint,
-            body_id: Some(1),
         };
         assert!(app.measure.click_point(p_a).is_none());
         let entry = app.measure.click_point(p_b).expect("2nd click pins caliper measurement");
@@ -5918,12 +4548,9 @@ mod tests {
         );
         assert!(!center_cross.is_empty(), "R->L crossing marquee over scene center must select touched bodies");
 
-        // 3. Full Multi-Body .aetherproj round-trip (B-Rep, Curved, Curve, NURBS, Bézier, SubD, SDF + Named Views + Formulas)
+        // 3. Full Multi-Body .aetherproj round-trip (curves, surfaces, Class A, views and formulas)
         assert!(app.exec_cmd(r#"{"op":"create_curve","kind":"circle","r":1.5}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_revolve","base_r":1.5,"neck_r":0.8,"h":3.0,"sweep_deg":180}"#, false));
         assert!(app.exec_cmd(r#"{"op":"create_class_a","crown_a":0.3,"crown_b":-0.5,"continuity":"G3","fair":true}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_subd","topo":"cube","valence":4,"levels":1,"polynomial":true}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_sdf","mode":"sharp","blend_k":0.0,"res":16}"#, false));
         app.save_named_view();
         app.cam.snap_view("top");
         app.save_named_view();
@@ -5931,18 +4558,12 @@ mod tests {
 
         let orig_count = app.doc.bodies.len();
         let orig_names: Vec<String> = app.doc.bodies.iter().map(|b| b.name.clone()).collect();
-        let bytes = encode_project_bytes(
-            &app.doc,
-            &app.cam,
-            &app.named_views,
-            &app.eng.formulas.rows,
-        )
-        .expect("encode .aetherproj");
+        let bytes = encode_project(&app.doc, &app.cam, &app.named_views, &app.eng);
 
         // Verify IEEE CRC-32 catches corruption cleanly
         let mut corrupt = bytes.clone();
         corrupt[10] ^= 0xFF;
-        assert!(decode_project_bytes(&corrupt).is_err(), "Corrupt .aetherproj must be rejected");
+        assert!(decode_project(&corrupt).is_err(), "Corrupt .aetherproj must be rejected");
 
         // Reload into a brand-new StudioApp and verify lossless preservation
         let mut reloaded = StudioApp::new_headless();
@@ -5979,7 +4600,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_polish_p0_p1_theme_fidelity_units_toast_narrow_window_sketch_ribbon_and_all_2col_dialogs() {
+    fn ui_polish_p0_p1_theme_fidelity_units_toast_narrow_window_and_all_2col_dialogs() {
         use crate::workbenches::LengthUnit;
 
         // 1. ThemePreset context fidelity: StudioTheme::from_ctx preserves Graphite & Blueprint!
@@ -6010,10 +4631,10 @@ mod tests {
         assert!(!app.toast_err, "quick project save failed: {}", app.toast);
         let saved_bytes = std::fs::read(&tmp_proj).expect("quick-saved .aetherproj exists");
         let _ = std::fs::remove_file(&tmp_proj);
-        assert!(crate::project_io::decode_project_bytes(&saved_bytes).is_ok());
+        assert!(crate::project_io::decode_project(&saved_bytes).is_ok());
 
         // 4. Narrow 1024x720 window stress pass: 6 open tabs, Blueprint & Daylight themes,
-        //    unified HiDPI Sketch Ribbon, collapsed/expanded Browser nodes, and ALL 20 2-col CreateTool dialogs!
+        //    collapsed/expanded Browser nodes, and ALL 20 2-col CreateTool dialogs!
         for _ in 0..5 {
             app.new_document_tab("empty");
         }
@@ -6038,14 +4659,10 @@ mod tests {
             CreateTool::Sweep,
             CreateTool::Square,
             CreateTool::Xnurbs,
-            CreateTool::G2Fillet,
             CreateTool::Revolve,
             CreateTool::ClassA,
-            CreateTool::Subd,
-            CreateTool::Sdf,
             CreateTool::Mirror,
             CreateTool::Array,
-            CreateTool::PlaneCut,
             CreateTool::Thicken,
             CreateTool::SurfaceFillet,
             CreateTool::FreeformBlend,
@@ -6066,8 +4683,8 @@ mod tests {
             };
             let mut out = ctx.run_ui(input, |ui| {
                 let c = ui.ctx().clone();
-                app.show_solidcraft_app_bar(&c);
-                app.show_solidcraft_ribbon(&c);
+                app.show_app_bar(&c);
+                app.show_ribbon(&c);
                 app.show_viewport_status_bar(&c);
                 app.show_outliner(&c);
                 app.show_top_right_rig(&c);
@@ -6080,45 +4697,10 @@ mod tests {
         }
         app.create_tool = None;
 
-        // 5. Unified Full-Width HiDPI 2D Sketch Ribbon + Sketch Palette on 1024x720 in Blueprint theme
-        app.set_theme_preset(ThemePreset::Blueprint);
-        apply_studio_preset(&ctx, ThemePreset::Blueprint);
-        app.open_sketch_context();
-        app.sketch.load_preset_shape("plate_hole");
-        let theme = app.theme();
-        let input = egui::RawInput {
-            screen_rect: Some(narrow_rect),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            let c = ui.ctx().clone();
-            app.show_solidcraft_app_bar(&c);
-            app.show_outliner(&c);
-            app.show_top_right_rig(&c);
-            app.show_viewport_nav_bar(&c);
-            let _ = show_sketch_hud(&c, &mut app.sketch, None, &theme, app.eng.unit, &app.eng.formulas);
-            app.show_history_timeline_bar(&c);
-        });
-        assert!(!out.shapes.is_empty(), "unified HiDPI Sketch Ribbon must render cleanly on 1024x720");
-        out.textures_delta.clear();
     }
 
     #[test]
-    fn ui_p2_2d_viewer_zoom_pan_fx_eval_select_all_dirty_tab_guard_modal_strip_and_pie_mesh() {
-        use crate::workbenches::Canvas2DView;
-
-        // 1. Canvas2DView cursor-anchored zoom, pan & reset math
-        let mut v = Canvas2DView::default();
-        assert!((v.zoom - 1.0).abs() < 1e-6);
-        v.zoom_by(2.0, [40.0, -20.0]);
-        assert!((v.zoom - 2.0).abs() < 1e-6);
-        assert!((v.pan_x - (-40.0)).abs() < 1e-5);
-        assert!((v.pan_y - 20.0).abs() < 1e-5);
-        v.pan_by(15.0, -5.0);
-        assert!((v.pan_x - (-25.0)).abs() < 1e-5);
-        v.reset();
-        assert_eq!(v, Canvas2DView::default());
-
+    fn fx_eval_select_all_dirty_tab_guard_modal_strip_and_pie_mesh() {
         // 2. FormulaSheetState::eval_expr algebraic evaluation against ParamSheet vars
         let mut app = StudioApp::new_headless();
         let val = app.eng.formulas.eval_expr("=base_w / 10 + wall_t").expect("eval formula");
@@ -6149,7 +4731,7 @@ mod tests {
         assert_eq!(app.pending_close_tab, Some(dirty_tab), "dirty tab must trigger confirmation modal");
 
         // 5. Headless egui pass rendering: Dirty-Tab Confirm Modal, Interactive Live Modal Strip
-        //    (Move / Rotate / Bevel), Quad-Strip Radial Pie Menu, and Sheet Metal Zoom/Pan 2D Viewer!
+        //    (Move) and the radial pie menu
         let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
         let ctx = egui::Context::default();
         install_studio_fonts(&ctx);
@@ -6157,8 +4739,6 @@ mod tests {
 
         let body = app.doc.bodies[0].clone();
         app.select_body(body.id, false);
-        app.eng.sheet_metal.unfold_now().expect("sheet metal unfold");
-        app.eng.sheet_metal.view.zoom_by(1.4, [0.0, 0.0]);
         app.start_modal_move();
         app.pie_open = true;
 
@@ -6179,24 +4759,27 @@ mod tests {
 
     #[test]
     fn engineering_viz_gpu_draft_curvature_legend_and_live_section_area() {
-        use crate::workbenches::compute_live_section_contours;
+        let section = |doc: &StudioDoc, axis, at| {
+            let s = crate::workbenches::compute_live_section_data(doc, &mut Default::default(), axis, at, 1.0);
+            (s.contour_segs, s.total_area)
+        };
 
         let mut app = StudioApp::new_headless();
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-        // Create exact 3 x 3 x 2 B-Rep box centered at (0, 0, 1) -> Z in [0, 2], X in [-1.5, 1.5], Y in [-1.5, 1.5]
+        // Create 3 x 3 x 2 box centered at (0, 0, 1) -> Z in [0, 2], X in [-1.5, 1.5], Y in [-1.5, 1.5]
         assert!(app.exec_cmd(r#"{"op":"create_box","w":3.0,"d":3.0,"h":2.0,"x":0,"y":0,"z":0}"#, false));
         let box_body = app.doc.bodies[0].clone();
         app.select_body(box_body.id, false);
         let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
 
         // 1. Live Section Cutaway Plane Contour & Exact Cross-Section Area
-        let (z_segs, z_area) = compute_live_section_contours(&app.doc, 3, 1.0);
+        let (z_segs, z_area) = section(&app.doc, 3, 1.0);
         assert!(!z_segs.is_empty(), "Z=1.0 section cut must emit closed contour segments");
         assert!(
             (z_area - 9.0).abs() < 1e-4,
             "3x3 box sliced at Z=1.0 must have exact area 9.0, got {z_area}"
         );
-        let (x_segs, x_area) = compute_live_section_contours(&app.doc, 1, 0.0);
+        let (x_segs, x_area) = section(&app.doc, 1, 0.0);
         assert!(!x_segs.is_empty());
         assert!(
             (x_area - 6.0).abs() < 1e-4,
@@ -6238,687 +4821,9 @@ mod tests {
     }
 
     #[test]
-    fn parametric_feature_tree_edit_fx_live_regeneration_suppress_error_isolation_and_v2_io() {
-        use crate::features::{FeatureRecipe, FeatureStatus};
-        use crate::project_io::{decode_project_bytes, encode_project_bytes};
-
-        let mut app = StudioApp::new_headless();
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-        assert!(app.doc.features.is_empty());
-
-        // Build a 3-feature parametric chain: Box -> Fillet -> Shell
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":3.0,"d":3.0,"h":2.0,"x":0,"y":0,"z":0}"#, false));
-        let box_id = app.doc.bodies[0].id;
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"fillet_edges","id":{box_id},"edges":[0,1],"radius":0.22,"segments":8}}"#),
-            false
-        ));
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"shell","id":{box_id},"face_index":1,"thickness":0.18}}"#),
-            false
-        ));
-        assert_eq!(app.doc.features.len(), 3);
-        assert!(app.doc.features.iter().all(|f| f.status == FeatureStatus::Ok));
-
-        let x_span = |a: &StudioApp| -> f64 {
-            let b = &a.doc.bodies[0];
-            b.cache.aabb_max.x - b.cache.aabb_min.x
-        };
-        let face_count = |a: &StudioApp| -> usize {
-            match &a.doc.bodies[0].kind {
-                crate::document::BodyKind::SolidBRep { brep, solid } => {
-                    brep.solids.get(*solid).map_or(0, |s| s.faces.len())
-                }
-                _ => 0,
-            }
-        };
-        assert!((x_span(&app) - 3.0).abs() < 1e-3);
-        let shelled_faces = face_count(&app);
-        assert!(shelled_faces > 10, "filleted + shelled box must have >10 faces, got {shelled_faces}");
-
-        // 1. Direct upstream parameter edit -> automatic downstream regeneration of Fillet + Shell
-        if let FeatureRecipe::CreateBox { ref mut w, .. } = app.doc.features[0].recipe {
-            *w = 6.0;
-        }
-        let (ok1, err1) = app.rebuild_parametric_features();
-        assert_eq!((ok1, err1), (3, 0));
-        assert!(
-            (x_span(&app) - 6.0).abs() < 1e-3,
-            "Upstream Box edit must regenerate filleted+shelled solid to width 6.0, got {}",
-            x_span(&app)
-        );
-        assert_eq!(face_count(&app), shelled_faces);
-
-        // 2. Live fx Formula Sheet binding -> changing `base_w` regenerates entire chain!
-        app.doc.features[0]
-            .bindings
-            .insert("w".into(), "base_w / 10".into());
-        assert!(app.doc.has_fx_bound_features());
-        for row in &mut app.eng.formulas.rows {
-            if row.name.trim() == "base_w" {
-                row.expr = "55".into();
-            }
-        }
-        app.eng.formulas.recompute();
-        assert!(app.eng.formulas.error.is_none());
-        let (ok2, err2) = app.rebuild_parametric_features();
-        assert_eq!((ok2, err2), (3, 0));
-        assert!(
-            (x_span(&app) - 5.5).abs() < 1e-3,
-            "fx binding 'w = base_w / 10' with base_w=55 must rebuild solid to 5.5, got {}",
-            x_span(&app)
-        );
-
-        // 3. Suppress / Unsuppress & Rollback Bar
-        let shell_feat_id = app.doc.features[2].id;
-        let (ok_sup, err_sup) = app
-            .doc
-            .toggle_suppress_feature(shell_feat_id, &app.eng.formulas)
-            .expect("toggle suppress shell");
-        assert_eq!((ok_sup, err_sup), (2, 0));
-        assert_eq!(app.doc.features[2].status, FeatureStatus::Suppressed);
-        assert!(face_count(&app) < shelled_faces, "suppressing Shell must reduce face count");
-
-        // Undo restores unsuppressed state & feature tree in lockstep!
-        app.run_action("undo");
-        assert!(!app.doc.features[2].suppressed);
-        assert_eq!(face_count(&app), shelled_faces);
-
-        // Roll back to Feature #1 (Box only)
-        let (ok_rb, err_rb) = app.doc.set_rollback_limit(Some(1), &app.eng.formulas);
-        assert_eq!((ok_rb, err_rb), (1, 0));
-        assert_eq!(app.doc.features[1].status, FeatureStatus::RolledBack);
-        assert_eq!(app.doc.features[2].status, FeatureStatus::RolledBack);
-        assert_eq!(face_count(&app), 6, "rolled-back Box must have exactly 6 sharp faces");
-        let (ok_rf, err_rf) = app.doc.set_rollback_limit(None, &app.eng.formulas);
-        assert_eq!((ok_rf, err_rf), (3, 0));
-        assert_eq!(face_count(&app), shelled_faces);
-
-        // 4. Failed downstream feature isolation (must not crash or destroy valid upstream geometry)
-        app.doc.features.push(crate::features::ParametricFeature {
-            id: 999,
-            name: "Broken Fillet".into(),
-            op: "fillet_edges".into(),
-            suppressed: false,
-            recipe: FeatureRecipe::FilletEdges {
-                body_id: 99999,
-                edges: vec![0],
-                radius: 0.25,
-                radius_end: None,
-                segments: 8,
-            },
-            bindings: std::collections::BTreeMap::new(),
-            face_refs: Vec::new(),
-            edge_refs: Vec::new(),
-            tnp_summary: crate::features::TnpResolutionSummary::default(),
-            status: FeatureStatus::Ok,
-            effect: Default::default(),
-        });
-        let (ok_err, err_cnt) = app.rebuild_parametric_features();
-        assert_eq!((ok_err, err_cnt), (3, 1));
-        assert!(app.doc.features[3].status.is_error());
-        assert_eq!(face_count(&app), shelled_faces);
-        let (ok_del, err_del) = app
-            .doc
-            .delete_feature(999, &app.eng.formulas)
-            .expect("delete broken feature");
-        assert_eq!((ok_del, err_del), (3, 0));
-
-        // 5. .aetherproj v2 Round-Trip Persistence + Live fx Re-Evaluation after Re-Open + CRC check
-        let bytes = encode_project_bytes(
-            &app.doc,
-            &app.cam,
-            &app.named_views,
-            &app.eng.formulas.rows,
-        )
-        .expect("encode v2 .aetherproj");
-        let mut tampered = bytes.clone();
-        tampered[20] ^= 0x5A;
-        assert!(decode_project_bytes(&tampered).is_err(), "CRC must reject corrupt v2 archive");
-
-        let mut reopened = StudioApp::new_headless();
-        reopened
-            .load_project_bytes("ParametricPart", &bytes)
-            .expect("load v2 .aetherproj");
-        assert_eq!(reopened.doc.features.len(), 3);
-        assert_eq!(
-            reopened.doc.features[0].bindings.get("w").map(String::as_str),
-            Some("base_w / 10")
-        );
-        // Edit `base_w` in the reopened document and verify live downstream regeneration works!
-        for row in &mut reopened.eng.formulas.rows {
-            if row.name.trim() == "base_w" {
-                row.expr = "70".into();
-            }
-        }
-        reopened.eng.formulas.recompute();
-        let (ok_re, err_re) = reopened.rebuild_parametric_features();
-        assert_eq!((ok_re, err_re), (3, 0));
-        assert!(
-            (x_span(&reopened) - 7.0).abs() < 1e-3,
-            "Reopened v2 project must regenerate to width 7.0 when base_w=70, got {}",
-            x_span(&reopened)
-        );
-
-        // 6. Headless egui pass of Features Browser Tab, Timeline Features Mode, Edit Feature Inspector & fx Sheet
-        reopened.ol_tab = OutlinerTab::Features;
-        reopened.timeline_mode = TimelineMode::Features;
-        reopened.eng.formulas.open = true;
-        let f0_id = reopened.doc.features[0].id;
-        reopened.open_feature_editor(f0_id);
-        assert!(reopened.inspector_visible());
-
-        let ctx = egui::Context::default();
-        install_studio_fonts(&ctx);
-        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
-        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
-        let input = egui::RawInput {
-            screen_rect: Some(vp_rect),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            let c = ui.ctx().clone();
-            reopened.show_outliner(&c);
-            reopened.show_history_timeline_bar(&c);
-            reopened.show_inspector(&c);
-            reopened.show_engineering_windows(&c);
-        });
-        assert!(!out.shapes.is_empty(), "Parametric Feature Tree UI must emit shapes cleanly");
-        out.textures_delta.clear();
-    }
-
-    #[test]
-    fn advanced_2d_sketcher_project_3d_reeditable_sketches_2d_patterns_and_fx_smart_dims() {
-        use crate::project_io::encode_project_bytes;
-        use crate::sketch_ui::{SketchSubmitAction, SketchTool};
-        use kernel_sketch::Constraint2D;
-
-        let mut app = StudioApp::new_headless();
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-
-        // 1. Project 3D Edge & Full 3D Face onto Active 2D Sketch Plane
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":3.0,"h":2.0,"x":0,"y":0,"z":0}"#, false));
-        let box_id = app.doc.bodies[0].id;
-        app.sketch.open_world(&app.cam, None);
-        app.sketch.set_tool(SketchTool::Project);
-        let added_edge = app.sketch.project_3d_edge_from_doc(&app.doc, box_id, 0);
-        assert_eq!(added_edge, 1, "Project 3D Edge must add 1 locked reference line");
-        assert_eq!(app.sketch.projected_lines.len(), 1);
-        assert!(app.sketch.sketch.points[1].fixed && app.sketch.sketch.points[2].fixed);
-
-        app.sketch.clear_sketch();
-        // Find top planar face (normal +Z) and project its full 4-edge boundary loop
-        let top_fi = app.doc.bodies[0]
-            .cache
-            .faces_meta
-            .iter()
-            .find(|f| f.normal.z > 0.9)
-            .expect("top face")
-            .face_index;
-        let added_face = app.sketch.project_3d_face_from_doc(&app.doc, box_id, top_fi);
-        assert_eq!(added_face, 4, "Projecting top face of box must add all 4 boundary edges");
-        assert_eq!(app.sketch.profiles.len(), 1, "4 projected face edges must form a closed 2D profile");
-        assert_eq!(app.sketch.projected_lines.len(), 4);
-
-        // 2. 2D Circular Pattern (6-hole bolt flange) & 2D Linear Pattern (2×2 grid)
-        app.sketch.clear_sketch();
-        let c_orig = kernel_sketch::Point2Id(0);
-        app.sketch.sketch.add_circle(c_orig, 2.2);
-        let bolt_p = app.sketch.sketch.add_point(1.3, 0.0);
-        let bolt_c = app.sketch.sketch.add_circle(bolt_p, 0.22);
-        app.sketch.selection.clear();
-        app.sketch.selection.circles.push(bolt_c.0);
-        app.sketch.pat_circ_count = 6;
-        app.sketch.pat_circ_deg = 360.0;
-        app.sketch.pat_circ_cx = 0.0;
-        app.sketch.pat_circ_cy = 0.0;
-        let added_circ = app.sketch.apply_circular_pattern();
-        assert_eq!(added_circ, 5, "6× circular pattern of 1 bolt circle must add 5 new circles");
-        assert_eq!(app.sketch.profiles.len(), 1, "outer flange with 6 bolt holes is 1 multi-hole profile");
-        assert_eq!(
-            app.sketch.profiles[0].holes.len(),
-            6,
-            "circular pattern must generate 6 nested inner bolt holes"
-        );
-
-        app.sketch.clear_sketch();
-        app.sketch.load_preset_shape("rect");
-        app.sketch.selection.clear();
-        app.sketch.pat_nx = 2;
-        app.sketch.pat_ny = 2;
-        app.sketch.pat_dx = 5.0;
-        app.sketch.pat_dy = 4.0;
-        let added_lin = app.sketch.apply_linear_pattern();
-        assert!(added_lin >= 12, "2×2 linear pattern of 4-line rect must add 12 lines");
-        assert_eq!(app.sketch.profiles.len(), 4, "2×2 linear pattern must yield 4 closed profiles");
-
-        // 3. Live `=fx` Smart Dimension inside 2D GCS Sketch -> Extrude -> Downstream Fillet -> Auto-Regenerate!
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-        app.sketch.open_world(&app.cam, None);
-        let p0 = app.sketch.sketch.add_fixed_point(0.0, 0.0);
-        let p1 = app.sketch.sketch.add_point(3.0, 0.0);
-        let p2 = app.sketch.sketch.add_point(3.0, 2.0);
-        let p3 = app.sketch.sketch.add_point(0.0, 2.0);
-        let l0 = app.sketch.sketch.add_line(p0, p1);
-        let l1 = app.sketch.sketch.add_line(p1, p2);
-        let l2 = app.sketch.sketch.add_line(p2, p3);
-        let l3 = app.sketch.sketch.add_line(p3, p0);
-        app.sketch.sketch.constrain(Constraint2D::Horizontal { line: l0 });
-        app.sketch.sketch.constrain(Constraint2D::Vertical { line: l1 });
-        app.sketch.sketch.constrain(Constraint2D::Horizontal { line: l2 });
-        app.sketch.sketch.constrain(Constraint2D::Vertical { line: l3 });
-        app.sketch.sketch.constrain(Constraint2D::Distance { a: p0, b: p1, dist: 3.0 });
-        let width_ci = app.sketch.sketch.constraints.len() - 1;
-        app.sketch.sketch.constrain(Constraint2D::Distance { a: p0, b: p3, dist: 2.0 });
-        app.sketch.recompute();
-
-        // Bind Smart Dimension `width_ci` to `=base_w / 10` (base_w = 40 -> 4.0!)
-        app.sketch.editing_constraint = Some(width_ci);
-        app.sketch.editing_dim_text = "=base_w / 10".into();
-        app.sketch.commit_dim_edit(&app.eng.formulas);
-        assert_eq!(
-            app.sketch.dim_exprs.get(&width_ci).map(String::as_str),
-            Some("base_w / 10")
-        );
-        assert!(
-            (app.sketch.sketch.points[p1.0].pos.x - 4.0).abs() < 1e-4,
-            "Smart dim '=base_w / 10' must solve rect width to 4.0"
-        );
-
-        let snap = app.sketch.to_snapshot();
-        app.apply_sketch_submit(SketchSubmitAction::ExtrudeProfiles {
-            plane: app.sketch.plane,
-            profiles: app.sketch.profiles.clone(),
-            depth: 2.0,
-            draft_deg: 0.0,
-            symmetric: false,
-            sketch: snap,
-            editing_feature_id: None,
-        });
-        assert!(!app.toast_err, "extrude failed: {}", app.toast);
-        assert_eq!(app.doc.features.len(), 1);
-        let sk_feat_id = app.doc.features[0].id;
-        assert!(app.doc.features[0].recipe.has_editable_sketch());
-        assert!(app.doc.features[0].has_fx_bindings());
-
-        let solid_id = app.doc.bodies[0].id;
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"fillet_edges","id":{solid_id},"edges":[0],"radius":0.22,"segments":8}}"#),
-            false
-        ));
-        assert_eq!(app.doc.features.len(), 2);
-
-        let x_span = |a: &StudioApp| -> f64 {
-            let b = &a.doc.bodies[0];
-            b.cache.aabb_max.x - b.cache.aabb_min.x
-        };
-        assert!((x_span(&app) - 4.0).abs() < 1e-3);
-
-        // Update `base_w` in Formula Sheet from 40 -> 60 -> 2D GCS sketch re-solves, re-extrudes, AND re-fillets!
-        for row in &mut app.eng.formulas.rows {
-            if row.name.trim() == "base_w" {
-                row.expr = "60".into();
-            }
-        }
-        app.eng.formulas.recompute();
-        let (ok_fx, err_fx) = app.rebuild_parametric_features();
-        assert_eq!((ok_fx, err_fx), (2, 0));
-        assert!(
-            (x_span(&app) - 6.0).abs() < 1e-3,
-            "Formula Sheet change base_w=60 must re-solve 2D GCS sketch + downstream Fillet to width 6.0, got {}",
-            x_span(&app)
-        );
-
-        // 4. Re-Open Sketch Feature for Editing -> Change Smart Dim to 5.0 -> Update In-Place + Replay Downstream Fillet!
-        assert!(app.edit_sketch_feature(sk_feat_id));
-        assert!(app.sketch.open);
-        assert_eq!(app.sketch.editing_feature_id, Some(sk_feat_id));
-        assert_eq!(
-            app.sketch.dim_exprs.get(&width_ci).map(String::as_str),
-            Some("base_w / 10")
-        );
-        app.sketch.editing_constraint = Some(width_ci);
-        app.sketch.editing_dim_text = "5.0".into();
-        app.sketch.commit_dim_edit(&app.eng.formulas);
-        assert!(!app.sketch.dim_exprs.contains_key(&width_ci));
-        let edited_snap = app.sketch.to_snapshot();
-        app.apply_sketch_submit(SketchSubmitAction::ExtrudeProfiles {
-            plane: app.sketch.plane,
-            profiles: app.sketch.profiles.clone(),
-            depth: app.sketch.depth,
-            draft_deg: app.sketch.draft_deg,
-            symmetric: app.sketch.symmetric,
-            sketch: edited_snap,
-            editing_feature_id: Some(sk_feat_id),
-        });
-        assert_eq!(app.doc.features.len(), 2, "Editing sketch in-place must NOT duplicate feature");
-        assert!(
-            (x_span(&app) - 5.0).abs() < 1e-3,
-            "In-place sketch edit to 5.0 must regenerate extruded+filleted solid to width 5.0, got {}",
-            x_span(&app)
-        );
-
-        // 5. .aetherproj v3 Round-Trip Preserves Full Editable SketchSnapshot & Smart Dimension Constraints
-        let bytes = encode_project_bytes(
-            &app.doc,
-            &app.cam,
-            &app.named_views,
-            &app.eng.formulas.rows,
-        )
-        .expect("encode v3 .aetherproj");
-        let mut reopened = StudioApp::new_headless();
-        reopened
-            .load_project_bytes("EditableSketchPart", &bytes)
-            .expect("load v3 .aetherproj");
-        assert_eq!(reopened.doc.features.len(), 2);
-        assert!(reopened.doc.features[0].recipe.has_editable_sketch());
-        assert!(reopened.edit_sketch_feature(reopened.doc.features[0].id));
-        assert!(reopened.sketch.open && reopened.sketch.sketch.lines.len() == 4);
-
-        // 6. Headless egui pass across Project, LinearPattern, CircularPattern, and `=fx` Smart Dim editor
-        reopened.sketch.set_tool(SketchTool::CircularPattern);
-        reopened.sketch.editing_constraint = Some(width_ci);
-        reopened.sketch.editing_dim_text = "=base_w / 10".into();
-        let ctx = egui::Context::default();
-        install_studio_fonts(&ctx);
-        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
-        let theme = reopened.theme();
-        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
-        let input = egui::RawInput {
-            screen_rect: Some(vp_rect),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            let c = ui.ctx().clone();
-            reopened.sketch.paint_viewport_overlay(ui.painter(), &reopened.last_vp, vp_rect, &theme);
-            let _ = show_sketch_hud(&c, &mut reopened.sketch, None, &theme, reopened.eng.unit, &reopened.eng.formulas);
-        });
-        assert!(!out.shapes.is_empty(), "Advanced 2D Sketcher HUD & previews must emit shapes cleanly");
-        out.textures_delta.clear();
-    }
-
-    #[test]
-    fn real_scene_assembly_mates_bvh_interference_exploded_view_and_bom() {
-        use crate::workbenches::SceneMateKind;
-
-        // 1. Starter Scene All-Pairs BVH Interference & Minimum Clearance Check
-        //    (Starter scene has Machined Block intersecting Drill Cylinder + separated Shelled GCS Bracket!)
-        let mut app = StudioApp::new_headless();
-        app.set_workbench(ActiveWorkbench::Assembly);
-        let bvh_msg = app.eng.assembly.check_scene_interference(&app.doc);
-        assert!(bvh_msg.contains("collision"), "Starter scene must report Block↔Cylinder collision: {bvh_msg}");
-        assert_eq!(app.eng.assembly.scene_collisions.len(), 3, "3 visible bodies -> 3 distinct pairs");
-        let block_id = app.doc.bodies.iter().find(|b| b.name.contains("Block")).unwrap().id;
-        let cyl_id = app.doc.bodies.iter().find(|b| b.name.contains("Drill")).unwrap().id;
-        let bracket_id = app.doc.bodies.iter().find(|b| b.name.contains("Bracket")).unwrap().id;
-        assert!(app.eng.assembly.is_body_colliding(block_id));
-        assert!(app.eng.assembly.is_body_colliding(cyl_id));
-        assert!(!app.eng.assembly.is_body_colliding(bracket_id));
-        let cleared_pair = app
-            .eng
-            .assembly
-            .scene_collisions
-            .iter()
-            .find(|p| !p.interfering)
-            .expect("Bracket↔Block must have positive clearance");
-        assert!(cleared_pair.min_clearance > 0.5);
-
-        // 2. Live Non-Destructive Exploded View (0%–100%) + Grounded Anchor + 3D Trails
-        app.eng.assembly.toggle_ground(bracket_id);
-        assert!(app.eng.assembly.is_grounded(bracket_id));
-        app.eng.assembly.explode_factor = 0.8;
-        assert!(app.eng.assembly.explode_offset_for(&app.doc, bracket_id).length() < 1e-9);
-        assert!(app.eng.assembly.explode_offset_for(&app.doc, block_id).length() > 0.5);
-        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
-        let exp_frame = app.build_viewport_frame(vp_rect);
-        // Colliding Block must get vivid crimson edge highlight & explode trails emitted!
-        let block_cmd = exp_frame.bodies.iter().find(|c| c.id == block_id).unwrap();
-        assert!(block_cmd.edge_color[0] > 0.9 && block_cmd.edge_color[1] < 0.3);
-        assert!(!exp_frame.dyn_lines.is_empty() && !exp_frame.dyn_points.is_empty());
-
-        // 3. Bill of Materials (BOM) Computation + RFC-4180 CSV Export
-        let bom_msg = app.eng.assembly.compute_bom(&app.doc);
-        assert!(bom_msg.contains("3 part(s)"));
-        assert_eq!(app.eng.assembly.bom_rows.len(), 3);
-        assert!(app.eng.assembly.bom_rows.iter().all(|r| r.volume > 0.5 && r.mass_g > 1.0));
-        let csv = app.eng.assembly.export_bom_csv();
-        assert!(csv.starts_with("Item,Part Name,Representation,Material"));
-        assert!(csv.contains("COLLISION") && csv.contains("Clear"));
-
-        // 4. Real Scene SE(3) Multi-Body Mates (Ground + Coincident + Driven Concentric Revolute + STEP Export)
-        let mut mate_app = StudioApp::new_headless();
-        assert!(mate_app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-        assert!(mate_app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":1.0,"x":0,"y":0,"z":0}"#, false));
-        assert!(mate_app.exec_cmd(r#"{"op":"create_box","w":2.0,"d":2.0,"h":1.0,"x":4.0,"y":2.0,"z":3.5}"#, false));
-        let base_id = mate_app.doc.bodies[0].id;
-        let cap_id = mate_app.doc.bodies[1].id;
-        mate_app.eng.assembly.toggle_ground(base_id);
-
-        mate_app.eng.assembly.draft_mate_kind = SceneMateKind::Coincident;
-        mate_app.eng.assembly.draft_mate_axis = 2; // Z
-        mate_app.eng.assembly.draft_mate_offset = 0.0;
-        mate_app.eng.assembly.add_scene_mate(base_id, cap_id).unwrap();
-
-        mate_app.eng.assembly.draft_mate_kind = SceneMateKind::Concentric;
-        mate_app.eng.assembly.draft_mate_axis = 2; // Z
-        mate_app.eng.assembly.draft_mate_driven = true;
-        mate_app.eng.assembly.drive_angle_deg = 45.0;
-        mate_app.eng.assembly.add_scene_mate(base_id, cap_id).unwrap();
-
-        let solve_msg = mate_app.eng.assembly.solve_scene_assembly(&mate_app.doc);
-        assert!(solve_msg.contains("converged"), "SE(3) scene solve must converge: {solve_msg}");
-        let cap_tf = mate_app.eng.assembly.scene_poses[&cap_id];
-        let cap_bot_world = cap_tf.transform_point(DVec3::new(4.0, 2.0, 3.5));
-        assert!(
-            (cap_bot_world.x).abs() < 1e-4
-                && (cap_bot_world.y).abs() < 1e-4
-                && (cap_bot_world.z - 1.0).abs() < 1e-4,
-            "Coincident + Concentric mate must seat cap bottom at (0, 0, 1.0), got {cap_bot_world:?}"
-        );
-        // Driven 45° rotation around Z must rotate local X axis by 45°
-        let rx = cap_tf.transform_dir(DVec3::X);
-        assert!((rx.x - 45.0_f64.to_radians().cos()).abs() < 1e-3);
-        assert!((rx.y - 45.0_f64.to_radians().sin()).abs() < 1e-3);
-        // Seated flush on top face -> zero volumetric interference!
-        assert!(!mate_app.eng.assembly.is_body_colliding(cap_id));
-        let (_, step_txt) = mate_app.eng.assembly.export_step().expect("STEP AP242 assembly export");
-        assert!(step_txt.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE"));
-
-        // 5. Headless egui pass for upgraded Assembly Inspector & floating BOM spreadsheet window
-        app.eng.assembly.bom_open = true;
-        let ctx = egui::Context::default();
-        install_studio_fonts(&ctx);
-        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
-        let input = egui::RawInput {
-            screen_rect: Some(vp_rect),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            let c = ui.ctx().clone();
-            app.show_inspector(&c);
-            app.show_engineering_windows(&c);
-        });
-        assert!(!out.shapes.is_empty(), "Assembly Inspector & BOM window must emit shapes cleanly");
-        out.textures_delta.clear();
-    }
-
-    #[test]
-    fn sheet_metal_flange_tree_gauges_bend_table_real_part_nesting_and_svg_csv_export() {
-        use crate::workbenches::{
-            ActiveWorkbench, Sheet2DTab, SheetCutoutKind, SheetOpKind,
-        };
-
-        let mut app = StudioApp::new_headless();
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-        app.set_workbench(ActiveWorkbench::SheetMetal);
-
-        // 1. Apply 16 GA Mild Steel gauge preset + load Z-Jog Bracket preset + add a 4th Flange & Rect Window
-        app.eng.sheet_metal.apply_gauge_preset(0); // 16 GA Mild Steel (1.52 mm)
-        assert!((app.eng.sheet_metal.thickness - 1.52).abs() < 1e-6);
-        app.eng.sheet_metal.load_preset_z_jog_bracket();
-        app.eng.sheet_metal.add_flange_node(SheetOpKind::EdgeFlange);
-        app.eng.sheet_metal.add_cutout_node(SheetCutoutKind::RectWindow);
-
-        // 2. Unfold 2D flat pattern & compute Press-Brake Bend Table
-        let umsg = app.eng.sheet_metal.unfold_now().expect("unfold flange tree");
-        assert!(umsg.contains("Unfolded") && umsg.contains("bends"), "umsg={umsg}");
-        assert_eq!(app.eng.sheet_metal.bend_table.len(), 4, "Z-Jog (2) + Anchor (1) + Extra Flange (1) = 4 bends");
-        let csv = app.eng.sheet_metal.export_bend_table_csv().expect("bend table csv").1;
-        assert!(csv.starts_with("Bend,Feature,Direction") && csv.contains("B1") && csv.contains("B4"));
-        let svg = app.eng.sheet_metal.export_svg().expect("flat pattern svg").1;
-        assert!(svg.contains("id=\"outer-contour\"") && svg.contains("id=\"bend-table\"") && svg.contains("FLAT BLANK:"));
-
-        // 3. Fold watertight 3D Sheet Metal B-Rep directly into StudioDoc
-        let (sm_id, fmsg) = app.eng.sheet_metal.fold_into_doc(&mut app.doc).expect("fold 3D BRep");
-        assert!(fmsg.contains("Folded watertight") && app.doc.bodies.iter().any(|b| b.id == sm_id));
-
-        // 4. Real-Part Multi-Quantity 2D True-Shape Nesting of the actual unfolded blank!
-        app.eng.sheet_metal.nest_use_current_part = true;
-        app.eng.sheet_metal.nest_qty = 3;
-        let nmsg = app.eng.sheet_metal.run_nesting();
-        assert!(nmsg.contains("Nested 3/3 blanks"), "Expected 3/3 real unfolded blanks placed, got {nmsg}");
-        let nest_dxf = app.eng.sheet_metal.export_dxf().expect("nested dxf").1;
-        assert!(nest_dxf.contains("PART_CONTOURS") && nest_dxf.contains("Blank_1") && nest_dxf.contains("Blank_3"));
-
-        // 5. Headless egui pass across Sheet Metal Inspector & all 3 tabs of the 2D Viewer (Flat, Nested, Bend Table)
-        app.eng.sheet_metal.preview_open = true;
-        let ctx = egui::Context::default();
-        install_studio_fonts(&ctx);
-        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
-        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
-        for tab in [Sheet2DTab::FlatPattern, Sheet2DTab::NestedSheet, Sheet2DTab::BendTable] {
-            app.eng.sheet_metal.active_2d_tab = tab;
-            app.eng.sheet_metal.show_nesting_tab = tab == Sheet2DTab::NestedSheet;
-            let input = egui::RawInput {
-                screen_rect: Some(vp_rect),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| {
-                let c = ui.ctx().clone();
-                app.show_inspector(&c);
-                app.show_engineering_windows(&c);
-            });
-            assert!(!out.shapes.is_empty(), "Sheet Metal 2D tab {tab:?} must emit shapes cleanly");
-            out.textures_delta.clear();
-        }
-    }
-
-    #[test]
-    fn aetherproj_v4_full_multi_workbench_persistence_roundtrip_and_body_id_preservation() {
-        use crate::project_io::{decode_project_bytes, encode_project_v4_bytes};
-        use crate::workbenches::{
-            ActiveWorkbench, LengthUnit, SceneMateKind, SheetCutoutKind,
-        };
-
-        // 1. Build multi-body scene with non-sequential Body IDs [id1, id3] by deleting middle Body id2
-        let mut app = StudioApp::new_headless();
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":1.0,"x":0,"y":0,"z":0}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":1.0,"d":1.0,"h":1.0,"x":8.0,"y":0,"z":0}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":2.0,"d":2.0,"h":1.0,"x":4.0,"y":2.0,"z":3.5}"#, false));
-        let id1 = app.doc.bodies[0].id;
-        let id2 = app.doc.bodies[1].id;
-        let id3 = app.doc.bodies[2].id;
-        assert!(app.exec_cmd(&format!(r#"{{"op":"delete","id":{id2}}}"#), false));
-        let orig_ids: Vec<u64> = app.doc.bodies.iter().map(|b| b.id).collect();
-        assert_eq!(orig_ids, vec![id1, id3], "Surviving bodies must have non-sequential IDs [{id1}, {id3}]");
-
-        // 2. Configure Assembly: Ground id1 + Coincident & Driven Concentric mates (id1 <-> id3) + Explode + BOM
-        app.eng.assembly.toggle_ground(id1);
-        app.eng.assembly.draft_mate_kind = SceneMateKind::Coincident;
-        app.eng.assembly.draft_mate_axis = 2;
-        app.eng.assembly.draft_mate_offset = 0.0;
-        app.eng.assembly.add_scene_mate(id1, id3).unwrap();
-        app.eng.assembly.draft_mate_kind = SceneMateKind::Concentric;
-        app.eng.assembly.draft_mate_axis = 2;
-        app.eng.assembly.draft_mate_driven = true;
-        app.eng.assembly.drive_angle_deg = 30.0;
-        app.eng.assembly.add_scene_mate(id1, id3).unwrap();
-        app.eng.assembly.explode_factor = 0.45;
-        app.eng.assembly.explode_scale = 2.0;
-        app.eng.assembly.show_explode_trails = false;
-        app.eng.assembly.bom_material_idx = 2;
-        let asm_msg = app.eng.assembly.solve_scene_assembly(&app.doc);
-        assert!(asm_msg.contains("converged"), "asm_msg={asm_msg}");
-        let orig_cap_tf = app.eng.assembly.scene_poses[&id3];
-
-        // 3. Configure Sheet Metal: Non-default Gauge Preset #2 + Z-Jog Bracket Flange/Cutout Tree + Multi-Qty Nesting
-        app.eng.sheet_metal.apply_gauge_preset(2);
-        let orig_sm_thick = app.eng.sheet_metal.thickness;
-        app.eng.sheet_metal.load_preset_z_jog_bracket();
-        app.eng.sheet_metal.add_cutout_node(SheetCutoutKind::RectWindow);
-        app.eng.sheet_metal.nest_qty = 5;
-        app.eng.sheet_metal.kerf_mm = 0.35;
-        app.eng.sheet_metal.sheet_w = 500.0;
-        app.eng.sheet_metal.nest_use_current_part = true;
-        let orig_flanges = app.eng.sheet_metal.flange_tree.len();
-        let orig_cutouts = app.eng.sheet_metal.cutout_tree.len();
-
-        // 4. Set Active Workbench & Units, then Encode `.aetherproj` v4 + Verify CRC Tamper Rejection
-        app.set_workbench(ActiveWorkbench::SheetMetal);
-        app.eng.unit = LengthUnit::Inch;
-        let bytes = encode_project_v4_bytes(
-            &app.doc,
-            &app.cam,
-            &app.named_views,
-            &app.eng.formulas.rows,
-            Some(&app.eng),
-        )
-        .expect("encode .aetherproj v4");
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 4, "Must emit VERSION_V4");
-
-        let mut tampered = bytes.clone();
-        let idx = tampered.len() - 12;
-        tampered[idx] ^= 0x5A;
-        assert!(decode_project_bytes(&tampered).is_err(), "CRC-32 must reject tampered v4 workbench payload");
-
-        // 5. Reload into a brand-new StudioApp and Verify 100% Full Engineering Workspace Restoration
-        let mut reloaded = StudioApp::new_headless();
-        let load_msg = reloaded
-            .load_project_bytes("V4Workspace", &bytes)
-            .expect("decode .aetherproj v4");
-        assert!(load_msg.contains("v4 project") && load_msg.contains("all workbenches"), "load_msg={load_msg}");
-
-        // Exact non-sequential Body IDs [id1, id3] preserved!
-        let new_ids: Vec<u64> = reloaded.doc.bodies.iter().map(|b| b.id).collect();
-        assert_eq!(new_ids, vec![id1, id3], "v4 reload must preserve exact non-sequential Body IDs");
-        assert_eq!(reloaded.eng.workbench, ActiveWorkbench::SheetMetal);
-        assert_eq!(reloaded.ribbon_tab, RibbonTab::SheetMetal);
-        assert_eq!(reloaded.eng.unit, LengthUnit::Inch);
-
-        // Assembly auto re-solved with exact poses & grounded ID id1!
-        assert!(reloaded.eng.assembly.is_grounded(id1));
-        assert_eq!(reloaded.eng.assembly.scene_mates.len(), 2);
-        assert!((reloaded.eng.assembly.drive_angle_deg - 30.0).abs() < 1e-9);
-        assert!((reloaded.eng.assembly.explode_factor - 0.45).abs() < 1e-9);
-        assert!(!reloaded.eng.assembly.show_explode_trails);
-        assert_eq!(reloaded.eng.assembly.bom_material_idx, 2);
-        let reloaded_tf = reloaded.eng.assembly.scene_poses[&id3];
-        let p_orig = orig_cap_tf.transform_point(DVec3::new(4.0, 2.0, 3.5));
-        let p_new = reloaded_tf.transform_point(DVec3::new(4.0, 2.0, 3.5));
-        assert!((p_orig - p_new).length() < 1e-4, "Reloaded SE(3) assembly pose must match saved pose");
-
-        // Sheet Metal Gauge + Z-Jog Flange/Cutout Tree + Nesting Params preserved & unfold cleanly
-        assert_eq!(reloaded.eng.sheet_metal.gauge_idx, 2);
-        assert!((reloaded.eng.sheet_metal.thickness - orig_sm_thick).abs() < 1e-6);
-        assert!(reloaded.eng.sheet_metal.use_flange_tree);
-        assert_eq!(reloaded.eng.sheet_metal.flange_tree.len(), orig_flanges);
-        assert_eq!(reloaded.eng.sheet_metal.cutout_tree.len(), orig_cutouts);
-        assert_eq!(reloaded.eng.sheet_metal.nest_qty, 5);
-        assert!((reloaded.eng.sheet_metal.kerf_mm - 0.35).abs() < 1e-9);
-        let sm_msg = reloaded.eng.sheet_metal.unfold_now().expect("reloaded unfold");
-        assert!(sm_msg.contains("Unfolded"));
-
-        // Creating a new body after v4 reload gets ID > id3 (no ID collision!)
-        assert!(reloaded.exec_cmd(r#"{"op":"create_box","w":1.0,"d":1.0,"h":1.0,"x":0,"y":0,"z":5}"#, false));
-        let newest_id = reloaded.doc.bodies.last().unwrap().id;
-        assert!(newest_id > id3, "next_id must stay above max restored ID ({id3}), got {newest_id}");
-    }
-
-    #[test]
     fn class_a_surfacing_continuity_analyzer_cross_body_match_fairing_isophotes_and_xnurbs_upgrade() {
         use crate::document::BodyKind;
-        use crate::project_io::encode_project_v4_bytes;
+        use crate::project_io::encode_project;
         use crate::workbenches::{ActiveWorkbench, SeamCombMetric};
         use kernel_class_a::Continuity;
 
@@ -7029,14 +4934,7 @@ mod tests {
         assert!(k_leg.title.contains("Gaussian") && k_leg.badge.as_ref().unwrap().0.contains("2.50"));
 
         // Verify Class-A diagnostics persist cleanly across .aetherproj v4 save/load
-        let v4_bytes = encode_project_v4_bytes(
-            &app.doc,
-            &app.cam,
-            &app.named_views,
-            &app.eng.formulas.rows,
-            Some(&app.eng),
-        )
-        .expect("encode v4 with Class-A diagnostics");
+        let v4_bytes = encode_project(&app.doc, &app.cam, &app.named_views, &app.eng);
         let mut reloaded = StudioApp::new_headless();
         reloaded.load_project_bytes("ClassAV4", &v4_bytes).expect("reload v4");
         assert!((reloaded.eng.class_a.zebra_freq - 24.0).abs() < 1e-5);
@@ -7059,7 +4957,7 @@ mod tests {
             };
             let mut out = ctx.run_ui(input, |ui| {
                 let c = ui.ctx().clone();
-                app.show_solidcraft_ribbon(&c);
+                app.show_ribbon(&c);
                 app.show_inspector(&c);
             });
             assert!(!out.shapes.is_empty(), "Class-A UI pass must emit shapes cleanly");
@@ -7075,189 +4973,6 @@ mod tests {
             app.show_inspector(&c);
         });
         assert!(!out.shapes.is_empty(), "Inspect cockpit with Class-A diagnostics must emit shapes cleanly");
-        out.textures_delta.clear();
-    }
-
-    #[test]
-    fn parametric_assemblies_gear_rack_pinion_limits_collision_stop_sub_assemblies_and_step_ap242() {
-        use crate::project_io::encode_project_v4_bytes;
-        use crate::workbenches::{ActiveWorkbench, SceneMateKind};
-        use kernel_assembly::import_assembly_step;
-
-        // 1. Gear-Ratio Coupled Real-Scene Assembly + Joint Limits + Inline Suppression
-        let mut app = StudioApp::new_headless();
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":1.0,"d":1.0,"h":0.5,"x":0,"y":0,"z":0}"#, false));
-        let shaft_a = app.doc.bodies.last().unwrap().id;
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":1.0,"d":1.0,"h":0.5,"x":4.0,"y":0,"z":0}"#, false));
-        let shaft_b = app.doc.bodies.last().unwrap().id;
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":1.6,"d":1.6,"h":0.6,"x":0,"y":0,"z":1.5}"#, false));
-        let gear_a = app.doc.bodies.last().unwrap().id;
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":1.6,"d":1.6,"h":0.6,"x":4.0,"y":0,"z":1.5}"#, false));
-        let gear_b = app.doc.bodies.last().unwrap().id;
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":2.0,"d":0.6,"h":0.6,"x":0.0,"y":3.5,"z":0.5}"#, false));
-        let rack = app.doc.bodies.last().unwrap().id;
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":0.5,"d":0.5,"h":0.5,"x":0.0,"y":3.5,"z":1.4}"#, false));
-        let indicator = app.doc.bodies.last().unwrap().id;
-
-        // Assign distinct custom colors & put Rack + Indicator into a rigid Sub-Assembly group!
-        assert!(app.exec_cmd(&format!(r#"{{"op":"set_color","id":{rack},"r":0.92,"g":0.42,"b":0.16}}"#), false));
-        app.doc.bodies.iter_mut().find(|b| b.id == rack).unwrap().group = Some("Rack_SubAsm".into());
-        app.doc.bodies.iter_mut().find(|b| b.id == indicator).unwrap().group = Some("Rack_SubAsm".into());
-
-        app.set_workbench(ActiveWorkbench::Assembly);
-        app.eng.assembly.toggle_ground(shaft_a);
-        app.eng.assembly.toggle_ground(shaft_b);
-        app.eng.assembly.rigid_sub_assemblies = true;
-
-        // Seat & drive Gear A around Shaft A with ±60° joint limit
-        app.eng.assembly.draft_mate_kind = SceneMateKind::Coincident;
-        app.eng.assembly.draft_mate_axis = 2;
-        app.eng.assembly.add_scene_mate(shaft_a, gear_a).unwrap();
-        app.eng.assembly.draft_mate_kind = SceneMateKind::Concentric;
-        app.eng.assembly.draft_mate_driven = true;
-        app.eng.assembly.draft_mate_limit_enabled = true;
-        app.eng.assembly.draft_mate_limit_min = -60.0;
-        app.eng.assembly.draft_mate_limit_max = 60.0;
-        app.eng.assembly.add_scene_mate(shaft_a, gear_a).unwrap();
-
-        // Seat Gear B on Shaft B & couple to Gear A with exact Gear Ratio -2.0
-        app.eng.assembly.draft_mate_driven = false;
-        app.eng.assembly.draft_mate_limit_enabled = false;
-        app.eng.assembly.draft_mate_kind = SceneMateKind::Coincident;
-        app.eng.assembly.add_scene_mate(shaft_b, gear_b).unwrap();
-        app.eng.assembly.draft_mate_kind = SceneMateKind::Concentric;
-        app.eng.assembly.add_scene_mate(shaft_b, gear_b).unwrap();
-        app.eng.assembly.draft_mate_kind = SceneMateKind::Gear;
-        app.eng.assembly.draft_mate_ratio = -2.0;
-        let gear_mate_id = app.eng.assembly.add_scene_mate(gear_a, gear_b).unwrap();
-
-        // Couple Rack to Gear A via Rack-and-Pinion (pitch radius R = 1.0)
-        app.eng.assembly.draft_mate_kind = SceneMateKind::RackPinion;
-        app.eng.assembly.draft_mate_ratio = 1.0;
-        app.eng.assembly.add_scene_mate(gear_a, rack).unwrap();
-
-        // Drive Gear A to 30° -> Gear B must counter-rotate to -60°, Rack & rigid Indicator must shift +π/6!
-        app.eng.assembly.drive_angle_deg = 30.0;
-        let msg = app.eng.assembly.solve_scene_assembly(&app.doc);
-        assert!(msg.contains("converged"), "Multi-coupling assembly must converge: {msg}");
-        let ga_tf = app.eng.assembly.scene_poses[&gear_a];
-        let gb_tf = app.eng.assembly.scene_poses[&gear_b];
-        let rk_tf = app.eng.assembly.scene_poses[&rack];
-        let ind_tf = app.eng.assembly.scene_poses[&indicator];
-
-        let ang_of = |tf: kernel_assembly::RigidTransform| -> f64 {
-            let rx = tf.transform_dir(DVec3::X);
-            rx.y.atan2(rx.x).to_degrees()
-        };
-        assert!((ang_of(ga_tf) - 30.0).abs() < 1e-2, "Gear A must be at +30°, got {}", ang_of(ga_tf));
-        assert!((ang_of(gb_tf) - (-60.0)).abs() < 1e-2, "Gear B must be at -60° (ratio -2), got {}", ang_of(gb_tf));
-        let expected_dx = 1.0 * 30.0_f64.to_radians();
-        assert!((rk_tf.translation.x - expected_dx).abs() < 1e-3, "Rack Δx={:.4} != {expected_dx:.4}", rk_tf.translation.x);
-        assert!(
-            (ind_tf.translation.x - rk_tf.translation.x).abs() < 1e-3,
-            "Rigid Sub-Assembly follower Indicator must translate identically with Rack"
-        );
-
-        // Verify ±60° Revolute Joint Limit clamps drive_angle_deg = 95° strictly to 60°!
-        app.eng.assembly.drive_angle_deg = 95.0;
-        let _ = app.eng.assembly.solve_scene_assembly(&app.doc);
-        assert!((ang_of(app.eng.assembly.scene_poses[&gear_a]) - 60.0).abs() < 1e-2, "Driven joint must clamp at +60° limit");
-
-        // Verify Suppressing the Gear mate leaves it disabled in state
-        assert_eq!(app.eng.assembly.toggle_mate_enabled(gear_mate_id), Some(false));
-        let _ = app.eng.assembly.solve_scene_assembly(&app.doc);
-        assert_eq!(app.eng.assembly.toggle_mate_enabled(gear_mate_id), Some(true));
-
-        // 2. STEP AP242 Nested Sub-Assembly Hierarchy + RGB Color Roundtrip & BOM Sub-Assembly CSV
-        let (_, step_txt) = app.eng.assembly.export_step().expect("STEP AP242 export");
-        assert!(step_txt.contains("COLOUR_RGB") && step_txt.contains("Rack_SubAsm"));
-        let imp = import_assembly_step(&step_txt).expect("STEP AP242 import");
-        assert!(
-            imp.occurrences.iter().any(|o| o.sub_assembly.as_deref() == Some("Rack_SubAsm")),
-            "Imported STEP AP242 must preserve Rack_SubAsm nested hierarchy"
-        );
-        let bom_csv = app.eng.assembly.export_bom_csv();
-        assert!(bom_csv.contains("Sub-Assembly") && bom_csv.contains("Rack_SubAsm"));
-
-        // 3. Live Kinematic Playback with BVH Collision-Stop Protection!
-        let mut stop_app = StudioApp::new_headless();
-        assert!(stop_app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
-        assert!(stop_app.exec_cmd(r#"{"op":"create_box","w":0.8,"d":0.8,"h":0.5,"x":0,"y":0,"z":0}"#, false));
-        let pivot = stop_app.doc.bodies.last().unwrap().id;
-        // Swing arm centered at (0,0) with long span along X (length 4.0) rotating around Z
-        assert!(stop_app.exec_cmd(r#"{"op":"create_box","w":4.4,"d":0.5,"h":0.5,"x":0,"y":0,"z":0.5}"#, false));
-        let arm = stop_app.doc.bodies.last().unwrap().id;
-        // Stationary obstacle post positioned in the sweep path at (+1.5, +1.5, 0.5) (clear at θ=0°, hit near θ=45°!)
-        assert!(stop_app.exec_cmd(r#"{"op":"create_box","w":0.7,"d":0.7,"h":1.2,"x":1.5,"y":1.5,"z":0.2}"#, false));
-        let post = stop_app.doc.bodies.last().unwrap().id;
-
-        stop_app.eng.assembly.toggle_ground(pivot);
-        stop_app.eng.assembly.toggle_ground(post);
-        stop_app.eng.assembly.draft_mate_kind = SceneMateKind::Coincident;
-        stop_app.eng.assembly.draft_mate_axis = 2;
-        stop_app.eng.assembly.add_scene_mate(pivot, arm).unwrap();
-        stop_app.eng.assembly.draft_mate_kind = SceneMateKind::Concentric;
-        stop_app.eng.assembly.draft_mate_driven = true;
-        stop_app.eng.assembly.add_scene_mate(pivot, arm).unwrap();
-
-        stop_app.eng.assembly.drive_angle_deg = 0.0;
-        let _ = stop_app.eng.assembly.solve_scene_assembly(&stop_app.doc);
-        assert!(!stop_app.eng.assembly.is_body_colliding(arm), "Arm must start collision-free at θ=0°");
-
-        stop_app.eng.assembly.anim_playing = true;
-        stop_app.eng.assembly.stop_on_collision = true;
-        stop_app.eng.assembly.anim_speed_deg_s = 100.0;
-        stop_app.eng.assembly.anim_min_deg = 0.0;
-        stop_app.eng.assembly.anim_max_deg = 90.0;
-        let mut stop_msg = None;
-        for _ in 0..30 {
-            if let Some(m) = stop_app.eng.assembly.step_kinematic_animation(&stop_app.doc, 0.05) {
-                stop_msg = Some(m);
-                break;
-            }
-        }
-        assert!(
-            stop_app.eng.assembly.collision_stopped && !stop_app.eng.assembly.anim_playing,
-            "BVH Collision-Stop must halt kinematic playback before penetrating obstacle; msg={stop_msg:?}"
-        );
-        assert!(stop_app.eng.assembly.drive_angle_deg > 10.0 && stop_app.eng.assembly.drive_angle_deg < 60.0);
-
-        // 4. .aetherproj v4 Roundtrip Preserves Gear/RackPinion/Limits/Suppression & Kinematic Config
-        let _ = app.eng.assembly.toggle_mate_enabled(gear_mate_id); // save suppressed state too
-        let bytes = encode_project_v4_bytes(
-            &app.doc,
-            &app.cam,
-            &app.named_views,
-            &app.eng.formulas.rows,
-            Some(&app.eng),
-        )
-        .expect("encode v4 assembly");
-        let mut reloaded = StudioApp::new_headless();
-        reloaded.load_project_bytes("AsmV4", &bytes).expect("reload v4 assembly");
-        assert!(reloaded.eng.assembly.rigid_sub_assemblies);
-        assert!(reloaded.eng.assembly.scene_mates.iter().any(|m| m.kind == SceneMateKind::Gear && !m.enabled && (m.ratio - (-2.0)).abs() < 1e-6));
-        assert!(reloaded.eng.assembly.scene_mates.iter().any(|m| m.kind == SceneMateKind::RackPinion && (m.ratio - 1.0).abs() < 1e-6));
-        assert!(reloaded.eng.assembly.scene_mates.iter().any(|m| m.limit_enabled && (m.limit_max - 60.0).abs() < 1e-6));
-
-        // 5. Headless egui pass across Assembly Ribbon, Inline Mate Editor & BOM Table with Sub-Asm column
-        app.eng.assembly.editing_mate_id = Some(gear_mate_id);
-        app.eng.assembly.bom_open = true;
-        let ctx = egui::Context::default();
-        install_studio_fonts(&ctx);
-        apply_studio_preset(&ctx, ThemePreset::DarkSlate);
-        let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
-        let input = egui::RawInput {
-            screen_rect: Some(vp_rect),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            let c = ui.ctx().clone();
-            app.show_solidcraft_ribbon(&c);
-            app.show_inspector(&c);
-            app.show_engineering_windows(&c);
-        });
-        assert!(!out.shapes.is_empty(), "Upgraded Assembly Inspector, Ribbon & BOM must emit shapes cleanly");
         out.textures_delta.clear();
     }
 
@@ -7352,8 +5067,8 @@ mod tests {
             };
             let mut out = ctx.run_ui(input.clone(), |ui| {
                 let c = ui.ctx().clone();
-                app.show_solidcraft_app_bar(&c);
-                app.show_solidcraft_ribbon(&c);
+                app.show_app_bar(&c);
+                app.show_ribbon(&c);
                 app.show_history_timeline_bar(&c);
                 app.show_outliner(&c);
                 app.show_inspector(&c);
@@ -7394,7 +5109,7 @@ mod tests {
             app.select_ribbon_tab(tab);
             let mut out = ctx.run_ui(narrow.clone(), |ui| {
                 let c = ui.ctx().clone();
-                app.show_solidcraft_ribbon(&c);
+                app.show_ribbon(&c);
                 app.show_outliner(&c);
             });
             assert!(!out.shapes.is_empty(), "Narrow RibbonTab::{tab:?} + empty Outliner must emit shapes");
@@ -7403,10 +5118,10 @@ mod tests {
     }
 
     #[test]
-    fn milestone13_persistent_tnp_survives_topology_shifts_and_multi_variant_design_configurations_table() {
+    fn formulas_steps_and_design_table() {
         use crate::configs::{BatchExportFormat, ConfigurationTableState};
-        use crate::features::FeatureRecipe;
-        use crate::project_io::encode_project_v4_bytes;
+        use crate::features::{FeatureRecipe, FeatureStatus, ParametricFeature};
+        use crate::project_io::encode_project;
 
         let mut app = StudioApp::new_headless();
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
@@ -7418,90 +5133,54 @@ mod tests {
         app.doc.features[0].bindings.insert("d".into(), "base_d * 0.16".into());
         app.doc.features[0].bindings.insert("h".into(), "wall_t * 1.5".into());
 
-        // Find the top +X edge (z=3, x=3) and top +Z face on the Box
-        let (top_edge_idx, top_face_idx) = match &app.doc.bodies[0].kind {
-            BodyKind::SolidBRep { brep, solid } => {
-                let edges = brep.extract_edges(*solid);
-                let ei = edges
-                    .iter()
-                    .position(|e| {
-                        let m = (e.start + e.end) * 0.5;
-                        m.z > 2.5 && m.x > 2.5
-                    })
-                    .expect("top +X edge");
-                let fi = brep
-                    .solids
-                    .get(*solid)
-                    .unwrap()
-                    .faces
-                    .iter()
-                    .position(|&fid| brep.faces.get(fid).unwrap().normal.z > 0.9)
-                    .expect("top +Z face");
-                (ei, fi)
-            }
-            _ => panic!("expected SolidBRep"),
+        assert!(app.exec_cmd(&format!(r#"{{"op":"translate","ids":[{box_id}],"dx":10,"dy":0,"dz":0}}"#), false));
+        assert!(app.exec_cmd(&format!(r#"{{"op":"scale","ids":[{box_id}],"sx":1,"sy":1,"sz":0.5}}"#), false));
+        let size = |a: &StudioApp| a.doc.bodies[0].cache.aabb_max - a.doc.bodies[0].cache.aabb_min;
+        let near = |a: DVec3, x: f64, y: f64, z: f64| (a - DVec3::new(x, y, z)).length() < 1e-9;
+        assert_eq!(app.rebuild_parametric_features(), (3, 0));
+        assert!(near(size(&app), 6.0, 4.0, 1.5), "{:?}", size(&app));
+
+        // 2. A changed formula or number runs all later steps again
+        let set = |a: &mut StudioApp, name: &str, expr: &str| {
+            a.eng.formulas.rows.iter_mut().find(|r| r.name == name).unwrap().expr = expr.into();
+            a.eng.formulas.recompute();
         };
+        set(&mut app, "base_w", "60");
+        assert_eq!(app.rebuild_parametric_features(), (3, 0));
+        assert!(near(size(&app), 9.0, 4.0, 1.5), "{:?}", size(&app));
+        set(&mut app, "base_w", "40");
+        app.doc.features[2].recipe.set_number("sz", 2.0);
+        assert_eq!(app.rebuild_parametric_features(), (3, 0));
+        assert!(near(size(&app), 6.0, 4.0, 6.0), "{:?}", size(&app));
 
-        // Apply Fillet on top +X edge & Shell opening the top +Z face -> auto-captures PersistentEdgeRef & PersistentFaceRef!
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"fillet_edges","id":{box_id},"edges":[{top_edge_idx}],"radius":0.35,"segments":8}}"#),
-            false
-        ));
-        assert_eq!(app.doc.features[1].edge_refs.len(), 1, "Fillet must capture PersistentEdgeRef");
-
-        // Re-locate top +Z face index after fillet
-        let top_face_after_fillet = match &app.doc.bodies[0].kind {
-            BodyKind::SolidBRep { brep, solid } => brep
-                .solids
-                .get(*solid)
-                .unwrap()
-                .faces
-                .iter()
-                .position(|&fid| brep.faces.get(fid).unwrap().normal.z > 0.9)
-                .expect("top +Z face after fillet"),
-            _ => panic!("expected SolidBRep"),
-        };
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"shell","id":{box_id},"face_indices":[{top_face_after_fillet}],"thickness":0.25}}"#),
-            false
-        ));
-        assert_eq!(app.doc.features[2].face_refs.len(), 1, "Shell must capture PersistentFaceRef");
-        assert_eq!(app.doc.features[2].face_refs[0].semantic_label, "max_z");
-
-        // 2. Deliberately shift/corrupt raw fallback indices to prove Persistent TNP ignores stale array indices!
-        let wrong_edge = if top_edge_idx == 0 { 1 } else { 0 };
-        let wrong_face = if top_face_after_fillet == 0 { 1 } else { 0 };
-        if let FeatureRecipe::FilletEdges { edges, .. } = &mut app.doc.features[1].recipe {
-            *edges = vec![wrong_edge];
-        }
-        if let FeatureRecipe::Shell { face_indices, .. } = &mut app.doc.features[2].recipe {
-            *face_indices = vec![wrong_face];
-        }
-        app.doc.features[1].edge_refs[0].fallback_index = wrong_edge;
-        app.doc.features[2].face_refs[0].fallback_index = wrong_face;
-        // Also invalidate origin tags to prove scale-invariant Semantic+Geometric resolution works across fresh upstream regens
-        app.doc.features[1].edge_refs[0].face_a.origin_tag = kernel_brep::PersistentTag(888_001);
-        app.doc.features[1].edge_refs[0].face_b.origin_tag = kernel_brep::PersistentTag(888_002);
-        app.doc.features[2].face_refs[0].origin_tag = kernel_brep::PersistentTag(888_003);
-        let _ = top_face_idx;
-
-        let (ok, err) = app.rebuild_parametric_features();
-        assert_eq!((ok, err), (3, 0), "Persistent TNP must cleanly resolve shifted indices with zero errors");
-        assert!(app.doc.features[1].tnp_summary.has_rebound(), "Fillet TNP must report rebind");
-        assert!(app.doc.features[2].tnp_summary.has_rebound(), "Shell TNP must report rebind");
-        assert_eq!(app.doc.features[1].tnp_summary.unresolved, 0);
-        assert_eq!(app.doc.features[2].tnp_summary.unresolved, 0);
+        // Steps are switched off and on, rolled back, and do not take others down with them.
+        let last = app.doc.features[2].id;
+        app.doc.toggle_suppress_feature(last, &app.eng.formulas).unwrap();
+        assert_eq!(app.doc.features[2].status, FeatureStatus::Suppressed);
+        assert!(near(size(&app), 6.0, 4.0, 3.0));
+        app.run_action("undo");
+        assert!(!app.doc.features[2].suppressed && near(size(&app), 6.0, 4.0, 6.0));
+        assert_eq!(app.doc.set_rollback_limit(Some(1), &app.eng.formulas), (1, 0));
+        assert_eq!(app.doc.features[1].status, FeatureStatus::RolledBack);
+        assert!(app.doc.bodies[0].cache.aabb_max.x < 4.0);
+        assert_eq!(app.doc.set_rollback_limit(None, &app.eng.formulas), (3, 0));
+        let mut broken = ParametricFeature::new(FeatureRecipe::Command(r#"{"op":"offset_curve","id":999,"distance":1}"#.into()));
+        broken.id = 999;
+        app.doc.features.push(broken);
+        assert_eq!(app.rebuild_parametric_features(), (3, 1));
+        assert!(app.doc.features[3].status.is_error() && near(size(&app), 6.0, 4.0, 6.0));
+        assert_eq!(app.doc.delete_feature(999, &app.eng.formulas), Some((3, 0)));
 
         // 3. Multi-Variant Design Configurations / Part Family Table (Compact / Default / Heavy-Duty + Suppression)
         let gen_msg = app
             .eng
             .configs
-            .generate_three_size_family(&app.doc, &app.eng.formulas);
+            .generate_three_size_family(&app.eng.formulas);
         assert!(gen_msg.contains("Generated"), "msg={gen_msg}");
         assert_eq!(app.eng.configs.configs.len(), 3);
 
-        // Suppress Shell feature #3 in Compact variant so Compact stays solid while Heavy-Duty stays hollowed!
-        let shell_feat_id = app.doc.features[2].id;
+        // The last step is off in one of them
+        let last_step = app.doc.features[2].id;
         let compact_id = app.eng.configs.configs.iter().find(|c| c.name == "Compact").unwrap().id;
         let default_id = app.eng.configs.configs.iter().find(|c| c.name == "Default").unwrap().id;
         let heavy_id = app.eng.configs.configs.iter().find(|c| c.name == "Heavy-Duty").unwrap().id;
@@ -7512,7 +5191,7 @@ mod tests {
             .find(|c| c.id == compact_id)
             .unwrap()
             .suppressed_features
-            .insert(shell_feat_id, true);
+            .insert(last_step, true);
 
         app.evaluate_all_configurations();
         let c_compact = app.eng.configs.configs.iter().find(|c| c.id == compact_id).unwrap();
@@ -7531,7 +5210,7 @@ mod tests {
         // Switching to Heavy-Duty activates its part number and rebuilds cleanly
         app.activate_configuration(heavy_id);
         assert_eq!(app.eng.configs.active_id, heavy_id);
-        assert_eq!(app.eng.configs.active_part_number(), "AETH-100-HD");
+        assert_eq!(app.eng.configs.active_config().unwrap().part_number, "AETH-100-HD");
 
         // 4. Design Table CSV Export & Roundtrip Import
         let csv = app.eng.configs.export_csv(&app.eng.formulas, &app.doc.features);
@@ -7541,7 +5220,7 @@ mod tests {
         let imported = fresh_cfg.import_csv(&csv).expect("CSV import");
         assert_eq!(imported, 3);
         let imp_compact = fresh_cfg.configs.iter().find(|c| c.name == "Compact").unwrap();
-        assert_eq!(imp_compact.suppressed_features.get(&shell_feat_id), Some(&true));
+        assert_eq!(imp_compact.suppressed_features.get(&last_step), Some(&true));
 
         // 5. Batch Export All Configurations (STEP AP242 & Binary STL)
         let batch_dir = std::env::temp_dir().join("aether_m13_batch_configs_test");
@@ -7561,26 +5240,20 @@ mod tests {
         assert_eq!(app.eng.configs.active_id, heavy_id, "Batch export must restore active config");
         let _ = std::fs::remove_dir_all(&batch_dir);
 
-        // 6. .aetherproj v4 Roundtrip Preserves Feature TNP Refs + Design Configurations Table
-        let bytes = encode_project_v4_bytes(
-            &app.doc,
-            &app.cam,
-            &app.named_views,
-            &app.eng.formulas.rows,
-            Some(&app.eng),
-        )
-        .expect("encode v4 with TNP & Configs");
+        // 6. .aetherproj round trip keeps the steps and the Configurations Table
+        let bytes = encode_project(&app.doc, &app.cam, &app.named_views, &app.eng);
         let mut reloaded = StudioApp::new_headless();
         reloaded
-            .load_project_bytes("TnpConfigs", &bytes)
-            .expect("decode v4 with TNP & Configs");
+            .load_project_bytes("Configs", &bytes)
+            .expect("decode with the configurations");
         assert_eq!(reloaded.eng.configs.configs.len(), 3);
         assert_eq!(reloaded.eng.configs.active_id, heavy_id);
-        assert_eq!(reloaded.doc.features[1].edge_refs.len(), 1);
-        assert_eq!(reloaded.doc.features[2].face_refs.len(), 1);
-        assert_eq!(reloaded.doc.features[2].face_refs[0].semantic_label, "max_z");
+        assert_eq!(reloaded.doc.features[0].bindings, app.doc.features[0].bindings);
+        set(&mut reloaded, "base_d", "50");
+        assert_eq!(reloaded.rebuild_parametric_features(), (3, 0));
+        assert!((size(&reloaded).y - 8.0).abs() < 1e-9);
 
-        // 7. Headless egui pass across Design Table window, Browser Features Config switcher & TNP badges, Feature Editor TNP card
+        // 7. Headless egui pass across Design Table window, Browser Features Config switcher, Feature Editor
         app.ol_tab = OutlinerTab::Features;
         app.editing_feature_id = Some(app.doc.features[1].id);
         app.eng.configs.open = true;
@@ -7595,7 +5268,7 @@ mod tests {
             };
             let mut out = ctx.run_ui(input, |ui| {
                 let c = ui.ctx().clone();
-                app.show_solidcraft_ribbon(&c);
+                app.show_ribbon(&c);
                 app.show_outliner(&c);
                 app.show_inspector(&c);
                 app.show_engineering_windows(&c);
@@ -7618,7 +5291,7 @@ mod tests {
             .bodies
             .iter()
             .find(|b| !b.cache.edges_meta.is_empty() && !b.cache.faces_meta.is_empty())
-            .expect("starter B-Rep body")
+            .expect("an object with faces")
             .id;
         app.select_mode = SelectMode::Body;
         app.select_body(body_id, false);
@@ -7698,22 +5371,6 @@ mod tests {
             && matches!(m.kind, ModalKind::Rotate { axis: ModalAxis::Z, .. })));
         app.cancel_modal(true);
 
-        // 3. Picked Face -> PushPullFace handle; Picked Edge -> EdgeBevel direct drag handle
-        app.picked_face = Some(PickedFace::single(body_id, 0));
-        let f_handles = app.active_gizmo_handles();
-        assert_eq!(f_handles.len(), 1);
-        assert!(f_handles[0].is_push_pull());
-        app.picked_face = None;
-
-        app.picked_edges = Some(PickedEdges { body_id, edge_indices: vec![0] });
-        let e_handles = app.active_gizmo_handles();
-        assert_eq!(e_handles.len(), 1);
-        assert!(matches!(e_handles[0].kind, GizmoKind::EdgeBevel { .. }));
-        app.start_modal_from_gizmo_handle(&e_handles[0]);
-        assert!(matches!(app.modal.as_ref().map(|m| &m.kind), Some(ModalKind::Bevel { .. })));
-        app.cancel_modal(true);
-        app.picked_edges = None;
-
         // 4. 3D Object Snap Settings quantization & vertex snapping excluding moving body
         app.snap = SnapSettings::default();
         assert!((app.snap.quantize_linear(0.39, false) - 0.50).abs() < 1e-6);
@@ -7735,7 +5392,7 @@ mod tests {
         app.confirm_live_command();
         assert_eq!(app.doc.bodies.len(), before_cnt + 1);
         let box2 = app.doc.bodies.last().unwrap().clone();
-        let vtx_target = box2.cache.edges_meta[0].start;
+        let vtx_target = box2.cache.edges_meta[0].start();
         let (vtx_sp, _) = project_to_screen(vtx_target, &app.last_vp, rect).unwrap();
         let snapped = snap_3d_object_point(
             &app.doc,
@@ -7747,7 +5404,7 @@ mod tests {
             Some(body_id),
         )
         .expect("must snap to box2 vertex while excluding body 1");
-        assert_eq!(snapped.body_id, Some(box2.id));
+        assert!((snapped.pos - vtx_target).length() < 1e-9);
         assert_eq!(snapped.kind, crate::measure::MeasureSnapKind::Vertex);
         // While the next one follows the cursor:
         app.open_tool(CreateTool::Box);
@@ -7828,10 +5485,9 @@ mod tests {
             out_c.textures_delta.clear();
             app.open_popover = None;
 
-            // Pass D: Active Bevel Modal -> Quick Preset Chips in Command Assist + Live Modal Strip
+            // Pass D: Active Modal -> Quick Preset Chips in Command Assist + Live Modal Strip
             app.selected_ids = vec![body_id];
-            app.picked_edges = Some(PickedEdges { body_id, edge_indices: vec![0] });
-            app.start_modal_bevel();
+            app.start_modal_scale();
             let mut out_d = ctx.run_ui(input, |ui| {
                 let c = ui.ctx().clone();
                 let t = app.theme();
@@ -7842,7 +5498,6 @@ mod tests {
             assert!(!out_d.shapes.is_empty());
             out_d.textures_delta.clear();
             app.cancel_modal(true);
-            app.picked_edges = None;
 
             // Pass E: Generous & User-Resized Floating Side Panels (Browser Scene/Features/Assets + Inspector)
             app.inspector_pinned = true;
@@ -7859,7 +5514,7 @@ mod tests {
                     },
                     |ui| {
                         let c = ui.ctx().clone();
-                        app.show_solidcraft_app_bar(&c);
+                        app.show_app_bar(&c);
                         app.show_outliner(&c);
                         app.show_inspector(&c);
                     },
@@ -7954,16 +5609,16 @@ mod tests {
         app.cam.dist = 14.0;
         app.last_vp = app.cam.view_proj(rect.width() / rect.height());
 
-        // 1. Edge Mode (2): Full Window Marquee selects all 12 sharp edges -> batch Fillet succeeds!
+        // 1. Edge Mode (2): Full Window Marquee selects all 12 edges
         app.select_mode = SelectMode::Edge;
         app.apply_3d_marquee_selection(rect, Pos2::new(20.0, 20.0), Pos2::new(1260.0, 780.0), false);
         let pe = app.picked_edges.clone().expect("Window marquee must select edges in Edge mode");
         assert_eq!(pe.body_id, box_id);
-        assert_eq!(pe.edge_indices.len(), 12, "Full window marquee over box must pick all 12 sharp edges");
+        assert_eq!(pe.edge_indices.len(), 12, "Full window marquee over box must pick all 12 edges");
 
         // Tight Crossing (R->L) marquee over one specific edge midpoint selects >= 1 edge
         let edge0 = app.doc.bodies[0].cache.edges_meta[0].clone();
-        let (mid_sp, _) = project_to_screen((edge0.start + edge0.end) * 0.5, &app.last_vp, rect).unwrap();
+        let (mid_sp, _) = project_to_screen(edge0.middle(), &app.last_vp, rect).unwrap();
         app.apply_3d_marquee_selection(
             rect,
             Pos2::new(mid_sp.x + 12.0, mid_sp.y - 12.0),
@@ -7975,7 +5630,7 @@ mod tests {
 
         // Shift additive marquee merges additional edge(s)
         let edge1 = app.doc.bodies[0].cache.edges_meta[1].clone();
-        let (mid1, _) = project_to_screen((edge1.start + edge1.end) * 0.5, &app.last_vp, rect).unwrap();
+        let (mid1, _) = project_to_screen(edge1.middle(), &app.last_vp, rect).unwrap();
         app.apply_3d_marquee_selection(
             rect,
             Pos2::new(mid1.x + 12.0, mid1.y - 12.0),
@@ -7986,17 +5641,11 @@ mod tests {
         assert!(pe_merged.edge_indices.contains(&edge0.edge_index));
         assert!(pe_merged.edge_indices.contains(&edge1.edge_index));
 
-        // Batch fillet the marquee-selected edges via ModalKind::Bevel
-        app.start_modal_bevel();
-        if let Some(m) = &mut app.modal
-            && let ModalKind::Bevel { value, .. } = &mut m.kind
-        {
-            *value = 0.20;
-        }
-        app.confirm_modal();
-        assert!(!app.toast_err, "Batch fillet of marquee-selected edges failed: {}", app.toast);
+        // They become curves.
+        app.run_action("extract_edge_curve");
+        assert!(!app.toast_err, "{}", app.toast);
 
-        // 2. Face Mode (3): Window marquee selects multiple faces into PickedFace + multi-face Shell!
+        // 2. Face Mode (3): Window marquee selects multiple faces into PickedFace
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
         assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":3.0,"x":0,"y":0,"z":0}"#, true));
         let box2_id = app.doc.bodies.last().unwrap().id;
@@ -8008,16 +5657,6 @@ mod tests {
         let pf = app.picked_face.clone().expect("Window marquee must select faces in Face mode");
         assert_eq!(pf.body_id, box2_id);
         assert_eq!(pf.len(), 6, "Full window marquee over box must capture all 6 planar faces");
-
-        // Keep 2 faces (top + side) and run multi-face Shell via ModalKind::Shell!
-        app.picked_face = PickedFace::from_indices(box2_id, vec![1, 2]);
-        app.start_modal_shell();
-        assert!(matches!(
-            app.modal.as_ref().map(|m| &m.kind),
-            Some(ModalKind::Shell { face_indices, .. }) if face_indices.len() == 2
-        ));
-        app.confirm_modal();
-        assert!(!app.toast_err, "Multi-face shell failed: {}", app.toast);
 
         // 3. CV Mode (1): Marquee selects multiple NURBS Curve CVs + moves all of them together!
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
@@ -8052,570 +5691,9 @@ mod tests {
     }
 
     #[test]
-    fn milestone16_parametric_hole_wizard_tnp_fx_and_project_roundtrip() {
-        use crate::features::FeatureRecipe;
-        use crate::project_io::{decode_project_bytes, encode_project_bytes};
-
-        let mut app = StudioApp::new_headless();
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":5.0,"d":5.0,"h":2.0,"x":0,"y":0,"z":0}"#, true));
-        let box_id = app.doc.bodies.last().unwrap().id;
-
-        let solid_vol = |app: &StudioApp, id: u64| -> (f64, bool) {
-            let b = app.doc.bodies.iter().find(|x| x.id == id).unwrap();
-            let BodyKind::SolidBRep { brep, solid } = &b.kind else {
-                panic!("expected SolidBRep");
-            };
-            let rep = brep.validate_solid(*solid);
-            let vol: f64 = b
-                .cache
-                .triangles
-                .iter()
-                .map(|&[i0, i1, i2]| {
-                    let a = b.cache.positions[i0 as usize];
-                    let b_pt = b.cache.positions[i1 as usize];
-                    let c = b.cache.positions[i2 as usize];
-                    a.dot(b_pt.cross(c)) / 6.0
-                })
-                .sum::<f64>()
-                .abs();
-            (vol, rep.is_closed_manifold)
-        };
-
-        let (v0, closed0) = solid_vol(&app, box_id);
-        assert!(closed0 && (v0 - 50.0).abs() < 1e-3, "Initial box volume expected 50.0, got {v0}");
-
-        // Helper: pick the outer top (+Z, max centroid.z) planar face deterministically
-        let find_outer_top_face = |app: &StudioApp, id: u64| -> usize {
-            app.doc
-                .bodies
-                .iter()
-                .find(|x| x.id == id)
-                .unwrap()
-                .cache
-                .faces_meta
-                .iter()
-                .filter(|f| f.normal.z > 0.9)
-                .max_by(|a, b| a.centroid.z.total_cmp(&b.centroid.z))
-                .unwrap()
-                .face_index
-        };
-
-        // 1. Simple Blind Hole at center (u=0, v=0)
-        let top_fi = find_outer_top_face(&app, box_id);
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"hole_wizard","id":{box_id},"face_index":{top_fi},"hole_type":"simple","diameter":0.8,"depth":1.2,"through_all":false,"offset_u":0.0,"offset_v":0.0}}"#),
-            false,
-        ));
-        let (v1, closed1) = solid_vol(&app, box_id);
-        assert!(closed1, "Simple blind hole must leave a watertight closed manifold");
-        assert!(v1 < v0 - 0.4, "Simple blind hole must remove volume (v0={v0:.3}, v1={v1:.3})");
-
-        // 2. Counterbore Blind Hole at u=+1.4
-        let top_fi2 = find_outer_top_face(&app, box_id);
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"hole_wizard","id":{box_id},"face_index":{top_fi2},"hole_type":"counterbore","diameter":0.6,"depth":1.5,"through_all":false,"cbore_diameter":1.15,"cbore_depth":0.4,"offset_u":1.4,"offset_v":0.0}}"#),
-            false,
-        ));
-        let (v2, closed2) = solid_vol(&app, box_id);
-        assert!(closed2, "Counterbore hole must leave a watertight closed manifold");
-        assert!(v2 < v1 - 0.3, "Counterbore hole must remove volume (v1={v1:.3}, v2={v2:.3})");
-
-        // 3. Countersink Through-All Hole at u=-1.4
-        let top_fi3 = find_outer_top_face(&app, box_id);
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"hole_wizard","id":{box_id},"face_index":{top_fi3},"hole_type":"countersink","diameter":0.6,"depth":1.0,"through_all":true,"csink_diameter":1.2,"csink_angle_deg":90.0,"offset_u":-1.4,"offset_v":0.0}}"#),
-            false,
-        ));
-        let (v3, closed3) = solid_vol(&app, box_id);
-        assert!(closed3, "Through-all countersink hole must leave a watertight closed manifold");
-        assert!(v3 < v2 - 0.4, "Through-all countersink hole must remove volume (v2={v2:.3}, v3={v3:.3})");
-
-        // 4. Parametric fx Formula binding + Upstream Box Resize TNP Survival!
-        app.eng.formulas.rows.push(crate::workbenches::FormulaRow {
-            name: "hole_d".into(),
-            expr: "0.95".into(),
-        });
-        app.eng.formulas.recompute();
-        // Resize upstream box height 2.0 -> 2.8 and bind `diameter = hole_d` on first HoleWizard feature
-        for feat in &mut app.doc.features {
-            if let FeatureRecipe::CreateBox { h, .. } = &mut feat.recipe {
-                *h = 2.8;
-            }
-            if matches!(feat.recipe, FeatureRecipe::HoleWizard { ref hole_type, .. } if hole_type == "simple") {
-                assert!(!feat.face_refs.is_empty(), "HoleWizard must capture PersistentFaceRef TNP");
-                feat.bindings.insert("diameter".into(), "hole_d".into());
-            }
-        }
-        let (ok_cnt, err_cnt) = app.rebuild_parametric_features();
-        assert_eq!(err_cnt, 0, "All 3 HoleWizard features must survive upstream resize via TNP (ok={ok_cnt}, err={err_cnt})");
-        let (v_rebuilt, closed_rebuilt) = solid_vol(&app, box_id);
-        assert!(closed_rebuilt && v_rebuilt > v3, "Resized 2.8-tall block with 3 holes must rebuild watertight");
-
-        // 5. `.aetherproj` Binary Round-Trip preserves FeatureRecipe::HoleWizard losslessly!
-        let bytes = encode_project_bytes(&app.doc, &app.cam, &app.named_views, &app.eng.formulas.rows)
-            .expect("encode .aetherproj with HoleWizard features");
-        let loaded = decode_project_bytes(&bytes).expect("decode .aetherproj with HoleWizard features");
-        let hole_feats: Vec<&FeatureRecipe> = loaded
-            .features
-            .iter()
-            .map(|f| &f.recipe)
-            .filter(|r| matches!(r, FeatureRecipe::HoleWizard { .. }))
-            .collect();
-        assert_eq!(hole_feats.len(), 3, "All 3 HoleWizard features must round-trip in .aetherproj");
-        assert!(matches!(
-            hole_feats[0],
-            FeatureRecipe::HoleWizard { diameter, .. } if (diameter - 0.95).abs() < 1e-6
-        ));
-    }
-
-    #[test]
-    fn milestone16_interactive_3d_feature_handles_draft_modal_and_ui_render() {
-        let mut app = StudioApp::new_headless();
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
-        app.last_viewport_rect = rect;
-        app.last_vp = app.cam.view_proj(rect.width() / rect.height());
-
-        // 1. Hole Wizard exposes interactive 3D Depth & Diameter handles + live 3D wireframe preview!
-        app.open_tool(CreateTool::HoleWizard);
-        let handles = app.create_handles(CreateTool::HoleWizard);
-        let ids: Vec<_> = handles.iter().map(|h| h.id).collect();
-        assert_eq!(ids, ["diameter", "depth"], "Hole Wizard must expose Depth + Bore Ø 3D handles");
-        let f_hole = app.build_viewport_frame(rect);
-        assert!(!f_hole.dyn_lines.is_empty(), "Hole Wizard must emit live 3D wireframe preview lines");
-        app.params.hole_type = "counterbore".into();
-        app.confirm_live_command();
-        assert!(!app.toast_err, "Hole Wizard quick commit failed: {}", app.toast);
-        assert!(app.create_tool.is_none());
-
-        // 2. Selected 3D Curve exposes direct interactive ExtrudeCurve drag handle!
-        assert!(app.exec_cmd(r#"{"op":"create_curve","kind":"circle","r":1.2}"#, false));
-        let curve_id = app.doc.bodies.last().unwrap().id;
-        app.select_mode = SelectMode::Body;
-        app.select_body(curve_id, false);
-        let c_handles = app.active_gizmo_handles();
-        let ext_h = c_handles
-            .iter()
-            .find(|h| matches!(h.kind, GizmoKind::ExtrudeCurve))
-            .expect("Selected 3D Curve must expose an interactive ExtrudeCurve 3D handle")
-            .clone();
-        app.start_modal_from_gizmo_handle(&ext_h);
-        assert!(matches!(
-            app.modal.as_ref().map(|m| &m.kind),
-            Some(ModalKind::ExtrudeCurve { body_id, .. }) if *body_id == curve_id
-        ));
-        let f_ext = app.build_viewport_frame(rect);
-        assert!(!f_ext.dyn_lines.is_empty(), "Active ExtrudeCurve modal must emit live 3D cap preview");
-        app.confirm_modal();
-        assert!(!app.toast_err, "ExtrudeCurve modal confirm failed: {}", app.toast);
-
-        // 3. Interactive Draft Modal (upgraded from hardcoded +5°) with live tilted face preview!
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":3.0,"d":3.0,"h":2.5,"x":5.0,"y":0,"z":0}"#, false));
-        let dbox_id = app.doc.bodies.last().unwrap().id;
-        let side_fi = app
-            .doc
-            .bodies
-            .last()
-            .unwrap()
-            .cache
-            .faces_meta
-            .iter()
-            .find(|f| f.normal.z.abs() < 0.2)
-            .unwrap()
-            .face_index;
-        app.picked_face = Some(PickedFace::single(dbox_id, side_fi));
-        app.run_action("draft_face");
-        assert!(
-            matches!(app.modal.as_ref().map(|m| &m.kind), Some(ModalKind::Draft { .. })),
-            "draft_face action must launch interactive ModalKind::Draft"
-        );
-        let f_draft = app.build_viewport_frame(rect);
-        assert!(!f_draft.dyn_lines.is_empty(), "Active Draft modal must emit live tilted face preview");
-
-        // 4. Headless egui rendering across Dark Slate & Daylight Studio covering Draft Modal,
-        // Hole Wizard Inspector + Gizmo HUD, and HoleWizard Edit Feature Inspector!
-        let ctx = egui::Context::default();
-        install_studio_fonts(&ctx);
-        for preset in [ThemePreset::DarkSlate, ThemePreset::DaylightStudio] {
-            app.set_theme_preset(preset);
-            apply_studio_preset(&ctx, preset);
-
-            // Pass A: Interactive Draft Modal + Live 3D Handle HUD + Command Assist
-            let mut out_a = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(rect),
-                    ..Default::default()
-                },
-                |ui| {
-                    let c = ui.ctx().clone();
-                    let t = app.theme();
-                    app.show_solidcraft_ribbon(&c);
-                    app.show_command_assist_bar(&c);
-                    app.show_inspector(&c);
-                    app.show_viewport_nav_bar(&c);
-                    paint_live_viewport_hud(&app, &c.layer_painter(egui::LayerId::background()), &app.last_vp, rect, &t);
-                },
-            );
-            assert!(!out_a.shapes.is_empty());
-            out_a.textures_delta.clear();
-        }
-
-        // Commit Draft modal and verify watertight drafted B-Rep!
-        if let Some(m) = &mut app.modal
-            && let ModalKind::Draft { angle_deg, .. } = &mut m.kind
-        {
-            *angle_deg = 6.0;
-        }
-        app.confirm_modal();
-        assert!(!app.toast_err, "Interactive Draft modal commit failed: {}", app.toast);
-
-        // Pass B: Open Hole Wizard + Edit Hole Feature Inspector headless render
-        app.open_tool(CreateTool::HoleWizard);
-        let mut out_b = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(rect),
-                ..Default::default()
-            },
-            |ui| {
-                let c = ui.ctx().clone();
-                let t = app.theme();
-                app.show_command_assist_bar(&c);
-                app.show_inspector(&c);
-                paint_live_viewport_hud(&app, &c.layer_painter(egui::LayerId::background()), &app.last_vp, rect, &t);
-            },
-        );
-        assert!(!out_b.shapes.is_empty());
-        out_b.textures_delta.clear();
-
-        if let Some(hf_id) = app
-            .doc
-            .features
-            .iter()
-            .find(|f| matches!(f.recipe, crate::features::FeatureRecipe::HoleWizard { .. }))
-            .map(|f| f.id)
-        {
-            app.open_feature_editor(hf_id);
-            let mut out_c = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(rect),
-                    ..Default::default()
-                },
-                |ui| {
-                    let c = ui.ctx().clone();
-                    app.show_inspector(&c);
-                },
-            );
-            assert!(!out_c.shapes.is_empty());
-            out_c.textures_delta.clear();
-        }
-    }
-
-    #[test]
-    fn milestone17_multistep_brep_boolean_shell_fillet_draft_and_variable_fillet() {
-        use crate::features::FeatureRecipe;
-        use crate::project_io::{decode_project_bytes, encode_project_bytes};
-
-        let assert_watertight = |app: &StudioApp, id: u64, stage: &str| -> (f64, isize) {
-            let b = app.doc.bodies.iter().find(|x| x.id == id).expect(stage);
-            let BodyKind::SolidBRep { brep, solid } = &b.kind else {
-                panic!("{stage}: expected SolidBRep");
-            };
-            let rep = brep.validate_solid(*solid);
-            assert!(
-                rep.is_closed_manifold && rep.unmatched_half_edges == 0,
-                "{stage}: solid must be watertight closed manifold, got {rep:?}"
-            );
-            let vol = brep.solid_volume(*solid);
-            assert!(vol > 0.1, "{stage}: expected positive volume, got {vol}");
-            (vol, rep.euler_characteristic)
-        };
-
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0));
-        let mut app = StudioApp::new_headless();
-        app.last_viewport_rect = rect;
-
-        // ===== Chain A: Analytic Cylinder (NO manual convert!) -> 360° Variable Fillet + Hole Wizard =====
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_cylinder","r":1.8,"h":3.2,"x":0,"y":0,"z":0}"#, true));
-        let cyl_id = app.doc.bodies.last().unwrap().id;
-        app.last_vp = app.cam.view_proj(rect.width() / rect.height());
-        {
-            let cyl_b = app.doc.bodies.iter().find(|b| b.id == cyl_id).unwrap();
-            assert_eq!(
-                cyl_b.cache.edges_meta.len(),
-                72,
-                "Analytic Cylinder must immediately expose 36 top + 36 bottom pickable rim edges"
-            );
-            assert!(
-                cyl_b.cache.faces_meta.len() >= 2,
-                "Analytic Cylinder must immediately expose pickable top/bottom planar cap faces"
-            );
-        }
-        // Select ONE top rim edge -> tangent chain grabs all 36 edges -> variable-radius fillet!
-        let top_rim_chain = {
-            let cyl_b = app.doc.bodies.iter().find(|b| b.id == cyl_id).unwrap();
-            let seed = cyl_b
-                .cache
-                .edges_meta
-                .iter()
-                .find(|e| (e.start.z - 3.2).abs() < 1e-4 && (e.end.z - 3.2).abs() < 1e-4)
-                .unwrap();
-            assert_eq!(seed.tangent_chain.len(), 36);
-            seed.tangent_chain.clone()
-        };
-        app.picked_edges = Some(PickedEdges {
-            body_id: cyl_id,
-            edge_indices: top_rim_chain,
-        });
-        app.start_modal_bevel();
-        if let Some(m) = &mut app.modal
-            && let ModalKind::Bevel { value, end_value, segments, .. } = &mut m.kind
-        {
-            *value = 0.14;
-            *end_value = Some(0.38);
-            *segments = 8;
-        }
-        // Live pre-commit variable-radius preview rails & circular ribs must emit!
-        let f_var_prev = app.build_viewport_frame(rect);
-        assert!(
-            f_var_prev.dyn_lines.len() >= 2,
-            "Active variable-radius bevel modal must emit edge highlights + live tapered preview ribs"
-        );
-        // Headless UI pass for Variable-Radius Modal (Dark Slate & Daylight Studio)
-        let ctx = egui::Context::default();
-        install_studio_fonts(&ctx);
-        for preset in [ThemePreset::DarkSlate, ThemePreset::DaylightStudio] {
-            app.set_theme_preset(preset);
-            apply_studio_preset(&ctx, preset);
-            let mut out = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(rect),
-                    ..Default::default()
-                },
-                |ui| {
-                    let c = ui.ctx().clone();
-                    let t = app.theme();
-                    app.show_command_assist_bar(&c);
-                    app.show_inspector(&c);
-                    app.show_viewport_nav_bar(&c);
-                    paint_live_viewport_hud(&app, &c.layer_painter(egui::LayerId::background()), &app.last_vp, rect, &t);
-                },
-            );
-            assert!(!out.shapes.is_empty());
-            out.textures_delta.clear();
-        }
-        app.confirm_modal();
-        assert!(!app.toast_err, "Direct Cylinder 360° variable fillet failed: {}", app.toast);
-        let (_, chi_cyl) = assert_watertight(&app, cyl_id, "Cylinder 360° variable fillet");
-        assert_eq!(chi_cyl, 2);
-
-        // Drill a Counterbore Hole right into the filleted Cylinder's top cap!
-        let cyl_top_fi = app
-            .doc
-            .bodies
-            .iter()
-            .find(|b| b.id == cyl_id)
-            .unwrap()
-            .cache
-            .faces_meta
-            .iter()
-            .filter(|f| f.normal.z > 0.9)
-            .max_by(|a, b| a.centroid.z.total_cmp(&b.centroid.z))
-            .unwrap()
-            .face_index;
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"hole_wizard","id":{cyl_id},"face_index":{cyl_top_fi},"hole_type":"counterbore","diameter":0.7,"depth":1.8,"through_all":false,"cbore_diameter":1.3,"cbore_depth":0.45}}"#),
-            false,
-        ));
-        assert_watertight(&app, cyl_id, "Cylinder 360° variable fillet -> Counterbore Hole");
-
-        // ===== Chain B: Multi-Step Boolean -> Shell -> Draft -> Variable-Radius Fillet + fx + .aetherproj =====
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":5.0,"d":4.0,"h":2.4,"x":0,"y":0,"z":0}"#, false));
-        let base_id = app.doc.bodies.last().unwrap().id;
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":2.2,"d":2.2,"h":1.0,"x":0,"y":0,"z":2.2}"#, false));
-        let boss_id = app.doc.bodies.last().unwrap().id;
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"boolean","target_id":{base_id},"tool_id":{boss_id},"bool_op":"union","keep_tool":false}}"#),
-            false,
-        ));
-        assert_watertight(&app, base_id, "Chain B step 1: Boolean Union");
-
-        // Shell removing bottom -Z face to create an open housing!
-        let bot_fi = app
-            .doc
-            .bodies
-            .iter()
-            .find(|b| b.id == base_id)
-            .unwrap()
-            .cache
-            .faces_meta
-            .iter()
-            .min_by(|a, b| a.normal.z.total_cmp(&b.normal.z))
-            .unwrap()
-            .face_index;
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"shell","id":{base_id},"face_index":{bot_fi},"thickness":0.28}}"#),
-            false,
-        ));
-        assert_watertight(&app, base_id, "Chain B step 2: Boolean -> Shell");
-
-        // Draft an outer +X side face by +4° (pull Z)
-        let outer_side_fi = app
-            .doc
-            .bodies
-            .iter()
-            .find(|b| b.id == base_id)
-            .unwrap()
-            .cache
-            .faces_meta
-            .iter()
-            .filter(|f| f.normal.x > 0.9)
-            .max_by(|a, b| a.centroid.x.total_cmp(&b.centroid.x))
-            .unwrap()
-            .face_index;
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"draft_face","id":{base_id},"face_index":{outer_side_fi},"angle_deg":4.0,"axis":"z"}}"#),
-            false,
-        ));
-        assert_watertight(&app, base_id, "Chain B step 3: Boolean -> Shell -> Draft");
-
-        // Variable-Radius Fillet along an outer horizontal top edge of the base housing!
-        let outer_edge_idx = app
-            .doc
-            .bodies
-            .iter()
-            .find(|b| b.id == base_id)
-            .unwrap()
-            .cache
-            .edges_meta
-            .iter()
-            .find(|e| {
-                e.is_convex
-                    && e.length > 3.5
-                    && (e.start.z - 2.4).abs() < 0.05
-                    && (e.end.z - 2.4).abs() < 0.05
-            })
-            .expect("outer top edge on drafted housing")
-            .edge_index;
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"fillet_edges","id":{base_id},"edges":[{outer_edge_idx}],"radius":0.12,"radius_end":0.30,"segments":8}}"#),
-            false,
-        ));
-        assert_watertight(&app, base_id, "Chain B step 4: Boolean -> Shell -> Draft -> Variable Fillet");
-
-        // Bind fx formula `var_r_end = 0.34` to `radius_end` -> rebuild full parametric Feature Tree!
-        app.eng.formulas.rows.push(crate::workbenches::FormulaRow {
-            name: "var_r_end".into(),
-            expr: "0.34".into(),
-        });
-        app.eng.formulas.recompute();
-        let var_feat_id = {
-            let f = app
-                .doc
-                .features
-                .iter_mut()
-                .find(|f| matches!(f.recipe, FeatureRecipe::FilletEdges { radius_end: Some(_), .. }))
-                .expect("Variable FilletEdges feature recorded");
-            f.bindings.insert("radius_end".into(), "var_r_end".into());
-            f.id
-        };
-        let (ok_cnt, err_cnt) = app.rebuild_parametric_features();
-        let errs: Vec<String> = app
-            .doc
-            .features
-            .iter()
-            .filter_map(|f| f.status.error_msg().map(|m| format!("{}: {m}", f.name)))
-            .collect();
-        assert_eq!(err_cnt, 0, "Multi-step Boolean->Shell->Draft->VarFillet rebuild failed (ok={ok_cnt}, err={err_cnt}): {errs:?}");
-        assert_watertight(&app, base_id, "Chain B step 5: fx Parametric Rebuild");
-
-        // Render Variable Fillet Edit Feature Inspector headlessly
-        app.open_feature_editor(var_feat_id);
-        let mut out_edit = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(rect),
-                ..Default::default()
-            },
-            |ui| {
-                let c = ui.ctx().clone();
-                app.show_inspector(&c);
-            },
-        );
-        assert!(!out_edit.shapes.is_empty());
-        out_edit.textures_delta.clear();
-
-        // `.aetherproj` round-trip preserves `FeatureRecipe::FilletEdges { radius_end: Some(0.34) }`!
-        let proj_bytes = encode_project_bytes(&app.doc, &app.cam, &app.named_views, &app.eng.formulas.rows)
-            .expect("encode .aetherproj with Variable Fillet");
-        let loaded = decode_project_bytes(&proj_bytes).expect("decode .aetherproj with Variable Fillet");
-        assert!(
-            loaded.features.iter().any(|f| matches!(
-                f.recipe,
-                FeatureRecipe::FilletEdges { radius_end: Some(r1), .. } if (r1 - 0.34).abs() < 1e-6
-            )),
-            "Variable-radius fillet must round-trip losslessly via FT_FILLET_VAR"
-        );
-
-        // ===== Chain C: Box -> Hole Wizard (Through-All) -> Fillet Circular Hole Rim -> Chamfer Outer Edge =====
-        assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":2.0,"x":0,"y":0,"z":0}"#, false));
-        let plate_id = app.doc.bodies.last().unwrap().id;
-        let plate_top = app
-            .doc
-            .bodies
-            .last()
-            .unwrap()
-            .cache
-            .faces_meta
-            .iter()
-            .max_by(|a, b| a.normal.z.total_cmp(&b.normal.z))
-            .unwrap()
-            .face_index;
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"hole_wizard","id":{plate_id},"face_index":{plate_top},"hole_type":"simple","diameter":0.90,"depth":2.0,"through_all":true}}"#),
-            false,
-        ));
-        let hole_rim_chain = {
-            let pb = app.doc.bodies.iter().find(|b| b.id == plate_id).unwrap();
-            let seed = pb
-                .cache
-                .edges_meta
-                .iter()
-                .find(|e| (e.start.z - 2.0).abs() < 1e-4 && (e.end.z - 2.0).abs() < 1e-4 && e.start.x.hypot(e.start.y) < 0.6)
-                .expect("through-hole circular top rim")
-                .edge_index;
-            pb.cache.edges_meta[seed].tangent_chain.clone()
-        };
-        assert_eq!(hole_rim_chain.len(), 24);
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"fillet_edges","id":{plate_id},"edges":{},"radius":0.14,"segments":8}}"#, StudioApp::usize_json(&hole_rim_chain)),
-            false,
-        ));
-        let outer_top_edge = app
-            .doc
-            .bodies
-            .iter()
-            .find(|b| b.id == plate_id)
-            .unwrap()
-            .cache
-            .edges_meta
-            .iter()
-            .find(|e| e.length > 3.5 && (e.start.z - 2.0).abs() < 1e-4 && (e.end.z - 2.0).abs() < 1e-4)
-            .expect("plate outer top edge")
-            .edge_index;
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"chamfer_edges","id":{plate_id},"edges":[{outer_top_edge}],"distance":0.25}}"#),
-            false,
-        ));
-        let (_, chi_plate) = assert_watertight(&app, plate_id, "Chain C: Box -> Thru Hole -> Hole Rim Fillet -> Outer Chamfer");
-        assert_eq!(chi_plate, 0, "Through-hole plate with filleted rim & chamfered edge must keep genus 1 (χ = 0)");
-    }
-
-    #[test]
     fn milestone_18_pbr_materials_draggable_section_caps_and_real_world_step() {
         use crate::document::PbrMaterialPreset;
-        use crate::project_io::encode_project_v4_bytes;
+        use crate::project_io::encode_project;
         use crate::workbenches::compute_live_section_data;
 
         let mut app = StudioApp::new_headless();
@@ -8648,14 +5726,7 @@ mod tests {
         assert!(cmd_brass.pbr_params[0] > 0.90, "Polished Brass must have metallic > 0.90");
         assert!(cmd_glass.alpha < 0.50, "Optical Glass must route to translucent alpha blend pass");
 
-        let proj_bytes = encode_project_v4_bytes(
-            &app.doc,
-            &app.cam,
-            &app.named_views,
-            &app.eng.formulas.rows,
-            Some(&app.eng),
-        )
-        .expect("encode v4 project with PBR materials");
+        let proj_bytes = encode_project(&app.doc, &app.cam, &app.named_views, &app.eng);
         let mut reloaded = StudioApp::new_headless();
         reloaded
             .load_project_bytes("pbr_test", &proj_bytes)
@@ -8669,26 +5740,17 @@ mod tests {
             PbrMaterialPreset::ClearGlass
         );
 
-        // 2. Solid Cross-Section Caps (with True Hollow Shell Cavity Cutout!) + Draggable Section Plane Handle
+        // 2. Cross-section caps, open where the object is hollow + Draggable Section Plane Handle
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
         assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":4.0,"x":0,"y":0,"z":0}"#, false));
-        let shell_id = app.doc.bodies.last().unwrap().id;
-        let top_face = app
-            .doc
-            .bodies
-            .last()
-            .unwrap()
-            .cache
-            .faces_meta
-            .iter()
-            .max_by(|a, b| a.normal.z.total_cmp(&b.normal.z))
-            .unwrap()
-            .face_index;
-        // Shell 4x4x4 box with wall thickness 0.5 -> hollow square ring of outer 4x4 (16.0) minus inner 3x3 (9.0) = 7.0!
-        assert!(app.exec_cmd(
-            &format!(r#"{{"op":"shell","id":{shell_id},"face_index":{top_face},"thickness":0.5}}"#),
-            false,
-        ));
+        // A smaller box that is turned inside out makes it hollow.
+        assert!(app.exec_cmd(r#"{"op":"create_box","w":3.0,"d":3.0,"h":3.0,"x":0,"y":0,"z":0.5}"#, false));
+        let inner = app.doc.bodies.pop().unwrap().kind;
+        let (BodyKind::Surfaces { faces }, BodyKind::Surfaces { faces: inner }) = (&mut app.doc.bodies[0].kind, inner) else {
+            panic!("boxes are surfaces")
+        };
+        faces.extend(inner.iter().map(|f| f.reversed()));
+        app.doc.bodies[0].cache = crate::body::build_display_cache(&app.doc.bodies[0].kind);
 
         let sec = compute_live_section_data(&app.doc, &mut Default::default(), 3, 2.0, 1.0);
         assert!(!sec.contour_segs.is_empty(), "Section must produce contour segments");
@@ -8772,8 +5834,8 @@ END-ISO-10303-21;"#;
         assert!(msg.contains("in→mm"), "Status message must note unit conversion: {msg}");
         let imported = app.doc.bodies.last().unwrap();
         assert!(
-            matches!(imported.kind, BodyKind::CurvedTrimmed { .. }),
-            "Curved STEP solid must import as exact BodyKind::CurvedTrimmed"
+            matches!(&imported.kind, BodyKind::Surfaces { faces } if faces.len() == 3),
+            "the faces of the solid are one object"
         );
         let dims = imported.cache.aabb_max - imported.cache.aabb_min;
         assert!(
@@ -8782,90 +5844,4 @@ END-ISO-10303-21;"#;
         );
     }
 
-    #[test]
-    fn a_finished_sketch_becomes_exact_curves_and_stays_so() {
-        use crate::document::BodyKind;
-        use crate::project_io::encode_project_bytes;
-        use kernel_geom::ParametricCurve;
-
-        let curves = |app: &StudioApp| -> Vec<(kernel_geom::NurbsCurve, bool)> {
-            let curve = |b: &crate::document::SceneBody| match &b.kind {
-                BodyKind::Curve3D { curve, closed } => (curve.clone(), *closed),
-                _ => panic!("{} is no curve", b.name),
-            };
-            app.doc.bodies.iter().map(curve).collect()
-        };
-        let mut app = StudioApp::new_headless();
-        app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false);
-        app.sketch.open_world(&app.cam, None);
-        // Half a disc, and a line beside it.
-        let sk = &mut app.sketch.sketch;
-        *sk = kernel_sketch::Sketch2D::new();
-        let [centre, a, b, c, d] =
-            [(0.0, 0.0), (2.0, 0.0), (-2.0, 0.0), (5.0, 0.0), (6.0, 1.0)].map(|(x, y)| sk.add_point(x, y));
-        sk.add_arc(centre, a, b, true);
-        sk.add_line(b, a);
-        sk.add_line(c, d);
-        app.sketch.recompute();
-        let act = app.sketch.submit_as(app.sketch.finish_as).unwrap();
-        assert!(matches!(act, SketchSubmitAction::CommitCurves { .. }));
-        app.apply_sketch_submit(act);
-        let check = |app: &StudioApp| {
-            let got = curves(app);
-            assert_eq!(got.iter().map(|c| (c.0.degree(), c.1)).collect::<Vec<_>>(), [(2, true), (1, false)]);
-            let (t0, t1) = got[0].0.domain();
-            for i in 0..=100 {
-                let p = got[0].0.evaluate(t0 + (t1 - t0) * f64::from(i) / 100.0).point;
-                assert!((p.length() - 2.0).abs() < 1e-9 || p.y.abs() < 1e-9, "{p:?}");
-            }
-        };
-        check(&app);
-        app.doc.rebuild_features(&app.eng.formulas);
-        check(&app);
-        let bytes = encode_project_bytes(&app.doc, &app.cam, &app.named_views, &app.eng.formulas.rows).unwrap();
-        let mut again = StudioApp::new_headless();
-        again.load_project_bytes("Curves", &bytes).unwrap();
-        check(&again);
-        again.doc.rebuild_features(&app.eng.formulas);
-        check(&again);
-
-        // Edited and finished again, it is still the same step.
-        let step = again.doc.features.last().unwrap().id;
-        let steps = again.doc.features.len();
-        assert!(again.edit_sketch_feature(step));
-        again.sketch.sketch.add_circle(kernel_sketch::Point2Id(3), 1.0);
-        again.apply_sketch_submit(again.sketch.submit_as(again.sketch.finish_as).unwrap());
-        assert_eq!((curves(&again).len(), again.doc.features.len()), (3, steps));
-
-        // Both corners of the half disc are kept when it is pulled up or offset.
-        let id = app.doc.bodies[0].id;
-        assert!(app.exec_cmd(&format!(r#"{{"op":"extrude_curve","id":{id},"depth":1.0}}"#), false));
-        let solid = app.doc.bodies.iter().find(|b| !matches!(b.kind, BodyKind::Curve3D { .. })).unwrap();
-        for x in [2.0, -2.0] {
-            let corner = DVec3::new(x, 0.0, 0.0);
-            let near = solid.cache.positions.iter().map(|p| (*p - corner).length()).fold(f64::MAX, f64::min);
-            assert!(near < 1e-9, "{near}");
-        }
-    }
-
-    #[test]
-    fn sketch_curves_of_older_files_stay_as_they_were() {
-        use crate::features::FeatureRecipe;
-        use kernel_math::DVec2;
-        let mut app = StudioApp::new_headless();
-        app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false);
-        app.sketch.open_world(&app.cam, None);
-        let sk = &mut app.sketch.sketch;
-        *sk = kernel_sketch::Sketch2D::new();
-        let centre = sk.add_point(0.0, 0.0);
-        sk.add_circle(centre, 1.0);
-        app.sketch.recompute();
-        app.apply_sketch_submit(app.sketch.submit_as(crate::sketch_ui::FinishAs::Curves).unwrap());
-        // Older files have the points instead.
-        if let FeatureRecipe::SketchCurves { closed_loops, .. } = &mut app.doc.features.last_mut().unwrap().recipe {
-            *closed_loops = vec![vec![DVec2::new(1.0, 0.0), DVec2::new(0.0, 1.0), DVec2::new(-1.0, 0.0)]];
-        }
-        app.doc.rebuild_features(&app.eng.formulas);
-        assert_eq!(app.doc.bodies.last().unwrap().cache.cv_points.len(), 4);
-    }
 }

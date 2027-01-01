@@ -10,7 +10,7 @@ use crate::rail::{
     ArcLength, BlendRail, BlendTolerances, Host, RailSpace, fit_curve, fit_rows, lift, reject, tangent_coords,
     valid_range,
 };
-use crate::rolling_ball::FilletError;
+use crate::error::FilletError;
 
 #[derive(Debug, Clone)]
 pub struct TubeRail {

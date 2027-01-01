@@ -1,15 +1,5 @@
-//! SolidCraft-Inspired Pure-Rust Desktop Shell for Aether Studio:
-//! - **Tier 1 (`34px`) Top App Bar**: Brand mark, `File ▾`, Save / Undo / Redo flat SVG icons,
-//!   Document Tab pill, `fx Params`, Units, 4-Theme Preset Picker (`Dark Slate`, `Daylight Studio`,
-//!   `Graphite Carbon`, `CAD Blueprint`), Inspector pin toggle, and `F1` Help.
-//! - **Tier 2 (`86px`) CAD Ribbon**: Left Workspace Switcher Tile, Ribbon Tabs (`Model`, `Surface`,
-//!   `Sheet Metal`, `Assembly`, `Inspect`), right-aligned
-//!   `Search commands [F]` pill, grouped `26px` HiDPI isometric CAD icon-over-label buttons, and
-//!   clickable group dropdown footers (`Sketch ▾`, `Create ▾`, `Modify ▾`, `Arrange ▾`, etc.).
-//! - **Floating Bottom-Center Viewport Navigation Bar**: Compact Selection Mode pills (`1–5`) +
-//!   flat monochrome SVG viewport controls (or live Modal Prompt Strip while dragging a modal).
-//! - **Docked Bottom Feature & Undo History Timeline (`32px`)**: Undo/Redo transport + clickable
-//!   HiDPI body/feature history tiles + live 3D World Cursor Coordinates, timing & clean status.
+//! The frame of the window: the bar with the file and the settings, the ribbon with the tools, the
+//! bar at the bottom of the view, and the history of steps below it.
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Frame, Margin, Pos2, Rect, RichText, Sense,
@@ -36,17 +26,13 @@ pub enum RibbonTab {
     #[default]
     Model,
     Surface,
-    SheetMetal,
-    Assembly,
     Inspect,
 }
 
 impl RibbonTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 3] = [
         Self::Model,
         Self::Surface,
-        Self::SheetMetal,
-        Self::Assembly,
         Self::Inspect,
     ];
 
@@ -54,8 +40,6 @@ impl RibbonTab {
         match self {
             Self::Model => "Model",
             Self::Surface => "Surface",
-            Self::SheetMetal => "Sheet Metal",
-            Self::Assembly => "Assembly",
             Self::Inspect => "Inspect",
         }
     }
@@ -64,8 +48,6 @@ impl RibbonTab {
         match self {
             Self::Model => ACCENT,
             Self::Surface => ORANGE,
-            Self::SheetMetal => TEAL,
-            Self::Assembly => GOLD,
             Self::Inspect => GREEN,
         }
     }
@@ -73,8 +55,6 @@ impl RibbonTab {
     pub fn from_workbench(wb: ActiveWorkbench) -> Self {
         match wb {
             ActiveWorkbench::Modeling => Self::Model,
-            ActiveWorkbench::SheetMetal => Self::SheetMetal,
-            ActiveWorkbench::Assembly => Self::Assembly,
             ActiveWorkbench::Inspect => Self::Inspect,
         }
     }
@@ -82,8 +62,6 @@ impl RibbonTab {
     pub fn to_workbench(self) -> ActiveWorkbench {
         match self {
             Self::Model | Self::Surface => ActiveWorkbench::Modeling,
-            Self::SheetMetal => ActiveWorkbench::SheetMetal,
-            Self::Assembly => ActiveWorkbench::Assembly,
             Self::Inspect => ActiveWorkbench::Inspect,
         }
     }
@@ -98,8 +76,6 @@ pub const HISTORY_BAR_H: f32 = 32.0;
 fn workbench_icon(wb: ActiveWorkbench) -> StudioIcon {
     match wb {
         ActiveWorkbench::Modeling => StudioIcon::WorkspaceDesign,
-        ActiveWorkbench::SheetMetal => StudioIcon::SheetMetal,
-        ActiveWorkbench::Assembly => StudioIcon::Assembly,
         ActiveWorkbench::Inspect => StudioIcon::MassProps,
     }
 }
@@ -107,8 +83,6 @@ fn workbench_icon(wb: ActiveWorkbench) -> StudioIcon {
 fn workbench_short(wb: ActiveWorkbench) -> &'static str {
     match wb {
         ActiveWorkbench::Modeling => "Design",
-        ActiveWorkbench::SheetMetal => "Sheet",
-        ActiveWorkbench::Assembly => "Assembly",
         ActiveWorkbench::Inspect => "Inspect",
     }
 }
@@ -116,12 +90,10 @@ fn workbench_short(wb: ActiveWorkbench) -> &'static str {
 fn scene_tab_title(preset: &str) -> &'static str {
     match preset {
         "surfacing" => "Studio Surfacing & xNURBS",
-        "archimedes" => "Archimedes Sphere \\ Cyl",
         "class_a" => "Class-A G3 Fender",
         "surface_tools" => "Surface Tools",
-        "subd_sculpture" => "SubD Valence-5 Sculpture",
         "empty" => "Untitled Part",
-        _ => "Starter Mechanical",
+        _ => "Starter Scene",
     }
 }
 
@@ -133,26 +105,20 @@ pub(crate) fn icon_for_history_op(op: &str) -> StudioIcon {
         "create_curve" | "offset_curve" | "bridge_curves" | "split_curve" | "join_curves" => {
             StudioIcon::Spline
         }
-        "sketch_extrude" | "create_sketch_extrude" => StudioIcon::NewSketch,
-        "extrude_curve" | "push_pull" => StudioIcon::Extrude,
-        "revolve" | "revolve_curve" | "create_revolve" => StudioIcon::Revolve,
-        "fillet_edges" => StudioIcon::Fillet,
-        "chamfer_edges" => StudioIcon::Chamfer,
-        "shell" => StudioIcon::Shell,
-        "draft_face" => StudioIcon::Draft,
-        "hole_wizard" => StudioIcon::Hole,
-        "boolean" => StudioIcon::BooleanCut,
-        "plane_cut" => StudioIcon::PlaneCut,
+        "extrude_curve" => StudioIcon::Extrude,
+        "revolve_curve" => StudioIcon::Revolve,
+        "trim_curve" => StudioIcon::CurveTrim,
+        "extend_curve" => StudioIcon::CurveExtend,
+        "round_curves" => StudioIcon::Fillet,
         "translate" | "move_cv" => StudioIcon::Move,
         "rotate" => StudioIcon::Rotate,
         "scale" => StudioIcon::Scale,
         "mirror" => StudioIcon::Mirror,
         "array" | "array_curve" => StudioIcon::Array,
-        "loft" | "loft_solid" => StudioIcon::Loft,
-        "sweep" | "pipe" | "pipe_solid" => StudioIcon::Sweep,
+        "loft" => StudioIcon::Loft,
+        "sweep" | "pipe" => StudioIcon::Sweep,
         "square_patch" => StudioIcon::CoonsSquare,
         "xnurbs_patch" | "update_multisided" => StudioIcon::Xnurbs,
-        "create_g2_fillet" | "create_setback_blend" => StudioIcon::G2Fillet,
         "surface_fillet" => StudioIcon::SurfFillet,
         "freeform_blend" => StudioIcon::FreeBlend,
         "tube_offset" => StudioIcon::TubeOffset,
@@ -161,10 +127,7 @@ pub(crate) fn icon_for_history_op(op: &str) -> StudioIcon {
         "create_class_a" => StudioIcon::ClassA,
         "align_class_a" | "match_surface" => StudioIcon::SurfaceMatch,
         "fair_surface" => StudioIcon::SurfaceFair,
-        "create_subd" | "subd_update" => StudioIcon::Subd,
         "thicken" => StudioIcon::Thicken,
-        "create_sdf" => StudioIcon::SdfMesh,
-        "sheet_metal" => StudioIcon::SheetMetal,
         "polygon_mesh" => StudioIcon::Remesh,
         "import_step" => StudioIcon::ExportFile,
         _ => StudioIcon::Box,
@@ -455,19 +418,19 @@ const CURVE_TOOLS: &[(StudioIcon, &str, &str, &str)] = &[
     (StudioIcon::LinePoly, "Line", "tool_line", "Click the two ends"),
     (StudioIcon::LinePoly, "Polyline", "tool_polyline", "Click point after point, Enter ends it"),
     (StudioIcon::Spline, "Spline", "tool_spline", "Click points on the curve, or its control points"),
-    (StudioIcon::SketchArc, "Arc", "tool_arc", "Click the two ends and a point in between"),
+    (StudioIcon::Arc, "Arc", "tool_arc", "Click the two ends and a point in between"),
     (StudioIcon::Circle, "Circle", "tool_circle", "Click the middle and the radius"),
-    (StudioIcon::SketchRect, "Rectangle", "tool_rect", "Click two opposite corners"),
-    (StudioIcon::SketchPolygon, "Polygon", "tool_polygon", "Click the middle and a corner. N sets the number of sides"),
+    (StudioIcon::Rectangle, "Rectangle", "tool_rect", "Click two opposite corners"),
+    (StudioIcon::Polygon, "Polygon", "tool_polygon", "Click the middle and a corner. N sets the number of sides"),
     (StudioIcon::Circle, "Ellipse", "tool_ellipse", "Click the middle and both radii"),
     (StudioIcon::Slot, "Slot", "tool_slot", "Click the middles of both ends and the width"),
     (StudioIcon::CircularPattern, "Helix", "tool_helix", "Click the middle, the radius and the height"),
 ];
 
 impl StudioApp {
-    /// Renders Tier 1: SolidCraft-style `34px` Top App Bar (Brand, File menu, Save/Undo/Redo,
+    /// Renders Tier 1: `34px` Top App Bar (Brand, File menu, Save/Undo/Redo,
     /// Document Tab strip, `fx Params`, Units, 4-Theme Preset switcher, Inspector pin & `F1` Help).
-    pub fn show_solidcraft_app_bar(&mut self, ctx: &egui::Context) {
+    pub fn show_app_bar(&mut self, ctx: &egui::Context) {
         let theme = self.theme();
         // App Bar uses a refined dark chrome across ALL 4 presets (including Daylight Studio!)
         let bar_fg = Color32::from_rgb(232, 238, 246);
@@ -530,10 +493,8 @@ impl StudioApp {
                                     for (key, lbl) in [
                                         ("starter", "Starter Mechanical"),
                                         ("surfacing", "Studio Surfacing & xNURBS"),
-                                        ("archimedes", "Archimedes Sphere \\ Cyl"),
                                         ("class_a", "Class-A G3 Fender"),
                                         ("surface_tools", "Surface Tools: Blend & Fill"),
-                                        ("subd_sculpture", "SubD Valence-5 Sculpture"),
                                         ("empty", "Empty Canvas"),
                                     ] {
                                         let active = self.preset_name == key;
@@ -574,14 +535,6 @@ impl StudioApp {
                                     self.save_project_dialog();
                                     ui.close();
                                 }
-                                if ui.button("Open Solid Binary (.aetherb)    Ctrl+⇧O").clicked() {
-                                    self.import_aetherb_dialog();
-                                    ui.close();
-                                }
-                                if ui.button("Export Solid Binary (.aetherb)").clicked() {
-                                    self.export_file_dialog("aetherb");
-                                    ui.close();
-                                }
                                 ui.separator();
                                 ui.label(RichText::new("IMPORT CAD / MESH").size(9.4).color(theme.muted));
                                 if ui.button("Import ISO STEP AP242 (.step)").clicked() {
@@ -590,6 +543,10 @@ impl StudioApp {
                                 }
                                 if ui.button("Import IGES 5.3 NURBS (.igs)").clicked() {
                                     self.import_iges_dialog();
+                                    ui.close();
+                                }
+                                if ui.button("Import Drawing (.dxf, .svg)").clicked() {
+                                    self.import_drawing_dialog();
                                     ui.close();
                                 }
                                 if ui.button("Import Wavefront OBJ (.obj)").clicked() {
@@ -601,7 +558,7 @@ impl StudioApp {
                                     ui.close();
                                 }
                                 ui.separator();
-                                ui.label(RichText::new("EXPORT EXACT CAD / PRINT / SDK").size(9.4).color(theme.muted));
+                                ui.label(RichText::new("EXPORT EXACT CAD / PRINT").size(9.4).color(theme.muted));
                                 for (lbl, ext) in [
                                     ("Export ISO STEP AP242 (.step)", "step"),
                                     ("Export IGES 5.3 NURBS (.igs)", "igs"),
@@ -611,7 +568,6 @@ impl StudioApp {
                                     ("Export Wavefront OBJ (.obj)", "obj"),
                                     ("Export Stanford PLY Binary (.ply)", "ply"),
                                     ("Export 2D Technical SVG (.svg)", "svg"),
-                                    ("Export C99/C++17 SDK Header (aether_kernel.h)", "h"),
                                 ] {
                                     if ui.button(lbl).clicked() {
                                         self.export_file_dialog(ext);
@@ -955,10 +911,10 @@ impl StudioApp {
         let _ = scene_tab_title;
     }
 
-    /// Renders Tier 2: SolidCraft-style `86px` CAD Ribbon with left Workspace Switcher Tile,
+    /// Renders Tier 2: `86px` CAD Ribbon with left Workspace Switcher Tile,
     /// contextual Ribbon Tabs, right-aligned `Search commands [F]` pill, grouped `26px` HiDPI
-    /// isometric CAD buttons, and clickable group dropdown footers (`Sketch ▾`, `Create ▾`, etc.).
-    pub fn show_solidcraft_ribbon(&mut self, ctx: &egui::Context) {
+    /// isometric CAD buttons, and clickable group dropdown footers (`Curves ▾` and others).
+    pub fn show_ribbon(&mut self, ctx: &egui::Context) {
         let theme = self.theme();
         let is_dark = theme.mode == ThemeMode::Dark;
         let screen = ctx.content_rect();
@@ -1030,7 +986,7 @@ impl StudioApp {
                         );
                         if ws_resp
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(format!("Switch CAD/CAE/CAM Workspace ({})", wb.title()))
+                            .on_hover_text(format!("Switch Workspace ({})", wb.title()))
                             .clicked()
                         {
                             if ws_open {
@@ -1178,53 +1134,41 @@ impl StudioApp {
                                                 });
                                                 ribbon_group_divider(ui, &theme);
 
-                                                // Group 2: Create Solids
+                                                // Group 2: Surfaces from curves, and basic shapes
                                                 ribbon_group(ui, &theme, Some("Create"), "Create", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Extrude, Some(IconAccent::Blue), "Extrude", false, "Push/Pull Face or Extrude Closed Curve (E)").clicked() {
-                                                        if self.picked_face.is_some() {
-                                                            pending_action = Some("push_pull");
-                                                        } else if !self.selected_curve_ids().is_empty() {
-                                                            pending_action = Some("extrude_curve");
-                                                        } else {
-                                                            pending_action = Some("sketch");
-                                                        }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Extrude, Some(IconAccent::Blue), "Extrude", false, "Extrude curves into a surface, straight or with a draft angle, with or without ends (E)").clicked() {
+                                                        pending_action = Some("extrude_curve");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Revolve, Some(IconAccent::Blue), "Revolve", self.create_tool == Some(CreateTool::Revolve), "Revolve Profile / Rational NURBS Revolve").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Revolve, Some(IconAccent::Blue), "Revolve", self.create_tool == Some(CreateTool::Revolve), "Revolve curves around an axis").clicked() {
                                                         pending_action = Some("revolve_curve");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Box, Some(IconAccent::Blue), "Box", self.create_tool == Some(CreateTool::Box), "Create Closed Planar B-Rep Box").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Box, Some(IconAccent::Blue), "Box", self.create_tool == Some(CreateTool::Box), "Box of six joined faces").clicked() {
                                                         pending_tool = Some(CreateTool::Box);
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Cylinder, Some(IconAccent::Blue), "Cylinder", self.create_tool == Some(CreateTool::Cylinder), "Create Closed Analytic Cylinder").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Cylinder, Some(IconAccent::Blue), "Cylinder", self.create_tool == Some(CreateTool::Cylinder), "Exact NURBS cylinder").clicked() {
                                                         pending_tool = Some(CreateTool::Cylinder);
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Sphere, Some(IconAccent::Blue), "Sphere", self.create_tool == Some(CreateTool::Sphere), "Create Closed Analytic Sphere").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Sphere, Some(IconAccent::Blue), "Sphere", self.create_tool == Some(CreateTool::Sphere), "Exact NURBS sphere").clicked() {
                                                         pending_tool = Some(CreateTool::Sphere);
                                                     }
                                                 });
                                                 ribbon_group_divider(ui, &theme);
 
-                                                // Group 3: Modify Solids
-                                                ribbon_group(ui, &theme, Some("Modify"), "Modify", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Fillet, Some(IconAccent::Blue), "Fillet", false, "Interactive Drag Fillet (+) / Chamfer (−) (B)").clicked() {
-                                                        pending_action = Some("bevel");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Shell, Some(IconAccent::Blue), "Shell", false, "Hollow Solid Shell (O)").clicked() {
-                                                        pending_action = Some("shell");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::PushPull, Some(IconAccent::Blue), "Push/Pull", false, "Direct Face Push / Pull (E)").clicked() {
-                                                        pending_action = Some("push_pull");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Hole, Some(IconAccent::Orange), "Hole", self.create_tool == Some(CreateTool::HoleWizard), "Parametric Hole Wizard (Simple / Counterbore / Countersink / Thru-All)").clicked() {
-                                                        pending_tool = Some(CreateTool::HoleWizard);
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::BooleanCut, Some(IconAccent::Orange), "Combine", false, "Boolean Difference A \\ B (Q)").clicked() {
-                                                        pending_action = Some("bool_diff");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::PlaneCut, Some(IconAccent::Orange), "Split", self.create_tool == Some(CreateTool::PlaneCut), "Plane Cut / Split Solid (C)").clicked() {
-                                                        pending_tool = Some(CreateTool::PlaneCut);
-                                                    }
-                                                });
+                                                // Group 3: Work on curves
+                                                ribbon_group(ui, &theme, Some("Modify"), "Edit Curves", &mut open_group, &mut open_x, |ui| {
+                                                            if ribbon_tool_btn(ui, &theme, StudioIcon::CurveTrim, Some(IconAccent::Blue), "Trim", self.create_tool == Some(CreateTool::TrimCurve), "Cut a piece off a curve where others cross it").clicked() {
+                                                                pending_tool = Some(CreateTool::TrimCurve);
+                                                            }
+                                                            if ribbon_tool_btn(ui, &theme, StudioIcon::CurveExtend, Some(IconAccent::Blue), "Extend", self.create_tool == Some(CreateTool::ExtendCurve), "Make a curve longer: straight, as an arc, or on its natural way").clicked() {
+                                                                pending_tool = Some(CreateTool::ExtendCurve);
+                                                            }
+                                                            if ribbon_tool_btn(ui, &theme, StudioIcon::Fillet, Some(IconAccent::Blue), "Round", self.create_tool == Some(CreateTool::RoundCurves), "Round the corner between two curves, or all corners of one").clicked() {
+                                                                pending_tool = Some(CreateTool::RoundCurves);
+                                                            }
+                                                            if ribbon_tool_btn(ui, &theme, StudioIcon::CurveOffset, Some(IconAccent::Blue), "Offset", false, "Curve at a fixed distance (O)").clicked() {
+                                                                pending_action = Some("offset_curve");
+                                                            }
+                                                        });
                                                 ribbon_group_divider(ui, &theme);
 
                                                 // Group 4: Transform & Arrange
@@ -1288,10 +1232,7 @@ impl StudioApp {
                                                     }
                                                 });
                                                 ribbon_group_divider(ui, &theme);
-                                                ribbon_group(ui, &theme, Some("ClassA"), "Class-A & SubD", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::G2Fillet, Some(IconAccent::Orange), "G2 Fillet", self.create_tool == Some(CreateTool::G2Fillet), "Single-Span Degree-5 Class-A G2 Fillet").clicked() {
-                                                        pending_tool = Some(CreateTool::G2Fillet);
-                                                    }
+                                                ribbon_group(ui, &theme, Some("ClassA"), "Class-A", &mut open_group, &mut open_x, |ui| {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::ClassA, Some(IconAccent::Orange), "Class-A", self.create_tool == Some(CreateTool::ClassA), "Class-A G3 Fender Surface Pair").clicked() {
                                                         pending_tool = Some(CreateTool::ClassA);
                                                     }
@@ -1301,14 +1242,8 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceFair, Some(IconAccent::Green), "Fair", false, "Variational Thin-Plate Energy Fairing (Locks G2 Boundaries)").clicked() {
                                                         pending_action = Some("class_a_fair");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Subd, Some(IconAccent::Gold), "SubD", self.create_tool == Some(CreateTool::Subd), "Catmull-Clark SubD -> Exact NURBS").clicked() {
-                                                        pending_tool = Some(CreateTool::Subd);
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Thicken, Some(IconAccent::Orange), "Thicken", self.create_tool == Some(CreateTool::Thicken), "Thicken Open Surface -> Solid Shell").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Thicken, Some(IconAccent::Orange), "Thicken", self.create_tool == Some(CreateTool::Thicken), "Give a surface a thickness").clicked() {
                                                         pending_tool = Some(CreateTool::Thicken);
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SdfMesh, Some(IconAccent::Red), "SDF Mesh", self.create_tool == Some(CreateTool::Sdf), "Implicit SDF Surface Extraction").clicked() {
-                                                        pending_tool = Some(CreateTool::Sdf);
                                                     }
                                                 });
                                                 ribbon_group_divider(ui, &theme);
@@ -1333,60 +1268,8 @@ impl StudioApp {
                                                     }
                                                 });
                                             }
-                                            RibbonTab::SheetMetal => {
-                                                ribbon_group(ui, &theme, None, "Sheet Metal (DIN 6935)", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SheetMetal, Some(IconAccent::Teal), "Fold 3D", false, "Generate 3D Folded Sheet Metal B-Rep").clicked() {
-                                                        pending_wb_op = Some("sm_fold");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::UnfoldFlat, Some(IconAccent::Gold), "Unfold 2D", false, "Unfold 3D Sheet Metal to Flat Pattern").clicked() {
-                                                        pending_wb_op = Some("sm_unfold");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Nesting2D, Some(IconAccent::Blue), "2D Nest", false, "Run True-Shape Concave Sheet Nesting").clicked() {
-                                                        pending_wb_op = Some("sm_nest");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ExportFile, Some(IconAccent::Teal), "Export DXF", false, "Export 2D Flat Pattern / Nested Layout DXF").clicked() {
-                                                        pending_wb_op = Some("sm_dxf");
-                                                    }
-                                                });
-                                            }
-                                            RibbonTab::Assembly => {
-                                                ribbon_group(ui, &theme, None, "Real Scene SE(3) Assembly", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Assembly, Some(IconAccent::Gold), "Solve Mates", false, "Solve Real Scene SE(3) Multi-Body Mates").clicked() {
-                                                        pending_wb_op = Some("asm_solve");
-                                                    }
-                                                    let play_ico = if self.eng.assembly.anim_playing {
-                                                        StudioIcon::PauseMotion
-                                                    } else {
-                                                        StudioIcon::PlayMotion
-                                                    };
-                                                    let play_acc = if self.eng.assembly.anim_playing {
-                                                        Some(IconAccent::Gold)
-                                                    } else {
-                                                        Some(IconAccent::Green)
-                                                    };
-                                                    if ribbon_tool_btn(ui, &theme, play_ico, play_acc, if self.eng.assembly.anim_playing { "Pause" } else { "Play Motion" }, self.eng.assembly.anim_playing, "Toggle Live 60 FPS Kinematic Motion Playback (with Joint Limits & BVH Collision-Stop)").clicked() {
-                                                        pending_wb_op = Some("asm_play");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::InterferenceCheck, Some(IconAccent::Red), "BVH Check", false, "Run All-Pairs BVH Interference & Minimum Clearance Check").clicked() {
-                                                        pending_wb_op = Some("asm_bvh");
-                                                    }
-                                                    let exp_on = self.eng.assembly.explode_factor > 0.01;
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ExplodeView, Some(IconAccent::Orange), "Explode", exp_on, "Toggle Live 60 FPS Exploded View (0% ↔ 70%)").clicked() {
-                                                        pending_wb_op = Some("asm_explode");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::BomTable, Some(IconAccent::Teal), "BOM Table", self.eng.assembly.bom_open, "Open Bill of Materials (BOM) Mass & Volume Table").clicked() {
-                                                        pending_wb_op = Some("asm_bom");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ToleranceGdt, Some(IconAccent::Gold), "GD&T Stack", false, "Run 10,000-Sample Monte-Carlo Tolerance Stack-Up").clicked() {
-                                                        pending_wb_op = Some("asm_tol");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ExportFile, Some(IconAccent::Blue), "Export STEP", false, "Export Multi-Body STEP AP242 Assembly").clicked() {
-                                                        pending_wb_op = Some("asm_step");
-                                                    }
-                                                });
-                                            }
                                             RibbonTab::Inspect => {
-                                                ribbon_group(ui, &theme, None, "Inspection, Mold & Remesh", &mut open_group, &mut open_x, |ui| {
+                                                ribbon_group(ui, &theme, None, "Inspection & Remesh", &mut open_group, &mut open_x, |ui| {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Evaluate, Some(IconAccent::Green), "Evaluate", self.create_tool == Some(CreateTool::Evaluate), "Measure continuity, deviation, curvature combs, radius, draft and highlight lines").clicked() {
                                                         pending_tool = Some(CreateTool::Evaluate);
                                                     }
@@ -1396,10 +1279,7 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Teal), "Distance", false, "Compute Exact BVH Shortest Distance").clicked() {
                                                         pending_wb_op = Some("insp_dist");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MoldSplit, Some(IconAccent::Orange), "Mold & Feat", false, "Recognize Holes/Fillets & Draft/Moldability").clicked() {
-                                                        pending_wb_op = Some("insp_mold");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::DraftMap, Some(IconAccent::Green), "Draft Map", self.shader_mode == 11, "Toggle Real-Time GPU Mold Draft Angle Map (+Z Pull)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::DraftMap, Some(IconAccent::Green), "Draft Map", self.shader_mode == 11, "Toggle the draft angle map (+Z Pull)").clicked() {
                                                         pending_action = Some("sh_11");
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Remesh, Some(IconAccent::Blue), "Remesh", false, "Run Botsch–Kobbelt Isotropic Remeshing").clicked() {
@@ -1524,63 +1404,47 @@ impl StudioApp {
                             }
                         }
                         "Create" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Extrude, "Extrude Curve / Push-Pull", "E") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Extrude, "Extrude Curve", "E") {
                                 *pending_action = Some("extrude_curve");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Revolve, "Revolve Curve / NURBS Revolve", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Revolve, "Revolve Curve", "") {
                                 *pending_action = Some("revolve_curve");
-                            }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Loft, "Solid Loft Closed Curves", "L") {
-                                *pending_action = Some("loft_solid");
                             }
                             if dropdown_cmd_row(ui, theme, StudioIcon::Sweep, "1/2-Rail Sweep", "⇧P") {
                                 *pending_action = Some("sweep");
                             }
                             hairline(ui, theme);
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Box, "B-Rep Box Solid", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Box, "Box", "") {
                                 *pending_tool = Some(CreateTool::Box);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Cylinder, "Analytic Cylinder Solid", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Cylinder, "Cylinder", "") {
                                 *pending_tool = Some(CreateTool::Cylinder);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Sphere, "Analytic Sphere Solid", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Sphere, "Sphere", "") {
                                 *pending_tool = Some(CreateTool::Sphere);
-                            }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::SdfMesh, "Implicit SDF Polygon Mesh", "") {
-                                *pending_tool = Some(CreateTool::Sdf);
                             }
                         }
                         "Modify" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Fillet, "Fillet Edges (+drag)", "B") {
-                                *pending_action = Some("bevel");
+                            if dropdown_cmd_row(ui, theme, StudioIcon::CurveTrim, "Trim Curve", "") {
+                                *pending_tool = Some(CreateTool::TrimCurve);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Chamfer, "Chamfer Edges (−drag)", "B") {
-                                *pending_action = Some("bevel");
+                            if dropdown_cmd_row(ui, theme, StudioIcon::CurveExtend, "Extend Curve", "") {
+                                *pending_tool = Some(CreateTool::ExtendCurve);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::PushPull, "Push / Pull Face", "E") {
-                                *pending_action = Some("push_pull");
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Fillet, "Round Corners", "") {
+                                *pending_tool = Some(CreateTool::RoundCurves);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Hole, "Parametric Hole Wizard", "") {
-                                *pending_tool = Some(CreateTool::HoleWizard);
+                            if dropdown_cmd_row(ui, theme, StudioIcon::CurveOffset, "Offset Curve", "") {
+                                *pending_action = Some("offset_curve");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Draft, "Draft / Taper Face (Interactive)", "") {
-                                *pending_action = Some("draft_face");
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Spline, "Join Curves", "") {
+                                *pending_action = Some("join_curves");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Shell, "Shell / Hollow Solid", "O") {
-                                *pending_action = Some("shell");
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Spline, "Split Curve", "") {
+                                *pending_action = Some("split_curve");
                             }
-                            hairline(ui, theme);
-                            if dropdown_cmd_row(ui, theme, StudioIcon::BooleanCut, "Boolean Difference (A \\ B)", "Q") {
-                                *pending_action = Some("bool_diff");
-                            }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::BooleanUnion, "Boolean Union (A ∪ B)", "") {
-                                *pending_action = Some("bool_union");
-                            }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::PlaneCut, "Plane Cut / Split Solid", "C") {
-                                *pending_tool = Some(CreateTool::PlaneCut);
-                            }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Box, "Convert Curved/SDF -> B-Rep", "") {
-                                *pending_action = Some("convert_to_brep");
+                            if dropdown_cmd_row(ui, theme, StudioIcon::G2Fillet, "Bridge Two Curves", "") {
+                                *pending_action = Some("bridge_curves");
                             }
                         }
                         "Arrange" => {
@@ -1622,7 +1486,7 @@ impl StudioApp {
                             }
                         }
                         "Blend" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::SurfFillet, "Surface Fillet (G1–G3)", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::SurfFillet, "Fillet Two Surfaces (G1–G3)", "B") {
                                 *pending_tool = Some(CreateTool::SurfaceFillet);
                             }
                             if dropdown_cmd_row(ui, theme, StudioIcon::FreeBlend, "Freeform Blend (G0–G3)", "") {
@@ -1639,19 +1503,10 @@ impl StudioApp {
                             }
                         }
                         "ClassA" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::G2Fillet, "Single-Span Deg-5 G2 Fillet", "") {
-                                *pending_tool = Some(CreateTool::G2Fillet);
-                            }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::G2Fillet, "6-Sided Setback Corner Blend", "") {
-                                *pending_action = Some("setback");
-                            }
                             if dropdown_cmd_row(ui, theme, StudioIcon::ClassA, "Class-A G3 Fender Pair", "") {
                                 *pending_tool = Some(CreateTool::ClassA);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Subd, "Catmull-Clark SubD Body", "") {
-                                *pending_tool = Some(CreateTool::Subd);
-                            }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Thicken, "Thicken Open Sheet -> Solid", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Thicken, "Thicken Surface", "") {
                                 *pending_tool = Some(CreateTool::Thicken);
                             }
                         }
@@ -1683,7 +1538,7 @@ impl StudioApp {
                             if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Max Principal Curvature κ", "") {
                                 *pending_action = Some("sh_10");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::DraftMap, "Mold Draft Angle (+Z Pull)", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::DraftMap, "Draft Angle (+Z)", "") {
                                 *pending_action = Some("sh_11");
                             }
                             if dropdown_cmd_row(ui, theme, StudioIcon::RepColors, "Geometry Rep Colors (T)", "T") {
@@ -1717,69 +1572,6 @@ impl StudioApp {
             .active_target_body_id()
             .and_then(|id| self.doc.bodies.iter().find(|b| b.id == id).cloned());
         match op {
-            "sm_fold" => match self.eng.sheet_metal.fold_into_doc(&mut self.doc) {
-                Ok((id, msg)) => {
-                    self.sync_doc_changed();
-                    self.select_body(id, false);
-                    self.cam.frame_scene(&self.doc, &self.selected_ids);
-                    self.set_toast(msg, false);
-                }
-                Err(e) => self.set_toast(e, true),
-            },
-            "sm_unfold" => match self.eng.sheet_metal.unfold_now() {
-                Ok(msg) => self.set_toast(msg, false),
-                Err(e) => self.set_toast(e, true),
-            },
-            "sm_nest" => {
-                let msg = self.eng.sheet_metal.run_nesting();
-                self.set_toast(msg, false);
-            }
-            "sm_dxf" => self.export_sheet_metal_dxf_dialog(),
-            "asm_solve" => {
-                let msg = self.eng.assembly.solve_scene_assembly(&self.doc);
-                self.set_toast(msg, false);
-            }
-            "asm_play" => {
-                self.eng.assembly.anim_playing = !self.eng.assembly.anim_playing;
-                self.eng.assembly.collision_stopped = false;
-                self.set_toast(
-                    if self.eng.assembly.anim_playing {
-                        "Assembly Kinematic Motion Playing (BVH Collision-Stop armed)"
-                    } else {
-                        "Assembly Kinematic Motion Paused"
-                    },
-                    false,
-                );
-            }
-            "asm_bvh" => {
-                let msg = self.eng.assembly.check_scene_interference(&self.doc);
-                let has_hit = self.eng.assembly.scene_collisions.iter().any(|p| p.interfering);
-                self.set_toast(msg, has_hit);
-            }
-            "asm_explode" => {
-                if self.eng.assembly.explode_factor > 0.01 {
-                    self.eng.assembly.explode_factor = 0.0;
-                    self.set_toast("Collapsed Exploded View (0%)", false);
-                } else {
-                    self.eng.assembly.explode_factor = 0.70;
-                    self.set_toast("Exploded View active (70%) — adjust slider in Assembly Inspector", false);
-                }
-            }
-            "asm_bom" => {
-                let msg = self.eng.assembly.compute_bom(&self.doc);
-                self.eng.assembly.bom_open = !self.eng.assembly.bom_open;
-                self.set_toast(msg, false);
-            }
-            "asm_tol" => {
-                let msg = self.eng.assembly.run_tolerance_analysis();
-                self.set_toast(msg, false);
-            }
-            "asm_step" => {
-                if self.eng.assembly.assembly.is_none() {
-                    let _ = self.eng.assembly.solve_scene_assembly(&self.doc);
-                }
-                self.export_assembly_step_dialog();
-            }
             "insp_mass" => {
                 if let Some(body) = target {
                     let msg = self.eng.inspect.compute_mass(&body);
@@ -1803,16 +1595,6 @@ impl StudioApp {
                     self.set_toast("Shift-click 2 bodies to measure shortest distance", true);
                 }
             }
-            "insp_mold" => {
-                if let Some(body) = target {
-                    match self.eng.inspect.analyze_features_and_mold(&body) {
-                        Ok(msg) => self.set_toast(msg, false),
-                        Err(e) => self.set_toast(e, true),
-                    }
-                } else {
-                    self.set_toast("Select a B-Rep solid for mold/feature recognition", true);
-                }
-            }
             "insp_remesh" => {
                 if let Some(id) = self.active_target_body_id() {
                     match self.eng.inspect.run_isotropic_remesh(&mut self.doc, id) {
@@ -1833,8 +1615,7 @@ impl StudioApp {
     /// Returns true when the floating Contextual Selection Action Bar should appear above the
     /// bottom Viewport Navigation Pill.
     pub fn has_contextual_action_bar(&self) -> bool {
-        if self.sketch.open
-            || self.live_tool().is_some()
+        if self.live_tool().is_some()
             || self.gizmo_drag.is_some()
             || self.measure.active
             || self.pie_open
@@ -1855,8 +1636,7 @@ impl StudioApp {
     /// 1-click precision preset chips, axis/plane lock chips, Click-to-Place on canvas, and
     /// crisp keycap hints (`Drag · Shift Fine · Tab Type · Enter OK · Esc Cancel`).
     pub fn show_command_assist_bar(&mut self, ctx: &egui::Context) {
-        if self.sketch.open
-            || self.live_tool().is_some()
+        if self.live_tool().is_some()
             || (self.gizmo_drag.is_none()
                 && self.create_tool.is_none()
                 && !self.measure.active
@@ -1902,8 +1682,6 @@ impl StudioApp {
                                 GizmoKind::RotateRing { .. } => format!("DRAG ROTATE {}", gd.handle.axis_name),
                                 GizmoKind::ScaleAxis => format!("DRAG SCALE {}", gd.handle.axis_name),
                                 GizmoKind::ScaleUniform { .. } => "DRAG UNIFORM SCALE".into(),
-                                GizmoKind::PushPullFace => format!("DRAG PUSH/PULL #{}", gd.handle.face_index),
-                                GizmoKind::EdgeBevel { .. } => "DRAG EDGE FILLET (+) / CHAMFER (−)".into(),
                                 GizmoKind::ExtrudeCurve => "DRAG EXTRUDE CURVE DEPTH".into(),
                                 GizmoKind::SectionPlane { .. } => "DRAG SECTION CUTAWAY PLANE".into(),
                             };
@@ -2080,11 +1858,6 @@ impl StudioApp {
                                 format!("{} FACES", pf.len())
                             };
                             badge(ui, &f_badge, ORANGE);
-                            if ctx_btn(ui, StudioIcon::PushPull, "Push/Pull", "E", "Direct Push/Pull Face (E) — or drag orange 3D arrow") { act = Some("push_pull"); }
-                            if ctx_btn(ui, StudioIcon::Hole, "Hole", "", "Drill Parametric Hole (Simple / Counterbore / Countersink) on this Face") { act = Some("tool_hole"); }
-                            if ctx_btn(ui, StudioIcon::NewSketch, "Sketch", "K", "Create 2D Sketch on this Face (K)") { act = Some("sketch"); }
-                            if ctx_btn(ui, StudioIcon::Shell, "Shell", "O", "Hollow Solid removing selected Face(s) (O)") { act = Some("shell"); }
-                            if ctx_btn(ui, StudioIcon::Draft, "Draft", "", "Interactive Mold Draft / Taper on selected Face") { act = Some("draft_face"); }
                             if ctx_btn(ui, StudioIcon::FlatCPlane, "CPlane", "␣", "Align temporary Construction Plane to this Face (Space)") { act = Some("cplane"); }
                             if ctx_btn(ui, StudioIcon::Fillet, "Edges", "^2", "Select boundary edges of this Face (Ctrl+2)") { act = Some("conv_edge"); }
                         } else if let Some(pe) = &self.picked_edges
@@ -2096,11 +1869,8 @@ impl StudioApp {
                                 format!("{} EDGES", pe.edge_indices.len())
                             };
                             badge(ui, &lbl, GOLD);
-                            if ctx_btn(ui, StudioIcon::Fillet, "Fillet / Chm", "B", "Interactive Fillet (+) / Chamfer (−) (B) — or drag golden 3D handle") { act = Some("bevel"); }
-                            if ctx_btn(ui, StudioIcon::Spline, "Chain", "", "Expand smooth Tangent-Continuous Edge Chain") { act = Some("expand_tangent"); }
-                            if ctx_btn(ui, StudioIcon::Box, "All Convex", "", "Select all convex sharp edges on this solid") { act = Some("all_convex"); }
                             if ctx_btn(ui, StudioIcon::Spline, "Extract", "", "Extract selected edges as a standalone 3D Curve") { act = Some("extract_edge_curve"); }
-                            if ctx_btn(ui, StudioIcon::Box, "Body", "^4", "Switch selection to parent Solid Body (Ctrl+4)") { act = Some("conv_body"); }
+                            if ctx_btn(ui, StudioIcon::Box, "Body", "^4", "Select the whole object (Ctrl+4)") { act = Some("conv_body"); }
                         } else if let Some(cv) = &self.picked_cv {
                             let cv_badge = if cv.len() == 1 {
                                 format!("CV #{}", cv.cv_index)
@@ -2120,9 +1890,9 @@ impl StudioApp {
                                 if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Move selected curves (G)") { act = Some("move"); }
                             } else {
                                 badge(ui, "CURVE", TEAL);
-                                if ctx_btn(ui, StudioIcon::Extrude, "Extrude", "E", "Extrude Curve into Solid/Surface (E)") { act = Some("extrude_curve"); }
+                                if ctx_btn(ui, StudioIcon::Extrude, "Extrude", "E", "Extrude this curve into a surface (E)") { act = Some("extrude_curve"); }
                                 if ctx_btn(ui, StudioIcon::Sweep, "Pipe", "P", "Sweep circular Pipe tube along Curve (P)") { act = Some("pipe"); }
-                                if ctx_btn(ui, StudioIcon::SketchOffset, "Offset", "O", "Offset 3D Curve (O)") { act = Some("offset_curve"); }
+                                if ctx_btn(ui, StudioIcon::CurveOffset, "Offset", "O", "Offset 3D Curve (O)") { act = Some("offset_curve"); }
                                 if ctx_btn(ui, StudioIcon::Revolve, "Revolve", "", "Revolve Curve around Z axis") { act = Some("revolve_curve"); }
                                 if ctx_btn(ui, StudioIcon::CurvatureComb, "Edit CVs", "1", "Edit NURBS Control Vertices (1)") { act = Some("mode_cv"); }
                             if self.changes_inside(&self.selected_ids)
@@ -2133,9 +1903,6 @@ impl StudioApp {
                             }
                         } else if self.selected_ids.len() == 2 {
                             badge(ui, "2 BODIES", ORANGE);
-                            if ctx_btn(ui, StudioIcon::BooleanCut, "Cut A\\B", "Q", "Boolean Difference: subtract second body from first (Q)") { act = Some("bool_diff"); }
-                            if ctx_btn(ui, StudioIcon::BooleanUnion, "Union", "", "Boolean Union: fuse both bodies") { act = Some("bool_union"); }
-                            if ctx_btn(ui, StudioIcon::BooleanCut, "Intersect", "", "Boolean Intersection: keep overlap volume") { act = Some("bool_inter"); }
                             if ctx_btn(ui, StudioIcon::MeasureDist, "Distance", "", "Compute exact shortest 3D distance between both bodies") { run_insp_dist = true; }
                             if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Move both selected bodies (G)") { act = Some("move"); }
                         } else if self.selected_ids.len() > 2 {
@@ -2143,7 +1910,7 @@ impl StudioApp {
                             if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Move selected bodies (G)") { act = Some("move"); }
                             if ctx_btn(ui, StudioIcon::Rotate, "Rotate", "R", "Rotate selected bodies (R)") { act = Some("rotate"); }
                             if ctx_btn(ui, StudioIcon::Scale, "Scale", "S", "Scale selected bodies (S)") { act = Some("scale"); }
-                            if ctx_btn(ui, StudioIcon::Assembly, "Group", "^G", "Group selected bodies in Outliner (Ctrl+G)") { act = Some("group"); }
+                            if ctx_btn(ui, StudioIcon::Group, "Group", "^G", "Group selected bodies in Outliner (Ctrl+G)") { act = Some("group"); }
                             if ctx_btn(ui, StudioIcon::Box, "Duplicate", "⇧D", "Duplicate selected bodies (Shift+D)") { act = Some("duplicate"); }
                         } else if let Some(&bid) = self.selected_ids.first() {
                             let bname = self
@@ -2198,7 +1965,6 @@ impl StudioApp {
                             if ctx_btn(ui, StudioIcon::Rotate, "Rotate", "R", "Interactive Rotate (R)") { act = Some("rotate"); }
                             if ctx_btn(ui, StudioIcon::Scale, "Scale", "S", "Interactive Scale (S)") { act = Some("scale"); }
                             if ctx_btn(ui, StudioIcon::Mirror, "Mirror", "Alt+X", "Mirror across symmetry plane (Alt+X)") { act = Some("tool_mirror"); }
-                            if ctx_btn(ui, StudioIcon::PlaneCut, "Split", "C", "Plane Cut / Split Solid (C)") { act = Some("tool_cut"); }
                             if !compact && ctx_btn(ui, StudioIcon::Array, "Pattern", "", "Linear / Radial Pattern Array") { act = Some("tool_array"); }
                             if !compact && ctx_btn(ui, StudioIcon::Box, "Dup", "⇧D", "Duplicate Body (Shift+D)") { act = Some("duplicate"); }
                         }
@@ -2239,7 +2005,7 @@ impl StudioApp {
         }
     }
 
-    /// Renders the Floating Bottom-Center Viewport Navigation Bar (SolidCraft style):
+    /// Renders the Floating Bottom-Center Viewport Navigation Bar:
     /// morphs seamlessly into the Live Modal Prompt Strip while an interactive modal (`G/R/S/B/E/O/P`)
     /// is running, otherwise displays compact Selection Modes (`1–5`) + flat monochrome SVG nav icons.
     pub fn show_viewport_nav_bar(&mut self, ctx: &egui::Context) {
@@ -2254,11 +2020,8 @@ impl StudioApp {
                     theme.modal_frame(8).show(ui, |ui| {
                         crate::theme::section_header(ui, "Viewport: Rep Type", None);
                         let rows = [
-                            (ACCENT, "SOLID · BREP",   "Planar Solid"),
-                            (GREEN,  "SOLID · CURVED", "Analytic Solid"),
                             (TEAL,   "CURVE · 3D",     "NURBS Curve"),
                             (VIOLET, "NURBS / xNURBS", "Parametric Sheet"),
-                            (GOLD,   "SUBD · NURBS",   "SubD → Splines"),
                             (RED,    "POLY MESH",      "Triangle Mesh"),
                         ];
                         for (col, k, v) in rows {
@@ -2363,9 +2126,9 @@ impl StudioApp {
                         // Responsive Selection Mode Segmented Pills (`1 CV`..`5 All`, compact `1`..`5` on <1180px)
                         let modes = [
                             (SelectMode::Cv,   "1 CV",   "1", VIOLET, "Control Vertex Mode (1) — Select CV + G to drag live in 3D"),
-                            (SelectMode::Edge, "2 Edge", "2", GOLD,   "Edge Mode (2) — Tangent Propagation + Fillet/Chamfer (B)"),
-                            (SelectMode::Face, "3 Face", "3", ORANGE, "Face Mode (3) — Push/Pull (E), Shell (O), Sketch (K), CPlane (Space)"),
-                            (SelectMode::Body, "4 Body", "4", ACCENT, "Body Mode (4) — Move (G), Rotate (R), Scale (S), Boolean (Q)"),
+                            (SelectMode::Edge, "2 Edge", "2", GOLD,   "Edge Mode (2) — Edges become curves, or blend between them"),
+                            (SelectMode::Face, "3 Face", "3", ORANGE, "Face Mode (3) — Fillet (B), CPlane (Space)"),
+                            (SelectMode::Body, "4 Body", "4", ACCENT, "Body Mode (4) — Move (G), Rotate (R), Scale (S)"),
                             (SelectMode::All,  "5 All",  "5", GREEN,  "Smart All Mode (5) — Auto-picks Edges, Curves, Faces & Bodies"),
                         ];
                         for (mode, lbl_full, lbl_short, col, tip) in modes {
@@ -2593,7 +2356,7 @@ impl StudioApp {
 
     }
 
-    /// Renders a SolidCraft-style Right-Click 3D Viewport / Browser Context Menu tailored to
+    /// Renders a Right-Click 3D Viewport / Browser Context Menu tailored to
     /// the current selection (Edges, Face, 2 Bodies, Single Body, or Empty Canvas).
     pub fn show_viewport_context_menu(&mut self, ctx: &egui::Context) {
         let Some(anchor_pos) = self.context_menu_pos else {
@@ -2628,28 +2391,18 @@ impl StudioApp {
                     if self.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty()) {
                         ui.label(RichText::new("EDGE ACTIONS").size(9.2).strong().color(theme.readable_accent(GOLD)));
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Fillet, "Fillet / Chamfer Edges", "B") { act = Some("bevel"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Spline, "Expand Tangent Chain", "") { act = Some("expand_tangent"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Select All Convex Edges", "") { act = Some("all_convex"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Spline, "Extract Edge -> 3D Curve", "") { act = Some("extract_edge_curve"); }
                         hairline(ui, &theme);
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Select Parent Body", "^4") { act = Some("conv_body"); }
                     } else if self.picked_face.is_some() {
                         ui.label(RichText::new("FACE ACTIONS").size(9.2).strong().color(theme.readable_accent(ORANGE)));
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::PushPull, "Push / Pull Face", "E") { act = Some("push_pull"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::NewSketch, "Sketch on Face", "K") { act = Some("sketch"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Shell, "Shell / Hollow Solid", "O") { act = Some("shell"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Draft, "Draft / Taper Face (+5°)", "") { act = Some("draft_face"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::FlatCPlane, "Align Construction Plane", "␣") { act = Some("cplane"); }
                         hairline(ui, &theme);
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Fillet, "Select Boundary Edges", "^2") { act = Some("conv_edge"); }
                     } else if self.selected_ids.len() == 2 {
-                        ui.label(RichText::new("BOOLEAN & PAIR ACTIONS").size(9.2).strong().color(theme.readable_accent(ORANGE)));
+                        ui.label(RichText::new("PAIR ACTIONS").size(9.2).strong().color(theme.readable_accent(ORANGE)));
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::BooleanCut, "Boolean Difference (A \\ B)", "Q") { act = Some("bool_diff"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::BooleanUnion, "Boolean Union (A ∪ B)", "") { act = Some("bool_union"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::BooleanCut, "Boolean Intersect (A ∩ B)", "") { act = Some("bool_inter"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::MeasureDist, "Measure Shortest Distance", "") {
                             self.set_workbench(ActiveWorkbench::Inspect);
                             self.exec_workbench_ribbon_op("insp_dist");
@@ -2668,7 +2421,6 @@ impl StudioApp {
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Rotate, "Rotate", "R") { act = Some("rotate"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Scale, "Scale", "S") { act = Some("scale"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Mirror, "Mirror Across Plane", "Alt+X") { act = Some("tool_mirror"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::PlaneCut, "Plane Cut / Split", "C") { act = Some("tool_cut"); }
                         hairline(ui, &theme);
                         // The steps that built this body, as far as they have a dialog.
                         let nodes = self.doc.nodes_of(first_id);
@@ -2697,16 +2449,16 @@ impl StudioApp {
                             self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
                             close_now = true;
                         }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::BooleanCut, "Delete Selected", "X") { act = Some("delete"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Delete, "Delete Selected", "X") { act = Some("delete"); }
                     } else {
                         ui.label(RichText::new("VIEWPORT ACTIONS").size(9.2).strong().color(theme.readable_accent(theme.accent)));
                         hairline(ui, &theme);
                         for (icon, label, action, _) in CURVE_TOOLS.iter().take(7) {
                             if dropdown_cmd_row(ui, &theme, *icon, label, "") { act = Some(action); }
                         }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Create B-Rep Box", "") { act = Some("tool_box"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Cylinder, "Create Analytic Cylinder", "") { act = Some("tool_cyl"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Sphere, "Create Analytic Sphere", "") { act = Some("tool_sph"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Box", "") { act = Some("tool_box"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Cylinder, "Cylinder", "") { act = Some("tool_cyl"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Sphere, "Sphere", "") { act = Some("tool_sph"); }
                         hairline(ui, &theme);
                         if dropdown_cmd_row(ui, &theme, StudioIcon::MeasureDist, "3D Caliper Measure", "M") { act = Some("measure"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::FlatCPlane, "3D Snaps & Gizmo...", "N") { open_snap = true; }
@@ -2788,7 +2540,6 @@ impl StudioApp {
         let mut clicked_body: Option<u64> = None;
         let mut jump_target: Option<usize> = None;
         let mut open_edit_feat: Option<u64> = None;
-        let mut open_edit_sketch_feat: Option<u64> = None;
         let mut toggle_suppress_feat: Option<u64> = None;
         let mut delete_feat: Option<u64> = None;
         let mut set_rollback: Option<Option<usize>> = None;
@@ -3028,30 +2779,22 @@ impl StudioApp {
                                     FeatureStatus::Error(e) => format!("Rebuild Error: {e}"),
                                 };
                                 let fx_line = if has_fx {
-                                    let mut keys: Vec<String> = feat
+                                    let keys: Vec<String> = feat
                                         .bindings
                                         .iter()
                                         .map(|(k, v)| format!("{k}={v}"))
                                         .collect();
-                                    if let Some(snap) = feat.recipe.sketch_snapshot() {
-                                        for (ci, expr) in &snap.dim_exprs {
-                                            keys.push(format!("dim#{ci}={expr}"));
-                                        }
-                                    }
                                     format!("\nfx: {}", keys.join(", "))
                                 } else {
                                     String::new()
                                 };
-                                let has_sketch = feat.recipe.has_editable_sketch();
                                 let tip = format!(
-                                    "#{}: {} — {}\n{}{}\nClick to Edit Feature · Right-click for {}{}Suppress / Rollback / Delete",
+                                    "#{}: {} — {}\n{}{}\nClick to Edit Feature · Right-click for Suppress / Rollback / Delete",
                                     idx + 1,
                                     feat.name,
                                     feat.summary_text(),
                                     status_line,
                                     fx_line,
-                                    if has_sketch { "Edit 2D Sketch / " } else { "" },
-                                    ""
                                 );
                                 let fid = feat.id;
                                 let resp = tresp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
@@ -3059,14 +2802,6 @@ impl StudioApp {
                                     open_edit_feat = Some(fid);
                                 }
                                 resp.context_menu(|ui| {
-                                    if has_sketch
-                                        && ui
-                                            .button(RichText::new("Edit 2D Sketch").color(GREEN))
-                                            .clicked()
-                                    {
-                                        open_edit_sketch_feat = Some(fid);
-                                        ui.close();
-                                    }
                                     if ui.button("Edit Feature").clicked() {
                                         open_edit_feat = Some(fid);
                                         ui.close();
@@ -3268,9 +3003,7 @@ impl StudioApp {
                 });
             });
 
-        if let Some(fid) = open_edit_sketch_feat {
-            self.edit_sketch_feature(fid);
-        } else if let Some(fid) = open_edit_feat {
+if let Some(fid) = open_edit_feat {
             self.open_feature_editor(fid);
         }
         if let Some(fid) = toggle_suppress_feat

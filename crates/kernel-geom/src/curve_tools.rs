@@ -1,4 +1,4 @@
-//! Alias AutoStudio-style NURBS *Curves* & *Curve Edit* toolset (pure NURBS, zero B-Rep):
+//! Alias AutoStudio-style NURBS *Curves* & *Curve Edit* toolset (pure NURBS):
 //! - **EP Curve** (`interpolate_ep_curve`) with Uniform / Chord-Length / Centripetal parameterization
 //! - **Blend Curve** (`blend_curves`): single-span Class-A `G0`/`G1`/`G2`/`G3` bridge with independent
 //!   end continuity and tangent scale factors

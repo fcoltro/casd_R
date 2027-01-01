@@ -12,7 +12,7 @@ use kernel_fillet::{
 };
 use kernel_geom::{
     Axis3, EdgeSide, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface,
-    TrimmedNurbsSurface,
+    TrimLoop2D, TrimmedNurbsSurface,
 };
 use kernel_math::{DVec2, DVec3};
 use kernel_variational::FillBoundary;
@@ -119,6 +119,29 @@ fn fillet_between_planes_is_exact_and_trims_both() {
     assert!((uv_area(&tb) - 2.5 / 3.0).abs() < 1e-6);
     assert!(ta.contains_uv(0.5, 0.5) && !ta.contains_uv(0.05, 0.5));
     assert!(tb.contains_uv(0.5, 0.5) && !tb.contains_uv(0.5, 0.05));
+}
+
+#[test]
+fn trimmed_faces_are_cut_again() {
+    let floor = flat(DVec3::ZERO, DVec3::X * 4.0, DVec3::Y * 5.0);
+    let side = flat(DVec3::ZERO, DVec3::Y * 5.0, DVec3::Z * 3.0);
+    let rail = surface_fillet(&floor, &side, &options(FilletSection::Circular, 0.5)).unwrap().rail_a;
+    let uv = |points: &[(f64, f64)]| points.iter().map(|p| DVec2::new(p.0, p.1)).collect::<Vec<_>>();
+    let face = |outer: &[(f64, f64)], holes: Vec<TrimLoop2D>| {
+        let rim = TrimLoop2D::new(uv(outer), true).unwrap();
+        TrimmedNurbsSurface::with_trim_loops(floor.clone(), rim, holes).unwrap()
+    };
+    let hole = TrimLoop2D::new(uv(&[(0.5, 0.4), (0.5, 0.6), (0.7, 0.5)]), false).unwrap();
+    // The rail is at u = 0.125. A triangle that reaches over it loses its tip.
+    let cut = rail.trim_face(&face(&[(0.0, 0.5), (1.0, 0.0), (1.0, 1.0)], vec![hole.clone()])).unwrap();
+    assert_eq!((cut.len(), cut[0].inner_loops.len()), (1, 1));
+    assert!((uv_area(&cut[0]) - (0.5 - 0.5 * 0.125 * 0.125 - 0.02)).abs() < 1e-6);
+    // A notch from the other side leaves two pieces.
+    let notched = [(0.0, 0.0), (1.0, 0.0), (1.0, 0.4), (0.1, 0.4), (0.1, 0.6), (1.0, 0.6), (1.0, 1.0), (0.0, 1.0)];
+    let cut = rail.trim_face(&face(&notched, Vec::new())).unwrap();
+    assert_eq!(cut.len(), 2);
+    assert!(cut.iter().all(|f| (uv_area(f) - 0.875 * 0.4).abs() < 1e-6));
+    assert!(rail.trim_face(&face(&[(0.5, 0.0), (1.0, 0.0), (1.0, 1.0)], Vec::new())).is_err());
 }
 
 #[test]

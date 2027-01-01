@@ -234,11 +234,6 @@ impl BezierSurface {
     }
 
     #[inline]
-    pub fn grid_mut(&mut self) -> &mut [DVec3] {
-        &mut self.grid
-    }
-
-    #[inline]
     pub fn cp(&self, i: usize, j: usize) -> DVec3 {
         self.grid[i * (self.deg_v + 1) + j]
     }
@@ -296,56 +291,6 @@ impl BezierSurface {
             deg_u: self.deg_v,
             deg_v: self.deg_u,
             grid,
-        }
-    }
-
-    /// Extracts an iso-parametric curve at constant `u` (parameterized by `v`).
-    pub fn iso_u(&self, u: f64) -> BezierCurve {
-        let bu = bernstein_all_derivs(self.deg_u, u)[0];
-        let mut pts = vec![DVec3::ZERO; self.deg_v + 1];
-        for (j, slot) in pts.iter_mut().enumerate().take(self.deg_v + 1) {
-            let mut sum = DVec3::ZERO;
-            for (i, &w) in bu.iter().enumerate().take(self.deg_u + 1) {
-                sum += w * self.cp(i, j);
-            }
-            *slot = sum;
-        }
-        BezierCurve {
-            control_points: pts,
-        }
-    }
-
-    /// Extracts an iso-parametric curve at constant `v` (parameterized by `u`).
-    pub fn iso_v(&self, v: f64) -> BezierCurve {
-        let bv = bernstein_all_derivs(self.deg_v, v)[0];
-        let mut pts = vec![DVec3::ZERO; self.deg_u + 1];
-        for (i, slot) in pts.iter_mut().enumerate().take(self.deg_u + 1) {
-            let mut sum = DVec3::ZERO;
-            for (j, &w) in bv.iter().enumerate().take(self.deg_v + 1) {
-                sum += w * self.cp(i, j);
-            }
-            *slot = sum;
-        }
-        BezierCurve {
-            control_points: pts,
-        }
-    }
-
-    /// Extracts one of the four boundary curves.
-    pub fn boundary_curve(&self, edge: EdgeSide) -> BezierCurve {
-        match edge {
-            EdgeSide::U0 => BezierCurve {
-                control_points: (0..=self.deg_v).map(|j| self.cp(0, j)).collect(),
-            },
-            EdgeSide::U1 => BezierCurve {
-                control_points: (0..=self.deg_v).map(|j| self.cp(self.deg_u, j)).collect(),
-            },
-            EdgeSide::V0 => BezierCurve {
-                control_points: (0..=self.deg_u).map(|i| self.cp(i, 0)).collect(),
-            },
-            EdgeSide::V1 => BezierCurve {
-                control_points: (0..=self.deg_u).map(|i| self.cp(i, self.deg_v)).collect(),
-            },
         }
     }
 

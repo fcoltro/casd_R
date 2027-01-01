@@ -85,7 +85,7 @@ impl BodyUpload {
             }
         }
         let edge_segs = pack_segments(&c.edge_lines);
-        let tan_edge_segs = pack_segments(&c.tangent_edge_lines);
+        let tan_edge_segs = pack_segments(&c.seam_lines);
         let cage_segs = pack_segments(&c.cage_lines);
         let comb_segs = pack_segments(&c.comb_lines);
         let cv_pts = pack_points(&c.cv_points);
@@ -96,7 +96,7 @@ impl BodyUpload {
             tri_count: (c.triangles.len() * 3) as u32,
             edge_count: c.edge_lines.len() as u32,
             edge_segs,
-            tan_edge_count: c.tangent_edge_lines.len() as u32,
+            tan_edge_count: c.seam_lines.len() as u32,
             tan_edge_segs,
             wire_segs: wire,
             cage_count: c.cage_lines.len() as u32,
@@ -153,7 +153,7 @@ pub struct DynamicPointBatch {
     pub size_px: f32,
 }
 
-/// Single per-vertex color-mapped triangle for 3D FEA stress / thermal contour meshes.
+/// A triangle with its own colors, for the cut faces of a section.
 #[derive(Debug, Clone, Copy)]
 pub struct DynamicColorTri {
     pub positions: [DVec3; 3],
@@ -758,7 +758,7 @@ impl CadGpuRenderer {
         });
         let exact = exact.flatten();
 
-        // 2b. Per-vertex Color-Mapped 3D Engineering Contour Mesh pipeline (FEA von Mises / Thermal)
+        // 2b. Pipeline for triangles with their own colors
         let color_mesh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("color_mesh_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -1524,7 +1524,7 @@ impl CadGpuRenderer {
             queue.write_buffer(&self.point_ub, 0, &pt_u_bytes);
         }
 
-        // Upload dynamic per-vertex color-mapped FEA/Thermal 3D contour mesh if present
+        // Triangles with their own colors
         let mut dyn_mesh_bytes: Vec<u8> = Vec::with_capacity(frame.dyn_color_tris.len() * 120);
         for tri in &frame.dyn_color_tris {
             for k in 0..3 {
@@ -1653,7 +1653,7 @@ impl CadGpuRenderer {
             }
         }
 
-        // Pass 1b: Dynamic Per-Vertex Color-Mapped 3D Engineering Contour Mesh (FEA / Thermal)
+        // Pass 1b: Triangles with their own colors
         if dyn_mesh_vert_count > 0 {
             rpass.set_pipeline(&self.color_mesh_pipeline);
             rpass.set_bind_group(0, &self.color_mesh_bg, &[]);
@@ -1691,7 +1691,7 @@ impl CadGpuRenderer {
             }
         }
 
-        // Pass 3: Depth-tested thick lines (Grid, Axes, CPlane, Sharp B-Rep Edges, 3D Curves, Wire, Cages, Combs)
+        // Pass 3: Depth-tested thick lines (Grid, Axes, CPlane, Edges, 3D Curves, Wire, Cages, Combs)
         rpass.set_pipeline(&self.line_depth_pipeline);
         for (src, slot) in &line_draws_depth {
             rpass.set_bind_group(0, &self.line_bg, &[*slot * UNIFORM_STRIDE as u32]);
@@ -2908,10 +2908,14 @@ mod tests {
             };
             assert!(pixels.iter().any(|p| p[0] > 0));
             assert_eq!(wrong_on_sphere(&cam, 1.0, &pixels, size), (0, 0), "at {dist}");
-            // The triangles, which are still there for other cards, are not that good.
-            let pixels = draw(&doc, &cam, 4, false, size).unwrap();
-            assert_ne!(wrong_on_sphere(&cam, 1.0, &pixels, size), (0, 0));
         }
+        // The triangles, which are still there for other cards, are not that good.
+        let size = (1024, 768);
+        cam.dist = 2.6;
+        cam.target = DVec3::ZERO;
+        let [exact, triangles] = [true, false].map(|e| wrong_on_sphere(&cam, 1.0, &draw(&doc, &cam, 4, e, size).unwrap(), size));
+        // Only the normals tell them apart. Some pixels of the axes count as outline in both.
+        assert!(exact.0 == 0 && triangles.0 > 1000, "{exact:?} {triangles:?}");
     }
 
     #[test]
@@ -2921,7 +2925,7 @@ mod tests {
         doc.bodies.clear();
         doc.execute_command(r#"{"op":"create_sphere","r":1.0,"x":0.0,"y":0.0,"z":0.0}"#).unwrap();
         let sphere = kernel_geom::NurbsSurface::sphere(kernel_geom::Axis3::world(DVec3::ZERO), 1.0).unwrap();
-        doc.bodies[0].kind = BodyKind::NurbsGroup { surfaces: vec![sphere], extra_mesh: None };
+        doc.bodies[0].kind = BodyKind::surface(sphere);
         let mut cam = Camera::default();
         (cam.target, cam.dist) = (DVec3::ZERO, 4.0);
         let Some(pixels) = draw(&doc, &cam, 4, true, size) else {
