@@ -1,6 +1,9 @@
 //! Surfaces from curves, and joining surfaces.
 
-use kernel_geom::{NurbsCurve, TrimmedNurbsSurface, coons_patch, revolve_faces, sweep_two_rails};
+use kernel_geom::{
+    GeomError, NurbsCurve, ParametricSurface, TrimmedNurbsSurface, coons_patch, network_surface,
+    revolve_faces, sweep_two_rails,
+};
 use kernel_math::DVec3;
 
 use crate::curves::shape;
@@ -210,6 +213,35 @@ impl StudioDoc {
             BodyKind::Surfaces { faces },
         );
         Ok(format!("Created Sweep #{id}"))
+    }
+
+    pub(crate) fn run_network_surface(&mut self, json: &str) -> Result<String, String> {
+        let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
+        if curves.iter().any(shape::is_closed) {
+            return Err("Split the closed curves of the net first".into());
+        }
+        let net = network_surface(&curves).map_err(|e| match e {
+            GeomError::InvalidParameter(why) => format!("No network: {why}"),
+            e => format!("Network failed: {e}"),
+        })?;
+        let size = net.surface.bounding_box().diagonal_len();
+        let coarse = net.max_deviation > 1e-4 * size;
+        self.push_undo();
+        let id = self.add_body(
+            format!("Network #{}", self.next_id),
+            BodyKind::surface(net.surface),
+        );
+        Ok(format!(
+            "Created Network #{id} through {} × {} curves · off by at most {:.5}{}",
+            net.counts.0,
+            net.counts.1,
+            net.max_deviation,
+            if coarse {
+                " · WARNING: the curves do not quite meet, or have corners"
+            } else {
+                ""
+            }
+        ))
     }
 
     pub(crate) fn run_square_patch(&mut self, json: &str) -> Result<String, String> {

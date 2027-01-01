@@ -44,6 +44,11 @@ impl StudioApp {
             {
                 self.run_action("sweep");
             }
+            if curve_ids.len() >= 4
+                && soft_button(ui, "Surface Through the Network", TEAL).clicked()
+            {
+                self.run_action("tool_network");
+            }
             ui.columns(2, |c| {
                 if c[0].button("Join Touching Curves").clicked() {
                     self.run_action("join_curves");

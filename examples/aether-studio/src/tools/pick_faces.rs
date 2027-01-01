@@ -1,11 +1,14 @@
-//! Picking the two surfaces that a fillet goes between.
+//! Picking the two surfaces that a fillet goes between, and the edge that a surface is changed at.
 
 use eframe::egui::{Pos2, Rect};
+use kernel_geom::EdgeSide;
 use kernel_math::DVec3;
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
-use crate::selection::pick::pick_surface_hit;
+use crate::document::state::SceneBody;
+use crate::objects::display::EdgeMeta;
+use crate::selection::pick::{pick_edge, pick_surface_hit};
 
 /// Distance of `p` from the line between `a` and `b`.
 fn distance(p: DVec3, [a, b]: [DVec3; 2]) -> f64 {
@@ -101,6 +104,86 @@ impl StudioApp {
         self.select_picked_faces();
         true
     }
+
+    /// Starts a tool that changes a surface with what is picked already.
+    pub(crate) fn start_changing_surface(&mut self, tool: CreateTool) {
+        if !tool.changes_surface() {
+            return;
+        }
+        let extends = tool == CreateTool::ExtendSurface;
+        self.params.face = usize::from(extends);
+        self.params.side = if extends { "u1" } else { "auto" }.into();
+        if let Some(f) = self.picked_face.clone() {
+            self.params.face = f.face_index + 1;
+            self.selected_ids = vec![f.body_id];
+        } else if let Some(e) = self.picked_edges.clone()
+            && let Some(index) = e.edge_indices.first()
+        {
+            self.change_at_edge(e.body_id, *index);
+        }
+    }
+
+    /// Puts the running tool at an edge, if it is a whole side of a surface.
+    fn change_at_edge(&mut self, id: u64, index: usize) -> bool {
+        let body = self.doc.bodies.iter().find(|b| b.id == id);
+        let edge = body.and_then(|b| b.cache.edges_meta.iter().find(|e| e.edge_index == index));
+        let Some((face, side)) = edge.and_then(|e| Some((e.face_index, e.side?))) else {
+            return false;
+        };
+        self.selected_ids = vec![id];
+        self.params.face = face + 1;
+        self.params.side = match side {
+            EdgeSide::U0 => "u0",
+            EdgeSide::U1 => "u1",
+            EdgeSide::V0 => "v0",
+            EdgeSide::V1 => "v1",
+        }
+        .into();
+        true
+    }
+
+    /// Whether the running tool changes a surface at one of its edges.
+    fn is_at_edge(&self) -> bool {
+        let tool = self.create_tool;
+        matches!(tool, Some(CreateTool::ExtendSurface | CreateTool::Symmetry))
+    }
+
+    /// A click on an edge changes the surface there. `false` where there is no edge.
+    pub(crate) fn pick_edge_to_change(&mut self, rect: Rect, pos: Pos2) -> bool {
+        if !self.is_at_edge() || self.changed_feature().is_some() {
+            return false;
+        }
+        let Some((id, index)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos) else {
+            return false;
+        };
+        if !self.change_at_edge(id, index) {
+            self.set_toast("A trim cuts this edge off. Choose another one", true);
+        }
+        true
+    }
+
+    /// The edge of this object that the running tool works at, if it is a certain one.
+    pub(crate) fn edge_to_change<'a>(&self, body: &'a SceneBody) -> Option<&'a EdgeMeta> {
+        if !self.is_at_edge() || self.command_ids().first() != Some(&body.id) {
+            return None;
+        }
+        let side = parse_side(&self.params.side)?;
+        let face = self.params.face.checked_sub(1)?;
+        let edges = body.cache.edges_meta.iter();
+        edges
+            .into_iter()
+            .find(|e| e.face_index == face && e.side == Some(side))
+    }
+}
+
+fn parse_side(name: &str) -> Option<EdgeSide> {
+    Some(match name {
+        "u0" => EdgeSide::U0,
+        "u1" => EdgeSide::U1,
+        "v0" => EdgeSide::V0,
+        "v1" => EdgeSide::V1,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -194,5 +277,49 @@ mod tests {
         assert!(!app.pick_face_to_blend(rect, Pos2::new(2.0, 2.0)));
         assert!(app.pick_face_to_blend(rect, seen[0]));
         fillet(&mut app).unwrap();
+    }
+
+    #[test]
+    fn a_click_on_an_edge_extends_the_surface_there() {
+        let mut app = with_box();
+        let id = app.doc.bodies[0].id;
+        app.selected_ids = vec![id];
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        app.build_viewport_frame(rect);
+        app.open_tool(CreateTool::ExtendSurface);
+        assert_eq!(app.create_handles(CreateTool::ExtendSurface).len(), 1);
+        let eye = app.cam.basis().eye;
+        let near = |e: &EdgeMeta| (e.points[e.points.len() / 2] - eye).length();
+        let edges = app.doc.bodies[0].cache.edges_meta.clone();
+        let edge = (edges.iter())
+            .min_by(|a, b| near(a).total_cmp(&near(b)))
+            .unwrap();
+        let middle = edge.points[edge.points.len() / 2];
+        let pos = project_to_screen(middle, &app.last_vp, rect).unwrap().0;
+        assert!(app.pick_edge_to_change(rect, pos));
+        assert_eq!(app.params.face, edge.face_index + 1);
+        let (_, json) = app.create_json(CreateTool::ExtendSurface).unwrap();
+        app.doc.execute_command(&json).unwrap();
+        let cache = &app.doc.bodies[0].cache;
+        assert!((cache.aabb_max - cache.aabb_min).length() > 48.0_f64.sqrt() + 0.1);
+    }
+
+    #[test]
+    fn an_imported_drawing_is_selected_and_the_project_keeps_its_name() {
+        let mut app = with_box();
+        app.active_file_path = Some("car.aetherproj".into());
+        app.active_tab_title = "car".into();
+        let path = std::env::temp_dir().join(format!("aether_drop_{}.svg", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"<svg><circle cx="90" cy="2" r="1"/><rect width="8" height="5"/></svg>"#,
+        )
+        .unwrap();
+        assert!(app.import_file_by_path(&path), "{}", app.toast);
+        std::fs::remove_file(&path).unwrap();
+        let ids: Vec<u64> = app.doc.bodies[1..].iter().map(|b| b.id).collect();
+        assert!(ids.len() == 2 && app.selected_ids == ids);
+        assert_eq!(app.active_file_path.as_deref(), Some("car.aetherproj"));
+        assert_eq!(app.active_tab_title, "car");
     }
 }

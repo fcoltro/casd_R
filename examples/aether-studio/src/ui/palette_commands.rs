@@ -226,6 +226,30 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Surfacing",
+        name: "Surface Through a Curve Network (Gordon)",
+        kbd: "",
+        action: "tool_network",
+    },
+    PaletteCmd {
+        cat: "Surfacing",
+        name: "Extend Surface (Natural / Line / Arc)",
+        kbd: "",
+        action: "tool_extend_surface",
+    },
+    PaletteCmd {
+        cat: "Surfacing",
+        name: "Rebuild Surface (Degree and Spans)",
+        kbd: "",
+        action: "tool_rebuild_surface",
+    },
+    PaletteCmd {
+        cat: "Surfacing",
+        name: "Align Surface to Symmetry Plane (G0–G3)",
+        kbd: "",
+        action: "tool_symmetry",
+    },
+    PaletteCmd {
+        cat: "Surfacing",
         name: "Thicken Surface",
         kbd: "",
         action: "tool_thicken",

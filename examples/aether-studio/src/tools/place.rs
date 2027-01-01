@@ -1,7 +1,7 @@
 //! Placing new things in the view, and the handles to change them.
 
 use eframe::egui::{self, CursorIcon, Modifiers, Pos2, Rect};
-use kernel_geom::ParametricCurve;
+use kernel_geom::{EdgeSide, NurbsSurface, ParametricCurve, ParametricSurface};
 use kernel_math::DVec3;
 
 use crate::app::options::CreateTool;
@@ -13,6 +13,19 @@ use crate::selection::pick::{pick_curve_body, pick_surface_point};
 use crate::tools::live_handles::Handle;
 use crate::view::camera::project_to_screen;
 use crate::view::snap::{MeasurePoint, MeasureSnapKind, snap_3d_object_point};
+
+/// The middle of an edge, and the direction in which the surface goes on there.
+fn way_out(s: &NurbsSurface, side: EdgeSide) -> Option<(DVec3, DVec3)> {
+    let ((u0, u1), (v0, v1)) = (s.domain_u(), s.domain_v());
+    let (u, v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    let (at, way) = match side {
+        EdgeSide::U0 => (s.evaluate(u0, v), -s.evaluate(u0, v).du),
+        EdgeSide::U1 => (s.evaluate(u1, v), s.evaluate(u1, v).du),
+        EdgeSide::V0 => (s.evaluate(u, v0), -s.evaluate(u, v0).dv),
+        EdgeSide::V1 => (s.evaluate(u, v1), s.evaluate(u, v1).dv),
+    };
+    (way.length() > 1e-9).then(|| (at.point, way.normalize()))
+}
 
 impl StudioApp {
     /// Lets what `tool` makes follow the cursor from the start.
@@ -103,6 +116,20 @@ impl StudioApp {
                     wide("h", v * (p.rect_h * 0.5)),
                 ],
             },
+            CreateTool::ExtendSurface => {
+                let body = self.create_ids(tool).first().copied();
+                let body = self.doc.bodies.iter().find(|b| Some(b.id) == body);
+                let handle = body.and_then(|b| {
+                    let edge = self.edge_to_change(b)?;
+                    let faces = b.kind.faces();
+                    let (at, way) = way_out(&faces.get(edge.face_index)?.surface, edge.side?)?;
+                    Some(Handle {
+                        foot: Some(at),
+                        ..out("length", at + way * p.grow_len, way)
+                    })
+                });
+                handle.into_iter().collect()
+            }
             CreateTool::Array if !p.array_radial && !self.create_ids(tool).is_empty() => {
                 let c = self.compute_selection_pivot(&self.create_ids(tool));
                 let step = [

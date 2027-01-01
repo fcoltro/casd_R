@@ -445,6 +445,57 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
                 c.circle(pt.0, pt.1, 3.0, Some(Role::A1), Some((Role::Outline, 1.7)));
             }
         }
+        StudioIcon::CurveNetwork => {
+            let sheet = [(8.0, 30.0), (32.0, 12.0), (56.0, 28.0), (32.0, 52.0)];
+            c.fill_poly_alpha(&sheet, Role::A1, 0.45);
+            for k in 0..3 {
+                let t = f32::from(k as u8) / 2.0;
+                let at = |a: (f32, f32), b: (f32, f32), s: f32| {
+                    (a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s)
+                };
+                let (a, b) = (at(sheet[0], sheet[3], t), at(sheet[1], sheet[2], t));
+                c.line(at(a, b, -0.08), at(a, b, 1.08), Role::AccentStroke, 3.0);
+                let (a, b) = (at(sheet[0], sheet[1], t), at(sheet[3], sheet[2], t));
+                c.line(at(a, b, -0.08), at(a, b, 1.08), Role::Ink, 3.0);
+            }
+        }
+        StudioIcon::SurfaceExtend => {
+            c.fill_stroke_poly(
+                &[(6.0, 30.0), (26.0, 16.0), (40.0, 34.0), (20.0, 50.0)],
+                Role::A1,
+                Role::Outline,
+                2.0,
+            );
+            let more = [(26.0, 16.0), (44.0, 8.0), (58.0, 24.0), (40.0, 34.0)];
+            c.fill_poly_alpha(&more, Role::A1, 0.3);
+            for k in 0..3 {
+                c.dashed(more[k], more[k + 1], Role::Guide, 2.4);
+            }
+            c.arrow((33.0, 25.0), (50.0, 16.0), Role::AccentStroke, 3.2, 7.0);
+        }
+        StudioIcon::SurfaceRebuild => {
+            let sheet = [(10.0, 14.0), (54.0, 14.0), (54.0, 50.0), (10.0, 50.0)];
+            c.fill_stroke_poly(&sheet, Role::P2, Role::Outline, 2.0);
+            for x in [24.7, 39.3] {
+                c.line((x, 14.0), (x, 50.0), Role::Rim, 2.0);
+            }
+            c.line((10.0, 32.0), (54.0, 32.0), Role::Rim, 2.0);
+            for x in [10.0, 24.7, 39.3, 54.0] {
+                for y in [14.0, 32.0, 50.0] {
+                    c.circle(x, y, 3.4, Some(Role::A1), Some((Role::Outline, 1.7)));
+                }
+            }
+        }
+        StudioIcon::SurfaceSymmetry => {
+            let half = [(32.0, 16.0), (56.0, 24.0), (52.0, 48.0), (32.0, 46.0)];
+            c.fill_stroke_poly(&half, Role::A1, Role::Outline, 2.0);
+            let other = half.map(|(x, y)| (64.0 - x, y));
+            c.fill_poly_alpha(&other, Role::A1, 0.3);
+            for k in 0..3 {
+                c.dashed(other[k], other[k + 1], Role::Guide, 2.4);
+            }
+            c.line((32.0, 6.0), (32.0, 58.0), Role::AccentStroke, 3.2);
+        }
         StudioIcon::ClassA => {
             // Sculpted automotive Class-A double-curved Bezier fender with glossy reflection ribbon!
             let mut pb = sk::PathBuilder::new();

@@ -40,7 +40,7 @@ pub use surfaces::extend::{SurfaceExtendMode, extend_surface};
 pub use surfaces::extrude::extrude_curve_to_nurbs;
 pub use surfaces::faces::{box_faces, extrude_faces, flat_face, revolve_faces};
 pub use surfaces::loft::loft_curves;
-pub use surfaces::network::{coons_patch, gordon_surface};
+pub use surfaces::network::{NetworkSurface, coons_patch, network_surface};
 pub use surfaces::nurbs::NurbsSurface;
 pub use surfaces::offset::{OffsetSurfaceResult, offset_surface_nurbs};
 pub use surfaces::rebuild::{RebuildSurfaceResult, rebuild_surface};

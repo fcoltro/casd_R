@@ -334,11 +334,11 @@ impl StudioApp {
                         });
                         section_header(ui, "Import Geometry", None);
                         ui.columns(5, |c| {
-                            if c[0].button("STEP").clicked() { self.import_step_dialog(); }
-                            if c[1].button("IGES").clicked() { self.import_iges_dialog(); }
-                            if c[2].button("OBJ").clicked() { self.import_obj_dialog(); }
-                            if c[3].button("PLY").clicked() { self.import_ply_dialog(); }
-                            if c[4].button("DXF/SVG").clicked() { self.import_drawing_dialog(); }
+                            if c[0].button("STEP").clicked() { self.import_dialog("step"); }
+                            if c[1].button("IGES").clicked() { self.import_dialog("iges"); }
+                            if c[2].button("OBJ").clicked() { self.import_dialog("obj"); }
+                            if c[3].button("PLY").clicked() { self.import_dialog("ply"); }
+                            if c[4].button("DXF/SVG").clicked() { self.import_dialog("drawing"); }
                         });
                         section_header(ui, "Export Exact CAD & Vector", None);
                         ui.columns(3, |c| {

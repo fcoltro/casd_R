@@ -376,6 +376,9 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::CoonsSquare, Some(IconAccent::Orange), "Square", self.create_tool == Some(CreateTool::Square), "4-Sided Coons Boundary Patch").clicked() {
                                                         pending_action = Some("square");
                                                     }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CurveNetwork, Some(IconAccent::Orange), "Network", self.create_tool == Some(CreateTool::Network), "Surface through curves that run in two directions and cross each other").clicked() {
+                                                        pending_tool = Some(CreateTool::Network);
+                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Xnurbs, Some(IconAccent::Orange), "xNURBS", self.create_tool == Some(CreateTool::Xnurbs), "3–6 Sided Adaptive G0/G1/G2 xNURBS Patch").clicked() {
                                                         pending_tool = Some(CreateTool::Xnurbs);
                                                     }
@@ -399,6 +402,18 @@ impl StudioApp {
                                                     }
                                                 });
                                                 ribbon_group_divider(ui, &theme);
+                                                ribbon_group(ui, &theme, Some("Reshape"), "Reshape", &mut open_group, &mut open_x, |ui| {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceExtend, Some(IconAccent::Orange), "Extend", self.create_tool == Some(CreateTool::ExtendSurface), "Make a surface longer at an edge: straight, as an arc, or on in its own shape").clicked() {
+                                                        pending_tool = Some(CreateTool::ExtendSurface);
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceRebuild, Some(IconAccent::Blue), "Rebuild", self.create_tool == Some(CreateTool::RebuildSurface), "New control points for a surface: degree and spans as you choose").clicked() {
+                                                        pending_tool = Some(CreateTool::RebuildSurface);
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Thicken, Some(IconAccent::Orange), "Thicken", self.create_tool == Some(CreateTool::Thicken), "Give a surface a thickness").clicked() {
+                                                        pending_tool = Some(CreateTool::Thicken);
+                                                    }
+                                                });
+                                                ribbon_group_divider(ui, &theme);
                                                 ribbon_group(ui, &theme, Some("ClassA"), "Class-A", &mut open_group, &mut open_x, |ui| {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::ClassA, Some(IconAccent::Orange), "Class-A", self.create_tool == Some(CreateTool::ClassA), "Class-A G3 Fender Surface Pair").clicked() {
                                                         pending_tool = Some(CreateTool::ClassA);
@@ -409,8 +424,8 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceFair, Some(IconAccent::Green), "Fair", false, "Variational Thin-Plate Energy Fairing (Locks G2 Boundaries)").clicked() {
                                                         pending_action = Some("class_a_fair");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Thicken, Some(IconAccent::Orange), "Thicken", self.create_tool == Some(CreateTool::Thicken), "Give a surface a thickness").clicked() {
-                                                        pending_tool = Some(CreateTool::Thicken);
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceSymmetry, Some(IconAccent::Blue), "Symmetry", self.create_tool == Some(CreateTool::Symmetry), "Let a surface run smoothly into its mirror image (G0–G3)").clicked() {
+                                                        pending_tool = Some(CreateTool::Symmetry);
                                                     }
                                                 });
                                                 ribbon_group_divider(ui, &theme);

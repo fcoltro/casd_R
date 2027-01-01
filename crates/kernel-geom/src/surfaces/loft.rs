@@ -3,38 +3,9 @@
 use kernel_math::{DVec3, bspline_basis_derivs_stack, find_knot_span};
 
 use crate::curves::nurbs::NurbsCurve;
-use crate::fitting::{
-    averaging_knot_vector, chord_length_params, interpolate_surface_grid, solve_interpolation,
-};
+use crate::fitting::{averaging_knot_vector, chord_length_params, solve_interpolation};
 use crate::surfaces::nurbs::NurbsSurface;
 use crate::traits::{GeomError, ParametricCurve};
-
-/// Lofts section curves at explicitly specified loft parameters `params_v` (used by Gordon surfaces).
-pub(super) fn loft_curves_at_params<C: ParametricCurve>(
-    sections: &[&C],
-    params_v: &[f64],
-    u_samples: usize,
-    u_degree: usize,
-    v_degree: usize,
-) -> Result<NurbsSurface, GeomError> {
-    let nv = sections.len();
-    if nv < 2 || params_v.len() != nv {
-        return Err(GeomError::InvalidParameter(
-            "loft requires at least 2 section curves with matching parameters",
-        ));
-    }
-    let nu = u_samples.max(4);
-    let params_u: Vec<f64> = (0..nu).map(|i| i as f64 / (nu - 1) as f64).collect();
-    let mut grid = vec![DVec3::ZERO; nu * nv];
-    for (j, sec) in sections.iter().enumerate() {
-        let (t0, t1) = sec.domain();
-        for (i, &u) in params_u.iter().enumerate() {
-            let t = t0 + u * (t1 - t0);
-            grid[i * nv + j] = sec.evaluate(t).point;
-        }
-    }
-    interpolate_surface_grid(nu, nv, u_degree, v_degree, &params_u, params_v, &grid)
-}
 
 /// The sections of a loft with the same start and direction as the one before each of them.
 fn aligned_sections(sections: &[&NurbsCurve]) -> Result<Vec<NurbsCurve>, GeomError> {

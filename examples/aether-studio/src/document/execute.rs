@@ -62,6 +62,10 @@ impl StudioDoc {
             "loft" => self.run_loft(json)?,
             "sweep" => self.run_sweep(json)?,
             "square_patch" => self.run_square_patch(json)?,
+            "network_surface" => self.run_network_surface(json)?,
+            "extend_surface" => self.run_extend_surface(json)?,
+            "rebuild_surface" => self.run_rebuild_surface(json)?,
+            "align_symmetry" => self.run_align_symmetry(json)?,
             "xnurbs_patch" => self.run_xnurbs_patch(json)?,
             "update_multisided" => self.run_update_multisided(json)?,
             tool if crate::surfaces::tools::OPS.contains(&tool) => {

@@ -201,7 +201,7 @@ impl StudioApp {
     }
 
     /// The bodies of the running surface tool: the selection, or those of the step it changes.
-    fn command_ids(&self) -> Vec<u64> {
+    pub(crate) fn command_ids(&self) -> Vec<u64> {
         self.changed_json().map_or_else(
             || self.selected_ids.clone(),
             |json| target_ids_from_json(&json),
@@ -247,6 +247,9 @@ impl StudioApp {
                         CreateTool::Mirror
                             | CreateTool::Array
                             | CreateTool::ExtendCurve
+                            | CreateTool::ExtendSurface
+                            | CreateTool::RebuildSurface
+                            | CreateTool::Symmetry
                             | CreateTool::RoundCurves
                     )
                 )
