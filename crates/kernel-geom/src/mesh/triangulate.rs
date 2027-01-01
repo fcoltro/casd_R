@@ -1,3 +1,5 @@
+//! Conforming Delaunay triangulation of a region with holes in the plane.
+
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use kernel_math::{DVec2, incircle_2d, orient_2d};
@@ -604,7 +606,8 @@ mod tests {
             edges.insert(edge_key(b, c));
             edges.insert(edge_key(c, a));
         }
-        let chi = mesh.vertices.len() as isize - edges.len() as isize + mesh.triangles.len() as isize;
+        let chi =
+            mesh.vertices.len() as isize - edges.len() as isize + mesh.triangles.len() as isize;
         assert_eq!(chi, 0, "Annulus Euler characteristic must be 0, got {chi}");
     }
 }

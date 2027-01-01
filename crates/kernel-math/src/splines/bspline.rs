@@ -82,7 +82,11 @@ pub fn bspline_basis_derivs_stack(
             let pk = (p - k) as isize;
             if r >= k {
                 let denom = ndu[(pk + 1) as usize][rk as usize];
-                a[s2][0] = if denom.abs() > 1e-15 { a[s1][0] / denom } else { 0.0 };
+                a[s2][0] = if denom.abs() > 1e-15 {
+                    a[s1][0] / denom
+                } else {
+                    0.0
+                };
                 d = a[s2][0] * ndu[rk as usize][pk as usize];
             }
             let j1 = if rk >= -1 { 1 } else { (-rk) as usize };
@@ -98,7 +102,11 @@ pub fn bspline_basis_derivs_stack(
             }
             if (r as isize) <= pk {
                 let denom = ndu[(pk + 1) as usize][r];
-                a[s2][k] = if denom.abs() > 1e-15 { -a[s1][k - 1] / denom } else { 0.0 };
+                a[s2][k] = if denom.abs() > 1e-15 {
+                    -a[s1][k - 1] / denom
+                } else {
+                    0.0
+                };
                 d += a[s2][k] * ndu[r][pk as usize];
             }
             ders[k][r] = d;
@@ -166,14 +174,10 @@ pub fn bspline_basis_derivs(
                 d = a[s2][0] * ndu[rk as usize][pk as usize];
             }
             let j1 = if rk >= -1 { 1 } else { (-rk) as usize };
-            let j2 = if (r as isize - 1) <= pk {
-                k - 1
-            } else {
-                p - r
-            };
+            let j2 = if (r as isize - 1) <= pk { k - 1 } else { p - r };
             for j in j1..=j2 {
-                a[s2][j] = (a[s1][j] - a[s1][j - 1])
-                    / ndu[(pk + 1) as usize][(rk + j as isize) as usize];
+                a[s2][j] =
+                    (a[s1][j] - a[s1][j - 1]) / ndu[(pk + 1) as usize][(rk + j as isize) as usize];
                 d += a[s2][j] * ndu[(rk + j as isize) as usize][pk as usize];
             }
             if (r as isize) <= pk {

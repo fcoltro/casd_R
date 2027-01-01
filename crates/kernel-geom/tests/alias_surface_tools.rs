@@ -162,7 +162,11 @@ fn rational_nurbs_primitives_exact_geometry_and_curvatures() {
             let v = (iv as f64) / 20.0;
             let ev = sphere.evaluate(u, v);
             let r = (ev.point - frame.origin).length();
-            assert!((r - sph_r).abs() < 1e-12, "sphere radius error: {}", r - sph_r);
+            assert!(
+                (r - sph_r).abs() < 1e-12,
+                "sphere radius error: {}",
+                r - sph_r
+            );
             if iv > 0 && iv < 20 {
                 let n_exp = (ev.point - frame.origin).normalize();
                 assert!((ev.normal().unwrap() - n_exp).length() < 1e-11);
@@ -361,7 +365,10 @@ fn square_surface_g0_g1_g2_adjacent_and_cross_tangent() {
         let n_adj = e_adj.normal().unwrap();
         let n_sq = e_sq.normal().unwrap();
         let ang_deg = n_adj.dot(n_sq).abs().clamp(0.0, 1.0).acos().to_degrees();
-        assert!(ang_deg < 1e-4, "independent G1 check failed at v={v}: {ang_deg} deg");
+        assert!(
+            ang_deg < 1e-4,
+            "independent G1 check failed at v={v}: {ang_deg} deg"
+        );
         let k_adj = n_adj.dot(e_adj.duu) / e_adj.du.length_squared();
         let k_sq = n_sq.dot(e_sq.duu) / e_sq.du.length_squared();
         let sign = if n_adj.dot(n_sq) < 0.0 { -1.0 } else { 1.0 };
@@ -392,8 +399,16 @@ fn square_surface_g0_g1_g2_adjacent_and_cross_tangent() {
         SurfaceExplicitControl::new(4, 2, 1, 1),
     )
     .unwrap();
-    assert!(res_ct.max_g1_deg < 1e-6, "cross-tangent G1 err: {:e}", res_ct.max_g1_deg);
-    assert!(res_ct.max_g2_err < 1e-6, "cross-tangent G2 err: {:e}", res_ct.max_g2_err);
+    assert!(
+        res_ct.max_g1_deg < 1e-6,
+        "cross-tangent G1 err: {:e}",
+        res_ct.max_g1_deg
+    );
+    assert!(
+        res_ct.max_g2_err < 1e-6,
+        "cross-tangent G2 err: {:e}",
+        res_ct.max_g2_err
+    );
 
     // 3. Error validation: degree 1 cannot satisfy G2
     assert!(
@@ -503,10 +518,22 @@ fn flange_surface_boundary_and_cos_angles_and_crown() {
     }
 
     // 2. Boundary flange flipped by +90° vs -90° along V0
-    let fl_pos =
-        flange_surface(&base, FlangeEdge::Boundary(EdgeSide::V0), FRAC_PI_2, 2.0, 0.0).unwrap();
-    let fl_neg =
-        flange_surface(&base, FlangeEdge::Boundary(EdgeSide::V0), -FRAC_PI_2, 2.0, 0.0).unwrap();
+    let fl_pos = flange_surface(
+        &base,
+        FlangeEdge::Boundary(EdgeSide::V0),
+        FRAC_PI_2,
+        2.0,
+        0.0,
+    )
+    .unwrap();
+    let fl_neg = flange_surface(
+        &base,
+        FlangeEdge::Boundary(EdgeSide::V0),
+        -FRAC_PI_2,
+        2.0,
+        0.0,
+    )
+    .unwrap();
     for k in 0..=12 {
         let t = (k as f64) / 12.0;
         let eb = base.evaluate(t, 0.0);
@@ -520,10 +547,22 @@ fn flange_surface_boundary_and_cos_angles_and_crown() {
     // 3. Curve-on-Surface flange on an exact rational cylinder at 30° with crown
     let cyl = NurbsSurface::cylinder(Axis3::world(DVec3::ZERO), 2.5, 6.0).unwrap();
     let cos_ring = cyl.extract_iso_v(0.5).unwrap();
-    let fl_cos =
-        flange_surface(&cyl, FlangeEdge::CurveOnSurface(&cos_ring), FRAC_PI_6, 1.2, 0.15).unwrap();
-    let fl_cos_flat =
-        flange_surface(&cyl, FlangeEdge::CurveOnSurface(&cos_ring), FRAC_PI_6, 1.2, 0.0).unwrap();
+    let fl_cos = flange_surface(
+        &cyl,
+        FlangeEdge::CurveOnSurface(&cos_ring),
+        FRAC_PI_6,
+        1.2,
+        0.15,
+    )
+    .unwrap();
+    let fl_cos_flat = flange_surface(
+        &cyl,
+        FlangeEdge::CurveOnSurface(&cos_ring),
+        FRAC_PI_6,
+        1.2,
+        0.0,
+    )
+    .unwrap();
     for k in 0..=16 {
         let t = (k as f64) / 16.0;
         let ec = cos_ring.evaluate(t);
@@ -712,7 +751,10 @@ fn extend_surface_linear_circular_natural_and_rational_horizon() {
         let n0 = nonsep.evaluate(1.0, v).normal().unwrap();
         let n1 = lin_ns.evaluate(0.5 * (1.0 + lns_u1), v).normal().unwrap();
         let g1_deg = n0.cross(n1).length().atan2(n0.dot(n1).abs()).to_degrees();
-        assert!(g1_deg < 1e-4, "non-separable linear extend G1 err {g1_deg} deg");
+        assert!(
+            g1_deg < 1e-4,
+            "non-separable linear extend G1 err {g1_deg} deg"
+        );
         assert!(lin_ns.evaluate(0.5 * (1.0 + lns_u1), v).duu.length() < 1e-10);
     }
     // Natural extend with decreasing weights (w_prev = 2.0 > w_end = 1.0) has a rational pole;
@@ -727,7 +769,13 @@ fn extend_surface_linear_circular_natural_and_rational_horizon() {
         .unwrap()
         .cross(e_after.normal().unwrap())
         .length()
-        .atan2(e_before.normal().unwrap().dot(e_after.normal().unwrap()).abs())
+        .atan2(
+            e_before
+                .normal()
+                .unwrap()
+                .dot(e_after.normal().unwrap())
+                .abs(),
+        )
         .to_degrees();
     assert!(g1_nat < 1e-3, "rational natural extend G1 err {g1_nat} deg");
 }
@@ -759,8 +807,7 @@ fn rebuild_surface_explicit_control_and_convergence() {
     let analytic_sphere = Sphere::new(DVec3::new(1.0, -1.0, 0.5), 3.0).unwrap();
     let coarse =
         rebuild_surface(&analytic_sphere, SurfaceExplicitControl::new(3, 3, 4, 4)).unwrap();
-    let fine =
-        rebuild_surface(&analytic_sphere, SurfaceExplicitControl::new(3, 3, 8, 8)).unwrap();
+    let fine = rebuild_surface(&analytic_sphere, SurfaceExplicitControl::new(3, 3, 8, 8)).unwrap();
     assert_eq!((fine.surface.nu(), fine.surface.nv()), (11, 11));
     assert!(fine.max_position_deviation < coarse.max_position_deviation);
     assert!(
@@ -854,7 +901,10 @@ fn offset_surface_exact_plane_cylinder_sphere_and_self_intersection_risk() {
         for iv in 0..=16 {
             let v = (iv as f64) / 16.0;
             let r = off_sph.surface.evaluate(u, v).point.length();
-            assert!((r - 4.8).abs() < 1e-3, "offset sphere radius error at ({u},{v}): {r}");
+            assert!(
+                (r - 4.8).abs() < 1e-3,
+                "offset sphere radius error at ({u},{v}): {r}"
+            );
         }
     }
 
@@ -910,7 +960,8 @@ fn trimmed_nurbs_loops_holes_untrim_and_trim_convert() {
     let hole1 = TrimLoop2D::rectangle((0.15, 0.35), (0.15, 0.35), true).unwrap();
     let hole2 = TrimLoop2D::rectangle((0.15, 0.35), (0.60, 0.80), false).unwrap();
 
-    let mut trimmed = TrimmedNurbsSurface::with_trim_loops(sphere.clone(), outer_l, vec![hole1]).unwrap();
+    let mut trimmed =
+        TrimmedNurbsSurface::with_trim_loops(sphere.clone(), outer_l, vec![hole1]).unwrap();
     assert!(!trimmed.inner_loops[0].is_ccw());
     trimmed.add_hole_loop(hole2).unwrap();
 
@@ -980,7 +1031,10 @@ fn trimmed_nurbs_loops_holes_untrim_and_trim_convert() {
         trim_convert_four_sided(&cyl, [&u0_v, &u1_v, &v0_u, &v1_u_rev], 3, 3, 2, 2).unwrap();
     let conv_fine =
         trim_convert_four_sided(&cyl, [&u0_v, &u1_v, &v0_u, &v1_u_rev], 3, 3, 4, 4).unwrap();
-    assert_eq!((conv_fine.surface.deg_u(), conv_fine.surface.deg_v()), (3, 3));
+    assert_eq!(
+        (conv_fine.surface.deg_u(), conv_fine.surface.deg_v()),
+        (3, 3)
+    );
     assert_eq!((conv_fine.surface.nu(), conv_fine.surface.nv()), (7, 7));
     assert!(
         conv_fine.max_boundary_deviation < 5e-4,

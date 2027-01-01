@@ -33,7 +33,10 @@ impl IntervalBox3 {
     }
 
     pub fn from_points(points: &[DVec3]) -> Self {
-        assert!(!points.is_empty(), "IntervalBox3 requires at least one point");
+        assert!(
+            !points.is_empty(),
+            "IntervalBox3 requires at least one point"
+        );
         let mut x = Interval::point(points[0].x);
         let mut y = Interval::point(points[0].y);
         let mut z = Interval::point(points[0].z);
@@ -151,5 +154,4 @@ impl IntervalBox3 {
             z: self.x * other.y - self.y * other.x,
         }
     }
-
 }

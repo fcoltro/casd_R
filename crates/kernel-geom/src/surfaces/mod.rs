@@ -1,0 +1,22 @@
+//! Surfaces: what they are, how they are made, trimmed and changed.
+
+pub mod analytic;
+pub mod basic;
+pub mod bezier;
+pub mod curvature;
+pub mod draft;
+pub mod extend;
+pub mod extrude;
+pub mod faces;
+pub mod knots;
+pub mod loft;
+pub mod network;
+pub mod nurbs;
+pub mod offset;
+pub mod rebuild;
+pub mod shapes;
+pub mod square;
+pub mod strips;
+pub mod sweep;
+pub mod trim_convert;
+pub mod trimmed;

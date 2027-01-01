@@ -50,11 +50,7 @@ impl DVec2 {
     #[inline]
     pub fn normalize(self) -> Self {
         let len = self.length();
-        if len > 1e-18 {
-            self / len
-        } else {
-            Self::ZERO
-        }
+        if len > 1e-18 { self / len } else { Self::ZERO }
     }
 }
 

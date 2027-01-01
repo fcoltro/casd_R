@@ -461,7 +461,11 @@ mod tests {
         );
         // Mixed 1e300 and 1e-300
         assert_eq!(
-            orient_2d_sign(DVec2::ZERO, DVec2::new(1e300, 0.0), DVec2::new(1e300, 1e-300)),
+            orient_2d_sign(
+                DVec2::ZERO,
+                DVec2::new(1e300, 0.0),
+                DVec2::new(1e300, 1e-300)
+            ),
             Ok(Sign::Positive)
         );
         // Non-finite input must never produce a sign

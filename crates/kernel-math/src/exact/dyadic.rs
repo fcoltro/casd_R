@@ -5,8 +5,8 @@
 //! This provides an exact mathematical fallback tier for geometric predicates and an
 //! exact oracle for verifying outward-rounded interval arithmetic.
 
-use std::fmt;
 use std::cmp::Ordering;
+use std::fmt;
 use std::ops::{Add, Mul, Neg, Sub};
 
 use crate::exact::interval::Interval;
@@ -233,7 +233,9 @@ impl Dyadic {
         }
         match self.exp.cmp(&other.exp) {
             Ordering::Equal => cmp_mag(&self.mag, &other.mag),
-            Ordering::Greater => cmp_mag(&shl(&self.mag, (self.exp - other.exp) as usize), &other.mag),
+            Ordering::Greater => {
+                cmp_mag(&shl(&self.mag, (self.exp - other.exp) as usize), &other.mag)
+            }
             Ordering::Less => cmp_mag(&self.mag, &shl(&other.mag, (other.exp - self.exp) as usize)),
         }
     }

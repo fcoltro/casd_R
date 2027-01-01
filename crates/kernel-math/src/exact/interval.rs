@@ -368,12 +368,7 @@ impl Mul for Interval {
     fn mul(self, rhs: Self) -> Self {
         let a = self.normalized();
         let b = rhs.normalized();
-        let prods = [
-            a.min * b.min,
-            a.min * b.max,
-            a.max * b.min,
-            a.max * b.max,
-        ];
+        let prods = [a.min * b.min, a.min * b.max, a.max * b.min, a.max * b.max];
         if prods.iter().any(|p| p.is_nan()) {
             return Self::ENTIRE;
         }
@@ -404,12 +399,7 @@ impl Div for Interval {
         if b.contains(0.0) {
             return Self::ENTIRE;
         }
-        let quots = [
-            a.min / b.min,
-            a.min / b.max,
-            a.max / b.min,
-            a.max / b.max,
-        ];
+        let quots = [a.min / b.min, a.min / b.max, a.max / b.min, a.max / b.max];
         if quots.iter().any(|q| q.is_nan()) {
             return Self::ENTIRE;
         }
