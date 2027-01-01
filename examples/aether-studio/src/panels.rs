@@ -280,7 +280,7 @@ impl StudioApp {
             }
             "duplicate" => {
                 if !self.selected_ids.is_empty() {
-                    self.exec_cmd(&format!(r#"{{"op":"duplicate","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                    self.duplicate_selected();
                 }
             }
             "delete" => {
@@ -644,6 +644,7 @@ impl StudioApp {
     /// Returns true if any top-center dismissible viewport status pill is currently visible.
     pub fn has_viewport_status_pills(&self) -> bool {
         self.section_axis != 0
+            || self.doc.editing.is_some()
             || self.cplane.is_some()
             || self.cam.ortho
             || self.shader_mode != 0
@@ -660,6 +661,14 @@ impl StudioApp {
         let u_scale = self.eng.unit.factor();
         let u_lbl = self.eng.unit.suffix();
         let mut pills: Vec<ViewportPill> = Vec::new();
+        if let Some(label) = self.edit_path() {
+            pills.push(ViewportPill {
+                id: "edit",
+                label,
+                accent: TEAL,
+                tooltip: "Back to the scene (Esc or double-click on empty space)",
+            });
+        }
         if self.section_axis != 0 {
             let ax = match self.section_axis {
                 1 => "X",
@@ -757,6 +766,7 @@ impl StudioApp {
 
         if let Some(dismissed) = show_viewport_status_pills(ctx, &pills, &theme) {
             match dismissed {
+                "edit" => self.leave_object(),
                 "measure" => {
                     self.measure.active = false;
                     self.measure.first = None;
@@ -822,7 +832,7 @@ impl StudioApp {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Browser").strong().size(12.0).color(theme.text));
                                 ui.label(
-                                    RichText::new(format!("{} bodies", self.doc.bodies.len()))
+                                    RichText::new(format!("{} bodies", self.listed_count()))
                                         .size(9.6)
                                         .color(theme.muted),
                                 );
@@ -1089,7 +1099,7 @@ impl StudioApp {
 
                     let mut groups: BTreeMap<String, Vec<u64>> = BTreeMap::new();
                     let mut ungrouped: Vec<u64> = Vec::new();
-                    for b in &self.doc.bodies {
+                    for b in self.doc.bodies.iter().filter(|b| self.listed(b)) {
                         let rep = b.kind.rep_info();
                         if !matches_filter(rep) {
                             continue;
@@ -1112,9 +1122,9 @@ impl StudioApp {
                         groups.values().map(Vec::len).sum::<usize>() + ungrouped.len();
                     let filter_active = !q.is_empty() || self.rep_filter != RepFilter::All;
                     let count_tag = if filter_active {
-                        format!("{matched_count}/{}", self.doc.bodies.len())
+                        format!("{matched_count}/{}", self.listed_count())
                     } else {
-                        format!("{}", self.doc.bodies.len())
+                        format!("{}", self.listed_count())
                     };
                     section_header(
                         ui,
@@ -1185,7 +1195,7 @@ impl StudioApp {
                                     ui.label(
                                         RichText::new(format!(
                                             "{} body(s) hidden by current search/type filter.",
-                                            self.doc.bodies.len()
+                                            self.listed_count()
                                         ))
                                         .size(9.6)
                                         .color(theme.muted),
@@ -2971,6 +2981,7 @@ impl StudioApp {
                 depth,
                 draft_deg,
                 symmetric,
+                ..
             } => {
                 prop_row(ui, theme, "Curve", |ui| {
                     ui.label(RichText::new(format!("Curve #{body_id}")).monospace().size(10.2));

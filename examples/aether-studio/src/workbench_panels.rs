@@ -22,7 +22,7 @@ impl StudioApp {
         self.selected_ids
             .first()
             .copied()
-            .or_else(|| self.doc.bodies.iter().find(|b| b.visible).map(|b| b.id))
+            .or_else(|| self.doc.bodies.iter().find(|b| b.in_scene()).map(|b| b.id))
     }
 
     /// Renders the dedicated right-hand inspector cockpit for any non-Modeling engineering workbench.
@@ -292,7 +292,7 @@ impl StudioApp {
         let unit = self.eng.unit;
         let u_scale = unit.factor();
         let u_lbl = unit.suffix();
-        let visible_n = self.doc.bodies.iter().filter(|b| b.visible).count();
+        let visible_n = self.doc.bodies.iter().filter(|b| b.in_scene()).count();
         card_header_band(
             ui,
             theme,

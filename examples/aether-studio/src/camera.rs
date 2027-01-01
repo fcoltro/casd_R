@@ -232,7 +232,7 @@ impl Camera {
         let mut any = false;
         let use_sel = !selected_ids.is_empty();
         for b in &doc.bodies {
-            if !b.visible {
+            if !doc.shown(b) {
                 continue;
             }
             if use_sel && !selected_ids.contains(&b.id) {
@@ -684,9 +684,19 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
 }
 
 pub fn pick_cv(doc: &StudioDoc, vp: &Mat4, rect: Rect, pos: Pos2) -> Option<(u64, usize, DVec3)> {
+    pick_cv_where(doc, vp, rect, pos, |_| true)
+}
+
+pub fn pick_cv_where(
+    doc: &StudioDoc,
+    vp: &Mat4,
+    rect: Rect,
+    pos: Pos2,
+    of: impl Fn(&crate::document::SceneBody) -> bool,
+) -> Option<(u64, usize, DVec3)> {
     let mut best: Option<(f32, u64, usize, DVec3)> = None;
     for b in &doc.bodies {
-        if !b.visible || b.locked {
+        if !doc.pickable(b) || !of(b) {
             continue;
         }
         for (i, &pt) in b.cache.cv_points.iter().enumerate() {
@@ -719,7 +729,7 @@ fn is_point_occluded_by_scene(doc: &StudioDoc, cam: &Camera, pt: DVec3) -> bool 
         (b.eye, diff / dist, dist - 0.03)
     };
     for body in &doc.bodies {
-        if !body.visible || body.cache.triangles.is_empty() {
+        if !doc.shown(body) || body.cache.triangles.is_empty() {
             continue;
         }
         // Fast AABB slab prune
@@ -782,7 +792,7 @@ pub fn pick_edge(
 ) -> Option<(u64, usize)> {
     let mut best: Option<(f32, u64, usize)> = None;
     for b in &doc.bodies {
-        if !b.visible || b.locked || b.cache.edges_meta.is_empty() {
+        if !doc.pickable(b) || b.cache.edges_meta.is_empty() {
             continue;
         }
         for em in &b.cache.edges_meta {
@@ -821,7 +831,7 @@ pub fn pick_edge(
 pub fn pick_curve_body(doc: &StudioDoc, vp: &Mat4, rect: Rect, pos: Pos2) -> Option<u64> {
     let mut best: Option<(f32, u64)> = None;
     for b in &doc.bodies {
-        if !b.visible || b.locked || !matches!(b.kind, BodyKind::Curve3D { .. }) {
+        if !doc.pickable(b) || !matches!(b.kind, BodyKind::Curve3D { .. }) {
             continue;
         }
         for &[a, bb] in &b.cache.edge_lines {
@@ -882,7 +892,7 @@ fn pick_surface_hit(doc: &StudioDoc, cam: &Camera, rect: Rect, pos: Pos2) -> Opt
 
     let mut best: Option<(f64, u64, i32)> = None;
     for body in &doc.bodies {
-        if !body.visible || body.locked || body.cache.triangles.is_empty() {
+        if !doc.pickable(body) || body.cache.triangles.is_empty() {
             continue;
         }
         let positions = &body.cache.positions;

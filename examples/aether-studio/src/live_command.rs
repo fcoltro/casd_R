@@ -397,6 +397,7 @@ fn modal_from_json(json: &str) -> Option<ModalKind> {
 fn op_title(op: &str) -> String {
     let plain = match op {
         "translate" => "move",
+        "move_cv" => "move points",
         "array_linear" | "array_radial" => "pattern",
         "apply" => "fixed shape",
         "hole_wizard" => "hole",
@@ -1125,6 +1126,17 @@ impl StudioApp {
             return true;
         }
 
+        if std::mem::take(&mut self.dragging_cv) && modal {
+            self.drive_modal_with_pointer(pos, mods.shift);
+            if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                self.confirm_modal();
+                // What the object cannot follow goes back.
+                self.cancel_modal(true);
+            } else {
+                self.dragging_cv = true;
+            }
+            return true;
+        }
         let orbiting = resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary);
         if orbiting {
             if !modal {
@@ -1866,7 +1878,7 @@ impl StudioApp {
         // Moving, turning and scaling whole bodies is shown by the bodies themselves.
         let request = self
             .live_json()
-            .filter(|_| !matches!(tool, "move" | "rotate" | "scale"))
+            .filter(|(ids, _)| !matches!(tool, "move" | "rotate" | "scale") || self.changes_inside(ids))
             .map(|(ids, json)| Request { doc_rev: self.doc_rev, tool, ids, json, feature: self.changed_feature() });
         self.live_preview.update(&self.doc, &self.eng.formulas, request, ctx);
     }

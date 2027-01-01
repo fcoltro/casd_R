@@ -17,6 +17,8 @@ pub struct StepEffect {
     pub made: Vec<u64>,
     pub changed: Vec<u64>,
     pub removed: Vec<u64>,
+    /// The curves that went into what it made.
+    pub used: Vec<u64>,
 }
 
 /// A step in the history of an object.
@@ -83,6 +85,9 @@ impl StudioDoc {
                 of.remove(id);
             }
             of.extend(&e.removed);
+            if first {
+                of.extend(&e.used);
+            }
         }
         nodes.reverse();
         nodes
@@ -132,6 +137,7 @@ impl StudioDoc {
         then.rollback_limit = Some(index + 1);
         then.rebuild_features(formulas);
         let shape = then.bodies.into_iter().find(|b| b.id == body).ok_or("The object does not exist at this step")?;
+        let shape = SceneBody { inside: None, ..shape };
         let name = shape.name.clone();
         self.push_feature_edit_undo("apply", format!("Apply: {name}"));
         let step = self.new_step_id();
@@ -164,6 +170,9 @@ impl StudioDoc {
         if ids(&copy) == ids(self) {
             for (f, traced) in self.features.iter_mut().zip(copy.features) {
                 f.effect = traced.effect;
+            }
+            for b in &mut self.bodies {
+                b.inside = copy.bodies.iter().find(|c| c.id == b.id).and_then(|c| c.inside.clone());
             }
             self.keep_ids_free();
         }

@@ -388,7 +388,7 @@ pub fn snap_measure_point(
     let mut best_fc: Option<(f32, f32, DVec3, u64)> = None;
 
     for b in &doc.bodies {
-        if !b.visible {
+        if !doc.shown(b) {
             continue;
         }
         // 1. Vertices / CVs / Sharp edge endpoints
@@ -453,7 +453,7 @@ pub fn snap_measure_point(
     let (ro, rd) = cam.ray(rect, screen_pos);
     let mut best_hit: Option<(f64, u64)> = None;
     for b in &doc.bodies {
-        if !b.visible || b.cache.triangles.is_empty() {
+        if !doc.shown(b) || b.cache.triangles.is_empty() {
             continue;
         }
         for &[i0, i1, i2] in &b.cache.triangles {
@@ -515,7 +515,7 @@ pub fn snap_3d_object_point(
     let mut best_fc: Option<(f32, f32, DVec3, u64)> = None;
 
     for b in &doc.bodies {
-        if !b.visible || exclude_body_id == Some(b.id) {
+        if !doc.shown(b) || exclude_body_id == Some(b.id) {
             continue;
         }
         if settings.snap_vertex {
@@ -1264,7 +1264,7 @@ pub fn select_bodies_in_marquee(
     let crossing = end.x < start.x;
     let mut hits = Vec::new();
     for b in &doc.bodies {
-        if !b.visible || b.locked {
+        if !doc.pickable(b) {
             continue;
         }
         let mn = b.cache.aabb_min;
@@ -1368,7 +1368,7 @@ pub fn select_edges_in_marquee(
     let crossing = end.x < start.x;
     let mut candidates: Vec<(u64, Vec<usize>, f32)> = Vec::new();
     for b in &doc.bodies {
-        if !b.visible || b.locked || b.cache.edges_meta.is_empty() {
+        if !doc.pickable(b) || b.cache.edges_meta.is_empty() {
             continue;
         }
         let mut matched: Vec<usize> = Vec::new();
@@ -1433,7 +1433,7 @@ pub fn select_faces_in_marquee(
     let crossing = end.x < start.x;
     let mut candidates: Vec<(u64, Vec<usize>, f32)> = Vec::new();
     for b in &doc.bodies {
-        if !b.visible || b.locked || b.cache.faces_meta.is_empty() {
+        if !doc.pickable(b) || b.cache.faces_meta.is_empty() {
             continue;
         }
         let mut matched: Vec<usize> = Vec::new();
@@ -1514,7 +1514,7 @@ pub fn select_cvs_in_marquee(
     type CvMarqueeCandidate = (u64, Vec<(usize, DVec3)>, f32);
     let mut candidates: Vec<CvMarqueeCandidate> = Vec::new();
     for b in &doc.bodies {
-        if !b.visible || b.locked || b.cache.cv_points.is_empty() {
+        if !doc.pickable(b) || b.cache.cv_points.is_empty() {
             continue;
         }
         let mut matched: Vec<(usize, DVec3)> = Vec::new();

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use kernel_brep::{PersistentEdgeRef, PersistentFaceRef};
 use kernel_geom::Axis3;
-use kernel_math::DVec2;
+use kernel_math::{DVec2, DVec3};
 
 use crate::document::{
     BodyKind, SceneBody, json_bool, json_f64, json_find_val, json_str, json_u64, json_usize,
@@ -34,6 +34,11 @@ pub enum FeatureStatus {
 impl FeatureStatus {
     pub fn is_error(&self) -> bool {
         matches!(self, Self::Error(_))
+    }
+
+    /// Why it is not in effect.
+    pub fn label(&self) -> &str {
+        self.error_msg().unwrap_or("switched off")
     }
 
     pub fn error_msg(&self) -> Option<&str> {
@@ -176,6 +181,8 @@ pub enum FeatureRecipe {
         depth: f64,
         draft_deg: f64,
         symmetric: bool,
+        /// Where an open curve is pulled to. It stays the same when the curve changes.
+        dir: Option<DVec3>,
     },
     SketchExtrude {
         plane: Axis3,
@@ -731,6 +738,7 @@ impl FeatureRecipe {
                 depth: json_f64(json, "depth", 2.0).clamp(0.05, 25.0),
                 draft_deg: json_f64(json, "draft_deg", 0.0).clamp(0.0, 20.0),
                 symmetric: json_bool(json, "symmetric", false),
+                dir: crate::document::extrude_dir(json),
             },
             _ => Self::RawCommand {
                 op: op.to_string(),
@@ -1062,9 +1070,15 @@ impl FeatureRecipe {
                 depth,
                 draft_deg,
                 symmetric,
-            } => Some(format!(
-                r#"{{"op":"extrude_curve","id":{body_id},"depth":{depth:.6},"draft_deg":{draft_deg:.6},"symmetric":{symmetric}}}"#
-            )),
+                dir,
+            } => {
+                let dir = dir.map_or_else(String::new, |d| {
+                    format!(r#","dir_x":{:.12},"dir_y":{:.12},"dir_z":{:.12}"#, d.x, d.y, d.z)
+                });
+                Some(format!(
+                    r#"{{"op":"extrude_curve","id":{body_id},"depth":{depth:.6},"draft_deg":{draft_deg:.6},"symmetric":{symmetric}{dir}}}"#
+                ))
+            }
             Self::RawCommand { json, .. } => Some(json.clone()),
             Self::SketchExtrude { .. }
             | Self::SketchOnFace { .. }

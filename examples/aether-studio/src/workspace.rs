@@ -567,6 +567,11 @@ impl StudioApp {
                 b.material = m;
             }
         }
+        for (id, inside) in proj.inside {
+            if let Some(b) = self.doc.bodies.iter_mut().find(|b| b.id == id) {
+                b.inside = Some(inside);
+            }
+        }
         self.cam = proj.cam;
         self.named_views = proj.named_views;
         if !proj.formulas.is_empty() {

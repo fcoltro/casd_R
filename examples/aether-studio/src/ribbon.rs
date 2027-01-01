@@ -2125,6 +2125,11 @@ impl StudioApp {
                                 if ctx_btn(ui, StudioIcon::SketchOffset, "Offset", "O", "Offset 3D Curve (O)") { act = Some("offset_curve"); }
                                 if ctx_btn(ui, StudioIcon::Revolve, "Revolve", "", "Revolve Curve around Z axis") { act = Some("revolve_curve"); }
                                 if ctx_btn(ui, StudioIcon::CurvatureComb, "Edit CVs", "1", "Edit NURBS Control Vertices (1)") { act = Some("mode_cv"); }
+                            if self.changes_inside(&self.selected_ids)
+                                && ctx_btn(ui, StudioIcon::Box, "Take Out", "⇧D", "Put a copy of this curve into the scene (Shift+D)")
+                            {
+                                act = Some("duplicate");
+                            }
                             }
                         } else if self.selected_ids.len() == 2 {
                             badge(ui, "2 BODIES", ORANGE);
@@ -2679,7 +2684,7 @@ impl StudioApp {
                             hairline(ui, &theme);
                         }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::FormulaFx, "Rename Body", "F2") { rename_id = Some(first_id); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Duplicate", "⇧D") { act = Some("duplicate"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, if self.changes_inside(&self.selected_ids) { "Take Out" } else { "Duplicate" }, "⇧D") { act = Some("duplicate"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::FlatDisplay, "Isolate Selected", ".") { act = Some("isolate"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::FlatCPlane, "3D Snaps & Gizmo...", "N") { open_snap = true; }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::FlatFit, "Fit Selection", "/") {
