@@ -477,6 +477,7 @@ impl Default for ToolParams {
 pub struct StudioApp {
     pub doc: StudioDoc,
     pub doc_rev: u64,
+    section_meshes: crate::workbenches::SectionMeshes,
     pub live_preview: crate::live_preview::LivePreview,
     pub live: crate::live_command::LiveCommand,
     /// The step of the history that the surface tool in `create_tool` is changing.
@@ -501,6 +502,8 @@ pub struct StudioApp {
     pub select_mode: SelectMode,
     pub selected_ids: Vec<u64>,
     pub picked_cv: Option<PickedCv>,
+    /// Whether the running move follows the pressed mouse button.
+    pub dragging_cv: bool,
     pub picked_face: Option<PickedFace>,
     pub picked_edges: Option<PickedEdges>,
     pub tangent_prop: bool,
@@ -617,11 +620,12 @@ impl StudioApp {
         let doc = StudioDoc::new();
         let mut cam = Camera::default();
         cam.frame_scene(&doc, &[]);
-        let uploads = build_doc_uploads(&doc);
+        let uploads = build_doc_uploads(&doc, &[]);
         let msg = doc.last_message.clone();
         Self {
             doc,
             doc_rev: 1,
+            section_meshes: Default::default(),
             cached_uploads: Some(uploads),
             cam,
             last_vp: MAT4_IDENTITY,
@@ -633,6 +637,7 @@ impl StudioApp {
             select_mode: SelectMode::Body,
             selected_ids: Vec::new(),
             picked_cv: None,
+            dragging_cv: false,
             picked_face: None,
             picked_edges: None,
             tangent_prop: true,
@@ -726,7 +731,7 @@ impl StudioApp {
     /// Refreshes GPU uploads and reconciles selection after a direct `StudioDoc` mutation.
     pub fn sync_doc_changed(&mut self) {
         self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
-        self.cached_uploads = Some(build_doc_uploads(&self.doc));
+        self.cached_uploads = Some(build_doc_uploads(&self.doc, self.cached_uploads.as_deref().map_or(&[], |u| u)));
         self.reconcile_selection();
     }
 
@@ -970,7 +975,7 @@ impl StudioApp {
             .doc
             .bodies
             .iter()
-            .filter(|b| b.visible && !b.locked)
+            .filter(|b| self.doc.pickable(b))
             .map(|b| b.id)
             .collect();
         if self.selected_ids.is_empty() {
@@ -1018,12 +1023,17 @@ impl StudioApp {
     /// Executes any `StudioDoc` command inside a panic-safe snapshot so kernel edge cases never crash the UI.
     pub fn exec_cmd(&mut self, json: &str, reframe: bool) -> bool {
         let mut working = self.doc.clone();
-        let outcome = catch_unwind(AssertUnwindSafe(|| working.execute_command(json)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| working.run(json, &self.eng.formulas)));
         match outcome {
             Ok(Ok(msg)) => {
-                self.doc = working;
+                let old = std::mem::replace(&mut self.doc, working);
+                // What is new belongs to the scene, so that is where to go.
+                let new = |b: &crate::document::SceneBody| old.bodies.iter().all(|o| o.id != b.id);
+                if crate::document::json_str(json, "op", "") != "duplicate" && self.doc.bodies.iter().any(new) {
+                    self.doc.editing = None;
+                }
                 self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
-                self.cached_uploads = Some(build_doc_uploads(&self.doc));
+                self.cached_uploads = Some(build_doc_uploads(&self.doc, self.cached_uploads.as_deref().map_or(&[], |u| u)));
                 self.fail_flash = None;
                 self.set_toast(msg, false);
                 self.reconcile_selection();
@@ -1067,8 +1077,15 @@ impl StudioApp {
         }
     }
 
-    fn reconcile_selection(&mut self) {
-        let live: HashSet<u64> = self.doc.bodies.iter().map(|b| b.id).collect();
+    pub(crate) fn reconcile_selection(&mut self) {
+        self.reconcile_edit();
+        let live: HashSet<u64> = self
+            .doc
+            .bodies
+            .iter()
+            .filter(|b| b.inside.is_none() || self.doc.shown(b))
+            .map(|b| b.id)
+            .collect();
         self.selected_ids.retain(|id| live.contains(id));
         if let Some(fid) = self.editing_feature_id
             && !self.doc.features.iter().any(|f| f.id == fid)
@@ -1721,7 +1738,7 @@ impl StudioApp {
                         Ok(msg) => {
                             self.doc = working;
                             self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
-                            self.cached_uploads = Some(build_doc_uploads(&self.doc));
+                            self.cached_uploads = Some(build_doc_uploads(&self.doc, self.cached_uploads.as_deref().map_or(&[], |u| u)));
                             self.reconcile_selection();
                             self.cam.frame_scene(&self.doc, &[]);
                             self.set_toast(msg, false);
@@ -2302,10 +2319,12 @@ impl StudioApp {
             });
         }
 
+        let shows_curves = self.doc.editing.is_some_and(|e| self.doc.bodies.iter().any(|b| b.is_inside(e)));
         for b in &self.doc.bodies {
-            if !b.visible {
+            if !self.doc.shown(b) {
                 continue;
             }
+            let (in_edit, inside) = (self.doc.in_edit(b), b.inside.is_some());
             let s_idx = self.selected_ids.iter().position(|&id| id == b.id);
             let is_curve = matches!(b.kind, BodyKind::Curve3D { .. });
             let is_poly = matches!(b.kind, BodyKind::SdfField(_) | BodyKind::PolygonMesh { .. });
@@ -2334,6 +2353,7 @@ impl StudioApp {
             } else {
                 b.material.alpha()
             };
+            let alpha = if in_edit { alpha } else { alpha.min(0.10) };
             let pbr_params = if rep_mode || is_curve {
                 crate::document::PbrMaterialPreset::Default.pbr_params()
             } else {
@@ -2369,7 +2389,22 @@ impl StudioApp {
             } else {
                 theme.tan_edge_unselected
             };
-            let draw_cvs = self.select_mode == SelectMode::Cv
+            // Outside of the edited object everything fades.
+            let faded = |c: [f32; 4]| if in_edit { c } else { [c[0], c[1], c[2], c[3] * 0.22] };
+            let (edge_color, tan_edge_color) = (faded(edge_color), faded(tan_edge_color));
+            let in_preview =
+                exact_preview && self.live_preview.shown(self.doc_rev, self.live_tool().unwrap_or("")).is_some_and(|(_, g)| g.changed.contains(&b.id));
+            if inside && !in_preview {
+                let points = b.cache.cv_points.windows(2).map(|p| [p[0], p[1]]).collect();
+                for (segments, color, width_px) in [
+                    (points, [0.72, 0.55, 1.0, 0.75], 1.2),
+                    (b.cache.edge_lines.clone(), edge_color, 2.4),
+                ] {
+                    dyn_lines.push(DynamicLineBatch { segments, model, color, width_px, depth_test: false });
+                }
+            }
+            let draw_cvs = (self.select_mode == SelectMode::Cv && in_edit)
+                || inside
                 || (is_curve && sel_curves.contains(&b.id));
 
             bodies.push(BodyDrawCmd {
@@ -2388,7 +2423,8 @@ impl StudioApp {
                 tan_edge_width: 1.05,
                 draw_tangent_edges: self.show_edges && self.show_tangent_edges && !is_curve,
                 draw_wire: self.show_wire,
-                draw_cage: self.show_cage,
+                // The points of its curves are what is changed here.
+                draw_cage: self.show_cage && !shows_curves,
                 draw_combs: self.show_combs,
                 draw_cvs,
                 cv_size: if self.select_mode == SelectMode::Cv { 9.0 } else { 6.5 },
@@ -2876,6 +2912,7 @@ impl StudioApp {
             bodies.retain(|b| !ghost.removed.contains(&b.id));
             for b in bodies.iter_mut().filter(|b| ghost.changed.contains(&b.id)) {
                 b.id |= PREVIEW_ID;
+                b.model = MAT4_IDENTITY;
             }
             for &(id, is_curve) in &ghost.added {
                 bodies.push(BodyDrawCmd {
@@ -2913,6 +2950,7 @@ impl StudioApp {
         if self.section_axis != 0 {
             let sec = crate::workbenches::compute_live_section_data(
                 &self.doc,
+                self.section_meshes.at(self.doc_rev),
                 self.section_axis,
                 f64::from(self.section_pos),
                 self.section_sign,
@@ -3444,6 +3482,15 @@ impl StudioApp {
         }
 
         // 1. Multi-Mode 3D Gizmo Drag Start (prioritized on LMB drag unless Box-Select lock `V`/`Ctrl` is active)
+        let pressed = ctx.input(|i| i.pointer.press_origin());
+        if !mods.alt
+            && !mods.ctrl
+            && resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(pos) = pressed
+            && self.drag_inner_cv(rect, pos)
+        {
+            return;
+        }
         if !self.box_select_mode
             && !mods.ctrl
             && !mods.alt
@@ -4006,6 +4053,9 @@ impl StudioApp {
     /// - Body -> Select & zoom-fit smoothly
     /// - Empty space -> Fit entire scene
     fn handle_viewport_double_click(&mut self, rect: Rect, pos: Pos2) {
+        if self.double_click_edits(rect, pos) {
+            return;
+        }
         if matches!(self.select_mode, SelectMode::Edge | SelectMode::All)
             && let Some((bid, ei)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos)
         {
@@ -4339,8 +4389,8 @@ impl StudioApp {
             }
             return;
         }
-        if self.select_mode == SelectMode::Cv {
-            if let Some((bid, idx, pt)) = pick_cv(&self.doc, &self.last_vp, rect, pos) {
+        if self.select_mode == SelectMode::Cv || self.inner_cv_at(rect, pos).is_some() {
+            if let Some((bid, idx, pt)) = self.inner_cv_at(rect, pos).or_else(|| pick_cv(&self.doc, &self.last_vp, rect, pos)) {
                 if shift
                     && let Some(prev) = &mut self.picked_cv
                     && prev.body_id == bid
@@ -4558,7 +4608,7 @@ impl StudioApp {
                 continue;
             }
             if mods.shift && key == egui::Key::D && !self.selected_ids.is_empty() {
-                self.exec_cmd(&format!(r#"{{"op":"duplicate","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                self.duplicate_selected();
                 continue;
             }
             if mods.shift && key == egui::Key::P {
@@ -4756,6 +4806,10 @@ impl StudioApp {
             self.place_on_canvas = false;
             self.active_snap_pt = None;
             self.editing_feature_id = None;
+            return;
+        }
+        if self.doc.editing.is_some() {
+            self.leave_object();
             return;
         }
         self.selected_ids.clear();
@@ -6256,6 +6310,7 @@ mod tests {
             edge_refs: Vec::new(),
             tnp_summary: crate::features::TnpResolutionSummary::default(),
             status: FeatureStatus::Ok,
+            effect: Default::default(),
         });
         let (ok_err, err_cnt) = app.rebuild_parametric_features();
         assert_eq!((ok_err, err_cnt), (3, 1));
@@ -8593,7 +8648,7 @@ mod tests {
             false,
         ));
 
-        let sec = compute_live_section_data(&app.doc, 3, 2.0, 1.0);
+        let sec = compute_live_section_data(&app.doc, &mut Default::default(), 3, 2.0, 1.0);
         assert!(!sec.contour_segs.is_empty(), "Section must produce contour segments");
         assert!(!sec.cap_tris.is_empty(), "Section must triangulate solid cross-section caps");
         assert!(!sec.hatch_segs.is_empty(), "Section must emit 45° ANSI hatch segments");

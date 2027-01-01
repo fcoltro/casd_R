@@ -108,6 +108,7 @@ impl LivePreview {
         }
         let copy = match wanted.feature {
             Some(_) => doc.without_history(),
+            None if doc.editing.is_some() => doc.without_history(),
             None => doc.with_only(&wanted.ids),
         };
         let formulas = formulas.clone();
@@ -151,7 +152,7 @@ fn build(mut doc: StudioDoc, formulas: &FormulaSheetState, request: &Request) ->
     let before = doc.bodies.clone();
     let message = match request.feature {
         Some(id) => doc.change_feature(id, &request.json, formulas)?,
-        None => doc.execute_command(&request.json)?,
+        None => doc.run(&request.json, formulas)?,
     };
     let old_edges: HashSet<_> = before
         .iter()
@@ -177,7 +178,7 @@ fn build(mut doc: StudioDoc, formulas: &FormulaSheetState, request: &Request) ->
             None => ghost.added.push((body.id, matches!(body.kind, BodyKind::Curve3D { .. }))),
         }
         let cache = &body.cache;
-        uploads.push(BodyUpload::from_cache(body.id, cache));
+        uploads.push(BodyUpload::of(body, &[]));
         let fresh: Vec<_> = cache
             .edge_lines
             .iter()

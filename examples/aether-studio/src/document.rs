@@ -4,6 +4,8 @@ use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
+use crate::exact_surface::{follow_curve, smooth_trim, tolerance};
+use crate::nodes::StepEffect;
 use crate::features::{
     FeatureRecipe, FeatureStatus, ParametricFeature, TnpResolutionSummary,
     is_recordable_feature_op,
@@ -517,6 +519,8 @@ pub struct SceneBody {
     pub material: PbrMaterialPreset,
     pub kind: BodyKind,
     pub cache: DisplayCache,
+    /// The objects that a curve has gone into.
+    pub inside: Option<crate::inside::Inside>,
 }
 
 /// Serialized body record `(name, visible, locked, group, color, kind)` used by `.aetherproj`.
@@ -552,8 +556,18 @@ pub struct StudioDoc {
     pub features: Vec<ParametricFeature>,
     /// Optional rollback bar limit (`Some(k)` replays only `features[0..k]`).
     pub rollback_limit: Option<usize>,
-    /// Bodies and the features that made them.
-    makers: Vec<(u64, u64)>,
+    /// The numbers left for the objects of the step that runs again.
+    reserved: Vec<u64>,
+    /// The first number that no step has, while the steps run again.
+    unused_id: u64,
+    /// Objects numbered since the last step was recorded.
+    numbered: Vec<u64>,
+    /// Curves that went into an object since the last step was recorded.
+    pub(crate) absorbed: Vec<u64>,
+    /// The object that is edited on its own.
+    pub editing: Option<u64>,
+    /// Whether the latest undo state is the one before the running command.
+    fresh_undo: bool,
     next_id: u64,
     next_feature: u64,
     next_param_feat_id: u64,
@@ -593,7 +607,12 @@ impl StudioDoc {
             feature_seed_next_id: 1,
             features: Vec::new(),
             rollback_limit: None,
-            makers: Vec::new(),
+            reserved: Vec::new(),
+            unused_id: 0,
+            numbered: Vec::new(),
+            absorbed: Vec::new(),
+            editing: None,
+            fresh_undo: false,
             next_id: 1,
             next_feature: 10,
             next_param_feat_id: 1,
@@ -645,10 +664,12 @@ impl StudioDoc {
                 material: PbrMaterialPreset::Default,
                 kind,
                 cache,
+                inside: None,
             });
         }
         self.feature_seed_bodies = self.bodies.clone();
         self.feature_seed_next_id = self.next_id;
+        self.numbered.clear();
         self.features.clear();
         self.rollback_limit = None;
         self.next_param_feat_id = 1;
@@ -684,6 +705,7 @@ impl StudioDoc {
             let max_fid = features.iter().map(|f| f.id).max().unwrap_or(0);
             self.features = features;
             self.next_param_feat_id = max_fid + 1;
+            self.keep_ids_free();
             self.rollback_limit = rollback_limit.map(|l| l.min(self.features.len()));
             self.last_message = format!(
                 "Opened parametric project ({} bodies, {} features)",
@@ -698,6 +720,14 @@ impl StudioDoc {
         let mut future = self.redo_ops.clone();
         future.reverse();
         (self.undo_ops.clone(), future)
+    }
+
+    /// Undoes the latest change as if it never was.
+    pub(crate) fn take_back(&mut self) {
+        self.undo_ops.pop();
+        if let Some(before) = self.undo_stack.pop() {
+            self.swap_snapshot(before);
+        }
     }
 
     fn take_snapshot(&self) -> DocSnapshot {
@@ -796,8 +826,12 @@ impl StudioDoc {
         if let Some(lim) = self.rollback_limit.take() {
             self.features.truncate(lim.min(self.features.len()));
         }
-        let id = self.next_param_feat_id;
-        self.next_param_feat_id += 1;
+        let id = self.new_step_id();
+        let ids = std::mem::take(&mut self.numbered);
+        let before = self.undo_stack.last().filter(|_| std::mem::take(&mut self.fresh_undo));
+        let mut effect =
+            before.map_or_else(StepEffect::default, |b| StepEffect::between(ids, &b.bodies, &self.bodies));
+        effect.used = std::mem::take(&mut self.absorbed);
         let tnp_summary = TnpResolutionSummary::captured(face_refs.len(), edge_refs.len());
         self.features.push(ParametricFeature {
             id,
@@ -810,7 +844,27 @@ impl StudioDoc {
             edge_refs,
             tnp_summary,
             status: FeatureStatus::Ok,
+            effect,
         });
+    }
+
+    pub(crate) fn new_step_id(&mut self) -> u64 {
+        self.next_param_feat_id += 1;
+        self.next_param_feat_id - 1
+    }
+
+    /// Makes sure that new objects do not get the number of one in the history.
+    pub(crate) fn keep_ids_free(&mut self) {
+        let used = self.features.iter().flat_map(|f| f.effect.ids.iter().copied());
+        let used = used.chain(self.bodies.iter().map(|b| b.id)).max();
+        self.next_id = self.next_id.max(used.map_or(0, |id| id + 1));
+    }
+
+    /// Records bodies from a file, the last ones of the scene, as a step.
+    fn record_import(&mut self, name: &str, first: usize) {
+        let bodies = self.bodies[first..].to_vec();
+        self.stamp_last_op("import", name);
+        self.record_parametric_feature("import", name, FeatureRecipe::SnapshotBodies { bodies });
     }
 
     /// Captures scale-invariant `PersistentFaceRef` / `PersistentEdgeRef` descriptors for any
@@ -1177,7 +1231,9 @@ impl StudioDoc {
             .collect();
 
         self.bodies = self.feature_seed_bodies.clone();
-        self.next_id = self.feature_seed_next_id;
+        let numbered = self.features.iter().any(|f| !f.effect.ids.is_empty());
+        self.keep_ids_free();
+        let mut unused = if numbered { self.next_id } else { self.feature_seed_next_id };
         self.next_feature = 10;
 
         let total = self.features.len();
@@ -1215,8 +1271,12 @@ impl StudioDoc {
             self.features[idx].tnp_summary = tnp_summary;
 
             let saved_bodies = self.bodies.clone();
-            let saved_next_id = self.next_id;
             let saved_next_feat = self.next_feature;
+            self.unused_id = unused;
+            self.reserved = self.features[idx].effect.ids.iter().rev().copied().collect();
+            self.next_id = self.reserved.pop().unwrap_or(unused);
+            self.numbered.clear();
+            self.absorbed.clear();
 
             self.replaying = true;
             let outcome = catch_unwind(AssertUnwindSafe(|| self.replay_single_recipe(&recipe)));
@@ -1225,19 +1285,22 @@ impl StudioDoc {
             match outcome {
                 Ok(Ok(())) => {
                     self.features[idx].status = FeatureStatus::Ok;
-                    self.note_maker(saved_next_id, self.features[idx].id);
+                    unused = self.unused_id;
+                    let effect = &mut self.features[idx].effect;
+                    let mut ids = std::mem::take(&mut effect.ids);
+                    ids.extend(self.numbered.iter().skip(ids.len()));
+                    *effect = StepEffect::between(ids, &saved_bodies, &self.bodies);
+                    effect.used = std::mem::take(&mut self.absorbed);
                     ok_count += 1;
                 }
                 Ok(Err(err_msg)) => {
                     self.bodies = saved_bodies;
-                    self.next_id = saved_next_id;
                     self.next_feature = saved_next_feat;
                     self.features[idx].status = FeatureStatus::Error(err_msg);
                     err_count += 1;
                 }
                 Err(_) => {
                     self.bodies = saved_bodies;
-                    self.next_id = saved_next_id;
                     self.next_feature = saved_next_feat;
                     self.features[idx].status = FeatureStatus::Error(
                         "Kernel limit reached during regeneration (try smaller radius or thickness)"
@@ -1247,6 +1310,10 @@ impl StudioDoc {
                 }
             }
         }
+
+        self.reserved.clear();
+        self.numbered.clear();
+        self.next_id = unused;
 
         // Preserve user visibility/lock overrides for matching body IDs across rebuilds
         for b in &mut self.bodies {
@@ -1272,7 +1339,10 @@ impl StudioDoc {
 
     fn replay_single_recipe(&mut self, recipe: &FeatureRecipe) -> Result<(), String> {
         if let Some(cmd_json) = recipe.to_command_json() {
-            self.execute_command_inner(&cmd_json).map(|_| ())
+            let before = self.bodies.iter().map(|b| b.id).collect();
+            self.execute_command_inner(&cmd_json)?;
+            self.settle_inside(&cmd_json, &before);
+            Ok(())
         } else {
             match recipe {
                 FeatureRecipe::SketchExtrude {
@@ -1317,8 +1387,19 @@ impl StudioDoc {
                 FeatureRecipe::SnapshotBodies { bodies } => {
                     for b in bodies {
                         let mut c = b.clone();
-                        c.id = self.alloc_id();
-                        self.bodies.push(c);
+                        let id = self.alloc_id();
+                        c.id = id;
+                        // An applied shape takes the place of its object.
+                        match self.bodies.iter_mut().find(|b| b.id == c.id) {
+                            Some(old) => {
+                                if c.material == PbrMaterialPreset::Default {
+                                    c.material = old.material;
+                                }
+                                *old = c;
+                                self.drop_inside(id);
+                            }
+                            None => self.bodies.push(c),
+                        }
                     }
                     Ok(())
                 }
@@ -1441,6 +1522,7 @@ impl StudioDoc {
             material: PbrMaterialPreset::Default,
             kind,
             cache,
+            inside: None,
         });
         let body_snap = self.bodies.last().cloned();
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1487,6 +1569,7 @@ impl StudioDoc {
             material: PbrMaterialPreset::Default,
             kind,
             cache,
+            inside: None,
         });
         let body_snap = self.bodies.last().cloned();
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1575,7 +1658,9 @@ impl StudioDoc {
 
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
-        self.next_id += 1;
+        self.unused_id = if self.replaying { self.unused_id.max(id + 1) } else { id + 1 };
+        self.next_id = self.reserved.pop().unwrap_or(self.unused_id);
+        self.numbered.push(id);
         id
     }
 
@@ -1594,7 +1679,12 @@ impl StudioDoc {
             feature_seed_next_id: self.feature_seed_next_id,
             features: Vec::new(),
             rollback_limit: None,
-            makers: Vec::new(),
+            reserved: Vec::new(),
+            unused_id: 0,
+            numbered: Vec::new(),
+            absorbed: Vec::new(),
+            editing: self.editing,
+            fresh_undo: false,
             next_id: self.next_id,
             next_feature: self.next_feature,
             next_param_feat_id: self.next_param_feat_id,
@@ -1613,6 +1703,7 @@ impl StudioDoc {
             return;
         }
         self.undo_stack.push(self.take_snapshot());
+        self.fresh_undo = true;
         self.undo_ops.push(HistoryOp {
             op: "edit".into(),
             label: "Edit".into(),
@@ -1628,7 +1719,8 @@ impl StudioDoc {
     }
 
     fn next_color(&self) -> [f32; 3] {
-        PALETTE[(self.next_id as usize) % PALETTE.len()]
+        let last = self.numbered.last().map_or(self.next_id, |id| id + 1);
+        PALETTE[(last as usize) % PALETTE.len()]
     }
 
     pub(crate) fn add_body(&mut self, name: impl Into<String>, kind: BodyKind) -> u64 {
@@ -1645,6 +1737,7 @@ impl StudioDoc {
             material: PbrMaterialPreset::Default,
             kind,
             cache,
+            inside: None,
         });
         id
     }
@@ -1809,6 +1902,7 @@ impl StudioDoc {
         }
         self.feature_seed_bodies = self.bodies.clone();
         self.feature_seed_next_id = self.next_id;
+        self.numbered.clear();
         self.features.clear();
         self.rollback_limit = None;
         self.next_param_feat_id = 1;
@@ -1818,32 +1912,21 @@ impl StudioDoc {
 
     /// Executes a JSON direct-modeling command from the Aether Studio frontend and records
     /// it into the live Parametric Feature Tree with captured Persistent Topological Naming refs.
-    /// Remembers that `feature` made the bodies from `first_new` on.
-    fn note_maker(&mut self, first_new: u64, feature: u64) {
-        self.makers.retain(|(body, _)| *body < first_new);
-        let new = self.bodies.iter().map(|b| b.id).filter(|id| *id >= first_new);
-        self.makers.extend(new.map(|id| (id, feature)));
-    }
-
-    /// The features that made or changed a body, latest first.
-    pub fn features_of(&self, body: u64) -> Vec<&ParametricFeature> {
-        let made = self.makers.iter().find(|(b, _)| *b == body).map(|m| m.1);
-        let works_on = |f: &ParametricFeature| {
-            f.recipe.to_command_json().is_some_and(|j| {
-                target_ids_from_json(&j).contains(&body)
-                    || ["id", "curve_id", "target_id"].iter().any(|k| json_u64(&j, k, 0) == body)
-            })
-        };
-        self.features.iter().rev().filter(|f| Some(f.id) == made || works_on(f)).collect()
-    }
-
     /// Gives a feature a new command and rebuilds everything after it.
     pub fn change_feature(&mut self, id: u64, json: &str, formulas: &FormulaSheetState) -> Result<String, String> {
         let idx = self.features.iter().position(|f| f.id == id).ok_or("This step is no longer in the history")?;
         let broken = |doc: &Self| doc.features.iter().filter(|f| f.status.is_error()).count();
         let before = broken(self);
         let op = json_str(json, "op", "");
-        self.features[idx].recipe = FeatureRecipe::from_command_json(&op, json);
+        let mut recipe = FeatureRecipe::from_command_json(&op, json);
+        if let (
+            FeatureRecipe::ExtrudeCurve { dir: new @ None, .. },
+            FeatureRecipe::ExtrudeCurve { dir: old, .. },
+        ) = (&mut recipe, &self.features[idx].recipe)
+        {
+            *new = *old;
+        }
+        self.features[idx].recipe = recipe;
         self.features[idx].op = op;
         self.rebuild_features(formulas);
         match &self.features[idx].status {
@@ -1876,23 +1959,32 @@ impl StudioDoc {
             && !matches!(op.as_str(), "undo" | "redo" | "preset")
             && is_recordable_feature_op(&op)
         {
-            let recipe = FeatureRecipe::from_command_json(&op, json);
+            let mut recipe = FeatureRecipe::from_command_json(&op, json);
+            if let FeatureRecipe::ExtrudeCurve { body_id, dir: dir @ None, .. } = &mut recipe
+                && let Some(b) = self.bodies.iter().find(|b| b.id == *body_id)
+                && let BodyKind::Curve3D { curve, closed: false } = &b.kind
+            {
+                *dir = Some(natural_extrude_dir(curve));
+            }
             let (fr, er) = self.capture_recipe_tnp_refs(&recipe);
             Some((recipe, fr, er))
         } else {
             None
         };
-        let first_new = self.next_id;
+        self.numbered.clear();
+        self.fresh_undo = false;
+        self.absorbed.clear();
+        let before = self.bodies.iter().map(|b| b.id).collect();
         let msg = self.execute_command_inner(json)?;
+        self.settle_inside(json, &before);
         if !self.replaying && !matches!(op.as_str(), "undo" | "redo" | "preset") {
             let short_lbl: String = msg.chars().take(46).collect();
             self.stamp_last_op(&op, short_lbl.clone());
             if let Some((recipe, fr, er)) = pre_capture {
                 self.record_parametric_feature_with_refs(&op, short_lbl, recipe, fr, er);
-                let feature = self.next_param_feat_id - 1;
-                self.note_maker(first_new, feature);
             }
         }
+        self.numbered.clear();
         Ok(msg)
     }
 
@@ -2992,8 +3084,9 @@ impl StudioDoc {
                     indices.push(self.find_idx(*id)?);
                 }
                 self.push_undo();
-                for idx in indices {
+                for idx in self.with_inside(indices) {
                     translate_body_kind(&mut self.bodies[idx].kind, delta);
+                    self.bodies[idx].carry(|p| p + delta);
                     self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
                 }
                 if ids.len() == 1 {
@@ -3028,8 +3121,9 @@ impl StudioDoc {
                     json_f64(json, "pz", middle.z),
                 );
                 self.push_undo();
-                for idx in indices {
+                for idx in self.with_inside(indices) {
                     rotate_body_kind(&mut self.bodies[idx].kind, pivot, axis, deg.to_radians());
+                    self.bodies[idx].carry(|p| rot_pt(p, pivot, axis, deg.to_radians()));
                     self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
                 }
                 if ids.len() == 1 {
@@ -3062,8 +3156,9 @@ impl StudioDoc {
                     json_f64(json, "pz", middle.z),
                 );
                 self.push_undo();
-                for idx in indices {
+                for idx in self.with_inside(indices) {
                     scale_body_kind(&mut self.bodies[idx].kind, pivot, factor);
+                    self.bodies[idx].carry(|p| scale_pt(p, pivot, factor));
                     self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
                 }
                 if ids.len() == 1 {
@@ -3089,6 +3184,7 @@ impl StudioDoc {
                     let new_id = self.alloc_id();
                     cloned.id = new_id;
                     cloned.locked = false;
+                    cloned.inside = None;
                     cloned.name = format!("{} Copy", cloned.name);
                     cloned.color = self.next_color();
                     translate_body_kind(&mut cloned.kind, shift);
@@ -3205,7 +3301,7 @@ impl StudioDoc {
                 let others_already_hidden = self
                     .bodies
                     .iter()
-                    .filter(|b| !ids.contains(&b.id))
+                    .filter(|b| !ids.contains(&b.id) && b.inside.is_none())
                     .all(|b| !b.visible);
                 self.push_undo();
                 if others_already_hidden {
@@ -3215,7 +3311,7 @@ impl StudioDoc {
                     "Exited Isolate mode — all bodies visible".into()
                 } else {
                     for b in &mut self.bodies {
-                        b.visible = ids.contains(&b.id);
+                        b.visible = b.inside.is_some() || ids.contains(&b.id);
                     }
                     format!("Isolated {} body(s) (press . again to restore all)", ids.len())
                 }
@@ -3366,14 +3462,7 @@ impl StudioDoc {
                 };
                 if !*closed {
                     // Open 3D curve -> exact rational ruled NURBS surface sheet (preserving exact curve weights!)
-                    let (t0, t1) = curve.domain();
-                    let samples: Vec<DVec3> = (0..=16)
-                        .map(|k| curve.evaluate(t0 + (t1 - t0) * (k as f64 / 16.0)).point)
-                        .collect();
-                    let mut dir = best_fit_curve_plane_normal(&samples);
-                    if dir.z < -0.5 {
-                        dir = -dir;
-                    }
+                    let dir = extrude_dir(json).unwrap_or_else(|| natural_extrude_dir(curve));
                     let c_src = if symmetric {
                         let mut c_shifted = curve.clone();
                         let off = -dir * (0.5 * depth);
@@ -3799,6 +3888,7 @@ impl StudioDoc {
                 self.push_undo();
                 let mut added = 0usize;
                 let mut fused = 0usize;
+                let indices = if keep_orig { indices } else { self.with_inside(indices) };
                 for idx in indices {
                     let mut cloned = self.bodies[idx].clone();
                     mirror_body_kind(&mut cloned.kind, origin, normal);
@@ -3816,6 +3906,7 @@ impl StudioDoc {
                     if keep_orig {
                         cloned.id = self.alloc_id();
                         cloned.locked = false;
+                    cloned.inside = None;
                         cloned.name = format!("{} Mirror", cloned.name);
                         cloned.color = self.next_color();
                         cloned.cache = build_display_cache(&cloned.kind);
@@ -3824,6 +3915,7 @@ impl StudioDoc {
                     } else {
                         self.bodies[idx].kind = cloned.kind;
                         self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                        self.bodies[idx].carry(|p| p - normal * (2.0 * (p - origin).dot(normal)));
                     }
                 }
                 if fused > 0 {
@@ -4809,7 +4901,7 @@ impl StudioDoc {
         let list: Vec<&SceneBody> = if let Some(bid) = id {
             self.bodies.iter().filter(|b| b.id == bid).collect()
         } else {
-            self.bodies.iter().filter(|b| b.visible).collect()
+            self.bodies.iter().filter(|b| b.in_scene()).collect()
         };
         if list.is_empty() {
             return Err("No visible geometry to export as SVG".into());
@@ -5149,7 +5241,9 @@ impl StudioDoc {
                 material: PbrMaterialPreset::Default,
                 kind,
                 cache,
+                inside: None,
             });
+            self.record_import(&format!("Import: {name}"), self.bodies.len() - 1);
             self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
             return Ok(format!("Opened .aetherb Curved Solid '{name}' (#{id})"));
         }
@@ -5164,6 +5258,7 @@ impl StudioDoc {
             return Err("IGES file contained no NURBS surfaces (128, 144) or curves (126)".into());
         }
         self.push_undo();
+        let first = self.bodies.len();
         let mut added = 0usize;
         if !imp.surfaces.is_empty() {
             let kind = BodyKind::NurbsGroup {
@@ -5183,6 +5278,7 @@ impl StudioDoc {
                 material: PbrMaterialPreset::Default,
                 kind,
                 cache,
+                inside: None,
             });
             added += 1;
         }
@@ -5225,6 +5321,7 @@ impl StudioDoc {
                 material: PbrMaterialPreset::Default,
                 kind,
                 cache,
+                inside: None,
             });
             added += 1;
         }
@@ -5236,6 +5333,7 @@ impl StudioDoc {
         } else {
             String::new()
         };
+        self.record_import(&format!("IGES: {name}"), first);
         let msg = format!("Imported IGES 5.3 '{name}' ({added} body/bodies){note}");
         self.last_message = msg.clone();
         Ok(msg)
@@ -5267,8 +5365,8 @@ impl StudioDoc {
         if let Some(bid) = id {
             self.bodies.iter().find(|b| b.id == bid)
         } else {
-            self.bodies.iter().find(|b| b.visible && b.cache.has_step)
-                .or_else(|| self.bodies.iter().find(|b| b.visible))
+            self.bodies.iter().find(|b| b.in_scene() && b.cache.has_step)
+                .or_else(|| self.bodies.iter().find(|b| b.in_scene()))
         }
     }
 
@@ -5279,7 +5377,7 @@ impl StudioDoc {
         let list: Vec<&SceneBody> = if let Some(bid) = id {
             self.bodies.iter().filter(|b| b.id == bid).collect()
         } else {
-            self.bodies.iter().filter(|b| b.visible).collect()
+            self.bodies.iter().filter(|b| b.in_scene()).collect()
         };
         if list.is_empty() {
             return Err("No visible geometry to export".into());
@@ -5860,6 +5958,8 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
 fn build_trimmed_cache(tbrep: &TrimmedBRep, solid: &TrimmedSolid) -> DisplayCache {
     let mesh = tessellate_trimmed_solid(tbrep, solid, 22, 22);
     let vol = mesh_signed_volume(&mesh);
+    let (aabb_min, aabb_max) = compute_aabb(&mesh.positions);
+    let tol = tolerance(aabb_min, aabb_max);
     let mut edge_lines = Vec::new();
     for &fid in &solid.faces {
         let Some(face) = tbrep.faces.get(fid) else {
@@ -5875,17 +5975,17 @@ fn build_trimmed_cache(tbrep: &TrimmedBRep, solid: &TrimmedSolid) -> DisplayCach
                 let Some(ce) = tbrep.coedges.get(cid) else {
                     continue;
                 };
-                if ce.pcurve_uv.len() >= 2 {
-                    for w in ce.pcurve_uv.windows(2) {
-                        let pa = eval_surface_geom(&face.surface, w[0].x, w[0].y);
-                        let pb = eval_surface_geom(&face.surface, w[1].x, w[1].y);
-                        edge_lines.push([pa, pb]);
-                    }
+                for w in smooth_trim(&face.surface, &ce.pcurve_uv, tol).windows(2) {
+                    let on = |t: f64| {
+                        let uv = w[0] + (w[1] - w[0]) * t;
+                        eval_surface_geom(&face.surface, uv.x, uv.y)
+                    };
+                    let points = follow_curve(on, &[0.0, 1.0], tol);
+                    edge_lines.extend(points.windows(2).map(|w| [w[0], w[1]]));
                 }
             }
         }
     }
-    let (aabb_min, aabb_max) = compute_aabb(&mesh.positions);
     let curvatures_kh = vec![(0.0, 0.0); mesh.positions.len()];
     let mut tri_face_idx = vec![-1; mesh.triangles.len()];
     // For analytic Cylinders & Boxes, expose deterministic pickable sharp rim edges (with full 360°
@@ -6294,26 +6394,21 @@ fn build_sdf_cache(spec: &SdfBodySpec) -> DisplayCache {
     }
 }
 
+/// The sides of a surface as lines that look smooth from near by.
 fn push_surface_boundary_edges<S: ParametricSurface>(surf: &S, out: &mut Vec<[DVec3; 2]>) {
-    let (u0, u1) = surf.domain_u();
-    let (v0, v1) = surf.domain_v();
-    let steps = 24usize;
+    let ((u0, u1), (v0, v1)) = (surf.domain_u(), surf.domain_v());
+    let corners = [(u0, v0), (u1, v0), (u0, v1), (u1, v1), ((u0 + u1) * 0.5, (v0 + v1) * 0.5)];
+    let (lo, hi) = compute_aabb(&corners.map(|(u, v)| surf.evaluate(u, v).point));
+    let tolerance = tolerance(lo, hi);
+    let steps: Vec<f64> = (0..=24).map(|k| f64::from(k) / 24.0).collect();
     for side in 0..4 {
-        let mut prev = None;
-        for k in 0..=steps {
-            let t = k as f64 / steps as f64;
-            let (u, v) = match side {
-                0 => (u0 + (u1 - u0) * t, v0),
-                1 => (u0 + (u1 - u0) * t, v1),
-                2 => (u0, v0 + (v1 - v0) * t),
-                _ => (u1, v0 + (v1 - v0) * t),
-            };
-            let pt = surf.evaluate(u, v).point;
-            if let Some(p0) = prev {
-                out.push([p0, pt]);
-            }
-            prev = Some(pt);
-        }
+        let at = |t: f64| {
+            let (u, v) = (u0 + (u1 - u0) * t, v0 + (v1 - v0) * t);
+            let (u, v) = [(u, v0), (u, v1), (u0, v), (u1, v)][side];
+            surf.evaluate(u, v).point
+        };
+        let points = follow_curve(at, &steps, tolerance);
+        out.extend(points.windows(2).map(|w| [w[0], w[1]]));
     }
 }
 
@@ -7704,19 +7799,17 @@ fn align_pair_with_opts(
 
 fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
     let (t0, t1) = curve.domain();
-    let samples = 96usize;
-    let mut pts = Vec::with_capacity(samples + 1);
-    let mut edge_lines = Vec::with_capacity(samples);
-    let mut length = 0.0;
-    for k in 0..=samples {
-        let t = t0 + (t1 - t0) * (k as f64 / samples as f64);
-        let p = curve.evaluate(t).point;
-        if let Some(&prev) = pts.last() {
-            edge_lines.push([prev, p]);
-            length += (p - prev).length();
-        }
-        pts.push(p);
-    }
+    let coarse: Vec<f64> = (0..=96).map(|k| t0 + (t1 - t0) * (f64::from(k) / 96.0)).collect();
+    // The knots are where a curve can have corners.
+    let mut stops = coarse.clone();
+    stops.extend(curve.knots().iter().copied().filter(|k| *k > t0 && *k < t1));
+    stops.sort_by(f64::total_cmp);
+    stops.dedup_by(|a, b| (*a - *b).abs() < (t1 - t0) * 1e-9);
+    let at = |t: f64| curve.evaluate(t).point;
+    let (lo, hi) = compute_aabb(&coarse.iter().map(|t| at(*t)).collect::<Vec<_>>());
+    let pts = follow_curve(at, &stops, tolerance(lo, hi));
+    let edge_lines: Vec<[DVec3; 2]> = pts.windows(2).map(|w| [w[0], w[1]]).collect();
+    let length: f64 = edge_lines.iter().map(|[a, b]| (*b - *a).length()).sum();
 
     let cv_points: Vec<DVec3> = curve
         .control_points_hom()
@@ -7778,6 +7871,9 @@ fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
     }
 }
 
+/// Rings of triangles in a patch with many sides. They come after those of its fillets.
+pub const MULTI_SIDED_RINGS: usize = 40;
+
 fn build_multisided_cache(
     patch: &MultiSidedPatch,
     continuity: &str,
@@ -7808,7 +7904,8 @@ fn build_multisided_cache(
     }
 
     // 2. Genuine N-sided transfinite ribbon patch
-    let mesh = tessellate_multi_sided(patch, 14);
+    let mesh = tessellate_multi_sided(patch, MULTI_SIDED_RINGS);
+    debug_assert_eq!(mesh.triangles.len(), patch.ribbons().len() * MULTI_SIDED_RINGS.pow(2));
     let off = positions.len() as u32;
     let n_verts = mesh.positions.len();
     // Estimate per-vertex Gaussian & Mean curvature via local neighbor quadratic Weingarten shape approximation
@@ -8315,6 +8412,21 @@ fn extract_planar_curve_profile(curve: &NurbsCurve) -> Result<(Axis3, Vec<DVec2>
 }
 
 /// Estimates a robust best-fit plane normal for ANY open or closed 3D polyline/curve.
+/// Where an open curve is pulled to if nothing else is asked for.
+fn natural_extrude_dir(curve: &NurbsCurve) -> DVec3 {
+    let (t0, t1) = curve.domain();
+    let samples: Vec<DVec3> =
+        (0..=16).map(|k| curve.evaluate(t0 + (t1 - t0) * (k as f64 / 16.0)).point).collect();
+    let dir = best_fit_curve_plane_normal(&samples);
+    if dir.z < -0.5 { -dir } else { dir }
+}
+
+/// The direction given in an `extrude_curve` command.
+pub(crate) fn extrude_dir(json: &str) -> Option<DVec3> {
+    let d = DVec3::new(json_f64(json, "dir_x", 0.0), json_f64(json, "dir_y", 0.0), json_f64(json, "dir_z", 0.0));
+    (d.length_squared() > 1e-12).then(|| d.normalize())
+}
+
 fn best_fit_curve_plane_normal(pts: &[DVec3]) -> DVec3 {
     if pts.len() < 2 {
         return DVec3::Z;
@@ -10177,7 +10289,7 @@ pub(crate) fn json_usize_array(json: &str, key: &str) -> Vec<usize> {
 }
 
 /// Parses `"ids":[1,2]` numeric array into `Vec<u64>`.
-fn json_u64_array(json: &str, key: &str) -> Vec<u64> {
+pub(crate) fn json_u64_array(json: &str, key: &str) -> Vec<u64> {
     let Some(val) = json_find_val(json, key) else {
         return Vec::new();
     };

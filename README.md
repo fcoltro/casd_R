@@ -6,7 +6,7 @@ An open-source, **pure-Rust**, **zero-dependency**, `#![forbid(unsafe_code)]` ne
 
 ## Quick Start — Aether Studio (Native `wgpu` + `egui` Desktop CAD App)
 
-Launch the native GPU-accelerated **Aether Studio** pure-CAD desktop workbench (`eframe`/`egui` HUD over a custom `wgpu` 4× MSAA WGSL 3D viewport, while all **17 core `crates/kernel-*` libraries remain 100% zero external dependencies**):
+Launch the native GPU-accelerated **Aether Studio** pure-CAD desktop workbench (`eframe`/`egui` HUD over a custom `wgpu` 4× MSAA WGSL 3D viewport that evaluates the exact surfaces on the GPU, while all **17 core `crates/kernel-*` libraries remain 100% zero external dependencies**):
 
 ```bash
 cargo run --release -p aether-studio
@@ -35,6 +35,9 @@ It opens directly as a native desktop window (Vulkan / DX12 / Metal) with zero b
     - **Place new bodies:** a new box, cylinder, sphere, turned shape or curve follows the cursor and rests on what it meets. Click to place it, then drag its dots for width, depth, height or radius. **`Shift`+click** places several. Typing a position works too.
     - **Change the selection without leaving:** **`Ctrl`+click** adds or removes edges, faces or surfaces. **`Enter`** or right-click finishes, **`Esc`** cancels. A command that fails stays open.
     - **Make it yours (⚙):** hide and reorder options, change their letters, and store sets of values under a name. It is remembered between sessions.
+    - **Nodes of an object:** with an object selected, *Features* and the timeline list only the steps that made or changed it. ✓ keeps the shape up to a node and forgets how it was made, ✕ takes a node out and the later ones run again. Without a selection they show all steps of the file.
+    - **Curves go into the object:** a curve used to extrude, revolve, sweep, pipe or fill leaves the scene and becomes part of the new object. It moves and disappears with it.
+    - **Edit one object (double-click):** everything else fades and the curves inside appear with their points. Drag them and the object follows live, later changes included. *Take Out* puts a copy of a curve into the scene. Esc, or a double-click on empty space, goes back to the scene.
     - **Reopen a step:** right-click a body, or double-click a step under *Features*, to open its tool again with its values. The steps after it follow, also in the preview.
   - **Pie menus on held keys:** hold, point, let go. **`A`** curves, **`S`** surfaces, **`D`** edit, **`Z`** shading, **`V`** visibility, **`T`** what a click picks, **`C`** pivot, **`` ` ``** camera. Shading and views are shown while you point at them. A short tap keeps the key's usual meaning.
   - **Small gestures:** **`Ctrl`** switches snapping over while held, **`Space`** folds the command dialog, a click on empty space finishes, and **`Alt`** while orbiting holds the camera at straight views. *Skeema keys* in the `F1` window put move, turn and scale on **`Q W E`** and the axes on **`1 2 3`**.
@@ -45,6 +48,7 @@ It opens directly as a native desktop window (Vulkan / DX12 / Metal) with zero b
   - **Inspect:** Mass properties & principal axes, minimum distance caliper, GPU Mold Draft Analysis & Core/Cavity split, feature recognition & defeature, QEM decimation, isotropic remeshing, and mesh repair.
 - **PBR Materials, Diagnostics & Interactive Cutaway:**
   - **12-Preset Per-Body Cook-Torrance GGX PBR Material Library** (Studio Satin, Brushed Aluminum, Anodized Cobalt, Machined Steel, Polished Brass, Satin Copper, Bead Titanium, Matte ABS, Glossy Acrylic, Carbon Composite, Cast Iron, Optical Clear Glass) with dual-lobe studio floor contact shadows and `.aetherproj` persistence.
+  - **Exact Surfaces on the GPU:** The graphics card works out NURBS, Bézier, cylinder, cone, sphere and torus surfaces itself. It refines the outline to a fifth of a pixel as you zoom, and takes the normal, curvature and trims of every pixel from the surface, so there are no facets in shading, zebra or curvature maps. Planar B-Rep solids (also after an edge fillet), SubD, SDF and imported meshes are still triangles. So is everything on graphics cards without storage buffers.
   - **Real-Time GPU Surface Diagnostics:** Rotatable **Zebra Stripes**, **Class-A Isophotes**, **Gaussian $K$ / Mean $H$ / Max $\kappa$ Curvature**, **Mold Draft Angle Map**, **Auto-Scale 3D Curvature Combs**, Rep-Type Colors (`T`), Wireframe (`W`), and X-Ray.
   - **Draggable 3D Section Cutaway Plane (`X`/`Y`/`Z`):** Live on-canvas 3D slider arrow (drag to slice, click to flip), **solid cross-section caps with true even-odd cavity/hole cutouts**, **45° ANSI cross-section hatching**, and exact net cross-section area readout.
 - **Native CAD & Mesh I/O (`rfd` OS Dialogs):**

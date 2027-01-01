@@ -173,7 +173,7 @@ struct Target {
 /// nor NURBS surfaces are left out.
 fn targets(doc: &StudioDoc, selected: &[u64]) -> Result<Vec<Target>, String> {
     let bodies: Vec<_> = if selected.is_empty() {
-        doc.bodies.iter().filter(|b| b.visible).collect()
+        doc.bodies.iter().filter(|b| b.in_scene()).collect()
     } else {
         selected.iter().filter_map(|id| doc.bodies.iter().find(|b| b.id == *id)).collect()
     };

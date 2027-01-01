@@ -30,6 +30,7 @@ use kernel_subd::SubdControlNet;
 
 use crate::camera::Camera;
 use crate::configs::{ConfigurationTableState, PartConfiguration};
+use crate::inside::Inside;
 use crate::document::{
     BodyKind, DisplayCache, PbrMaterialPreset, ProjectBodyRecord, SceneBody, SdfBodySpec,
     StudioDoc, build_display_cache,
@@ -84,6 +85,7 @@ const FT_REPLACE_BODY: u8 = 25;
 const FT_RAW_CMD: u8 = 26;
 const FT_HOLE_WIZARD: u8 = 27;
 const FT_FILLET_VAR: u8 = 28;
+const FT_EXTRUDE_CURVE_ALONG: u8 = 29;
 
 /// Saved camera orientation bookmark shown in the left Browser's `Views` section.
 #[derive(Debug, Clone)]
@@ -338,6 +340,8 @@ pub struct LoadedProject {
     pub features: Vec<ParametricFeature>,
     pub rollback_limit: Option<usize>,
     pub workbenches: Option<SavedWorkbenches>,
+    /// The curves inside of objects.
+    pub inside: Vec<(u64, Inside)>,
 }
 
 /// Encodes workspace geometry, formulas, camera, named views, and parametric feature tree
@@ -430,6 +434,8 @@ pub fn encode_project_v4_bytes(
         write_feature_tnp_table(&mut w, &doc.features);
         // Trailing Milestone 18 Per-Body PBR Material Presets (backward-compatible)
         write_body_materials_table(&mut w, &doc.bodies, &doc.feature_seed_bodies);
+        write_step_effects(&mut w, &doc.features);
+        write_inside(&mut w, &doc.bodies);
     }
 
     // Append trailing IEEE CRC-32 checksum over entire payload
@@ -528,6 +534,7 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         (Vec::new(), 1, Vec::new(), None)
     };
 
+    let mut inside = Vec::new();
     let (body_ids, body_materials, workbenches) = if ver >= VERSION_V4 {
         let ids = r.u64_vec()?;
         let wb = read_saved_workbenches(&mut r)?;
@@ -539,6 +546,8 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         } else {
             None
         };
+        read_step_effects(&mut r, &mut features)?;
+        inside = read_inside(&mut r)?;
         (Some(ids), mats, Some(wb))
     } else {
         (None, None, None)
@@ -556,6 +565,7 @@ pub fn decode_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         features,
         rollback_limit,
         workbenches,
+        inside,
     })
 }
 
@@ -836,6 +846,66 @@ fn read_feature_tnp_table(
                 crate::features::TnpResolutionSummary::captured(frefs.len(), erefs.len());
             feat.face_refs = frefs;
             feat.edge_refs = erefs;
+        }
+    }
+    Ok(())
+}
+
+const INSIDE: u32 = 0x494e_5344; // "INSD"
+
+fn write_inside(w: &mut BinWriter, bodies: &[SceneBody]) {
+    let inside: Vec<_> = bodies.iter().filter_map(|b| Some((b.id, b.inside.as_ref()?))).collect();
+    w.u32(INSIDE);
+    w.u32(inside.len() as u32);
+    for (id, i) in inside {
+        w.u64(id);
+        w.u64_slice(&i.owners);
+        for p in i.frame {
+            w.f64(p.x);
+            w.f64(p.y);
+            w.f64(p.z);
+        }
+    }
+}
+
+fn read_inside(r: &mut BinReader<'_>) -> Result<Vec<(u64, Inside)>, String> {
+    if r.pos + 8 > r.buf.len() || r.u32()? != INSIDE {
+        return Ok(Vec::new());
+    }
+    let mut all = Vec::new();
+    for _ in 0..r.u32()? {
+        let (id, owners) = (r.u64()?, r.u64_vec()?);
+        let mut frame = [DVec3::ZERO; 4];
+        for p in &mut frame {
+            *p = DVec3::new(r.f64()?, r.f64()?, r.f64()?);
+        }
+        all.push((id, Inside { owners, frame }));
+    }
+    Ok(all)
+}
+
+const STEP_EFFECTS: u32 = 0x5354_4550; // "STEP"
+
+/// What each step did to the objects. Older versions skip it.
+fn write_step_effects(w: &mut BinWriter, features: &[ParametricFeature]) {
+    w.u32(STEP_EFFECTS);
+    w.u32(features.len() as u32);
+    for f in features {
+        let e = &f.effect;
+        for ids in [&e.ids, &e.made, &e.changed, &e.removed, &e.used] {
+            w.u64_slice(ids);
+        }
+    }
+}
+
+fn read_step_effects(r: &mut BinReader<'_>, features: &mut [ParametricFeature]) -> Result<(), String> {
+    if r.pos + 8 > r.buf.len() || r.u32()? != STEP_EFFECTS || r.u32()? as usize != features.len() {
+        return Ok(());
+    }
+    for f in features {
+        let e = &mut f.effect;
+        for ids in [&mut e.ids, &mut e.made, &mut e.changed, &mut e.removed, &mut e.used] {
+            *ids = r.u64_vec()?;
         }
     }
     Ok(())
@@ -1288,6 +1358,7 @@ fn read_scene_body(r: &mut BinReader<'_>) -> Result<SceneBody, String> {
         material: PbrMaterialPreset::Default,
         kind,
         cache,
+        inside: None,
     })
 }
 
@@ -1741,12 +1812,18 @@ fn write_parametric_feature(w: &mut BinWriter, feat: &ParametricFeature) -> Resu
             depth,
             draft_deg,
             symmetric,
+            dir,
         } => {
-            w.u8(FT_EXTRUDE_CURVE);
+            w.u8(if dir.is_some() { FT_EXTRUDE_CURVE_ALONG } else { FT_EXTRUDE_CURVE });
             w.u64(*body_id);
             w.f64(*depth);
             w.f64(*draft_deg);
             w.bool(*symmetric);
+            if let Some(d) = dir {
+                w.f64(d.x);
+                w.f64(d.y);
+                w.f64(d.z);
+            }
         }
         FeatureRecipe::SketchExtrude {
             plane,
@@ -2007,11 +2084,15 @@ fn read_parametric_feature(r: &mut BinReader<'_>, ver: u32) -> Result<Parametric
             radius: r.f64()?,
             solid: r.bool()?,
         },
-        FT_EXTRUDE_CURVE => FeatureRecipe::ExtrudeCurve {
+        FT_EXTRUDE_CURVE | FT_EXTRUDE_CURVE_ALONG => FeatureRecipe::ExtrudeCurve {
             body_id: r.u64()?,
             depth: r.f64()?,
             draft_deg: r.f64()?,
             symmetric: r.bool()?,
+            dir: match tag {
+                FT_EXTRUDE_CURVE => None,
+                _ => Some(DVec3::new(r.f64()?, r.f64()?, r.f64()?)),
+            },
         },
         FT_SKETCH_EXTRUDE => FeatureRecipe::SketchExtrude {
             plane: read_axis3(r)?,
@@ -2128,6 +2209,7 @@ fn read_parametric_feature(r: &mut BinReader<'_>, ver: u32) -> Result<Parametric
         edge_refs: Vec::new(),
         tnp_summary: crate::features::TnpResolutionSummary::default(),
         status,
+        effect: Default::default(),
     })
 }
 

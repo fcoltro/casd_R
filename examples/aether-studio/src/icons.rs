@@ -36,6 +36,7 @@ pub enum CadIcon {
     Fillet,
     Swap,
     Trash,
+    Check,
 }
 
 /// Paints a crisp geometric vector `CadIcon` fitted cleanly inside `rect`.
@@ -98,6 +99,11 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Col
                 shackle.push(pt(0.50 + a.cos() * 0.17, 0.44 + a.sin() * 0.22));
             }
             painter.add(egui::Shape::line(shackle, st));
+        }
+        CadIcon::Check => {
+            let at = |x: f32, y: f32| r.left_top() + Vec2::new(x, y) * side;
+            painter.line_segment([at(0.22, 0.54), at(0.42, 0.74)], Stroke::new(stroke_w, color));
+            painter.line_segment([at(0.42, 0.74), at(0.78, 0.28)], Stroke::new(stroke_w, color));
         }
         CadIcon::Close => {
             painter.line_segment([pt(0.24, 0.24), pt(0.76, 0.76)], st);

@@ -1406,7 +1406,7 @@ impl AssemblyState {
     /// every user-defined `SceneMate`, solves via `SE(3)` Lie-algebra LM optimization, stores
     /// non-destructive live poses in `self.scene_poses`, and refreshes BVH interference + BOM.
     pub fn solve_scene_assembly(&mut self, doc: &StudioDoc) -> String {
-        let visible: Vec<&SceneBody> = doc.bodies.iter().filter(|b| b.visible).collect();
+        let visible: Vec<&SceneBody> = doc.bodies.iter().filter(|b| b.in_scene()).collect();
         if visible.is_empty() {
             self.last_summary = "No visible bodies in scene to assemble".into();
             return self.last_summary.clone();
@@ -1711,7 +1711,7 @@ impl AssemblyState {
         type ActiveBodyMesh<'a> = (u64, String, Vec<DVec3>, &'a [[u32; 3]]);
         let mut active_bodies: Vec<ActiveBodyMesh<'_>> = Vec::new();
         for b in &doc.bodies {
-            if !b.visible
+            if !b.in_scene()
                 || matches!(b.kind, BodyKind::Curve3D { .. })
                 || b.cache.triangles.is_empty()
             {
@@ -1803,7 +1803,7 @@ impl AssemblyState {
         if self.explode_factor <= 1e-5 {
             return DVec3::ZERO;
         }
-        let visible: Vec<&SceneBody> = doc.bodies.iter().filter(|b| b.visible).collect();
+        let visible: Vec<&SceneBody> = doc.bodies.iter().filter(|b| b.in_scene()).collect();
         if visible.len() < 2 {
             return DVec3::ZERO;
         }
@@ -1874,7 +1874,7 @@ impl AssemblyState {
         let mut total_vol = 0.0_f64;
 
         for b in &doc.bodies {
-            if !b.visible {
+            if !b.in_scene() {
                 continue;
             }
             let rep = b.kind.rep_info();
@@ -2546,7 +2546,7 @@ impl ClassADiagState {
             } else {
                 let mut best_other: Option<(&SceneBody, EdgeSide, EdgeSide, bool, usize, f64)> = None;
                 for other in &doc.bodies {
-                    if other.id == body.id || !other.visible {
+                    if other.id == body.id || !other.in_scene() {
                         continue;
                     }
                     let os = body_surfaces(other);
@@ -2572,7 +2572,7 @@ impl ClassADiagState {
             let surf_bodies: Vec<&SceneBody> = doc
                 .bodies
                 .iter()
-                .filter(|b| b.visible && !body_surfaces(b).is_empty())
+                .filter(|b| b.in_scene() && !body_surfaces(b).is_empty())
                 .collect();
             if let Some(&multi) = surf_bodies.iter().find(|b| body_surfaces(b).len() >= 2) {
                 let surfs = body_surfaces(multi);
@@ -2769,7 +2769,7 @@ impl ClassADiagState {
         if self.show_iso_grid {
             let mut iso_segs = Vec::new();
             for b in &doc.bodies {
-                if !b.visible {
+                if !b.in_scene() {
                     continue;
                 }
                 match &b.kind {
@@ -2867,7 +2867,7 @@ impl EngineeringState {
             let mut trail_segs = Vec::new();
             let mut trail_pts = Vec::new();
             for b in &doc.bodies {
-                if !b.visible {
+                if !b.in_scene() {
                     continue;
                 }
                 let off = self.assembly.explode_offset_for(doc, b.id);
@@ -3193,10 +3193,39 @@ fn clean_loop_2d(pts: &[DVec2]) -> Vec<DVec2> {
     out
 }
 
+/// Fine meshes of curved bodies, so that a cut through them meets the surfaces as they are drawn.
+#[derive(Debug, Default)]
+pub struct SectionMeshes {
+    rev: u64,
+    bodies: std::collections::HashMap<u64, (Vec<DVec3>, Vec<[u32; 3]>)>,
+}
+
+impl SectionMeshes {
+    /// Forgets the meshes when the document is not the same any more.
+    pub fn at(&mut self, rev: u64) -> &mut Self {
+        if self.rev != rev {
+            (self.rev, self.bodies) = (rev, std::collections::HashMap::new());
+        }
+        self
+    }
+
+    fn of<'a>(&'a mut self, body: &'a SceneBody) -> (&'a [DVec3], &'a [[u32; 3]]) {
+        let BodyKind::CurvedTrimmed { tbrep, solid } = &body.kind else {
+            return (&body.cache.positions, &body.cache.triangles);
+        };
+        let (positions, triangles) = self.bodies.entry(body.id).or_insert_with(|| {
+            let mesh = kernel_brep::tessellate_trimmed_solid(tbrep, solid, 72, 72);
+            (mesh.positions, mesh.triangles)
+        });
+        (positions, triangles)
+    }
+}
+
 /// Computes exact 3D cross-section contour segments, solid cross-section cap triangles (with
 /// even-odd hole/cavity classification), 45° ANSI section hatch lines, and exact net area.
 pub fn compute_live_section_data(
     doc: &StudioDoc,
+    meshes: &mut SectionMeshes,
     axis: i32,
     pos: f64,
     sign: f32,
@@ -3211,10 +3240,11 @@ pub fn compute_live_section_data(
     let mut out = LiveSectionData::default();
 
     for b in &doc.bodies {
-        if !b.visible || b.cache.triangles.is_empty() || matches!(b.kind, BodyKind::Curve3D { .. }) {
+        if !b.in_scene() || b.cache.triangles.is_empty() || matches!(b.kind, BodyKind::Curve3D { .. }) {
             continue;
         }
-        let slice = section_slice_mesh(&b.cache.positions, &b.cache.triangles, origin, normal);
+        let (positions, triangles) = meshes.of(b);
+        let slice = section_slice_mesh(positions, triangles, origin, normal);
         out.total_area += slice.total_area.abs();
 
         for lp in &slice.loops_3d {
@@ -3379,7 +3409,7 @@ pub fn compute_live_section_contours(
     axis: i32,
     pos: f64,
 ) -> (Vec<[DVec3; 2]>, f64) {
-    let data = compute_live_section_data(doc, axis, pos, 1.0);
+    let data = compute_live_section_data(doc, &mut SectionMeshes::default(), axis, pos, 1.0);
     (data.contour_segs, data.total_area)
 }
 
