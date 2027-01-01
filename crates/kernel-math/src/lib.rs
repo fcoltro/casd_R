@@ -9,25 +9,20 @@
 //! - Rational (NURBS) derivative quotient rule up to 3rd order
 //! - Range-guarded Shewchuk + exact `Dyadic` geometric predicates (`orient_2d`, `incircle_2d`)
 
-pub mod basis;
-pub mod detmath;
-pub mod dyadic;
-pub mod frame;
-pub mod interval;
-pub mod linalg;
-pub mod predicates;
-pub mod sparse;
-pub mod vec;
+pub mod exact;
+pub mod linear;
+pub mod splines;
+pub mod vectors;
 
-pub use basis::{
-    MAX_BEZIER_DEGREE, bernstein_all_derivs, bspline_basis_derivs, bspline_basis_derivs_stack,
-    find_knot_span, rational_curve_derivs, rational_surface_derivs,
-};
-pub use detmath::{cmax, cmin, det_cos, det_sin, ldexp};
-pub use dyadic::{Dyadic, Sign, Undecided};
-pub use frame::LocalFrame;
-pub use interval::{Interval, IntervalBox3};
-pub use linalg::solve_spd_multi_rhs;
-pub use predicates::{incircle_2d, incircle_2d_sign, orient_2d, orient_2d_sign};
-pub use sparse::{CsrMatrix, PcgResult, SparseTripletBuilder};
-pub use vec::{DVec2, DVec3, DVec4};
+pub use exact::detmath::{cmax, cmin, det_cos, det_sin, ldexp};
+pub use exact::dyadic::{Dyadic, Sign, Undecided};
+pub use exact::interval::Interval;
+pub use exact::interval_box::IntervalBox3;
+pub use exact::predicates::{incircle_2d, incircle_2d_sign, orient_2d, orient_2d_sign};
+pub use linear::dense::{solve_dense, solve_spd_multi_rhs};
+pub use linear::sparse::{CsrMatrix, PcgResult, SparseTripletBuilder};
+pub use splines::bernstein::{MAX_BEZIER_DEGREE, bernstein_all_derivs};
+pub use splines::bspline::{bspline_basis_derivs, bspline_basis_derivs_stack, find_knot_span};
+pub use splines::rational::{rational_curve_derivs, rational_surface_derivs};
+pub use vectors::frame::LocalFrame;
+pub use vectors::vec::{DVec2, DVec3, DVec4};

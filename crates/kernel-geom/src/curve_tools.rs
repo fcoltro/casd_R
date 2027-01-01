@@ -20,7 +20,7 @@ use kernel_math::{
 
 use crate::analytic::Axis3;
 use crate::bezier::{BezierCurve, CurveEnd};
-use crate::construct::{CurveOnSurface, join_nurbs_curves, project_curve_onto_surface};
+use crate::construct::{CurveOnSurface, join_nurbs_curves, project_curve_onto_surface, solve_interpolation};
 use crate::nurbs::NurbsCurve;
 use crate::traits::{GeomError, ParametricCurve, ParametricSurface};
 
@@ -122,7 +122,9 @@ pub fn interpolate_ep_curve(
             mat[row * m + (span - p + r)] = bv;
         }
     }
-    let ctrl = solve_dense_3d(m, &mat, points)?;
+    let flat: Vec<f64> = points.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
+    let solved = solve_interpolation(m, 3, &mat, &flat)?;
+    let ctrl: Vec<DVec3> = solved.chunks(3).map(|c| DVec3::new(c[0], c[1], c[2])).collect();
     let weights = vec![1.0; m];
     NurbsCurve::new(p, knots, &ctrl, &weights)
 }
@@ -1062,65 +1064,4 @@ pub fn project_curve_onto_surface_directed<C: ParametricCurve, S: ParametricSurf
             })
         }
     }
-}
-
-fn solve_dense_3d(n: usize, a_in: &[f64], pts: &[DVec3]) -> Result<Vec<DVec3>, GeomError> {
-    let mut a = a_in.to_vec();
-    let mut bx: Vec<f64> = pts.iter().map(|p| p.x).collect();
-    let mut by: Vec<f64> = pts.iter().map(|p| p.y).collect();
-    let mut bz: Vec<f64> = pts.iter().map(|p| p.z).collect();
-
-    for col in 0..n {
-        let mut piv = col;
-        let mut best = a[col * n + col].abs();
-        for row in (col + 1)..n {
-            let v = a[row * n + col].abs();
-            if v > best {
-                best = v;
-                piv = row;
-            }
-        }
-        if best < 1e-14 {
-            return Err(GeomError::InvalidParameter(
-                "singular EP curve interpolation matrix",
-            ));
-        }
-        if piv != col {
-            for k in col..n {
-                a.swap(col * n + k, piv * n + k);
-            }
-            bx.swap(col, piv);
-            by.swap(col, piv);
-            bz.swap(col, piv);
-        }
-        let diag = a[col * n + col];
-        for row in (col + 1)..n {
-            let f = a[row * n + col] / diag;
-            if f == 0.0 {
-                continue;
-            }
-            for k in (col + 1)..n {
-                a[row * n + k] -= f * a[col * n + k];
-            }
-            bx[row] -= f * bx[col];
-            by[row] -= f * by[col];
-            bz[row] -= f * bz[col];
-        }
-    }
-
-    let mut out = vec![DVec3::ZERO; n];
-    for row in (0..n).rev() {
-        let mut sx = bx[row];
-        let mut sy = by[row];
-        let mut sz = bz[row];
-        for k in (row + 1)..n {
-            let c = a[row * n + k];
-            sx -= c * out[k].x;
-            sy -= c * out[k].y;
-            sz -= c * out[k].z;
-        }
-        let d = a[row * n + row];
-        out[row] = DVec3::new(sx / d, sy / d, sz / d);
-    }
-    Ok(out)
 }

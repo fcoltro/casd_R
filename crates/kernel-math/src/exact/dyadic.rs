@@ -5,11 +5,11 @@
 //! This provides an exact mathematical fallback tier for geometric predicates and an
 //! exact oracle for verifying outward-rounded interval arithmetic.
 
-use std::cmp::Ordering;
 use std::fmt;
+use std::cmp::Ordering;
 use std::ops::{Add, Mul, Neg, Sub};
 
-use crate::interval::Interval;
+use crate::exact::interval::Interval;
 
 /// Exact sign of a real number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

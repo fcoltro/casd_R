@@ -5,7 +5,7 @@ use std::f64::consts::TAU;
 use kernel_math::{DVec2, DVec3, DVec4};
 
 use crate::analytic::Axis3;
-use crate::construct::solve_dense_multi_rhs;
+use crate::construct::solve_interpolation;
 use crate::nurbs::NurbsCurve;
 use crate::traits::{GeomError, ParametricCurve};
 
@@ -95,7 +95,7 @@ impl NurbsCurve {
             a[k * n + (k + 1) % n] += after;
             b.extend([p.x, p.y, p.z]);
         }
-        let x = solve_dense_multi_rhs(n, 3, &a, &b)?;
+        let x = solve_interpolation(n, 3, &a, &b)?;
         let control: Vec<DVec3> = (0..n + 3)
             .map(|k| (k + n - 1) % n)
             .map(|k| DVec3::new(x[3 * k], x[3 * k + 1], x[3 * k + 2]))

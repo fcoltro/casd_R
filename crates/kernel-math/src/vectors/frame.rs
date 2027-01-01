@@ -1,4 +1,4 @@
-use crate::vec::DVec3;
+use crate::vectors::vec::DVec3;
 
 /// Translation-only local coordinate frame used to eliminate catastrophic
 /// floating-point cancellation when operating on geometry far from the global origin.

@@ -8,10 +8,10 @@ use kernel_class_a::Continuity;
 use kernel_geom::{
     EdgeSide, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface,
 };
-use kernel_math::{DVec2, DVec3};
+use kernel_math::{solve_dense, DVec2, DVec3};
 use kernel_variational::{FillOptions, FillResult, FillSide, fill_surface};
 
-use crate::rail::{Host, solve_dense};
+use crate::rail::Host;
 use crate::error::FilletError;
 
 /// A fillet running into the corner, with `u` across and `v` along it, as [`surface_fillet()`]
@@ -156,7 +156,7 @@ fn common_sphere(points: &[DVec3], tol: f64) -> Option<(DVec3, f64)> {
             b[i] += row[i] * d.length_squared();
         }
     }
-    if !solve_dense(4, &mut a, &mut b, 1) {
+    if !solve_dense(4, &mut a, &mut b, 1, 1e-300) {
         return None;
     }
     let c = DVec3::new(b[0], b[1], b[2]);

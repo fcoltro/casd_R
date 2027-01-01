@@ -6,13 +6,13 @@ use kernel_geom::{
     NurbsCurve, NurbsSurface, Parameterization, ParametricCurve, ParametricSurface,
     SurfaceEval, interpolate_ep_curve, principal_curvatures,
 };
-use kernel_math::{DVec2, DVec3};
+use kernel_math::{solve_dense, DVec2, DVec3};
 use kernel_ssi::{IntersectionPoint, SsiConfig, intersect_surfaces};
 
 use crate::offset::OffsetSurface;
 use crate::rail::{
     ArcLength, BlendRail, BlendTolerances, Host, Joint, Section, Takeoff, fit_blend, lift, polynomial_section,
-    reject, solve_dense, valid_range,
+    reject, valid_range,
 };
 use crate::error::FilletError;
 
@@ -216,7 +216,7 @@ impl Roller<'_> {
                 m[20 + k] = size_row[k];
             }
             let mut d = [-gap.x, -gap.y, -gap.z, -plane, -fit];
-            if !solve_dense(5, &mut m, &mut d, 1) {
+            if !solve_dense(5, &mut m, &mut d, 1, 1e-300) {
                 return None;
             }
             let biggest = [d[0] / wa.x, d[1] / wa.y, d[2] / wb.x, d[3] / wb.y, d[4] / scale]

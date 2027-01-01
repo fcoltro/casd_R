@@ -23,14 +23,18 @@
 use std::f64::consts::{FRAC_2_PI, FRAC_PI_4};
 
 const SIGN_MASK: u64 = 1 << 63;
+
 const FRACTION_MASK: u64 = (1 << 52) - 1;
+
 const IMPLICIT_BIT: u64 = 1 << 52;
+
 const EXPONENT_SPECIAL: i64 = 0x7ff;
 
 /// Largest `|x|` reduced by Cody–Waite (`rem_pio2_medium`): `2^20 * pi / 2`.
 const REDUCE_LIMIT: f64 = 1_647_099.329_165_285_5;
 
 const TWO24: f64 = 16_777_216.0;
+
 const TWON24: f64 = 1.0 / TWO24;
 
 /// First 1584 bits of `2/pi` in 24-bit digits.
@@ -49,6 +53,7 @@ const TWO_OVER_PI: [u32; 66] = [
 ];
 
 const JK: usize = 4;
+
 const PIO2: [f64; JK + 1] = [
     f64::from_bits(0x3FF9_21FB_4000_0000),
     f64::from_bits(0x3E74_442D_0000_0000),
@@ -56,6 +61,7 @@ const PIO2: [f64; JK + 1] = [
     f64::from_bits(0x3B78_CC51_6000_0000),
     f64::from_bits(0x39F0_1B83_8000_0000),
 ];
+
 const DIGITS: usize = 20;
 
 /// Deterministic `min` (`b` if `b < a`, else `a`); propagates `NaN` in `a`.
@@ -363,4 +369,3 @@ pub fn det_cos(x: f64) -> f64 {
         _ => kernel_sin(y0, y1),
     }
 }
-

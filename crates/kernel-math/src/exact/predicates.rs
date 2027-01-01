@@ -15,8 +15,8 @@
 //! 4. **Out-of-range exact path:** exact [`Dyadic`] determinant, provably exact for every
 //!    finite `f64` including subnormals (`5e-324`) mixed with `1e308`.
 
-use crate::dyadic::{Dyadic, Sign, Undecided};
-use crate::vec::DVec2;
+use crate::exact::dyadic::{Dyadic, Sign, Undecided};
+use crate::vectors::vec::DVec2;
 
 /// Returns `true` iff `x == 0.0` or `2^lo <= |x| < 2^hi` (using biased IEEE-754 exponent).
 #[inline]
@@ -448,7 +448,7 @@ mod tests {
     #[test]
     fn extreme_scale_and_non_finite_predicates_are_exact() {
         // Underflow scale where unguarded Shewchuk expansion returns false Zero (2^-540)
-        let s = crate::detmath::ldexp(1.0, -540);
+        let s = crate::exact::detmath::ldexp(1.0, -540);
         assert_eq!(
             orient_2d_sign(DVec2::ZERO, DVec2::new(s, 0.0), DVec2::new(0.0, s)),
             Ok(Sign::Positive)

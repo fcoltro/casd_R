@@ -1,4 +1,4 @@
-use kernel_math::{
+use kernel_math::{solve_dense, 
     DVec2, DVec3, bspline_basis_derivs_stack, find_knot_span, solve_spd_multi_rhs,
 };
 
@@ -58,67 +58,14 @@ fn averaging_knot_vector(deg: usize, params: &[f64]) -> Vec<f64> {
     knots
 }
 
-/// Solves a dense `n x n` linear system `A * X = B` for `rhs_cols` columns via Gaussian elimination
-/// with partial pivoting (exact for non-symmetric B-spline collocation matrices).
-pub(crate) fn solve_dense_multi_rhs(
-    n: usize,
-    rhs_cols: usize,
-    a_in: &[f64],
-    b_in: &[f64],
-) -> Result<Vec<f64>, GeomError> {
-    let mut a = a_in.to_vec();
-    let mut b = b_in.to_vec();
-
-    for col in 0..n {
-        let mut pivot_row = col;
-        let mut best = a[col * n + col].abs();
-        for row in (col + 1)..n {
-            let v = a[row * n + col].abs();
-            if v > best {
-                best = v;
-                pivot_row = row;
-            }
-        }
-        if best < 1e-14 {
-            return Err(GeomError::InvalidParameter(
-                "singular B-spline interpolation matrix",
-            ));
-        }
-        if pivot_row != col {
-            for k in col..n {
-                a.swap(col * n + k, pivot_row * n + k);
-            }
-            for c in 0..rhs_cols {
-                b.swap(col * rhs_cols + c, pivot_row * rhs_cols + c);
-            }
-        }
-        let diag = a[col * n + col];
-        for row in (col + 1)..n {
-            let factor = a[row * n + col] / diag;
-            if factor == 0.0 {
-                continue;
-            }
-            for k in (col + 1)..n {
-                a[row * n + k] -= factor * a[col * n + k];
-            }
-            for c in 0..rhs_cols {
-                b[row * rhs_cols + c] -= factor * b[col * rhs_cols + c];
-            }
-        }
+/// Solves the system of an interpolation, with `cols` values for each of the `n` points.
+pub(crate) fn solve_interpolation(n: usize, cols: usize, a: &[f64], b: &[f64]) -> Result<Vec<f64>, GeomError> {
+    let (mut a, mut b) = (a.to_vec(), b.to_vec());
+    if solve_dense(n, &mut a, &mut b, cols, 1e-14) {
+        Ok(b)
+    } else {
+        Err(GeomError::InvalidParameter("singular B-spline interpolation matrix"))
     }
-
-    let mut x = vec![0.0; n * rhs_cols];
-    for row in (0..n).rev() {
-        let diag = a[row * n + row];
-        for c in 0..rhs_cols {
-            let mut sum = b[row * rhs_cols + c];
-            for k in (row + 1)..n {
-                sum -= a[row * n + k] * x[k * rhs_cols + c];
-            }
-            x[row * rhs_cols + c] = sum / diag;
-        }
-    }
-    Ok(x)
 }
 
 /// Globally interpolates an `(nu x nv)` grid of 3D points `grid[i * nv + j]` into an exact
@@ -161,7 +108,7 @@ pub fn interpolate_surface_grid(
             rhs_u[i * (3 * nv) + 3 * j + 2] = p.z;
         }
     }
-    let r_flat = solve_dense_multi_rhs(nu, 3 * nv, &mat_u, &rhs_u)?;
+    let r_flat = solve_interpolation(nu, 3 * nv, &mat_u, &rhs_u)?;
 
     // 2. Build V-direction collocation matrix (nv x nv) and solve for final control points P
     let mut mat_v = vec![0.0; nv * nv];
@@ -180,7 +127,7 @@ pub fn interpolate_surface_grid(
             rhs_v[j * (3 * nu) + 3 * i + 2] = r_flat[i * (3 * nv) + 3 * j + 2];
         }
     }
-    let p_flat = solve_dense_multi_rhs(nv, 3 * nu, &mat_v, &rhs_v)?;
+    let p_flat = solve_interpolation(nv, 3 * nu, &mat_v, &rhs_v)?;
 
     let mut ctrl_pts = Vec::with_capacity(nu * nv);
     for i in 0..nu {
@@ -336,7 +283,7 @@ pub fn loft_curves(sections: &[&NurbsCurve], v_degree: usize) -> Result<NurbsSur
     }
     let rows: Vec<f64> =
         curves.iter().flat_map(|c| c.control_points_hom()).flat_map(|h| [h.x, h.y, h.z, h.w]).collect();
-    let solved = solve_dense_multi_rhs(nv, 4 * nu, &matrix, &rows)?;
+    let solved = solve_interpolation(nv, 4 * nu, &matrix, &rows)?;
     let (mut points, mut weights) = (Vec::with_capacity(nu * nv), Vec::with_capacity(nu * nv));
     for (i, j) in (0..nu).flat_map(|i| (0..nv).map(move |j| (i, j))) {
         let h = &solved[4 * (j * nu + i)..][..4];

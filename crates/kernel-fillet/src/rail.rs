@@ -7,7 +7,7 @@ use kernel_geom::{
     CurveOnSurface, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, SurfaceEval,
     TrimLoop2D, TrimmedNurbsSurface,
 };
-use kernel_math::{DVec2, DVec3, DVec4, IntervalBox3, bspline_basis_derivs_stack, find_knot_span};
+use kernel_math::{solve_dense, DVec2, DVec3, DVec4, IntervalBox3, bspline_basis_derivs_stack, find_knot_span};
 
 use crate::error::FilletError;
 
@@ -235,45 +235,6 @@ pub(crate) fn reject(v: DVec3, axis: DVec3) -> DVec3 {
 // Interpolation along the rail
 // ---------------------------------------------------------------------------------------------
 
-/// Solves `A X = B` by Gaussian elimination with partial pivoting. `b` holds `cols` values per row.
-pub(crate) fn solve_dense(n: usize, a: &mut [f64], b: &mut [f64], cols: usize) -> bool {
-    for k in 0..n {
-        let p = (k..n)
-            .max_by(|&i, &j| a[i * n + k].abs().total_cmp(&a[j * n + k].abs()))
-            .unwrap_or(k);
-        let pivot = a[p * n + k];
-        if !(pivot.abs() > 1e-300 && pivot.is_finite()) {
-            return false;
-        }
-        if p != k {
-            for c in 0..n {
-                a.swap(k * n + c, p * n + c);
-            }
-            for c in 0..cols {
-                b.swap(k * cols + c, p * cols + c);
-            }
-        }
-        for i in k + 1..n {
-            let f = a[i * n + k] / pivot;
-            if f != 0.0 {
-                for c in k..n {
-                    a[i * n + c] -= f * a[k * n + c];
-                }
-                for c in 0..cols {
-                    b[i * cols + c] -= f * b[k * cols + c];
-                }
-            }
-        }
-    }
-    for k in (0..n).rev() {
-        for c in 0..cols {
-            let s: f64 = (k + 1..n).map(|j| a[k * n + j] * b[j * cols + c]).sum();
-            b[k * cols + c] = (b[k * cols + c] - s) / a[k * n + k];
-        }
-    }
-    true
-}
-
 /// Splines of one degree with uniform spans on `[0, 1]`, optionally periodic.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RailSpace {
@@ -345,7 +306,7 @@ impl RailSpace {
             }
         }
         let mut rhs: Vec<f64> = values.iter().flatten().flat_map(|q| [q.x, q.y, q.z, q.w]).collect();
-        if !solve_dense(n, &mut a, &mut rhs, 4 * rows) {
+        if !solve_dense(n, &mut a, &mut rhs, 4 * rows, 1e-300) {
             return None;
         }
         let resampled: Vec<Vec<DVec4>> = self
@@ -379,7 +340,7 @@ impl RailSpace {
             }
         }
         let mut x: Vec<f64> = values.iter().flatten().flat_map(|q| [q.x, q.y, q.z, q.w]).collect();
-        if !solve_dense(n, &mut a, &mut x, 4 * rows) {
+        if !solve_dense(n, &mut a, &mut x, 4 * rows, 1e-300) {
             return None;
         }
         Some(
