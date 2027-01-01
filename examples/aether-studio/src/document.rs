@@ -1175,1755 +1175,1869 @@ impl StudioDoc {
         let t0 = Instant::now();
         let op = json_str(json, "op", "");
         let msg = match op.as_str() {
-            "preset" => {
-                let name = json_str(json, "preset", "starter");
-                return self.load_preset(&name);
-            }
-            "undo" => {
-                let Some(prev) = self.undo_stack.pop() else {
-                    return Err("Nothing to undo".into());
-                };
-                let hist = self.undo_ops.pop().unwrap_or(HistoryOp {
-                    op: "edit".into(),
-                    label: "Edit".into(),
-                });
-                let cur = self.swap_snapshot(prev);
-                self.redo_stack.push(cur);
-                self.redo_ops.push(hist);
-                "Undo applied".into()
-            }
-            "redo" => {
-                let Some(next) = self.redo_stack.pop() else {
-                    return Err("Nothing to redo".into());
-                };
-                let hist = self.redo_ops.pop().unwrap_or(HistoryOp {
-                    op: "edit".into(),
-                    label: "Edit".into(),
-                });
-                let cur = self.swap_snapshot(next);
-                self.undo_stack.push(cur);
-                self.undo_ops.push(hist);
-                "Redo applied".into()
-            }
-            "create_box" => {
-                let [w, d, h] = [("w", 3.0), ("d", 3.0), ("h", 2.0)]
-                    .map(|(k, v)| json_f64(json, k, v).clamp(1e-3, 1e4));
-                let p = json_position(json, 0.0);
-                let from = p - DVec3::new(0.5 * w, 0.5 * d, 0.0);
-                let faces =
-                    box_faces(from, from + DVec3::new(w, d, h)).map_err(|e| e.to_string())?;
-                self.push_undo();
-                let id = self.add_body(
-                    format!("Box #{}", self.next_id),
-                    BodyKind::Surfaces { faces },
-                );
-                format!("Created Box #{id} ({w:.1}×{d:.1}×{h:.1})")
-            }
-            "create_cylinder" => {
-                let [r, h] =
-                    [("r", 1.0), ("h", 3.0)].map(|(k, v)| json_f64(json, k, v).clamp(1e-3, 1e4));
-                let circle = NurbsCurve::circle(Axis3::world(json_position(json, 0.0)), r)
-                    .map_err(|e| e.to_string())?;
-                let faces =
-                    extrude_faces(&circle, DVec3::Z * h, true).map_err(|e| e.to_string())?;
-                self.push_undo();
-                let id = self.add_body(
-                    format!("Cylinder #{}", self.next_id),
-                    BodyKind::Surfaces { faces },
-                );
-                format!("Created Cylinder #{id} (R={r:.2}, H={h:.2})")
-            }
-            "create_sphere" => {
-                let r = json_f64(json, "r", 1.8).clamp(1e-3, 1e4);
-                let sphere = NurbsSurface::sphere(Axis3::world(json_position(json, r)), r)
-                    .map_err(|e| e.to_string())?;
-                self.push_undo();
-                let id = self.add_body(
-                    format!("Sphere #{}", self.next_id),
-                    BodyKind::surface(sphere),
-                );
-                format!("Created Sphere #{id} (R={r:.2})")
-            }
-
-            "create_class_a" => {
-                let crown_a = json_f64(json, "crown_a", 0.40).clamp(-2.5, 2.5);
-                let crown_b = json_f64(json, "crown_b", -0.75).clamp(-2.5, 2.5);
-                let cont = json_str(json, "continuity", "G3");
-                let fair = json_bool(json, "fair", true);
-                let p1 = build_fender_patch(-6.0, 5, 5, crown_a);
-                let p2_raw = build_fender_patch(0.4, 7, 5, crown_b);
-                let p2 = align_pair_by_name(&p1, &p2_raw, &cont, fair);
-                let rep = measure_surface_seam(&p1, EdgeSide::U1, &p2, EdgeSide::U0, false, 40);
-                self.push_undo();
-                let id = self.add_body(
-                    format!("Class-A {cont} Pair"),
-                    BodyKind::BezierGroup {
-                        patches: vec![p1, p2],
-                        continuity: cont.clone(),
-                    },
-                );
-                format!(
-                    "Created Class-A {cont} Seam #{id} (G0={:.1e}, G1={:.1e}°, G2={:.1e})",
-                    rep.max_position_gap, rep.max_normal_angle_deg, rep.max_cross_curvature_diff
-                )
-            }
-            "align_class_a" => {
-                let id = json_u64(json, "id", 0);
-                let cont = json_str(json, "continuity", "G3");
-                let fair = json_bool(json, "fair", true);
-                let mode = json_str(json, "mode", "asymmetric");
-                let beta1_raw = json_f64(json, "beta1", 0.0);
-                let beta1 = if mode == "collinear" {
-                    Some(1.0)
-                } else if beta1_raw > 0.05 {
-                    Some(beta1_raw.clamp(0.25, 2.5))
-                } else {
-                    None
-                };
-                let idx = self.find_idx(id)?;
-                self.push_undo();
-                if let BodyKind::BezierGroup {
-                    patches,
-                    continuity,
-                } = &mut self.bodies[idx].kind
-                {
-                    if patches.len() < 2 {
-                        return Err("Class-A alignment requires a 2-patch seam body".into());
-                    }
-                    if mode == "symmetric" && cont != "RAW" {
-                        // Symmetric Edge Align: blend shared seam curve to midpoint before enforcing continuity on both sides
-                        let dv = patches[0].deg_v().min(patches[1].deg_v());
-                        let du0 = patches[0].deg_u();
-                        for j in 0..=dv {
-                            let mid = (patches[0].cp(du0, j) + patches[1].cp(0, j)) * 0.5;
-                            *patches[0].cp_mut(du0, j) = mid;
-                            *patches[1].cp_mut(0, j) = mid;
-                        }
-                    }
-                    let aligned =
-                        align_pair_with_opts(&patches[0], &patches[1], &cont, fair, beta1);
-                    let rep = measure_surface_seam(
-                        &patches[0],
-                        EdgeSide::U1,
-                        &aligned,
-                        EdgeSide::U0,
-                        false,
-                        40,
-                    );
-                    patches[1] = aligned;
-                    *continuity = cont.clone();
-                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                    format!(
-                        "Aligned Class-A seam #{id} ({mode}, {cont}: G1={:.2e}°, G2={:.2e})",
-                        rep.max_normal_angle_deg, rep.max_cross_curvature_diff
-                    )
-                } else {
-                    return Err("Selected body is not a Class-A patch pair".into());
-                }
-            }
-            "fair_class_a" => {
-                let id = json_u64(json, "id", 0);
-                let lock_rows = json_usize(json, "lock_rows", 3).min(4);
-                let reg = json_f64(json, "reg", 1e-10).clamp(1e-12, 1.0);
-                let idx = self.find_idx(id)?;
-                self.push_undo();
-                if let BodyKind::BezierGroup { patches, .. } = &mut self.bodies[idx].kind {
-                    let mask = FairingLockMask::all_boundaries(lock_rows);
-                    let mut e_before = 0.0_f64;
-                    let mut e_after = 0.0_f64;
-                    let mut total_free = 0usize;
-                    let mut new_patches = Vec::with_capacity(patches.len());
-                    for p in patches.iter() {
-                        match fair_bezier_surface(p, mask, reg) {
-                            Ok(res) => {
-                                e_before += res.energy_before;
-                                e_after += res.energy_after;
-                                total_free += res.free_cv_count;
-                                new_patches.push(res.surface);
-                            }
-                            Err(e) => {
-                                self.undo_stack.pop();
-                                self.undo_ops.pop();
-                                return Err(format!("Thin-plate fairing failed: {e}"));
-                            }
-                        }
-                    }
-                    *patches = new_patches;
-                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                    let drop_pct = if e_before > 1e-12 {
-                        ((e_before - e_after) / e_before) * 100.0
-                    } else {
-                        0.0
-                    };
-                    format!(
-                        "Faired Class-A #{id} (lock={lock_rows} rows, {total_free} free CVs · E: {e_before:.3} -> {e_after:.3}, -{drop_pct:.1}%)"
-                    )
-                } else {
-                    self.undo_stack.pop();
-                    self.undo_ops.pop();
-                    return Err(
-                        "Select a Class-A Bézier surface (or Promote NURBS -> Class-A first)"
-                            .into(),
-                    );
-                }
-            }
-            "elevate_class_a" => {
-                let id = json_u64(json, "id", 0);
-                let target_u = json_usize(json, "deg_u", 0);
-                let target_v = json_usize(json, "deg_v", 0);
-                let add_u = json_usize(json, "add_u", 0);
-                let add_v = json_usize(json, "add_v", 0);
-                let idx = self.find_idx(id)?;
-                self.push_undo();
-                if let BodyKind::BezierGroup { patches, .. } = &mut self.bodies[idx].kind {
-                    let mut out = Vec::with_capacity(patches.len());
-                    let mut final_du = 0usize;
-                    let mut final_dv = 0usize;
-                    for p in patches.iter() {
-                        let du = if target_u > 0 {
-                            target_u.max(p.deg_u()).min(9)
-                        } else {
-                            (p.deg_u() + add_u).min(9)
-                        };
-                        let dv = if target_v > 0 {
-                            target_v.max(p.deg_v()).min(9)
-                        } else {
-                            (p.deg_v() + add_v).min(9)
-                        };
-                        match p.elevate_to(du, dv) {
-                            Ok(ep) => {
-                                final_du = ep.deg_u();
-                                final_dv = ep.deg_v();
-                                out.push(ep);
-                            }
-                            Err(e) => {
-                                self.undo_stack.pop();
-                                self.undo_ops.pop();
-                                return Err(format!("Degree elevation failed: {e}"));
-                            }
-                        }
-                    }
-                    *patches = out;
-                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                    format!("Elevated Class-A #{id} -> single-span Deg {final_du}×{final_dv}")
-                } else {
-                    self.undo_stack.pop();
-                    self.undo_ops.pop();
-                    return Err("Select a Class-A Bézier surface to elevate degree".into());
-                }
-            }
-            "promote_to_class_a" => {
-                let id = json_u64(json, "id", 0);
-                let deg_u = json_usize(json, "deg_u", 5).clamp(2, 9);
-                let deg_v = json_usize(json, "deg_v", 5).clamp(2, 9);
-                let idx = self.find_idx(id)?;
-                self.push_undo();
-                let promoted: Result<Vec<BezierSurface>, String> = match &self.bodies[idx].kind {
-                    BodyKind::Surfaces { faces } => faces
-                        .iter()
-                        .map(|f| {
-                            nurbs_to_single_span_bezier(&f.surface, deg_u, deg_v)
-                                .map_err(|e| format!("Promotion failed: {e}"))
-                        })
-                        .collect(),
-                    BodyKind::BezierGroup { patches, .. } => patches
-                        .iter()
-                        .map(|p| {
-                            p.elevate_to(deg_u.max(p.deg_u()), deg_v.max(p.deg_v()))
-                                .map_err(|e| format!("Elevation failed: {e}"))
-                        })
-                        .collect(),
-                    _ => Err("Select a NURBS or Class-A surface sheet to promote".into()),
-                };
-                match promoted {
-                    Ok(patches) => {
-                        let np = patches.len();
-                        let du = patches[0].deg_u();
-                        let dv = patches[0].deg_v();
-                        self.bodies[idx].kind = BodyKind::BezierGroup {
-                            patches,
-                            continuity: "G2".into(),
-                        };
-                        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                        format!(
-                            "Promoted #{id} -> Class-A Single-Span Bézier ({np} patch(es), Deg {du}×{dv})"
-                        )
-                    }
-                    Err(e) => {
-                        self.undo_stack.pop();
-                        self.undo_ops.pop();
-                        return Err(e);
-                    }
-                }
-            }
-            "match_class_a_pair" => {
-                let target_id = json_u64(json, "target_id", 0);
-                let slave_id = json_u64(json, "slave_id", 0);
-                let cont_str = json_str(json, "continuity", "G2");
-                let level = match cont_str.as_str() {
-                    "G0" => Continuity::G0,
-                    "G1" => Continuity::G1,
-                    "G3" => Continuity::G3,
-                    _ => Continuity::G2,
-                };
-                let beta1_raw = json_f64(json, "beta1", 0.0);
-                let beta2 = json_f64(json, "beta2", 0.0).clamp(-2.0, 2.0);
-                let beta3 = json_f64(json, "beta3", 0.0).clamp(-2.0, 2.0);
-                let fair_interior = json_bool(json, "fair", true);
-                let lock_opposite_edge = json_bool(json, "lock_opposite", true);
-
-                let ti = self.find_idx(target_id)?;
-                let si = self.find_idx(slave_id)?;
-                if ti == si {
-                    return Err("Select two distinct surface bodies to match across bodies".into());
-                }
-
-                // Extract target & slave Class-A Bezier patches (auto-promoting NURBS sheets cleanly)
-                let target_patches: Vec<BezierSurface> = match &self.bodies[ti].kind {
-                    BodyKind::BezierGroup { patches, .. } if !patches.is_empty() => patches.clone(),
-                    BodyKind::Surfaces { faces } if !faces.is_empty() => faces
-                        .iter()
-                        .map(|f| {
-                            nurbs_to_single_span_bezier(&f.surface, 5, 5)
-                                .map_err(|e| format!("{e}"))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                    _ => return Err("Target body must be a Class-A Bézier or NURBS surface".into()),
-                };
-                let mut slave_patches: Vec<BezierSurface> = match &self.bodies[si].kind {
-                    BodyKind::BezierGroup { patches, .. } if !patches.is_empty() => patches.clone(),
-                    BodyKind::Surfaces { faces } if !faces.is_empty() => faces
-                        .iter()
-                        .map(|f| {
-                            nurbs_to_single_span_bezier(
-                                &f.surface,
-                                level.recommended_class_a_degree().max(5),
-                                5,
-                            )
-                            .map_err(|e| format!("{e}"))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                    _ => return Err("Slave body must be a Class-A Bézier or NURBS surface".into()),
-                };
-
-                // Auto-detect closest patch pair & boundary edges across Target <-> Slave
-                let mut best = (
-                    0usize,
-                    0usize,
-                    EdgeSide::U1,
-                    EdgeSide::U0,
-                    false,
-                    f64::INFINITY,
-                );
-                for (pi, tp) in target_patches.iter().enumerate() {
-                    for (pj, sp) in slave_patches.iter().enumerate() {
-                        let (ea, eb, flip, gap) = detect_closest_surface_seam(tp, sp);
-                        if gap < best.5 {
-                            best = (pi, pj, ea, eb, flip, gap);
-                        }
-                    }
-                }
-                let (pi, pj, ea, eb, flip, _) = best;
-                let opts = SurfaceAlignOptions {
-                    auto_elevate: true,
-                    flip_seam_dir: flip,
-                    beta1: if beta1_raw > 0.05 {
-                        Some(beta1_raw.clamp(0.25, 2.5))
-                    } else {
-                        None
-                    },
-                    beta2,
-                    beta3,
-                    fair_interior,
-                    lock_opposite_edge,
-                };
-                let aligned = align_bezier_surface(
-                    &target_patches[pi],
-                    ea,
-                    &slave_patches[pj],
-                    eb,
-                    level,
-                    opts,
-                )
-                .map_err(|e| format!("Surface match failed: {e}"))?;
-                let rep = measure_parametric_seam(&target_patches[pi], ea, &aligned, eb, flip, 36);
-
-                self.push_undo();
-                slave_patches[pj] = aligned;
-                self.bodies[si].kind = BodyKind::BezierGroup {
-                    patches: slave_patches,
-                    continuity: cont_str.clone(),
-                };
-                self.bodies[si].cache = build_display_cache(&self.bodies[si].kind);
-                format!(
-                    "Matched #{slave_id} ({eb:?}) -> #{target_id} ({ea:?}) at {cont_str}: gap={:.2e}, G1={:.2e}°, G2={:.2e}",
-                    rep.summary.max_position_gap,
-                    rep.summary.max_normal_angle_deg,
-                    rep.summary.max_normal_curvature_diff
-                )
-            }
-            "translate" => {
-                let ids = target_ids_from_json(json);
-                let delta = DVec3::new(
-                    json_f64(json, "dx", 0.0),
-                    json_f64(json, "dy", 0.0),
-                    json_f64(json, "dz", 0.0),
-                );
-                if ids.is_empty() {
-                    return Err("No body id provided for move".into());
-                }
-                let mut indices = Vec::with_capacity(ids.len());
-                for id in &ids {
-                    indices.push(self.find_idx(*id)?);
-                }
-                self.push_undo();
-                for idx in self.with_inside(indices) {
-                    self.bodies[idx].kind.translate(delta);
-                    self.bodies[idx].carry(|p| p + delta);
-                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                }
-                if ids.len() == 1 {
-                    format!(
-                        "Moved #{} by ({:.2}, {:.2}, {:.2})",
-                        ids[0], delta.x, delta.y, delta.z
-                    )
-                } else {
-                    format!(
-                        "Moved {} bodies by ({:.2}, {:.2}, {:.2})",
-                        ids.len(),
-                        delta.x,
-                        delta.y,
-                        delta.z
-                    )
-                }
-            }
-            "rotate" => {
-                let ids = target_ids_from_json(json);
-                let axis_str = json_str(json, "axis", "z");
-                let deg = json_f64(json, "deg", 90.0).clamp(-360.0, 360.0);
-                let axis = json_axis(&axis_str);
-                if ids.is_empty() {
-                    return Err("No body id provided for rotate".into());
-                }
-                let mut indices = Vec::with_capacity(ids.len());
-                let mut pivot_sum = DVec3::ZERO;
-                for id in &ids {
-                    let idx = self.find_idx(*id)?;
-                    pivot_sum +=
-                        (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
-                    indices.push(idx);
-                }
-                let middle = pivot_sum / (indices.len() as f64);
-                let pivot = DVec3::new(
-                    json_f64(json, "px", middle.x),
-                    json_f64(json, "py", middle.y),
-                    json_f64(json, "pz", middle.z),
-                );
-                self.push_undo();
-                for idx in self.with_inside(indices) {
-                    self.bodies[idx].kind.rotate(pivot, axis, deg.to_radians());
-                    self.bodies[idx].carry(|p| pivot + rotated(p - pivot, axis, deg.to_radians()));
-                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                }
-                if ids.len() == 1 {
-                    format!(
-                        "Rotated #{} by {deg:+.1}° around {} axis",
-                        ids[0],
-                        axis_str.to_uppercase()
-                    )
-                } else {
-                    format!(
-                        "Rotated {} bodies by {deg:+.1}° around {}",
-                        ids.len(),
-                        axis_str.to_uppercase()
-                    )
-                }
-            }
-            "scale" => {
-                let ids = target_ids_from_json(json);
-                let factor = DVec3::new(
-                    json_f64(json, "sx", 1.0).clamp(0.05, 20.0),
-                    json_f64(json, "sy", 1.0).clamp(0.05, 20.0),
-                    json_f64(json, "sz", 1.0).clamp(0.05, 20.0),
-                );
-                if ids.is_empty() {
-                    return Err("No body id provided for scale".into());
-                }
-                let mut indices = Vec::with_capacity(ids.len());
-                let mut pivot_sum = DVec3::ZERO;
-                for id in &ids {
-                    let idx = self.find_idx(*id)?;
-                    pivot_sum +=
-                        (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
-                    indices.push(idx);
-                }
-                let middle = pivot_sum / (indices.len() as f64);
-                let pivot = DVec3::new(
-                    json_f64(json, "px", middle.x),
-                    json_f64(json, "py", middle.y),
-                    json_f64(json, "pz", middle.z),
-                );
-                self.push_undo();
-                for idx in self.with_inside(indices) {
-                    self.bodies[idx].kind.scale(pivot, factor);
-                    self.bodies[idx].carry(|p| scaled(p, pivot, factor));
-                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                }
-                if ids.len() == 1 {
-                    format!(
-                        "Scaled #{} by ({:.2}, {:.2}, {:.2})",
-                        ids[0], factor.x, factor.y, factor.z
-                    )
-                } else {
-                    format!(
-                        "Scaled {} bodies by ({:.2}, {:.2}, {:.2})",
-                        ids.len(),
-                        factor.x,
-                        factor.y,
-                        factor.z
-                    )
-                }
-            }
-            "duplicate" => {
-                let ids = target_ids_from_json(json);
-                let shift = DVec3::new(
-                    json_f64(json, "dx", 1.2),
-                    json_f64(json, "dy", 0.0),
-                    json_f64(json, "dz", 0.0),
-                );
-                if ids.is_empty() {
-                    return Err("No body id provided for duplicate".into());
-                }
-                let mut clones = Vec::with_capacity(ids.len());
-                for id in &ids {
-                    let idx = self.find_idx(*id)?;
-                    let mut cloned = self.bodies[idx].clone();
-                    let new_id = self.alloc_id();
-                    cloned.id = new_id;
-                    cloned.locked = false;
-                    cloned.inside = None;
-                    cloned.name = format!("{} Copy", cloned.name);
-                    cloned.color = self.next_color();
-                    cloned.kind.translate(shift);
-                    cloned.cache = build_display_cache(&cloned.kind);
-                    clones.push(cloned);
-                }
-                self.push_undo();
-                let n = clones.len();
-                let first_new = clones[0].id;
-                self.bodies.extend(clones);
-                if n == 1 {
-                    format!("Duplicated #{} -> #{first_new}", ids[0])
-                } else {
-                    format!("Duplicated {n} bodies")
-                }
-            }
-            "delete" => {
-                let ids = target_ids_from_json(json);
-                if ids.is_empty() {
-                    return Err("No body id provided for delete".into());
-                }
-                for id in &ids {
-                    let _ = self.find_idx(*id)?;
-                }
-                self.push_undo();
-                self.bodies.retain(|b| !ids.contains(&b.id));
-                if ids.len() == 1 {
-                    format!("Deleted body #{}", ids[0])
-                } else {
-                    format!("Deleted {} bodies", ids.len())
-                }
-            }
-            "set_visible" => {
-                let id = json_u64(json, "id", 0);
-                let vis = json_bool(json, "visible", true);
-                let idx = self.find_idx(id)?;
-                self.bodies[idx].visible = vis;
-                format!("{} #{}", if vis { "Shown" } else { "Hidden" }, id)
-            }
-            "set_locked" => {
-                let id = json_u64(json, "id", 0);
-                let locked = json_bool(json, "locked", false);
-                let idx = self.find_idx(id)?;
-                self.bodies[idx].locked = locked;
-                format!("{} #{}", if locked { "Locked" } else { "Unlocked" }, id)
-            }
-            "group" => {
-                let ids = target_ids_from_json(json);
-                if ids.is_empty() {
-                    return Err("Select one or more bodies to group".into());
-                }
-                let raw_name = json_str(json, "name", "");
-                let gname = if raw_name.trim().is_empty() {
-                    let existing = self
-                        .bodies
-                        .iter()
-                        .filter_map(|b| b.group.as_deref())
-                        .collect::<std::collections::HashSet<_>>()
-                        .len();
-                    format!("Group {}", existing + 1)
-                } else {
-                    raw_name.trim().to_string()
-                };
-                self.push_undo();
-                let mut count = 0usize;
-                for b in &mut self.bodies {
-                    if ids.contains(&b.id) {
-                        b.group = Some(gname.clone());
-                        count += 1;
-                    }
-                }
-                format!("Grouped {count} body(s) into '{gname}'")
-            }
-            "ungroup" => {
-                let ids = target_ids_from_json(json);
-                if ids.is_empty() {
-                    return Err("Select bodies to ungroup".into());
-                }
-                self.push_undo();
-                let mut count = 0usize;
-                for b in &mut self.bodies {
-                    if ids.contains(&b.id) && b.group.is_some() {
-                        b.group = None;
-                        count += 1;
-                    }
-                }
-                format!("Ungrouped {count} body(s)")
-            }
-            "hide_selected" => {
-                let ids = target_ids_from_json(json);
-                if ids.is_empty() {
-                    return Err("Nothing selected to hide".into());
-                }
-                self.push_undo();
-                for b in &mut self.bodies {
-                    if ids.contains(&b.id) {
-                        b.visible = false;
-                    }
-                }
-                format!("Hidden {} body(s) (Alt+H to unhide all)", ids.len())
-            }
-            "show_all" => {
-                self.push_undo();
-                for b in &mut self.bodies {
-                    b.visible = true;
-                }
-                "Unhid all bodies".into()
-            }
-            "isolate" => {
-                let ids = target_ids_from_json(json);
-                if ids.is_empty() {
-                    return Err("Select one or more bodies to isolate".into());
-                }
-                let others_already_hidden = self
-                    .bodies
-                    .iter()
-                    .filter(|b| !ids.contains(&b.id) && b.inside.is_none())
-                    .all(|b| !b.visible);
-                self.push_undo();
-                if others_already_hidden {
-                    for b in &mut self.bodies {
-                        b.visible = true;
-                    }
-                    "Exited Isolate mode — all bodies visible".into()
-                } else {
-                    for b in &mut self.bodies {
-                        b.visible = b.inside.is_some() || ids.contains(&b.id);
-                    }
-                    format!(
-                        "Isolated {} body(s) (press . again to restore all)",
-                        ids.len()
-                    )
-                }
-            }
-            "rename" => {
-                let id = json_u64(json, "id", 0);
-                let name = json_str(json, "name", "Body").trim().to_string();
-                let name = if name.is_empty() {
-                    "Body".to_string()
-                } else {
-                    name
-                };
-                let idx = self.find_idx(id)?;
-                self.push_undo();
-                self.bodies[idx].name = name.clone();
-                format!("Renamed #{id} -> {name}")
-            }
-            "set_color" => {
-                let id = json_u64(json, "id", 0);
-                let r = json_f64(json, "r", 0.54).clamp(0.05, 1.0) as f32;
-                let g = json_f64(json, "g", 0.62).clamp(0.05, 1.0) as f32;
-                let b = json_f64(json, "b", 0.72).clamp(0.05, 1.0) as f32;
-                let idx = self.find_idx(id)?;
-                self.push_undo();
-                self.bodies[idx].color = [r, g, b];
-                format!("Updated appearance color of '{}'", self.bodies[idx].name)
-            }
-            "set_material" => {
-                let mut ids = json_u64_array(json, "ids");
-                if ids.is_empty() {
-                    let single = json_u64(json, "id", 0);
-                    if single != 0 {
-                        ids.push(single);
-                    }
-                }
-                if ids.is_empty() {
-                    return Err("set_material requires 'id' or 'ids'".into());
-                }
-                let mat_key = json_str(json, "material", "");
-                let preset = if !mat_key.is_empty() {
-                    PbrMaterialPreset::from_key(&mat_key)
-                        .ok_or_else(|| format!("Unknown PBR material preset '{mat_key}'"))?
-                } else {
-                    PbrMaterialPreset::from_id(json_u64(json, "material_id", 0) as u8)
-                };
-                let keep_color = json_bool(json, "keep_color", false);
-                let mut indices = Vec::with_capacity(ids.len());
-                for id in &ids {
-                    indices.push(self.find_idx(*id)?);
-                }
-                self.push_undo();
-                for idx in &indices {
-                    self.bodies[*idx].material = preset;
-                    if !keep_color && let Some(rgb) = preset.default_rgb() {
-                        self.bodies[*idx].color = rgb;
-                    }
-                }
-                if indices.len() == 1 {
-                    format!(
-                        "Applied PBR material '{}' to '{}'",
-                        preset.label(),
-                        self.bodies[indices[0]].name
-                    )
-                } else {
-                    format!(
-                        "Applied PBR material '{}' to {} bodies",
-                        preset.label(),
-                        indices.len()
-                    )
-                }
-            }
-            // ======================== Phase 2: First-Class 3D Curves & Direct Modeling ========================
-            "create_curve" => {
-                let kind = json_str(json, "kind", "spline");
-                let frame = cplane_frame_from_json(json);
-                let failed = |e| format!("Create Curve failed: {e:?}");
-                let size = |key: &str, default: f64| json_f64(json, key, default).clamp(1e-3, 1e4);
-                let points = json_points(json, "points3");
-                let (curve, closed, label) = match kind.as_str() {
-                    "circle" => {
-                        let r = size("r", 1.6);
-                        (
-                            NurbsCurve::circle(frame, r).map_err(failed)?,
-                            true,
-                            format!("Circle R{r:.2}"),
-                        )
-                    }
-                    "rect" | "rectangle" => {
-                        let w = size("w", 3.6);
-                        let h = size("h", 2.4);
-                        let corner = json_f64(json, "corner", 0.0).clamp(0.0, 0.5 * w.min(h));
-                        let c = NurbsCurve::rectangle(frame, w, h, corner).map_err(failed)?;
-                        (c, true, format!("Rect {w:.1}×{h:.1}"))
-                    }
-                    "polygon" => {
-                        let sides = json_u64(json, "sides", 6).clamp(3, 64) as usize;
-                        let mut r = size("r", 1.8);
-                        if json_str(json, "measure", "corners") == "sides" {
-                            r /= (TAU / 2.0 / sides as f64).cos();
-                        }
-                        let c = NurbsCurve::polygon(frame, r, sides).map_err(failed)?;
-                        (c, true, format!("Polygon, {sides} sides"))
-                    }
-                    "ellipse" => {
-                        let r = size("r", 1.8);
-                        let r2 = size("r2", 1.1);
-                        let c = NurbsCurve::ellipse(frame, r, r2).map_err(failed)?;
-                        (c, true, format!("Ellipse {:.1}×{:.1}", 2.0 * r, 2.0 * r2))
-                    }
-                    "slot" => {
-                        let len = size("len", 4.2);
-                        let w = size("w", 1.4).min(len * 0.999);
-                        (
-                            NurbsCurve::rectangle(frame, len, w, 0.5 * w).map_err(failed)?,
-                            true,
-                            format!("Slot {len:.1}×{w:.1}"),
-                        )
-                    }
-                    "line" | "polyline" if points.len() > 1 => {
-                        let closed = json_bool(json, "closed", false) && points.len() > 2;
-                        let mut points = points;
-                        if closed {
-                            points.push(points[0]);
-                        }
-                        let name = if points.len() > 2 { "Polyline" } else { "Line" };
-                        (
-                            curve_ops::through(&points, 1)?,
-                            closed,
-                            format!("{name} #{}", self.next_id),
-                        )
-                    }
-                    "polyline" => return Err("A polyline needs at least two points".into()),
-                    "spline" if points.len() > 1 => {
-                        let closed = json_bool(json, "closed", false) && points.len() > 2;
-                        let curve = if json_str(json, "by", "through") == "control" {
-                            let degree = json_u64(json, "degree", 3).clamp(1, 9) as usize;
-                            NurbsCurve::controlled_by(&points, degree, closed).map_err(failed)?
-                        } else if closed {
-                            NurbsCurve::closed_through(&points).map_err(failed)?
-                        } else {
-                            curve_ops::through(&points, 3)?
-                        };
-                        (curve, closed, format!("Spline #{}", self.next_id))
-                    }
-                    "line" => {
-                        let pts2 = json_vec2_array(json, "points");
-                        let c = if pts2.len() >= 2 {
-                            let pts3: Vec<DVec3> = pts2
-                                .iter()
-                                .map(|p| frame.origin + p.x * frame.x_axis + p.y * frame.y_axis)
-                                .collect();
-                            curve_ops::through(&pts3, 1)?
-                        } else {
-                            let len = size("len", 4.0);
-                            NurbsCurve::line(
-                                frame.origin - frame.x_axis * (0.5 * len),
-                                frame.origin + frame.x_axis * (0.5 * len),
-                            )
-                            .map_err(failed)?
-                        };
-                        (c, false, format!("Line #{}", self.next_id))
-                    }
-                    "arc" => {
-                        let r = size("r", 2.0);
-                        let deg = json_f64(json, "sweep_deg", 120.0).clamp(0.1, 359.9);
-                        let c = NurbsCurve::arc(frame, r, 0.0, deg.to_radians()).map_err(failed)?;
-                        (c, false, format!("Arc {deg:.0}°"))
-                    }
-                    "helix" => {
-                        let r = size("r", 1.2);
-                        let pitch = size("pitch", 1.2);
-                        let turns = json_f64(json, "turns", 2.0).clamp(0.05, 200.0);
-                        let spec = HelixSpec {
-                            axis: frame,
-                            radius_start: r,
-                            radius_end: (r + json_f64(json, "widen", 0.0)).max(1e-3),
-                            pitch,
-                            turns,
-                            right_handed: !json_bool(json, "left", false),
-                        };
-                        (
-                            NurbsCurve::helix(spec).map_err(failed)?,
-                            false,
-                            format!("Helix {turns:.1}T"),
-                        )
-                    }
-                    _ => {
-                        let pts2 = json_vec2_array(json, "points");
-                        let c = if pts2.len() >= 3 {
-                            let pts3: Vec<DVec3> = pts2
-                                .iter()
-                                .map(|p| frame.origin + p.x * frame.x_axis + p.y * frame.y_axis)
-                                .collect();
-                            curve_ops::through(&pts3, 3)?
-                        } else {
-                            let span = size("len", 4.6);
-                            let amp = json_f64(json, "amp", 0.9).clamp(0.0, 6.0);
-                            curve_ops::wave(frame, span, amp)?
-                        };
-                        (c, false, format!("Spline #{}", self.next_id))
-                    }
-                };
-                self.push_undo();
-                let id = self.add_body(label.clone(), BodyKind::Curve3D { curve, closed });
-                format!(
-                    "Created {label}{}",
-                    if label.contains('#') {
-                        String::new()
-                    } else {
-                        format!(" #{id}")
-                    }
-                )
-            }
-            "extrude_curve" => {
-                let (idx, curve) = self.curve_of(json, "id")?;
-                let depth = json_f64(json, "depth", 2.0).clamp(-1e4, 1e4);
-                let lean = json_f64(json, "draft_deg", 0.0).clamp(0.0, 80.0);
-                let ends = json_bool(json, "solid", true) && curve_ops::is_closed(&curve);
-                let way =
-                    extrude_dir(json).unwrap_or_else(|| curve_ops::natural_way(&curve)) * depth;
-                let both = json_bool(json, "symmetric", false);
-                let start = if both {
-                    curve_ops::mapped(&curve, |p| p - way * 0.5)
-                } else {
-                    curve
-                };
-                let faces = surface_ops::extrude(&start, way, lean.to_radians(), ends)
-                    .map_err(|e| format!("Extrude failed: {e}"))?;
-                let (id, name) = (
-                    self.bodies[idx].id,
-                    format!("{} Extruded", self.bodies[idx].name),
-                );
-                let n = faces.len();
-                self.push_undo();
-                let new_id = self.add_body(name, BodyKind::Surfaces { faces });
-                format!("Extruded Curve #{id} -> #{new_id} (depth {depth:.2}, {n} face(s))")
-            }
-            "revolve_curve" => {
-                let (idx, curve) = self.curve_of(json, "id")?;
-                let axis_str = json_str(json, "axis", "z");
-                let angle = json_f64(json, "angle_deg", 360.0).clamp(-360.0, 360.0);
-                let ends = json_bool(json, "solid", true) && curve_ops::is_closed(&curve);
-                let axis = json_axis(&axis_str);
-                let origin = DVec3::new(
-                    json_f64(json, "px", 0.0),
-                    json_f64(json, "py", 0.0),
-                    json_f64(json, "pz", 0.0),
-                );
-                let faces = revolve_faces(&curve, origin, axis, angle.to_radians(), ends)
-                    .map_err(|e| format!("Revolve failed: {e}"))?;
-                let (id, name) = (
-                    self.bodies[idx].id,
-                    format!("{} Revolved", self.bodies[idx].name),
-                );
-                self.push_undo();
-                let new_id = self.add_body(name, BodyKind::Surfaces { faces });
-                format!(
-                    "Revolved Curve #{id} ({angle:.0}° around {}) -> #{new_id}",
-                    axis_str.to_uppercase()
-                )
-            }
-            "split_curve" => {
-                let (idx, curve) = self.curve_of(json, "id")?;
-                let share = json_f64(json, "t", 0.5).clamp(0.001, 0.999);
-                let (t0, t1) = curve.domain();
-                let (left, right) = curve
-                    .split(t0 + share * (t1 - t0))
-                    .map_err(|e| format!("Split failed: {e}"))?;
-                let (id, name) = (self.bodies[idx].id, self.bodies[idx].name.clone());
-                self.push_undo();
-                self.bodies[idx].name = format!("{name} [A]");
-                self.set_curve(idx, left);
-                let new_id = self.add_body(
-                    format!("{name} [B]"),
-                    BodyKind::Curve3D {
-                        curve: right,
-                        closed: false,
-                    },
-                );
-                format!("Split Curve #{id} at t={share:.2} -> #{id} & #{new_id}")
-            }
-            "trim_curve" => {
-                let (idx, curve) = self.curve_of(json, "id")?;
-                let id = self.bodies[idx].id;
-                let cutters = json_u64_array(json, "by");
-                let others: Vec<NurbsCurve> = self
-                    .bodies
-                    .iter()
-                    .filter(|b| b.id != id && cutters.contains(&b.id))
-                    .filter_map(|b| match &b.kind {
-                        BodyKind::Curve3D { curve, .. } => Some(curve.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                let mut left =
-                    curve_ops::trim(&curve, &others, json_f64(json, "t", 0.5).clamp(0.0, 1.0))?
-                        .into_iter();
-                let name = self.bodies[idx].name.clone();
-                self.push_undo();
-                match left.next() {
-                    Some(first) => self.set_curve(idx, first),
-                    None => return Err("Nothing would be left of the curve".into()),
-                }
-                for curve in left {
-                    self.add_body(
-                        format!("{name} [B]"),
-                        BodyKind::Curve3D {
-                            curve,
-                            closed: false,
-                        },
-                    );
-                }
-                format!("Trimmed {name}")
-            }
-            "extend_curve" => {
-                let (idx, curve) = self.curve_of(json, "id")?;
-                if curve_ops::is_closed(&curve) {
-                    return Err("A closed curve has no ends".into());
-                }
-                let length = json_f64(json, "length", 1.0).clamp(1e-3, 1e4);
-                let mode = match json_str(json, "shape", "natural").as_str() {
-                    "line" => CurveExtendMode::Linear,
-                    "arc" => CurveExtendMode::Circular,
-                    _ => CurveExtendMode::Natural,
-                };
-                let side = json_str(json, "end", "end");
-                let mut longer = curve;
-                for (name, end) in [("start", CurveEnd::Start), ("end", CurveEnd::End)] {
-                    if side == name || side == "both" {
-                        longer = extend_curve(&longer, end, length, mode)
-                            .map_err(|e| format!("Extend failed: {e}"))?;
-                    }
-                }
-                self.push_undo();
-                self.set_curve(idx, longer);
-                format!("Extended {} by {length:.2}", self.bodies[idx].name)
-            }
-            "round_curves" => {
-                let radius = json_f64(json, "radius", 0.3).clamp(1e-4, 1e4);
-                let mode = match json_str(json, "section", "arc").as_str() {
-                    "g2" => CurveFilletMode::CurvatureG2 {
-                        radius,
-                        form_factor: 1.0,
-                    },
-                    _ => CurveFilletMode::CircularG1 { radius },
-                };
-                match self.curves_of(json).as_slice() {
-                    [(id, curve)] => {
-                        let (curve, n) = curve_ops::round_corners(curve, mode)?;
-                        let idx = self.find_idx(*id)?;
-                        self.push_undo();
-                        self.set_curve(idx, curve);
-                        format!(
-                            "Rounded {n} corner(s) of {} (R={radius:.2})",
-                            self.bodies[idx].name
-                        )
-                    }
-                    [(ia, a), (ib, b)] => {
-                        let [a, round, b] = curve_ops::round_between(a, b, mode)?;
-                        let (i, j) = (self.find_idx(*ia)?, self.find_idx(*ib)?);
-                        let whole = json_bool(json, "join", true);
-                        let one = if whole {
-                            let c = join_nurbs_curves(&[&a, &round, &b], 1e-5);
-                            Some(c.map_err(|e| format!("The curves could not be joined: {e}"))?)
-                        } else {
-                            None
-                        };
-                        self.push_undo();
-                        if let Some(curve) = one {
-                            self.set_curve(i, curve);
-                            self.bodies.remove(j);
-                        } else {
-                            self.set_curve(i, a);
-                            self.set_curve(j, b);
-                            let name = format!("Corner #{}", self.next_id);
-                            self.add_body(
-                                name,
-                                BodyKind::Curve3D {
-                                    curve: round,
-                                    closed: false,
-                                },
-                            );
-                        }
-                        format!("Rounded the corner between #{ia} and #{ib} (R={radius:.2})")
-                    }
-                    _ => return Err("Select a curve with corners, or two curves that meet".into()),
-                }
-            }
-            "join_curves" => {
-                let ids = target_ids_from_json(json);
-                let tol = json_f64(json, "tol", 0.15).clamp(1e-4, 2.0);
-                let mut curve_indices = Vec::new();
-                let mut curves = Vec::new();
-                for id in &ids {
-                    if let Ok(idx) = self.find_idx(*id)
-                        && let BodyKind::Curve3D { curve, .. } = &self.bodies[idx].kind
-                    {
-                        curve_indices.push(*id);
-                        curves.push(curve.clone());
-                    }
-                }
-                if curves.len() < 2 {
-                    return Err("Select 2 or more touching 3D Curves to join".into());
-                }
-                let refs: Vec<&NurbsCurve> = curves.iter().collect();
-                let joined = join_nurbs_curves(&refs, tol)
-                    .map_err(|e| format!("Join Curves failed: {e:?}"))?;
-                let (t0, t1) = joined.domain();
-                let is_closed =
-                    (joined.evaluate(t0).point - joined.evaluate(t1).point).length() < tol;
-                self.push_undo();
-                let new_id = self.add_body(
-                    format!("Joined Curve #{}", self.next_id),
-                    BodyKind::Curve3D {
-                        curve: joined,
-                        closed: is_closed,
-                    },
-                );
-                self.bodies.retain(|b| !curve_indices.contains(&b.id));
-                format!(
-                    "Joined {} curves -> {} Curve #{new_id}",
-                    curve_indices.len(),
-                    if is_closed { "Closed" } else { "Open" }
-                )
-            }
-            "flip_curve" => {
-                let ids = target_ids_from_json(json);
-                let mut flipped = 0usize;
-                self.push_undo();
-                for id in &ids {
-                    if let Ok(idx) = self.find_idx(*id)
-                        && let BodyKind::Curve3D { curve, .. } = &mut self.bodies[idx].kind
-                    {
-                        *curve = curve.reverse();
-                        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                        flipped += 1;
-                    }
-                }
-                if flipped == 0 {
-                    self.undo_stack.pop();
-                    self.undo_ops.pop();
-                    return Err("Select one or more 3D Curves to flip direction".into());
-                }
-                format!("Reversed direction of {flipped} 3D Curve(s)")
-            }
-            "extract_edge_curve" => {
-                let idx = self.find_idx(json_u64(json, "id", 0))?;
-                let body = &self.bodies[idx];
-                let faces = body.kind.faces();
-                let edges = json_usize_array(json, "edges");
-                let picked = edges
-                    .iter()
-                    .filter_map(|e| body.cache.edges_meta.iter().find(|m| m.edge_index == *e));
-                let curves: Vec<NurbsCurve> = picked
-                    .map(|e| edge_curve(&faces, e))
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| e.to_string())?;
-                if curves.is_empty() {
-                    return Err("Select one or more edges of a surface".into());
-                }
-                // Edges that follow one another become one curve.
-                let near = (body.cache.aabb_max - body.cache.aabb_min).length() * 1e-4;
-                let joined = match curves.as_slice() {
-                    [one] => Ok(one.clone()),
-                    _ => join_nurbs_curves(&curves.iter().collect::<Vec<_>>(), near),
-                };
-                let curves = joined.map_or(curves, |c| vec![c]);
-                let name = format!("{} Edge", body.name);
-                let n = curves.len();
-                self.push_undo();
-                for curve in curves {
-                    let closed = curve_ops::is_closed(&curve);
-                    self.add_body(name.clone(), BodyKind::Curve3D { curve, closed });
-                }
-                format!("Made {n} curve(s) from {} edge(s)", edges.len())
-            }
-            "offset_curve" => {
-                let (idx, curve) = self.curve_of(json, "id")?;
-                let distance = json_f64(json, "distance", 0.4).clamp(-1e4, 1e4);
-                if distance.abs() < 1e-6 {
-                    return Err("The distance must not be zero".into());
-                }
-                let curve = curve_ops::offset(&curve, distance)
-                    .map_err(|e| format!("Offset failed: {e}"))?;
-                let closed = curve_ops::is_closed(&curve);
-                let (id, name) = (
-                    self.bodies[idx].id,
-                    format!("{} Offset {distance:+.2}", self.bodies[idx].name),
-                );
-                self.push_undo();
-                let new_id = self.add_body(name, BodyKind::Curve3D { curve, closed });
-                format!("Offset Curve #{id} by {distance:+.2} -> Curve #{new_id}")
-            }
-            "bridge_curves" => {
-                let [(ia, a), (ib, b)] = &self.curves_of(json)[..] else {
-                    return Err("Select two curves (Shift+Click)".into());
-                };
-                let level = match json_str(json, "continuity", "G2").as_str() {
-                    "G0" => CurveContinuity::G0,
-                    "G1" => CurveContinuity::G1,
-                    "G3" => CurveContinuity::G3,
-                    _ => CurveContinuity::G2,
-                };
-                let strength = json_f64(json, "strength", 1.0).clamp(0.1, 5.0);
-                let curve = curve_ops::bridge(a, b, level, strength)
-                    .map_err(|e| format!("Bridge failed: {e}"))?;
-                let text = format!("between #{ia} and #{ib} ({level:?})");
-                self.push_undo();
-                let id = self.add_body(
-                    format!("Bridge #{}", self.next_id),
-                    BodyKind::Curve3D {
-                        curve,
-                        closed: false,
-                    },
-                );
-                format!("Made Curve #{id} {text}")
-            }
-            "rebuild_curve" => {
-                let (idx, curve) = self.curve_of(json, "id")?;
-                let degree = json_usize(json, "degree", 3).clamp(1, 9);
-                let spans = json_usize(json, "spans", 6).clamp(1, 64);
-                let r = rebuild_curve(&curve, degree, spans, Parameterization::ChordLength)
-                    .map_err(|e| format!("Rebuild failed: {e}"))?;
-                self.push_undo();
-                self.set_curve(idx, r.curve);
-                let name = &self.bodies[idx].name;
-                format!(
-                    "Rebuilt {name} (degree {degree}, {spans} spans, off by {:.1e})",
-                    r.max_position_deviation
-                )
-            }
-            "move_cv" => {
-                let id = json_u64(json, "id", 0);
-                let mut cv_indices = json_usize_array(json, "cv_indices");
-                if cv_indices.is_empty() {
-                    cv_indices.push(json_usize(json, "cv_index", 0));
-                } else {
-                    cv_indices.sort_unstable();
-                    cv_indices.dedup();
-                }
-                let delta = DVec3::new(
-                    json_f64(json, "dx", 0.0),
-                    json_f64(json, "dy", 0.0),
-                    json_f64(json, "dz", 0.0),
-                );
-                let idx = self.find_idx(id)?;
-                self.push_undo();
-                let mut moved = 0usize;
-                for &ci in &cv_indices {
-                    match self.bodies[idx].kind.move_cv(ci, delta) {
-                        Ok(()) => moved += 1,
-                        Err(e) if moved == 0 => {
-                            self.undo_stack.pop();
-                            self.undo_ops.pop();
-                            return Err(e);
-                        }
-                        Err(_) => {}
-                    }
-                }
-                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                if moved == 1 {
-                    format!(
-                        "Moved CV #{} on #{id} by ({:.2}, {:.2}, {:.2})",
-                        cv_indices[0], delta.x, delta.y, delta.z
-                    )
-                } else {
-                    format!(
-                        "Moved {moved} CVs on #{id} by ({:.2}, {:.2}, {:.2})",
-                        delta.x, delta.y, delta.z
-                    )
-                }
-            }
-            "mirror" => {
-                let ids = target_ids_from_json(json);
-                if ids.is_empty() {
-                    return Err("Select one or more objects to mirror".into());
-                }
-                let plane = json_str(json, "plane", "yz");
-                let keep = json_bool(json, "keep_original", true);
-                let (origin, normal) = match plane.as_str() {
-                    "xz" | "y" => (DVec3::ZERO, DVec3::Y),
-                    "xy" | "z" => (DVec3::ZERO, DVec3::Z),
-                    "custom" => {
-                        let at = |k: [&str; 3]| {
-                            DVec3::new(
-                                json_f64(json, k[0], 0.0),
-                                json_f64(json, k[1], 0.0),
-                                json_f64(json, k[2], 0.0),
-                            )
-                        };
-                        let n = at(["nx", "ny", "nz"]);
-                        (
-                            at(["ox", "oy", "oz"]),
-                            if n.length_squared() > 1e-12 {
-                                n.normalize()
-                            } else {
-                                DVec3::X
-                            },
-                        )
-                    }
-                    _ => (DVec3::ZERO, DVec3::X),
-                };
-                let mut indices = Vec::with_capacity(ids.len());
-                for id in &ids {
-                    indices.push(self.find_idx(*id)?);
-                }
-                self.push_undo();
-                if keep {
-                    for idx in indices {
-                        let mut copy = self.bodies[idx].clone();
-                        copy.kind.mirror(origin, normal);
-                        copy.id = self.alloc_id();
-                        copy.locked = false;
-                        copy.inside = None;
-                        copy.name = format!("{} Mirror", copy.name);
-                        copy.color = self.next_color();
-                        copy.cache = build_display_cache(&copy.kind);
-                        self.bodies.push(copy);
-                    }
-                } else {
-                    for idx in self.with_inside(indices) {
-                        let b = &mut self.bodies[idx];
-                        b.kind.mirror(origin, normal);
-                        b.cache = build_display_cache(&b.kind);
-                        b.carry(|p| origin + reflected(p - origin, normal));
-                    }
-                }
-                format!(
-                    "Mirrored {} object(s) across {}",
-                    ids.len(),
-                    plane.to_uppercase()
-                )
-            }
-            "array_linear" => {
-                let ids = target_ids_from_json(json);
-                let count = json_usize(json, "count", 3).clamp(2, 16);
-                let step = DVec3::new(
-                    json_f64(json, "dx", 3.5),
-                    json_f64(json, "dy", 0.0),
-                    json_f64(json, "dz", 0.0),
-                );
-                if ids.is_empty() {
-                    return Err("Select one or more bodies for Rectangular Array".into());
-                }
-                let mut src_bodies = Vec::new();
-                for id in &ids {
-                    let idx = self.find_idx(*id)?;
-                    src_bodies.push(self.bodies[idx].clone());
-                }
-                self.push_undo();
-                let mut created = 0usize;
-                for k in 1..count {
-                    let delta = step * (k as f64);
-                    for src in &src_bodies {
-                        let mut c = src.clone();
-                        c.id = self.alloc_id();
-                        c.locked = false;
-                        c.name = format!("{} [{}]", src.name, k + 1);
-                        c.color = self.next_color();
-                        c.kind.translate(delta);
-                        c.cache = build_display_cache(&c.kind);
-                        self.bodies.push(c);
-                        created += 1;
-                    }
-                }
-                format!(
-                    "Rectangular Array: created {created} instance(s) ({count} total, step {:.2},{:.2},{:.2})",
-                    step.x, step.y, step.z
-                )
-            }
-            "array_radial" => {
-                let ids = target_ids_from_json(json);
-                let count = json_usize(json, "count", 6).clamp(2, 24);
-                let axis_str = json_str(json, "axis", "z");
-                let total_deg = json_f64(json, "total_deg", 360.0).clamp(15.0, 360.0);
-                let center = DVec3::new(
-                    json_f64(json, "cx", 0.0),
-                    json_f64(json, "cy", 0.0),
-                    json_f64(json, "cz", 0.0),
-                );
-                let axis = json_axis(&axis_str);
-                if ids.is_empty() {
-                    return Err("Select one or more bodies for Radial Array".into());
-                }
-                let mut src_bodies = Vec::new();
-                for id in &ids {
-                    let idx = self.find_idx(*id)?;
-                    src_bodies.push(self.bodies[idx].clone());
-                }
-                self.push_undo();
-                let step_deg = if (total_deg - 360.0).abs() < 1e-4 {
-                    360.0 / (count as f64)
-                } else {
-                    total_deg / ((count - 1) as f64)
-                };
-                let mut created = 0usize;
-                for k in 1..count {
-                    let ang = (step_deg * (k as f64)).to_radians();
-                    for src in &src_bodies {
-                        let mut c = src.clone();
-                        c.id = self.alloc_id();
-                        c.locked = false;
-                        c.name = format!("{} [{}]", src.name, k + 1);
-                        c.color = self.next_color();
-                        c.kind.rotate(center, axis, ang);
-                        c.cache = build_display_cache(&c.kind);
-                        self.bodies.push(c);
-                        created += 1;
-                    }
-                }
-                format!(
-                    "Radial Array: created {created} copy(s) ({count} total around {} axis)",
-                    axis_str.to_uppercase()
-                )
-            }
-            "array_curve" => {
-                let ids = target_ids_from_json(json);
-                let count = json_usize(json, "count", 5).clamp(2, 20);
-                let (body_id, curve_id) = if ids.len() >= 2 {
-                    let idx0 = self.find_idx(ids[0])?;
-                    if matches!(self.bodies[idx0].kind, BodyKind::Curve3D { .. }) {
-                        (ids[1], ids[0])
-                    } else {
-                        (ids[0], ids[1])
-                    }
-                } else {
-                    (json_u64(json, "id", 0), json_u64(json, "curve_id", 0))
-                };
-                let b_idx = self.find_idx(body_id)?;
-                let c_idx = self.find_idx(curve_id)?;
-                let BodyKind::Curve3D { curve, .. } = &self.bodies[c_idx].kind else {
-                    return Err("Curve Array requires 1 body + 1 3D Curve selected".into());
-                };
-                let frames = compute_bishop_frames(curve, count)
-                    .map_err(|e| format!("Curve frame error: {e:?}"))?;
-                let src = self.bodies[b_idx].clone();
-                let src_center = (src.cache.aabb_min + src.cache.aabb_max) * 0.5;
-                let f0 = frames[0];
-                self.push_undo();
-                let mut created = 0usize;
-                for (k, fr) in frames.iter().enumerate() {
-                    let mut c = src.clone();
-                    c.id = self.alloc_id();
-                    c.locked = false;
-                    c.name = format!("{} Path[{}]", src.name, k + 1);
-                    c.color = self.next_color();
-                    if let Some((rot_axis, rot_angle)) = axis_angle_between_frames(
-                        f0.r_axis, f0.s_axis, f0.tangent, fr.r_axis, fr.s_axis, fr.tangent,
-                    ) {
-                        c.kind.rotate(src_center, rot_axis, rot_angle);
-                    }
-                    c.kind.translate(fr.origin - src_center);
-                    c.cache = build_display_cache(&c.kind);
-                    self.bodies.push(c);
-                    created += 1;
-                }
-                format!(
-                    "Curve Array: placed {created} Bishop-frame oriented instances along Curve #{curve_id}"
-                )
-            }
-            "pipe" => {
-                let (idx, curve) = self.curve_of(json, "curve_id")?;
-                let radius = json_f64(json, "radius", 0.35).clamp(1e-3, 1e3);
-                let faces = surface_ops::pipe(&curve, radius, json_bool(json, "solid", true))
-                    .map_err(|e| format!("Pipe failed: {e}"))?;
-                let (id, name) = (
-                    self.bodies[idx].id,
-                    format!("{} Pipe", self.bodies[idx].name),
-                );
-                self.push_undo();
-                let new_id = self.add_body(name, BodyKind::Surfaces { faces });
-                format!("Created Pipe #{new_id} along Curve #{id} (R={radius:.2})")
-            }
-            "thicken" => {
-                let id = json_u64(json, "id", 0);
-                let thickness = json_f64(json, "thickness", 0.25).clamp(1e-3, 1e3);
-                let idx = self.find_idx(id)?;
-                let faces = self.bodies[idx].kind.faces();
-                if faces.is_empty() {
-                    return Err("Select a surface to thicken".into());
-                }
-                let faces = crate::thicken::thicken(&faces, thickness)
-                    .map_err(|e| format!("Thicken failed: {e}"))?;
-                let name = format!("{} Thickened", self.bodies[idx].name);
-                self.push_undo();
-                let new_id = self.add_body(name, BodyKind::Surfaces { faces });
-                format!("Thickened Surface #{id} (t={thickness:.2}) -> #{new_id}")
-            }
-            "join_bodies" => {
-                let ids = target_ids_from_json(json);
-                if ids.len() < 2 {
-                    return Err("Select 2 or more surfaces to join".into());
-                }
-                let mut kinds = Vec::with_capacity(ids.len());
-                for id in &ids {
-                    kinds.push(self.bodies[self.find_idx(*id)?].kind.clone());
-                }
-                let patches = |k: &BodyKind| match k {
-                    BodyKind::BezierGroup { patches, .. } => Some(patches.clone()),
-                    _ => None,
-                };
-                let all: Option<Vec<_>> = kinds.iter().map(patches).collect();
-                let kind = match (all, &kinds[0]) {
-                    (Some(all), BodyKind::BezierGroup { continuity, .. }) => {
-                        BodyKind::BezierGroup {
-                            patches: all.concat(),
-                            continuity: continuity.clone(),
-                        }
-                    }
-                    _ => {
-                        let faces: Vec<_> = kinds.iter().map(BodyKind::faces).collect();
-                        if faces.iter().any(Vec::is_empty) {
-                            return Err("Only surfaces can be joined".into());
-                        }
-                        BodyKind::Surfaces {
-                            faces: faces.concat(),
-                        }
-                    }
-                };
-                self.push_undo();
-                let idx = self.find_idx(ids[0])?;
-                self.bodies[idx].cache = build_display_cache(&kind);
-                self.bodies[idx].kind = kind;
-                self.bodies.retain(|b| !ids[1..].contains(&b.id));
-                format!("Joined {} objects -> #{}", ids.len(), ids[0])
-            }
-            "unjoin_body" => {
-                let id = json_u64(json, "id", 0);
-                let idx = self.find_idx(id)?;
-                let parts: Vec<BodyKind> = match self.bodies[idx].kind.clone() {
-                    BodyKind::Surfaces { faces } => faces
-                        .into_iter()
-                        .map(|f| BodyKind::Surfaces { faces: vec![f] })
-                        .collect(),
-                    BodyKind::BezierGroup {
-                        patches,
-                        continuity,
-                    } => patches
-                        .into_iter()
-                        .map(|p| BodyKind::BezierGroup {
-                            patches: vec![p],
-                            continuity: continuity.clone(),
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                if parts.len() < 2 {
-                    return Err("Select an object with several surfaces".into());
-                }
-                let (name, n) = (self.bodies[idx].name.clone(), parts.len());
-                self.push_undo();
-                for (k, kind) in parts.into_iter().enumerate() {
-                    let name = format!("{name} [{}]", k + 1);
-                    if k > 0 {
-                        self.add_body(name, kind);
-                        continue;
-                    }
-                    self.bodies[idx].cache = build_display_cache(&kind);
-                    (self.bodies[idx].name, self.bodies[idx].kind) = (name, kind);
-                }
-                format!("Took #{id} apart into {n} surfaces")
-            }
-            "loft" => {
-                let curves: Vec<NurbsCurve> =
-                    self.curves_of(json).into_iter().map(|c| c.1).collect();
-                if curves.len() < 2 {
-                    return Err("Select two or more curves in order".into());
-                }
-                let faces = surface_ops::loft(&curves, json_bool(json, "solid", false))
-                    .map_err(|e| format!("Loft failed: {e}"))?;
-                self.push_undo();
-                let id = self.add_body(
-                    format!("Loft #{}", self.next_id),
-                    BodyKind::Surfaces { faces },
-                );
-                format!("Created Loft #{id} through {} curves", curves.len())
-            }
-            "sweep" => {
-                let curves: Vec<NurbsCurve> =
-                    self.curves_of(json).into_iter().map(|c| c.1).collect();
-                let faces = match curves.as_slice() {
-                    [rail, profile] => surface_ops::sweep(rail, profile),
-                    [a, b, profile, ..] => sweep_two_rails(a, b, profile, 24, 24)
-                        .map(|s| vec![TrimmedNurbsSurface::untrimmed(s)])
-                        .map_err(|e| e.to_string()),
-                    _ => {
-                        return Err(
-                            "Select a path and a profile, or two rails and then the profile".into(),
-                        );
-                    }
-                };
-                let faces = faces.map_err(|e| format!("Sweep failed: {e}"))?;
-                self.push_undo();
-                let id = self.add_body(
-                    format!("Sweep #{}", self.next_id),
-                    BodyKind::Surfaces { faces },
-                );
-                format!("Created Sweep #{id}")
-            }
-            "square_patch" => {
-                let curves: Vec<NurbsCurve> =
-                    self.curves_of(json).into_iter().map(|c| c.1).collect();
-                let [a, b, c, d] = curves.as_slice() else {
-                    return Err("Select the four curves around the patch".into());
-                };
-                let surface =
-                    coons_patch(a, b, c, d, 18, 18).map_err(|e| format!("Patch failed: {e}"))?;
-                self.push_undo();
-                let id = self.add_body(
-                    format!("Patch #{}", self.next_id),
-                    BodyKind::surface(surface),
-                );
-                format!("Created four-sided Patch #{id}")
-            }
-            "xnurbs_patch" => {
-                let sides = json_usize(json, "sides", 5).clamp(3, 6);
-                let cont = json_str(json, "continuity", "G2");
-                let bubble = json_f64(json, "bubble", 0.55).clamp(-2.0, 2.0);
-                let tension = json_f64(json, "tension", 0.55).clamp(0.1, 1.5);
-                let origin = DVec3::new(
-                    json_f64(json, "x", 0.0),
-                    json_f64(json, "y", 0.0),
-                    json_f64(json, "z", 0.6),
-                );
-                // If user selected 3..=6 real 3D curves, fit a genuine N-sided Várady-Salvi-Vaitkus
-                // transfinite ribbon xNURBS patch across the ACTUAL selected boundary curves!
-                let user_curves: Vec<NurbsCurve> =
-                    self.curves_of(json).into_iter().map(|c| c.1).collect();
-                if (3..=6).contains(&user_curves.len()) {
-                    let n_c = user_curves.len();
-                    let patch =
-                        build_multisided_patch_from_curves(&user_curves, &cont, bubble, tension)?;
-                    self.push_undo();
-                    let new_id = self.add_body(
-                        format!("xNURBS {n_c}-Curve {cont} #{}", self.next_id),
-                        BodyKind::MultiSided {
-                            patch,
-                            continuity: cont.clone(),
-                        },
-                    );
-                    format!(
-                        "Fitted Genuine {n_c}-Sided xNURBS {cont} Patch #{new_id} across {n_c} user boundary curves (bubble={bubble:+.2})"
-                    )
-                } else if sides == 4 {
-                    let res = build_adaptive_xnurbs_patch(origin, &cont, bubble, tension)?;
-                    self.push_undo();
-                    let new_id = self.add_body(
-                        format!("xNURBS 4-Sided {cont} #{}", self.next_id),
-                        BodyKind::surface(res.surface),
-                    );
-                    format!(
-                        "Solved Adaptive xNURBS {cont} B-Spline #{new_id} ({} iters, G0={:.1e}, G1={:.2e}°, STEP ready)",
-                        res.iterations, res.max_position_residual, res.max_g1_angle_deg
-                    )
-                } else {
-                    let patch =
-                        build_multisided_xnurbs_patch(origin, sides, &cont, bubble, tension)?;
-                    self.push_undo();
-                    let new_id = self.add_body(
-                        format!("xNURBS {sides}-Sided {cont} #{}", self.next_id),
-                        BodyKind::MultiSided {
-                            patch,
-                            continuity: cont.clone(),
-                        },
-                    );
-                    format!(
-                        "Solved Genuine {sides}-Sided Várady-Salvi-Vaitkus xNURBS {cont} Patch #{new_id} (bubble={bubble:+.2})"
-                    )
-                }
-            }
-            "update_multisided" => {
-                let id = json_u64(json, "id", 0);
-                let bubble = json_f64(json, "bubble", 0.0).clamp(-2.5, 2.5);
-                let fullness = json_f64(json, "fullness", 0.45).clamp(0.1, 1.4);
-                let cont_opt = json_str(json, "continuity", "");
-                let tan_scale = json_f64(json, "tangent_scale", 1.0);
-                let opt_interior = json_bool(json, "optimize", false);
-                let idx = self.find_idx(id)?;
-                self.push_undo();
-                if let BodyKind::MultiSided {
-                    patch, continuity, ..
-                } = &mut self.bodies[idx].kind
-                {
-                    if !cont_opt.is_empty() {
-                        let lvl = match cont_opt.as_str() {
-                            "G0" => Continuity::G0,
-                            "G1" => Continuity::G1,
-                            _ => Continuity::G2,
-                        };
-                        patch.set_continuity_order(lvl);
-                        *continuity = match lvl {
-                            Continuity::G0 => "G0".into(),
-                            Continuity::G1 => "G1".into(),
-                            _ => "G2".into(),
-                        };
-                    }
-                    if (tan_scale - 1.0).abs() > 1e-4 {
-                        patch.scale_ribbon_tangents(None, tan_scale);
-                    }
-                    if opt_interior {
-                        patch.optimize_interior();
-                    } else {
-                        let mut boundary_center = DVec3::ZERO;
-                        for r in patch.ribbons() {
-                            boundary_center += r.position.evaluate(0.5).point;
-                        }
-                        boundary_center = boundary_center / (patch.sides() as f64);
-                        patch.center_point = boundary_center + DVec3::new(0.0, 0.0, bubble);
-                    }
-                    patch.fullness = fullness;
-                    let (n_s, gap, _, g2_c) = patch.boundary_loop_report();
-                    let cont_lbl = continuity.clone();
-                    self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                    format!(
-                        "Updated {n_s}-Sided xNURBS #{id} ({cont_lbl}, G2={g2_c}/{n_s}, gap={gap:.1e}, bubble={bubble:+.2}, fullness={fullness:.2})"
-                    )
-                } else {
-                    self.undo_stack.pop();
-                    self.undo_ops.pop();
-                    return Err("Selected body is not a multi-sided xNURBS patch".into());
-                }
-            }
+            "preset" => self.run_preset(json)?,
+            "undo" => self.run_undo()?,
+            "redo" => self.run_redo()?,
+            "create_box" => self.run_create_box(json)?,
+            "create_cylinder" => self.run_create_cylinder(json)?,
+            "create_sphere" => self.run_create_sphere(json)?,
+            "create_class_a" => self.run_create_class_a(json)?,
+            "align_class_a" => self.run_align_class_a(json)?,
+            "fair_class_a" => self.run_fair_class_a(json)?,
+            "elevate_class_a" => self.run_elevate_class_a(json)?,
+            "promote_to_class_a" => self.run_promote_to_class_a(json)?,
+            "match_class_a_pair" => self.run_match_class_a_pair(json)?,
+            "translate" => self.run_translate(json)?,
+            "rotate" => self.run_rotate(json)?,
+            "scale" => self.run_scale(json)?,
+            "duplicate" => self.run_duplicate(json)?,
+            "delete" => self.run_delete(json)?,
+            "set_visible" => self.run_set_visible(json)?,
+            "set_locked" => self.run_set_locked(json)?,
+            "group" => self.run_group(json)?,
+            "ungroup" => self.run_ungroup(json)?,
+            "hide_selected" => self.run_hide_selected(json)?,
+            "show_all" => self.run_show_all()?,
+            "isolate" => self.run_isolate(json)?,
+            "rename" => self.run_rename(json)?,
+            "set_color" => self.run_set_color(json)?,
+            "set_material" => self.run_set_material(json)?,
+            "create_curve" => self.run_create_curve(json)?,
+            "extrude_curve" => self.run_extrude_curve(json)?,
+            "revolve_curve" => self.run_revolve_curve(json)?,
+            "split_curve" => self.run_split_curve(json)?,
+            "trim_curve" => self.run_trim_curve(json)?,
+            "extend_curve" => self.run_extend_curve(json)?,
+            "round_curves" => self.run_round_curves(json)?,
+            "join_curves" => self.run_join_curves(json)?,
+            "flip_curve" => self.run_flip_curve(json)?,
+            "extract_edge_curve" => self.run_extract_edge_curve(json)?,
+            "offset_curve" => self.run_offset_curve(json)?,
+            "bridge_curves" => self.run_bridge_curves(json)?,
+            "rebuild_curve" => self.run_rebuild_curve(json)?,
+            "move_cv" => self.run_move_cv(json)?,
+            "mirror" => self.run_mirror(json)?,
+            "array_linear" => self.run_array_linear(json)?,
+            "array_radial" => self.run_array_radial(json)?,
+            "array_curve" => self.run_array_curve(json)?,
+            "pipe" => self.run_pipe(json)?,
+            "thicken" => self.run_thicken(json)?,
+            "join_bodies" => self.run_join_bodies(json)?,
+            "unjoin_body" => self.run_unjoin_body(json)?,
+            "loft" => self.run_loft(json)?,
+            "sweep" => self.run_sweep(json)?,
+            "square_patch" => self.run_square_patch(json)?,
+            "xnurbs_patch" => self.run_xnurbs_patch(json)?,
+            "update_multisided" => self.run_update_multisided(json)?,
             tool if crate::surface_tools::OPS.contains(&tool) => {
                 crate::surface_tools::run(self, tool, json)?
             }
-
-            // ======================== Assets Library (Outliner Assets Tab) ========================
-            "spawn_asset" => {
-                let key = json_str(json, "key", "");
-                let pos = DVec3::new(
-                    json_f64(json, "x", 0.0),
-                    json_f64(json, "y", 0.0),
-                    json_f64(json, "z", 0.0),
-                );
-                let asset = self
-                    .custom_assets
-                    .iter()
-                    .find(|a| a.key == key)
-                    .ok_or("This asset does not exist")?;
-                let (label, mut kind) = (asset.name.clone(), asset.kind.clone());
-                if pos.length_squared() > 1e-12 {
-                    kind.translate(pos);
-                }
-                self.push_undo();
-                let new_id = self.add_body(label.clone(), kind);
-                format!("Spawned Asset '{label}' -> #{new_id}")
-            }
-            "save_asset" => {
-                let id = json_u64(json, "id", 0);
-                let idx = self.find_idx(id)?;
-                let raw_name = json_str(json, "name", "");
-                let name = if raw_name.trim().is_empty() {
-                    self.bodies[idx].name.clone()
-                } else {
-                    raw_name.trim().to_string()
-                };
-                let category = json_str(json, "category", "Custom");
-                let mut kind = self.bodies[idx].kind.clone();
-                let center =
-                    (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
-                kind.translate(-DVec3::new(
-                    center.x,
-                    center.y,
-                    self.bodies[idx].cache.aabb_min.z,
-                ));
-                let key = format!(
-                    "user_{}_{}",
-                    sanitize_stem(&name),
-                    self.custom_assets.len() + 1
-                );
-                self.custom_assets.push(SavedAsset {
-                    key: key.clone(),
-                    name: name.clone(),
-                    category,
-                    kind,
-                });
-                format!("Saved '{name}' to Assets Library (click in Assets tab to reuse)")
-            }
-            "delete_asset" => {
-                let key = json_str(json, "key", "");
-                let before = self.custom_assets.len();
-                self.custom_assets.retain(|a| a.key != key);
-                if self.custom_assets.len() == before {
-                    return Err("Only custom user assets can be removed".into());
-                }
-                format!("Removed custom asset '{key}'")
-            }
+            "spawn_asset" => self.run_spawn_asset(json)?,
+            "save_asset" => self.run_save_asset(json)?,
+            "delete_asset" => self.run_delete_asset(json)?,
             _ => return Err(format!("Unknown command op: '{op}'")),
         };
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_message = msg.clone();
         Ok(msg)
+    }
+
+    fn run_preset(&mut self, json: &str) -> Result<String, String> {
+        let name = json_str(json, "preset", "starter");
+        self.load_preset(&name)
+    }
+
+    fn run_undo(&mut self) -> Result<String, String> {
+        let Some(prev) = self.undo_stack.pop() else {
+            return Err("Nothing to undo".into());
+        };
+        let hist = self.undo_ops.pop().unwrap_or(HistoryOp {
+            op: "edit".into(),
+            label: "Edit".into(),
+        });
+        let cur = self.swap_snapshot(prev);
+        self.redo_stack.push(cur);
+        self.redo_ops.push(hist);
+        Ok("Undo applied".into())
+    }
+
+    fn run_redo(&mut self) -> Result<String, String> {
+        let Some(next) = self.redo_stack.pop() else {
+            return Err("Nothing to redo".into());
+        };
+        let hist = self.redo_ops.pop().unwrap_or(HistoryOp {
+            op: "edit".into(),
+            label: "Edit".into(),
+        });
+        let cur = self.swap_snapshot(next);
+        self.undo_stack.push(cur);
+        self.undo_ops.push(hist);
+        Ok("Redo applied".into())
+    }
+
+    fn run_create_box(&mut self, json: &str) -> Result<String, String> {
+        let [w, d, h] = [("w", 3.0), ("d", 3.0), ("h", 2.0)]
+            .map(|(k, v)| json_f64(json, k, v).clamp(1e-3, 1e4));
+        let p = json_position(json, 0.0);
+        let from = p - DVec3::new(0.5 * w, 0.5 * d, 0.0);
+        let faces = box_faces(from, from + DVec3::new(w, d, h)).map_err(|e| e.to_string())?;
+        self.push_undo();
+        let id = self.add_body(
+            format!("Box #{}", self.next_id),
+            BodyKind::Surfaces { faces },
+        );
+        Ok(format!("Created Box #{id} ({w:.1}×{d:.1}×{h:.1})"))
+    }
+
+    fn run_create_cylinder(&mut self, json: &str) -> Result<String, String> {
+        let [r, h] = [("r", 1.0), ("h", 3.0)].map(|(k, v)| json_f64(json, k, v).clamp(1e-3, 1e4));
+        let circle = NurbsCurve::circle(Axis3::world(json_position(json, 0.0)), r)
+            .map_err(|e| e.to_string())?;
+        let faces = extrude_faces(&circle, DVec3::Z * h, true).map_err(|e| e.to_string())?;
+        self.push_undo();
+        let id = self.add_body(
+            format!("Cylinder #{}", self.next_id),
+            BodyKind::Surfaces { faces },
+        );
+        Ok(format!("Created Cylinder #{id} (R={r:.2}, H={h:.2})"))
+    }
+
+    fn run_create_sphere(&mut self, json: &str) -> Result<String, String> {
+        let r = json_f64(json, "r", 1.8).clamp(1e-3, 1e4);
+        let sphere = NurbsSurface::sphere(Axis3::world(json_position(json, r)), r)
+            .map_err(|e| e.to_string())?;
+        self.push_undo();
+        let id = self.add_body(
+            format!("Sphere #{}", self.next_id),
+            BodyKind::surface(sphere),
+        );
+        Ok(format!("Created Sphere #{id} (R={r:.2})"))
+    }
+
+    fn run_create_class_a(&mut self, json: &str) -> Result<String, String> {
+        let crown_a = json_f64(json, "crown_a", 0.40).clamp(-2.5, 2.5);
+        let crown_b = json_f64(json, "crown_b", -0.75).clamp(-2.5, 2.5);
+        let cont = json_str(json, "continuity", "G3");
+        let fair = json_bool(json, "fair", true);
+        let p1 = build_fender_patch(-6.0, 5, 5, crown_a);
+        let p2_raw = build_fender_patch(0.4, 7, 5, crown_b);
+        let p2 = align_pair_by_name(&p1, &p2_raw, &cont, fair);
+        let rep = measure_surface_seam(&p1, EdgeSide::U1, &p2, EdgeSide::U0, false, 40);
+        self.push_undo();
+        let id = self.add_body(
+            format!("Class-A {cont} Pair"),
+            BodyKind::BezierGroup {
+                patches: vec![p1, p2],
+                continuity: cont.clone(),
+            },
+        );
+        Ok(format!(
+            "Created Class-A {cont} Seam #{id} (G0={:.1e}, G1={:.1e}°, G2={:.1e})",
+            rep.max_position_gap, rep.max_normal_angle_deg, rep.max_cross_curvature_diff
+        ))
+    }
+
+    fn run_align_class_a(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let cont = json_str(json, "continuity", "G3");
+        let fair = json_bool(json, "fair", true);
+        let mode = json_str(json, "mode", "asymmetric");
+        let beta1_raw = json_f64(json, "beta1", 0.0);
+        let beta1 = if mode == "collinear" {
+            Some(1.0)
+        } else if beta1_raw > 0.05 {
+            Some(beta1_raw.clamp(0.25, 2.5))
+        } else {
+            None
+        };
+        let idx = self.find_idx(id)?;
+        self.push_undo();
+        Ok(
+            if let BodyKind::BezierGroup {
+                patches,
+                continuity,
+            } = &mut self.bodies[idx].kind
+            {
+                if patches.len() < 2 {
+                    return Err("Class-A alignment requires a 2-patch seam body".into());
+                }
+                if mode == "symmetric" && cont != "RAW" {
+                    // Symmetric Edge Align: blend shared seam curve to midpoint before enforcing continuity on both sides
+                    let dv = patches[0].deg_v().min(patches[1].deg_v());
+                    let du0 = patches[0].deg_u();
+                    for j in 0..=dv {
+                        let mid = (patches[0].cp(du0, j) + patches[1].cp(0, j)) * 0.5;
+                        *patches[0].cp_mut(du0, j) = mid;
+                        *patches[1].cp_mut(0, j) = mid;
+                    }
+                }
+                let aligned = align_pair_with_opts(&patches[0], &patches[1], &cont, fair, beta1);
+                let rep = measure_surface_seam(
+                    &patches[0],
+                    EdgeSide::U1,
+                    &aligned,
+                    EdgeSide::U0,
+                    false,
+                    40,
+                );
+                patches[1] = aligned;
+                *continuity = cont.clone();
+                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                format!(
+                    "Aligned Class-A seam #{id} ({mode}, {cont}: G1={:.2e}°, G2={:.2e})",
+                    rep.max_normal_angle_deg, rep.max_cross_curvature_diff
+                )
+            } else {
+                return Err("Selected body is not a Class-A patch pair".into());
+            },
+        )
+    }
+
+    fn run_fair_class_a(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let lock_rows = json_usize(json, "lock_rows", 3).min(4);
+        let reg = json_f64(json, "reg", 1e-10).clamp(1e-12, 1.0);
+        let idx = self.find_idx(id)?;
+        self.push_undo();
+        Ok(
+            if let BodyKind::BezierGroup { patches, .. } = &mut self.bodies[idx].kind {
+                let mask = FairingLockMask::all_boundaries(lock_rows);
+                let mut e_before = 0.0_f64;
+                let mut e_after = 0.0_f64;
+                let mut total_free = 0usize;
+                let mut new_patches = Vec::with_capacity(patches.len());
+                for p in patches.iter() {
+                    match fair_bezier_surface(p, mask, reg) {
+                        Ok(res) => {
+                            e_before += res.energy_before;
+                            e_after += res.energy_after;
+                            total_free += res.free_cv_count;
+                            new_patches.push(res.surface);
+                        }
+                        Err(e) => {
+                            self.undo_stack.pop();
+                            self.undo_ops.pop();
+                            return Err(format!("Thin-plate fairing failed: {e}"));
+                        }
+                    }
+                }
+                *patches = new_patches;
+                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                let drop_pct = if e_before > 1e-12 {
+                    ((e_before - e_after) / e_before) * 100.0
+                } else {
+                    0.0
+                };
+                format!(
+                    "Faired Class-A #{id} (lock={lock_rows} rows, {total_free} free CVs · E: {e_before:.3} -> {e_after:.3}, -{drop_pct:.1}%)"
+                )
+            } else {
+                self.undo_stack.pop();
+                self.undo_ops.pop();
+                return Err(
+                    "Select a Class-A Bézier surface (or Promote NURBS -> Class-A first)".into(),
+                );
+            },
+        )
+    }
+
+    fn run_elevate_class_a(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let target_u = json_usize(json, "deg_u", 0);
+        let target_v = json_usize(json, "deg_v", 0);
+        let add_u = json_usize(json, "add_u", 0);
+        let add_v = json_usize(json, "add_v", 0);
+        let idx = self.find_idx(id)?;
+        self.push_undo();
+        Ok(
+            if let BodyKind::BezierGroup { patches, .. } = &mut self.bodies[idx].kind {
+                let mut out = Vec::with_capacity(patches.len());
+                let mut final_du = 0usize;
+                let mut final_dv = 0usize;
+                for p in patches.iter() {
+                    let du = if target_u > 0 {
+                        target_u.max(p.deg_u()).min(9)
+                    } else {
+                        (p.deg_u() + add_u).min(9)
+                    };
+                    let dv = if target_v > 0 {
+                        target_v.max(p.deg_v()).min(9)
+                    } else {
+                        (p.deg_v() + add_v).min(9)
+                    };
+                    match p.elevate_to(du, dv) {
+                        Ok(ep) => {
+                            final_du = ep.deg_u();
+                            final_dv = ep.deg_v();
+                            out.push(ep);
+                        }
+                        Err(e) => {
+                            self.undo_stack.pop();
+                            self.undo_ops.pop();
+                            return Err(format!("Degree elevation failed: {e}"));
+                        }
+                    }
+                }
+                *patches = out;
+                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                format!("Elevated Class-A #{id} -> single-span Deg {final_du}×{final_dv}")
+            } else {
+                self.undo_stack.pop();
+                self.undo_ops.pop();
+                return Err("Select a Class-A Bézier surface to elevate degree".into());
+            },
+        )
+    }
+
+    fn run_promote_to_class_a(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let deg_u = json_usize(json, "deg_u", 5).clamp(2, 9);
+        let deg_v = json_usize(json, "deg_v", 5).clamp(2, 9);
+        let idx = self.find_idx(id)?;
+        self.push_undo();
+        let promoted: Result<Vec<BezierSurface>, String> = match &self.bodies[idx].kind {
+            BodyKind::Surfaces { faces } => faces
+                .iter()
+                .map(|f| {
+                    nurbs_to_single_span_bezier(&f.surface, deg_u, deg_v)
+                        .map_err(|e| format!("Promotion failed: {e}"))
+                })
+                .collect(),
+            BodyKind::BezierGroup { patches, .. } => patches
+                .iter()
+                .map(|p| {
+                    p.elevate_to(deg_u.max(p.deg_u()), deg_v.max(p.deg_v()))
+                        .map_err(|e| format!("Elevation failed: {e}"))
+                })
+                .collect(),
+            _ => Err("Select a NURBS or Class-A surface sheet to promote".into()),
+        };
+        Ok(match promoted {
+            Ok(patches) => {
+                let np = patches.len();
+                let du = patches[0].deg_u();
+                let dv = patches[0].deg_v();
+                self.bodies[idx].kind = BodyKind::BezierGroup {
+                    patches,
+                    continuity: "G2".into(),
+                };
+                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                format!(
+                    "Promoted #{id} -> Class-A Single-Span Bézier ({np} patch(es), Deg {du}×{dv})"
+                )
+            }
+            Err(e) => {
+                self.undo_stack.pop();
+                self.undo_ops.pop();
+                return Err(e);
+            }
+        })
+    }
+
+    fn run_match_class_a_pair(&mut self, json: &str) -> Result<String, String> {
+        let target_id = json_u64(json, "target_id", 0);
+        let slave_id = json_u64(json, "slave_id", 0);
+        let cont_str = json_str(json, "continuity", "G2");
+        let level = match cont_str.as_str() {
+            "G0" => Continuity::G0,
+            "G1" => Continuity::G1,
+            "G3" => Continuity::G3,
+            _ => Continuity::G2,
+        };
+        let beta1_raw = json_f64(json, "beta1", 0.0);
+        let beta2 = json_f64(json, "beta2", 0.0).clamp(-2.0, 2.0);
+        let beta3 = json_f64(json, "beta3", 0.0).clamp(-2.0, 2.0);
+        let fair_interior = json_bool(json, "fair", true);
+        let lock_opposite_edge = json_bool(json, "lock_opposite", true);
+
+        let ti = self.find_idx(target_id)?;
+        let si = self.find_idx(slave_id)?;
+        if ti == si {
+            return Err("Select two distinct surface bodies to match across bodies".into());
+        }
+
+        // Extract target & slave Class-A Bezier patches (auto-promoting NURBS sheets cleanly)
+        let target_patches: Vec<BezierSurface> = match &self.bodies[ti].kind {
+            BodyKind::BezierGroup { patches, .. } if !patches.is_empty() => patches.clone(),
+            BodyKind::Surfaces { faces } if !faces.is_empty() => faces
+                .iter()
+                .map(|f| nurbs_to_single_span_bezier(&f.surface, 5, 5).map_err(|e| format!("{e}")))
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("Target body must be a Class-A Bézier or NURBS surface".into()),
+        };
+        let mut slave_patches: Vec<BezierSurface> = match &self.bodies[si].kind {
+            BodyKind::BezierGroup { patches, .. } if !patches.is_empty() => patches.clone(),
+            BodyKind::Surfaces { faces } if !faces.is_empty() => faces
+                .iter()
+                .map(|f| {
+                    nurbs_to_single_span_bezier(
+                        &f.surface,
+                        level.recommended_class_a_degree().max(5),
+                        5,
+                    )
+                    .map_err(|e| format!("{e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("Slave body must be a Class-A Bézier or NURBS surface".into()),
+        };
+
+        // Auto-detect closest patch pair & boundary edges across Target <-> Slave
+        let mut best = (
+            0usize,
+            0usize,
+            EdgeSide::U1,
+            EdgeSide::U0,
+            false,
+            f64::INFINITY,
+        );
+        for (pi, tp) in target_patches.iter().enumerate() {
+            for (pj, sp) in slave_patches.iter().enumerate() {
+                let (ea, eb, flip, gap) = detect_closest_surface_seam(tp, sp);
+                if gap < best.5 {
+                    best = (pi, pj, ea, eb, flip, gap);
+                }
+            }
+        }
+        let (pi, pj, ea, eb, flip, _) = best;
+        let opts = SurfaceAlignOptions {
+            auto_elevate: true,
+            flip_seam_dir: flip,
+            beta1: if beta1_raw > 0.05 {
+                Some(beta1_raw.clamp(0.25, 2.5))
+            } else {
+                None
+            },
+            beta2,
+            beta3,
+            fair_interior,
+            lock_opposite_edge,
+        };
+        let aligned =
+            align_bezier_surface(&target_patches[pi], ea, &slave_patches[pj], eb, level, opts)
+                .map_err(|e| format!("Surface match failed: {e}"))?;
+        let rep = measure_parametric_seam(&target_patches[pi], ea, &aligned, eb, flip, 36);
+
+        self.push_undo();
+        slave_patches[pj] = aligned;
+        self.bodies[si].kind = BodyKind::BezierGroup {
+            patches: slave_patches,
+            continuity: cont_str.clone(),
+        };
+        self.bodies[si].cache = build_display_cache(&self.bodies[si].kind);
+        Ok(format!(
+            "Matched #{slave_id} ({eb:?}) -> #{target_id} ({ea:?}) at {cont_str}: gap={:.2e}, G1={:.2e}°, G2={:.2e}",
+            rep.summary.max_position_gap,
+            rep.summary.max_normal_angle_deg,
+            rep.summary.max_normal_curvature_diff
+        ))
+    }
+
+    fn run_translate(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        let delta = DVec3::new(
+            json_f64(json, "dx", 0.0),
+            json_f64(json, "dy", 0.0),
+            json_f64(json, "dz", 0.0),
+        );
+        if ids.is_empty() {
+            return Err("No body id provided for move".into());
+        }
+        let mut indices = Vec::with_capacity(ids.len());
+        for id in &ids {
+            indices.push(self.find_idx(*id)?);
+        }
+        self.push_undo();
+        for idx in self.with_inside(indices) {
+            self.bodies[idx].kind.translate(delta);
+            self.bodies[idx].carry(|p| p + delta);
+            self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+        }
+        Ok(if ids.len() == 1 {
+            format!(
+                "Moved #{} by ({:.2}, {:.2}, {:.2})",
+                ids[0], delta.x, delta.y, delta.z
+            )
+        } else {
+            format!(
+                "Moved {} bodies by ({:.2}, {:.2}, {:.2})",
+                ids.len(),
+                delta.x,
+                delta.y,
+                delta.z
+            )
+        })
+    }
+
+    fn run_rotate(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        let axis_str = json_str(json, "axis", "z");
+        let deg = json_f64(json, "deg", 90.0).clamp(-360.0, 360.0);
+        let axis = json_axis(&axis_str);
+        if ids.is_empty() {
+            return Err("No body id provided for rotate".into());
+        }
+        let mut indices = Vec::with_capacity(ids.len());
+        let mut pivot_sum = DVec3::ZERO;
+        for id in &ids {
+            let idx = self.find_idx(*id)?;
+            pivot_sum += (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+            indices.push(idx);
+        }
+        let middle = pivot_sum / (indices.len() as f64);
+        let pivot = DVec3::new(
+            json_f64(json, "px", middle.x),
+            json_f64(json, "py", middle.y),
+            json_f64(json, "pz", middle.z),
+        );
+        self.push_undo();
+        for idx in self.with_inside(indices) {
+            self.bodies[idx].kind.rotate(pivot, axis, deg.to_radians());
+            self.bodies[idx].carry(|p| pivot + rotated(p - pivot, axis, deg.to_radians()));
+            self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+        }
+        Ok(if ids.len() == 1 {
+            format!(
+                "Rotated #{} by {deg:+.1}° around {} axis",
+                ids[0],
+                axis_str.to_uppercase()
+            )
+        } else {
+            format!(
+                "Rotated {} bodies by {deg:+.1}° around {}",
+                ids.len(),
+                axis_str.to_uppercase()
+            )
+        })
+    }
+
+    fn run_scale(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        let factor = DVec3::new(
+            json_f64(json, "sx", 1.0).clamp(0.05, 20.0),
+            json_f64(json, "sy", 1.0).clamp(0.05, 20.0),
+            json_f64(json, "sz", 1.0).clamp(0.05, 20.0),
+        );
+        if ids.is_empty() {
+            return Err("No body id provided for scale".into());
+        }
+        let mut indices = Vec::with_capacity(ids.len());
+        let mut pivot_sum = DVec3::ZERO;
+        for id in &ids {
+            let idx = self.find_idx(*id)?;
+            pivot_sum += (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+            indices.push(idx);
+        }
+        let middle = pivot_sum / (indices.len() as f64);
+        let pivot = DVec3::new(
+            json_f64(json, "px", middle.x),
+            json_f64(json, "py", middle.y),
+            json_f64(json, "pz", middle.z),
+        );
+        self.push_undo();
+        for idx in self.with_inside(indices) {
+            self.bodies[idx].kind.scale(pivot, factor);
+            self.bodies[idx].carry(|p| scaled(p, pivot, factor));
+            self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+        }
+        Ok(if ids.len() == 1 {
+            format!(
+                "Scaled #{} by ({:.2}, {:.2}, {:.2})",
+                ids[0], factor.x, factor.y, factor.z
+            )
+        } else {
+            format!(
+                "Scaled {} bodies by ({:.2}, {:.2}, {:.2})",
+                ids.len(),
+                factor.x,
+                factor.y,
+                factor.z
+            )
+        })
+    }
+
+    fn run_duplicate(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        let shift = DVec3::new(
+            json_f64(json, "dx", 1.2),
+            json_f64(json, "dy", 0.0),
+            json_f64(json, "dz", 0.0),
+        );
+        if ids.is_empty() {
+            return Err("No body id provided for duplicate".into());
+        }
+        let mut clones = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let idx = self.find_idx(*id)?;
+            let mut cloned = self.bodies[idx].clone();
+            let new_id = self.alloc_id();
+            cloned.id = new_id;
+            cloned.locked = false;
+            cloned.inside = None;
+            cloned.name = format!("{} Copy", cloned.name);
+            cloned.color = self.next_color();
+            cloned.kind.translate(shift);
+            cloned.cache = build_display_cache(&cloned.kind);
+            clones.push(cloned);
+        }
+        self.push_undo();
+        let n = clones.len();
+        let first_new = clones[0].id;
+        self.bodies.extend(clones);
+        Ok(if n == 1 {
+            format!("Duplicated #{} -> #{first_new}", ids[0])
+        } else {
+            format!("Duplicated {n} bodies")
+        })
+    }
+
+    fn run_delete(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        if ids.is_empty() {
+            return Err("No body id provided for delete".into());
+        }
+        for id in &ids {
+            let _ = self.find_idx(*id)?;
+        }
+        self.push_undo();
+        self.bodies.retain(|b| !ids.contains(&b.id));
+        Ok(if ids.len() == 1 {
+            format!("Deleted body #{}", ids[0])
+        } else {
+            format!("Deleted {} bodies", ids.len())
+        })
+    }
+
+    fn run_set_visible(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let vis = json_bool(json, "visible", true);
+        let idx = self.find_idx(id)?;
+        self.bodies[idx].visible = vis;
+        Ok(format!("{} #{}", if vis { "Shown" } else { "Hidden" }, id))
+    }
+
+    fn run_set_locked(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let locked = json_bool(json, "locked", false);
+        let idx = self.find_idx(id)?;
+        self.bodies[idx].locked = locked;
+        Ok(format!(
+            "{} #{}",
+            if locked { "Locked" } else { "Unlocked" },
+            id
+        ))
+    }
+
+    fn run_group(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        if ids.is_empty() {
+            return Err("Select one or more bodies to group".into());
+        }
+        let raw_name = json_str(json, "name", "");
+        let gname = if raw_name.trim().is_empty() {
+            let existing = self
+                .bodies
+                .iter()
+                .filter_map(|b| b.group.as_deref())
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            format!("Group {}", existing + 1)
+        } else {
+            raw_name.trim().to_string()
+        };
+        self.push_undo();
+        let mut count = 0usize;
+        for b in &mut self.bodies {
+            if ids.contains(&b.id) {
+                b.group = Some(gname.clone());
+                count += 1;
+            }
+        }
+        Ok(format!("Grouped {count} body(s) into '{gname}'"))
+    }
+
+    fn run_ungroup(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        if ids.is_empty() {
+            return Err("Select bodies to ungroup".into());
+        }
+        self.push_undo();
+        let mut count = 0usize;
+        for b in &mut self.bodies {
+            if ids.contains(&b.id) && b.group.is_some() {
+                b.group = None;
+                count += 1;
+            }
+        }
+        Ok(format!("Ungrouped {count} body(s)"))
+    }
+
+    fn run_hide_selected(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        if ids.is_empty() {
+            return Err("Nothing selected to hide".into());
+        }
+        self.push_undo();
+        for b in &mut self.bodies {
+            if ids.contains(&b.id) {
+                b.visible = false;
+            }
+        }
+        Ok(format!(
+            "Hidden {} body(s) (Alt+H to unhide all)",
+            ids.len()
+        ))
+    }
+
+    fn run_show_all(&mut self) -> Result<String, String> {
+        self.push_undo();
+        for b in &mut self.bodies {
+            b.visible = true;
+        }
+        Ok("Unhid all bodies".into())
+    }
+
+    fn run_isolate(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        if ids.is_empty() {
+            return Err("Select one or more bodies to isolate".into());
+        }
+        let others_already_hidden = self
+            .bodies
+            .iter()
+            .filter(|b| !ids.contains(&b.id) && b.inside.is_none())
+            .all(|b| !b.visible);
+        self.push_undo();
+        Ok(if others_already_hidden {
+            for b in &mut self.bodies {
+                b.visible = true;
+            }
+            "Exited Isolate mode — all bodies visible".into()
+        } else {
+            for b in &mut self.bodies {
+                b.visible = b.inside.is_some() || ids.contains(&b.id);
+            }
+            format!(
+                "Isolated {} body(s) (press . again to restore all)",
+                ids.len()
+            )
+        })
+    }
+
+    fn run_rename(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let name = json_str(json, "name", "Body").trim().to_string();
+        let name = if name.is_empty() {
+            "Body".to_string()
+        } else {
+            name
+        };
+        let idx = self.find_idx(id)?;
+        self.push_undo();
+        self.bodies[idx].name = name.clone();
+        Ok(format!("Renamed #{id} -> {name}"))
+    }
+
+    fn run_set_color(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let r = json_f64(json, "r", 0.54).clamp(0.05, 1.0) as f32;
+        let g = json_f64(json, "g", 0.62).clamp(0.05, 1.0) as f32;
+        let b = json_f64(json, "b", 0.72).clamp(0.05, 1.0) as f32;
+        let idx = self.find_idx(id)?;
+        self.push_undo();
+        self.bodies[idx].color = [r, g, b];
+        Ok(format!(
+            "Updated appearance color of '{}'",
+            self.bodies[idx].name
+        ))
+    }
+
+    fn run_set_material(&mut self, json: &str) -> Result<String, String> {
+        let mut ids = json_u64_array(json, "ids");
+        if ids.is_empty() {
+            let single = json_u64(json, "id", 0);
+            if single != 0 {
+                ids.push(single);
+            }
+        }
+        if ids.is_empty() {
+            return Err("set_material requires 'id' or 'ids'".into());
+        }
+        let mat_key = json_str(json, "material", "");
+        let preset = if !mat_key.is_empty() {
+            PbrMaterialPreset::from_key(&mat_key)
+                .ok_or_else(|| format!("Unknown PBR material preset '{mat_key}'"))?
+        } else {
+            PbrMaterialPreset::from_id(json_u64(json, "material_id", 0) as u8)
+        };
+        let keep_color = json_bool(json, "keep_color", false);
+        let mut indices = Vec::with_capacity(ids.len());
+        for id in &ids {
+            indices.push(self.find_idx(*id)?);
+        }
+        self.push_undo();
+        for idx in &indices {
+            self.bodies[*idx].material = preset;
+            if !keep_color && let Some(rgb) = preset.default_rgb() {
+                self.bodies[*idx].color = rgb;
+            }
+        }
+        Ok(if indices.len() == 1 {
+            format!(
+                "Applied PBR material '{}' to '{}'",
+                preset.label(),
+                self.bodies[indices[0]].name
+            )
+        } else {
+            format!(
+                "Applied PBR material '{}' to {} bodies",
+                preset.label(),
+                indices.len()
+            )
+        })
+    }
+
+    fn run_create_curve(&mut self, json: &str) -> Result<String, String> {
+        let kind = json_str(json, "kind", "spline");
+        let frame = cplane_frame_from_json(json);
+        let failed = |e| format!("Create Curve failed: {e:?}");
+        let size = |key: &str, default: f64| json_f64(json, key, default).clamp(1e-3, 1e4);
+        let points = json_points(json, "points3");
+        let (curve, closed, label) = match kind.as_str() {
+            "circle" => {
+                let r = size("r", 1.6);
+                (
+                    NurbsCurve::circle(frame, r).map_err(failed)?,
+                    true,
+                    format!("Circle R{r:.2}"),
+                )
+            }
+            "rect" | "rectangle" => {
+                let w = size("w", 3.6);
+                let h = size("h", 2.4);
+                let corner = json_f64(json, "corner", 0.0).clamp(0.0, 0.5 * w.min(h));
+                let c = NurbsCurve::rectangle(frame, w, h, corner).map_err(failed)?;
+                (c, true, format!("Rect {w:.1}×{h:.1}"))
+            }
+            "polygon" => {
+                let sides = json_u64(json, "sides", 6).clamp(3, 64) as usize;
+                let mut r = size("r", 1.8);
+                if json_str(json, "measure", "corners") == "sides" {
+                    r /= (TAU / 2.0 / sides as f64).cos();
+                }
+                let c = NurbsCurve::polygon(frame, r, sides).map_err(failed)?;
+                (c, true, format!("Polygon, {sides} sides"))
+            }
+            "ellipse" => {
+                let r = size("r", 1.8);
+                let r2 = size("r2", 1.1);
+                let c = NurbsCurve::ellipse(frame, r, r2).map_err(failed)?;
+                (c, true, format!("Ellipse {:.1}×{:.1}", 2.0 * r, 2.0 * r2))
+            }
+            "slot" => {
+                let len = size("len", 4.2);
+                let w = size("w", 1.4).min(len * 0.999);
+                (
+                    NurbsCurve::rectangle(frame, len, w, 0.5 * w).map_err(failed)?,
+                    true,
+                    format!("Slot {len:.1}×{w:.1}"),
+                )
+            }
+            "line" | "polyline" if points.len() > 1 => {
+                let closed = json_bool(json, "closed", false) && points.len() > 2;
+                let mut points = points;
+                if closed {
+                    points.push(points[0]);
+                }
+                let name = if points.len() > 2 { "Polyline" } else { "Line" };
+                (
+                    curve_ops::through(&points, 1)?,
+                    closed,
+                    format!("{name} #{}", self.next_id),
+                )
+            }
+            "polyline" => return Err("A polyline needs at least two points".into()),
+            "spline" if points.len() > 1 => {
+                let closed = json_bool(json, "closed", false) && points.len() > 2;
+                let curve = if json_str(json, "by", "through") == "control" {
+                    let degree = json_u64(json, "degree", 3).clamp(1, 9) as usize;
+                    NurbsCurve::controlled_by(&points, degree, closed).map_err(failed)?
+                } else if closed {
+                    NurbsCurve::closed_through(&points).map_err(failed)?
+                } else {
+                    curve_ops::through(&points, 3)?
+                };
+                (curve, closed, format!("Spline #{}", self.next_id))
+            }
+            "line" => {
+                let pts2 = json_vec2_array(json, "points");
+                let c = if pts2.len() >= 2 {
+                    let pts3: Vec<DVec3> = pts2
+                        .iter()
+                        .map(|p| frame.origin + p.x * frame.x_axis + p.y * frame.y_axis)
+                        .collect();
+                    curve_ops::through(&pts3, 1)?
+                } else {
+                    let len = size("len", 4.0);
+                    NurbsCurve::line(
+                        frame.origin - frame.x_axis * (0.5 * len),
+                        frame.origin + frame.x_axis * (0.5 * len),
+                    )
+                    .map_err(failed)?
+                };
+                (c, false, format!("Line #{}", self.next_id))
+            }
+            "arc" => {
+                let r = size("r", 2.0);
+                let deg = json_f64(json, "sweep_deg", 120.0).clamp(0.1, 359.9);
+                let c = NurbsCurve::arc(frame, r, 0.0, deg.to_radians()).map_err(failed)?;
+                (c, false, format!("Arc {deg:.0}°"))
+            }
+            "helix" => {
+                let r = size("r", 1.2);
+                let pitch = size("pitch", 1.2);
+                let turns = json_f64(json, "turns", 2.0).clamp(0.05, 200.0);
+                let spec = HelixSpec {
+                    axis: frame,
+                    radius_start: r,
+                    radius_end: (r + json_f64(json, "widen", 0.0)).max(1e-3),
+                    pitch,
+                    turns,
+                    right_handed: !json_bool(json, "left", false),
+                };
+                (
+                    NurbsCurve::helix(spec).map_err(failed)?,
+                    false,
+                    format!("Helix {turns:.1}T"),
+                )
+            }
+            _ => {
+                let pts2 = json_vec2_array(json, "points");
+                let c = if pts2.len() >= 3 {
+                    let pts3: Vec<DVec3> = pts2
+                        .iter()
+                        .map(|p| frame.origin + p.x * frame.x_axis + p.y * frame.y_axis)
+                        .collect();
+                    curve_ops::through(&pts3, 3)?
+                } else {
+                    let span = size("len", 4.6);
+                    let amp = json_f64(json, "amp", 0.9).clamp(0.0, 6.0);
+                    curve_ops::wave(frame, span, amp)?
+                };
+                (c, false, format!("Spline #{}", self.next_id))
+            }
+        };
+        self.push_undo();
+        let id = self.add_body(label.clone(), BodyKind::Curve3D { curve, closed });
+        Ok(format!(
+            "Created {label}{}",
+            if label.contains('#') {
+                String::new()
+            } else {
+                format!(" #{id}")
+            }
+        ))
+    }
+
+    fn run_extrude_curve(&mut self, json: &str) -> Result<String, String> {
+        let (idx, curve) = self.curve_of(json, "id")?;
+        let depth = json_f64(json, "depth", 2.0).clamp(-1e4, 1e4);
+        let lean = json_f64(json, "draft_deg", 0.0).clamp(0.0, 80.0);
+        let ends = json_bool(json, "solid", true) && curve_ops::is_closed(&curve);
+        let way = extrude_dir(json).unwrap_or_else(|| curve_ops::natural_way(&curve)) * depth;
+        let both = json_bool(json, "symmetric", false);
+        let start = if both {
+            curve_ops::mapped(&curve, |p| p - way * 0.5)
+        } else {
+            curve
+        };
+        let faces = surface_ops::extrude(&start, way, lean.to_radians(), ends)
+            .map_err(|e| format!("Extrude failed: {e}"))?;
+        let (id, name) = (
+            self.bodies[idx].id,
+            format!("{} Extruded", self.bodies[idx].name),
+        );
+        let n = faces.len();
+        self.push_undo();
+        let new_id = self.add_body(name, BodyKind::Surfaces { faces });
+        Ok(format!(
+            "Extruded Curve #{id} -> #{new_id} (depth {depth:.2}, {n} face(s))"
+        ))
+    }
+
+    fn run_revolve_curve(&mut self, json: &str) -> Result<String, String> {
+        let (idx, curve) = self.curve_of(json, "id")?;
+        let axis_str = json_str(json, "axis", "z");
+        let angle = json_f64(json, "angle_deg", 360.0).clamp(-360.0, 360.0);
+        let ends = json_bool(json, "solid", true) && curve_ops::is_closed(&curve);
+        let axis = json_axis(&axis_str);
+        let origin = DVec3::new(
+            json_f64(json, "px", 0.0),
+            json_f64(json, "py", 0.0),
+            json_f64(json, "pz", 0.0),
+        );
+        let faces = revolve_faces(&curve, origin, axis, angle.to_radians(), ends)
+            .map_err(|e| format!("Revolve failed: {e}"))?;
+        let (id, name) = (
+            self.bodies[idx].id,
+            format!("{} Revolved", self.bodies[idx].name),
+        );
+        self.push_undo();
+        let new_id = self.add_body(name, BodyKind::Surfaces { faces });
+        Ok(format!(
+            "Revolved Curve #{id} ({angle:.0}° around {}) -> #{new_id}",
+            axis_str.to_uppercase()
+        ))
+    }
+
+    fn run_split_curve(&mut self, json: &str) -> Result<String, String> {
+        let (idx, curve) = self.curve_of(json, "id")?;
+        let share = json_f64(json, "t", 0.5).clamp(0.001, 0.999);
+        let (t0, t1) = curve.domain();
+        let (left, right) = curve
+            .split(t0 + share * (t1 - t0))
+            .map_err(|e| format!("Split failed: {e}"))?;
+        let (id, name) = (self.bodies[idx].id, self.bodies[idx].name.clone());
+        self.push_undo();
+        self.bodies[idx].name = format!("{name} [A]");
+        self.set_curve(idx, left);
+        let new_id = self.add_body(
+            format!("{name} [B]"),
+            BodyKind::Curve3D {
+                curve: right,
+                closed: false,
+            },
+        );
+        Ok(format!(
+            "Split Curve #{id} at t={share:.2} -> #{id} & #{new_id}"
+        ))
+    }
+
+    fn run_trim_curve(&mut self, json: &str) -> Result<String, String> {
+        let (idx, curve) = self.curve_of(json, "id")?;
+        let id = self.bodies[idx].id;
+        let cutters = json_u64_array(json, "by");
+        let others: Vec<NurbsCurve> = self
+            .bodies
+            .iter()
+            .filter(|b| b.id != id && cutters.contains(&b.id))
+            .filter_map(|b| match &b.kind {
+                BodyKind::Curve3D { curve, .. } => Some(curve.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut left =
+            curve_ops::trim(&curve, &others, json_f64(json, "t", 0.5).clamp(0.0, 1.0))?.into_iter();
+        let name = self.bodies[idx].name.clone();
+        self.push_undo();
+        match left.next() {
+            Some(first) => self.set_curve(idx, first),
+            None => return Err("Nothing would be left of the curve".into()),
+        }
+        for curve in left {
+            self.add_body(
+                format!("{name} [B]"),
+                BodyKind::Curve3D {
+                    curve,
+                    closed: false,
+                },
+            );
+        }
+        Ok(format!("Trimmed {name}"))
+    }
+
+    fn run_extend_curve(&mut self, json: &str) -> Result<String, String> {
+        let (idx, curve) = self.curve_of(json, "id")?;
+        if curve_ops::is_closed(&curve) {
+            return Err("A closed curve has no ends".into());
+        }
+        let length = json_f64(json, "length", 1.0).clamp(1e-3, 1e4);
+        let mode = match json_str(json, "shape", "natural").as_str() {
+            "line" => CurveExtendMode::Linear,
+            "arc" => CurveExtendMode::Circular,
+            _ => CurveExtendMode::Natural,
+        };
+        let side = json_str(json, "end", "end");
+        let mut longer = curve;
+        for (name, end) in [("start", CurveEnd::Start), ("end", CurveEnd::End)] {
+            if side == name || side == "both" {
+                longer = extend_curve(&longer, end, length, mode)
+                    .map_err(|e| format!("Extend failed: {e}"))?;
+            }
+        }
+        self.push_undo();
+        self.set_curve(idx, longer);
+        Ok(format!("Extended {} by {length:.2}", self.bodies[idx].name))
+    }
+
+    fn run_round_curves(&mut self, json: &str) -> Result<String, String> {
+        let radius = json_f64(json, "radius", 0.3).clamp(1e-4, 1e4);
+        let mode = match json_str(json, "section", "arc").as_str() {
+            "g2" => CurveFilletMode::CurvatureG2 {
+                radius,
+                form_factor: 1.0,
+            },
+            _ => CurveFilletMode::CircularG1 { radius },
+        };
+        Ok(match self.curves_of(json).as_slice() {
+            [(id, curve)] => {
+                let (curve, n) = curve_ops::round_corners(curve, mode)?;
+                let idx = self.find_idx(*id)?;
+                self.push_undo();
+                self.set_curve(idx, curve);
+                format!(
+                    "Rounded {n} corner(s) of {} (R={radius:.2})",
+                    self.bodies[idx].name
+                )
+            }
+            [(ia, a), (ib, b)] => {
+                let [a, round, b] = curve_ops::round_between(a, b, mode)?;
+                let (i, j) = (self.find_idx(*ia)?, self.find_idx(*ib)?);
+                let whole = json_bool(json, "join", true);
+                let one = if whole {
+                    let c = join_nurbs_curves(&[&a, &round, &b], 1e-5);
+                    Some(c.map_err(|e| format!("The curves could not be joined: {e}"))?)
+                } else {
+                    None
+                };
+                self.push_undo();
+                if let Some(curve) = one {
+                    self.set_curve(i, curve);
+                    self.bodies.remove(j);
+                } else {
+                    self.set_curve(i, a);
+                    self.set_curve(j, b);
+                    let name = format!("Corner #{}", self.next_id);
+                    self.add_body(
+                        name,
+                        BodyKind::Curve3D {
+                            curve: round,
+                            closed: false,
+                        },
+                    );
+                }
+                format!("Rounded the corner between #{ia} and #{ib} (R={radius:.2})")
+            }
+            _ => return Err("Select a curve with corners, or two curves that meet".into()),
+        })
+    }
+
+    fn run_join_curves(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        let tol = json_f64(json, "tol", 0.15).clamp(1e-4, 2.0);
+        let mut curve_indices = Vec::new();
+        let mut curves = Vec::new();
+        for id in &ids {
+            if let Ok(idx) = self.find_idx(*id)
+                && let BodyKind::Curve3D { curve, .. } = &self.bodies[idx].kind
+            {
+                curve_indices.push(*id);
+                curves.push(curve.clone());
+            }
+        }
+        if curves.len() < 2 {
+            return Err("Select 2 or more touching 3D Curves to join".into());
+        }
+        let refs: Vec<&NurbsCurve> = curves.iter().collect();
+        let joined =
+            join_nurbs_curves(&refs, tol).map_err(|e| format!("Join Curves failed: {e:?}"))?;
+        let (t0, t1) = joined.domain();
+        let is_closed = (joined.evaluate(t0).point - joined.evaluate(t1).point).length() < tol;
+        self.push_undo();
+        let new_id = self.add_body(
+            format!("Joined Curve #{}", self.next_id),
+            BodyKind::Curve3D {
+                curve: joined,
+                closed: is_closed,
+            },
+        );
+        self.bodies.retain(|b| !curve_indices.contains(&b.id));
+        Ok(format!(
+            "Joined {} curves -> {} Curve #{new_id}",
+            curve_indices.len(),
+            if is_closed { "Closed" } else { "Open" }
+        ))
+    }
+
+    fn run_flip_curve(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        let mut flipped = 0usize;
+        self.push_undo();
+        for id in &ids {
+            if let Ok(idx) = self.find_idx(*id)
+                && let BodyKind::Curve3D { curve, .. } = &mut self.bodies[idx].kind
+            {
+                *curve = curve.reverse();
+                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                flipped += 1;
+            }
+        }
+        if flipped == 0 {
+            self.undo_stack.pop();
+            self.undo_ops.pop();
+            return Err("Select one or more 3D Curves to flip direction".into());
+        }
+        Ok(format!("Reversed direction of {flipped} 3D Curve(s)"))
+    }
+
+    fn run_extract_edge_curve(&mut self, json: &str) -> Result<String, String> {
+        let idx = self.find_idx(json_u64(json, "id", 0))?;
+        let body = &self.bodies[idx];
+        let faces = body.kind.faces();
+        let edges = json_usize_array(json, "edges");
+        let picked = edges
+            .iter()
+            .filter_map(|e| body.cache.edges_meta.iter().find(|m| m.edge_index == *e));
+        let curves: Vec<NurbsCurve> = picked
+            .map(|e| edge_curve(&faces, e))
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        if curves.is_empty() {
+            return Err("Select one or more edges of a surface".into());
+        }
+        // Edges that follow one another become one curve.
+        let near = (body.cache.aabb_max - body.cache.aabb_min).length() * 1e-4;
+        let joined = match curves.as_slice() {
+            [one] => Ok(one.clone()),
+            _ => join_nurbs_curves(&curves.iter().collect::<Vec<_>>(), near),
+        };
+        let curves = joined.map_or(curves, |c| vec![c]);
+        let name = format!("{} Edge", body.name);
+        let n = curves.len();
+        self.push_undo();
+        for curve in curves {
+            let closed = curve_ops::is_closed(&curve);
+            self.add_body(name.clone(), BodyKind::Curve3D { curve, closed });
+        }
+        Ok(format!("Made {n} curve(s) from {} edge(s)", edges.len()))
+    }
+
+    fn run_offset_curve(&mut self, json: &str) -> Result<String, String> {
+        let (idx, curve) = self.curve_of(json, "id")?;
+        let distance = json_f64(json, "distance", 0.4).clamp(-1e4, 1e4);
+        if distance.abs() < 1e-6 {
+            return Err("The distance must not be zero".into());
+        }
+        let curve =
+            curve_ops::offset(&curve, distance).map_err(|e| format!("Offset failed: {e}"))?;
+        let closed = curve_ops::is_closed(&curve);
+        let (id, name) = (
+            self.bodies[idx].id,
+            format!("{} Offset {distance:+.2}", self.bodies[idx].name),
+        );
+        self.push_undo();
+        let new_id = self.add_body(name, BodyKind::Curve3D { curve, closed });
+        Ok(format!(
+            "Offset Curve #{id} by {distance:+.2} -> Curve #{new_id}"
+        ))
+    }
+
+    fn run_bridge_curves(&mut self, json: &str) -> Result<String, String> {
+        let [(ia, a), (ib, b)] = &self.curves_of(json)[..] else {
+            return Err("Select two curves (Shift+Click)".into());
+        };
+        let level = match json_str(json, "continuity", "G2").as_str() {
+            "G0" => CurveContinuity::G0,
+            "G1" => CurveContinuity::G1,
+            "G3" => CurveContinuity::G3,
+            _ => CurveContinuity::G2,
+        };
+        let strength = json_f64(json, "strength", 1.0).clamp(0.1, 5.0);
+        let curve =
+            curve_ops::bridge(a, b, level, strength).map_err(|e| format!("Bridge failed: {e}"))?;
+        let text = format!("between #{ia} and #{ib} ({level:?})");
+        self.push_undo();
+        let id = self.add_body(
+            format!("Bridge #{}", self.next_id),
+            BodyKind::Curve3D {
+                curve,
+                closed: false,
+            },
+        );
+        Ok(format!("Made Curve #{id} {text}"))
+    }
+
+    fn run_rebuild_curve(&mut self, json: &str) -> Result<String, String> {
+        let (idx, curve) = self.curve_of(json, "id")?;
+        let degree = json_usize(json, "degree", 3).clamp(1, 9);
+        let spans = json_usize(json, "spans", 6).clamp(1, 64);
+        let r = rebuild_curve(&curve, degree, spans, Parameterization::ChordLength)
+            .map_err(|e| format!("Rebuild failed: {e}"))?;
+        self.push_undo();
+        self.set_curve(idx, r.curve);
+        let name = &self.bodies[idx].name;
+        Ok(format!(
+            "Rebuilt {name} (degree {degree}, {spans} spans, off by {:.1e})",
+            r.max_position_deviation
+        ))
+    }
+
+    fn run_move_cv(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let mut cv_indices = json_usize_array(json, "cv_indices");
+        if cv_indices.is_empty() {
+            cv_indices.push(json_usize(json, "cv_index", 0));
+        } else {
+            cv_indices.sort_unstable();
+            cv_indices.dedup();
+        }
+        let delta = DVec3::new(
+            json_f64(json, "dx", 0.0),
+            json_f64(json, "dy", 0.0),
+            json_f64(json, "dz", 0.0),
+        );
+        let idx = self.find_idx(id)?;
+        self.push_undo();
+        let mut moved = 0usize;
+        for &ci in &cv_indices {
+            match self.bodies[idx].kind.move_cv(ci, delta) {
+                Ok(()) => moved += 1,
+                Err(e) if moved == 0 => {
+                    self.undo_stack.pop();
+                    self.undo_ops.pop();
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
+        }
+        self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+        Ok(if moved == 1 {
+            format!(
+                "Moved CV #{} on #{id} by ({:.2}, {:.2}, {:.2})",
+                cv_indices[0], delta.x, delta.y, delta.z
+            )
+        } else {
+            format!(
+                "Moved {moved} CVs on #{id} by ({:.2}, {:.2}, {:.2})",
+                delta.x, delta.y, delta.z
+            )
+        })
+    }
+
+    fn run_mirror(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        if ids.is_empty() {
+            return Err("Select one or more objects to mirror".into());
+        }
+        let plane = json_str(json, "plane", "yz");
+        let keep = json_bool(json, "keep_original", true);
+        let (origin, normal) = match plane.as_str() {
+            "xz" | "y" => (DVec3::ZERO, DVec3::Y),
+            "xy" | "z" => (DVec3::ZERO, DVec3::Z),
+            "custom" => {
+                let at = |k: [&str; 3]| {
+                    DVec3::new(
+                        json_f64(json, k[0], 0.0),
+                        json_f64(json, k[1], 0.0),
+                        json_f64(json, k[2], 0.0),
+                    )
+                };
+                let n = at(["nx", "ny", "nz"]);
+                (
+                    at(["ox", "oy", "oz"]),
+                    if n.length_squared() > 1e-12 {
+                        n.normalize()
+                    } else {
+                        DVec3::X
+                    },
+                )
+            }
+            _ => (DVec3::ZERO, DVec3::X),
+        };
+        let mut indices = Vec::with_capacity(ids.len());
+        for id in &ids {
+            indices.push(self.find_idx(*id)?);
+        }
+        self.push_undo();
+        if keep {
+            for idx in indices {
+                let mut copy = self.bodies[idx].clone();
+                copy.kind.mirror(origin, normal);
+                copy.id = self.alloc_id();
+                copy.locked = false;
+                copy.inside = None;
+                copy.name = format!("{} Mirror", copy.name);
+                copy.color = self.next_color();
+                copy.cache = build_display_cache(&copy.kind);
+                self.bodies.push(copy);
+            }
+        } else {
+            for idx in self.with_inside(indices) {
+                let b = &mut self.bodies[idx];
+                b.kind.mirror(origin, normal);
+                b.cache = build_display_cache(&b.kind);
+                b.carry(|p| origin + reflected(p - origin, normal));
+            }
+        }
+        Ok(format!(
+            "Mirrored {} object(s) across {}",
+            ids.len(),
+            plane.to_uppercase()
+        ))
+    }
+
+    fn run_array_linear(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        let count = json_usize(json, "count", 3).clamp(2, 16);
+        let step = DVec3::new(
+            json_f64(json, "dx", 3.5),
+            json_f64(json, "dy", 0.0),
+            json_f64(json, "dz", 0.0),
+        );
+        if ids.is_empty() {
+            return Err("Select one or more bodies for Rectangular Array".into());
+        }
+        let mut src_bodies = Vec::new();
+        for id in &ids {
+            let idx = self.find_idx(*id)?;
+            src_bodies.push(self.bodies[idx].clone());
+        }
+        self.push_undo();
+        let mut created = 0usize;
+        for k in 1..count {
+            let delta = step * (k as f64);
+            for src in &src_bodies {
+                let mut c = src.clone();
+                c.id = self.alloc_id();
+                c.locked = false;
+                c.name = format!("{} [{}]", src.name, k + 1);
+                c.color = self.next_color();
+                c.kind.translate(delta);
+                c.cache = build_display_cache(&c.kind);
+                self.bodies.push(c);
+                created += 1;
+            }
+        }
+        Ok(format!(
+            "Rectangular Array: created {created} instance(s) ({count} total, step {:.2},{:.2},{:.2})",
+            step.x, step.y, step.z
+        ))
+    }
+
+    fn run_array_radial(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        let count = json_usize(json, "count", 6).clamp(2, 24);
+        let axis_str = json_str(json, "axis", "z");
+        let total_deg = json_f64(json, "total_deg", 360.0).clamp(15.0, 360.0);
+        let center = DVec3::new(
+            json_f64(json, "cx", 0.0),
+            json_f64(json, "cy", 0.0),
+            json_f64(json, "cz", 0.0),
+        );
+        let axis = json_axis(&axis_str);
+        if ids.is_empty() {
+            return Err("Select one or more bodies for Radial Array".into());
+        }
+        let mut src_bodies = Vec::new();
+        for id in &ids {
+            let idx = self.find_idx(*id)?;
+            src_bodies.push(self.bodies[idx].clone());
+        }
+        self.push_undo();
+        let step_deg = if (total_deg - 360.0).abs() < 1e-4 {
+            360.0 / (count as f64)
+        } else {
+            total_deg / ((count - 1) as f64)
+        };
+        let mut created = 0usize;
+        for k in 1..count {
+            let ang = (step_deg * (k as f64)).to_radians();
+            for src in &src_bodies {
+                let mut c = src.clone();
+                c.id = self.alloc_id();
+                c.locked = false;
+                c.name = format!("{} [{}]", src.name, k + 1);
+                c.color = self.next_color();
+                c.kind.rotate(center, axis, ang);
+                c.cache = build_display_cache(&c.kind);
+                self.bodies.push(c);
+                created += 1;
+            }
+        }
+        Ok(format!(
+            "Radial Array: created {created} copy(s) ({count} total around {} axis)",
+            axis_str.to_uppercase()
+        ))
+    }
+
+    fn run_array_curve(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        let count = json_usize(json, "count", 5).clamp(2, 20);
+        let (body_id, curve_id) = if ids.len() >= 2 {
+            let idx0 = self.find_idx(ids[0])?;
+            if matches!(self.bodies[idx0].kind, BodyKind::Curve3D { .. }) {
+                (ids[1], ids[0])
+            } else {
+                (ids[0], ids[1])
+            }
+        } else {
+            (json_u64(json, "id", 0), json_u64(json, "curve_id", 0))
+        };
+        let b_idx = self.find_idx(body_id)?;
+        let c_idx = self.find_idx(curve_id)?;
+        let BodyKind::Curve3D { curve, .. } = &self.bodies[c_idx].kind else {
+            return Err("Curve Array requires 1 body + 1 3D Curve selected".into());
+        };
+        let frames =
+            compute_bishop_frames(curve, count).map_err(|e| format!("Curve frame error: {e:?}"))?;
+        let src = self.bodies[b_idx].clone();
+        let src_center = (src.cache.aabb_min + src.cache.aabb_max) * 0.5;
+        let f0 = frames[0];
+        self.push_undo();
+        let mut created = 0usize;
+        for (k, fr) in frames.iter().enumerate() {
+            let mut c = src.clone();
+            c.id = self.alloc_id();
+            c.locked = false;
+            c.name = format!("{} Path[{}]", src.name, k + 1);
+            c.color = self.next_color();
+            if let Some((rot_axis, rot_angle)) = axis_angle_between_frames(
+                f0.r_axis, f0.s_axis, f0.tangent, fr.r_axis, fr.s_axis, fr.tangent,
+            ) {
+                c.kind.rotate(src_center, rot_axis, rot_angle);
+            }
+            c.kind.translate(fr.origin - src_center);
+            c.cache = build_display_cache(&c.kind);
+            self.bodies.push(c);
+            created += 1;
+        }
+        Ok(format!(
+            "Curve Array: placed {created} Bishop-frame oriented instances along Curve #{curve_id}"
+        ))
+    }
+
+    fn run_pipe(&mut self, json: &str) -> Result<String, String> {
+        let (idx, curve) = self.curve_of(json, "curve_id")?;
+        let radius = json_f64(json, "radius", 0.35).clamp(1e-3, 1e3);
+        let faces = surface_ops::pipe(&curve, radius, json_bool(json, "solid", true))
+            .map_err(|e| format!("Pipe failed: {e}"))?;
+        let (id, name) = (
+            self.bodies[idx].id,
+            format!("{} Pipe", self.bodies[idx].name),
+        );
+        self.push_undo();
+        let new_id = self.add_body(name, BodyKind::Surfaces { faces });
+        Ok(format!(
+            "Created Pipe #{new_id} along Curve #{id} (R={radius:.2})"
+        ))
+    }
+
+    fn run_thicken(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let thickness = json_f64(json, "thickness", 0.25).clamp(1e-3, 1e3);
+        let idx = self.find_idx(id)?;
+        let faces = self.bodies[idx].kind.faces();
+        if faces.is_empty() {
+            return Err("Select a surface to thicken".into());
+        }
+        let faces = crate::thicken::thicken(&faces, thickness)
+            .map_err(|e| format!("Thicken failed: {e}"))?;
+        let name = format!("{} Thickened", self.bodies[idx].name);
+        self.push_undo();
+        let new_id = self.add_body(name, BodyKind::Surfaces { faces });
+        Ok(format!(
+            "Thickened Surface #{id} (t={thickness:.2}) -> #{new_id}"
+        ))
+    }
+
+    fn run_join_bodies(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        if ids.len() < 2 {
+            return Err("Select 2 or more surfaces to join".into());
+        }
+        let mut kinds = Vec::with_capacity(ids.len());
+        for id in &ids {
+            kinds.push(self.bodies[self.find_idx(*id)?].kind.clone());
+        }
+        let patches = |k: &BodyKind| match k {
+            BodyKind::BezierGroup { patches, .. } => Some(patches.clone()),
+            _ => None,
+        };
+        let all: Option<Vec<_>> = kinds.iter().map(patches).collect();
+        let kind = match (all, &kinds[0]) {
+            (Some(all), BodyKind::BezierGroup { continuity, .. }) => BodyKind::BezierGroup {
+                patches: all.concat(),
+                continuity: continuity.clone(),
+            },
+            _ => {
+                let faces: Vec<_> = kinds.iter().map(BodyKind::faces).collect();
+                if faces.iter().any(Vec::is_empty) {
+                    return Err("Only surfaces can be joined".into());
+                }
+                BodyKind::Surfaces {
+                    faces: faces.concat(),
+                }
+            }
+        };
+        self.push_undo();
+        let idx = self.find_idx(ids[0])?;
+        self.bodies[idx].cache = build_display_cache(&kind);
+        self.bodies[idx].kind = kind;
+        self.bodies.retain(|b| !ids[1..].contains(&b.id));
+        Ok(format!("Joined {} objects -> #{}", ids.len(), ids[0]))
+    }
+
+    fn run_unjoin_body(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let idx = self.find_idx(id)?;
+        let parts: Vec<BodyKind> = match self.bodies[idx].kind.clone() {
+            BodyKind::Surfaces { faces } => faces
+                .into_iter()
+                .map(|f| BodyKind::Surfaces { faces: vec![f] })
+                .collect(),
+            BodyKind::BezierGroup {
+                patches,
+                continuity,
+            } => patches
+                .into_iter()
+                .map(|p| BodyKind::BezierGroup {
+                    patches: vec![p],
+                    continuity: continuity.clone(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if parts.len() < 2 {
+            return Err("Select an object with several surfaces".into());
+        }
+        let (name, n) = (self.bodies[idx].name.clone(), parts.len());
+        self.push_undo();
+        for (k, kind) in parts.into_iter().enumerate() {
+            let name = format!("{name} [{}]", k + 1);
+            if k > 0 {
+                self.add_body(name, kind);
+                continue;
+            }
+            self.bodies[idx].cache = build_display_cache(&kind);
+            (self.bodies[idx].name, self.bodies[idx].kind) = (name, kind);
+        }
+        Ok(format!("Took #{id} apart into {n} surfaces"))
+    }
+
+    fn run_loft(&mut self, json: &str) -> Result<String, String> {
+        let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
+        if curves.len() < 2 {
+            return Err("Select two or more curves in order".into());
+        }
+        let faces = surface_ops::loft(&curves, json_bool(json, "solid", false))
+            .map_err(|e| format!("Loft failed: {e}"))?;
+        self.push_undo();
+        let id = self.add_body(
+            format!("Loft #{}", self.next_id),
+            BodyKind::Surfaces { faces },
+        );
+        Ok(format!(
+            "Created Loft #{id} through {} curves",
+            curves.len()
+        ))
+    }
+
+    fn run_sweep(&mut self, json: &str) -> Result<String, String> {
+        let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
+        let faces = match curves.as_slice() {
+            [rail, profile] => surface_ops::sweep(rail, profile),
+            [a, b, profile, ..] => sweep_two_rails(a, b, profile, 24, 24)
+                .map(|s| vec![TrimmedNurbsSurface::untrimmed(s)])
+                .map_err(|e| e.to_string()),
+            _ => {
+                return Err(
+                    "Select a path and a profile, or two rails and then the profile".into(),
+                );
+            }
+        };
+        let faces = faces.map_err(|e| format!("Sweep failed: {e}"))?;
+        self.push_undo();
+        let id = self.add_body(
+            format!("Sweep #{}", self.next_id),
+            BodyKind::Surfaces { faces },
+        );
+        Ok(format!("Created Sweep #{id}"))
+    }
+
+    fn run_square_patch(&mut self, json: &str) -> Result<String, String> {
+        let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
+        let [a, b, c, d] = curves.as_slice() else {
+            return Err("Select the four curves around the patch".into());
+        };
+        let surface = coons_patch(a, b, c, d, 18, 18).map_err(|e| format!("Patch failed: {e}"))?;
+        self.push_undo();
+        let id = self.add_body(
+            format!("Patch #{}", self.next_id),
+            BodyKind::surface(surface),
+        );
+        Ok(format!("Created four-sided Patch #{id}"))
+    }
+
+    fn run_xnurbs_patch(&mut self, json: &str) -> Result<String, String> {
+        let sides = json_usize(json, "sides", 5).clamp(3, 6);
+        let cont = json_str(json, "continuity", "G2");
+        let bubble = json_f64(json, "bubble", 0.55).clamp(-2.0, 2.0);
+        let tension = json_f64(json, "tension", 0.55).clamp(0.1, 1.5);
+        let origin = DVec3::new(
+            json_f64(json, "x", 0.0),
+            json_f64(json, "y", 0.0),
+            json_f64(json, "z", 0.6),
+        );
+        // If user selected 3..=6 real 3D curves, fit a genuine N-sided Várady-Salvi-Vaitkus
+        // transfinite ribbon xNURBS patch across the ACTUAL selected boundary curves!
+        let user_curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
+        Ok(if (3..=6).contains(&user_curves.len()) {
+            let n_c = user_curves.len();
+            let patch = build_multisided_patch_from_curves(&user_curves, &cont, bubble, tension)?;
+            self.push_undo();
+            let new_id = self.add_body(
+                format!("xNURBS {n_c}-Curve {cont} #{}", self.next_id),
+                BodyKind::MultiSided {
+                    patch,
+                    continuity: cont.clone(),
+                },
+            );
+            format!(
+                "Fitted Genuine {n_c}-Sided xNURBS {cont} Patch #{new_id} across {n_c} user boundary curves (bubble={bubble:+.2})"
+            )
+        } else if sides == 4 {
+            let res = build_adaptive_xnurbs_patch(origin, &cont, bubble, tension)?;
+            self.push_undo();
+            let new_id = self.add_body(
+                format!("xNURBS 4-Sided {cont} #{}", self.next_id),
+                BodyKind::surface(res.surface),
+            );
+            format!(
+                "Solved Adaptive xNURBS {cont} B-Spline #{new_id} ({} iters, G0={:.1e}, G1={:.2e}°, STEP ready)",
+                res.iterations, res.max_position_residual, res.max_g1_angle_deg
+            )
+        } else {
+            let patch = build_multisided_xnurbs_patch(origin, sides, &cont, bubble, tension)?;
+            self.push_undo();
+            let new_id = self.add_body(
+                format!("xNURBS {sides}-Sided {cont} #{}", self.next_id),
+                BodyKind::MultiSided {
+                    patch,
+                    continuity: cont.clone(),
+                },
+            );
+            format!(
+                "Solved Genuine {sides}-Sided Várady-Salvi-Vaitkus xNURBS {cont} Patch #{new_id} (bubble={bubble:+.2})"
+            )
+        })
+    }
+
+    fn run_update_multisided(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let bubble = json_f64(json, "bubble", 0.0).clamp(-2.5, 2.5);
+        let fullness = json_f64(json, "fullness", 0.45).clamp(0.1, 1.4);
+        let cont_opt = json_str(json, "continuity", "");
+        let tan_scale = json_f64(json, "tangent_scale", 1.0);
+        let opt_interior = json_bool(json, "optimize", false);
+        let idx = self.find_idx(id)?;
+        self.push_undo();
+        Ok(
+            if let BodyKind::MultiSided {
+                patch, continuity, ..
+            } = &mut self.bodies[idx].kind
+            {
+                if !cont_opt.is_empty() {
+                    let lvl = match cont_opt.as_str() {
+                        "G0" => Continuity::G0,
+                        "G1" => Continuity::G1,
+                        _ => Continuity::G2,
+                    };
+                    patch.set_continuity_order(lvl);
+                    *continuity = match lvl {
+                        Continuity::G0 => "G0".into(),
+                        Continuity::G1 => "G1".into(),
+                        _ => "G2".into(),
+                    };
+                }
+                if (tan_scale - 1.0).abs() > 1e-4 {
+                    patch.scale_ribbon_tangents(None, tan_scale);
+                }
+                if opt_interior {
+                    patch.optimize_interior();
+                } else {
+                    let mut boundary_center = DVec3::ZERO;
+                    for r in patch.ribbons() {
+                        boundary_center += r.position.evaluate(0.5).point;
+                    }
+                    boundary_center = boundary_center / (patch.sides() as f64);
+                    patch.center_point = boundary_center + DVec3::new(0.0, 0.0, bubble);
+                }
+                patch.fullness = fullness;
+                let (n_s, gap, _, g2_c) = patch.boundary_loop_report();
+                let cont_lbl = continuity.clone();
+                self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
+                format!(
+                    "Updated {n_s}-Sided xNURBS #{id} ({cont_lbl}, G2={g2_c}/{n_s}, gap={gap:.1e}, bubble={bubble:+.2}, fullness={fullness:.2})"
+                )
+            } else {
+                self.undo_stack.pop();
+                self.undo_ops.pop();
+                return Err("Selected body is not a multi-sided xNURBS patch".into());
+            },
+        )
+    }
+
+    fn run_spawn_asset(&mut self, json: &str) -> Result<String, String> {
+        let key = json_str(json, "key", "");
+        let pos = DVec3::new(
+            json_f64(json, "x", 0.0),
+            json_f64(json, "y", 0.0),
+            json_f64(json, "z", 0.0),
+        );
+        let asset = self
+            .custom_assets
+            .iter()
+            .find(|a| a.key == key)
+            .ok_or("This asset does not exist")?;
+        let (label, mut kind) = (asset.name.clone(), asset.kind.clone());
+        if pos.length_squared() > 1e-12 {
+            kind.translate(pos);
+        }
+        self.push_undo();
+        let new_id = self.add_body(label.clone(), kind);
+        Ok(format!("Spawned Asset '{label}' -> #{new_id}"))
+    }
+
+    fn run_save_asset(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let idx = self.find_idx(id)?;
+        let raw_name = json_str(json, "name", "");
+        let name = if raw_name.trim().is_empty() {
+            self.bodies[idx].name.clone()
+        } else {
+            raw_name.trim().to_string()
+        };
+        let category = json_str(json, "category", "Custom");
+        let mut kind = self.bodies[idx].kind.clone();
+        let center = (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+        kind.translate(-DVec3::new(
+            center.x,
+            center.y,
+            self.bodies[idx].cache.aabb_min.z,
+        ));
+        let key = format!(
+            "user_{}_{}",
+            sanitize_stem(&name),
+            self.custom_assets.len() + 1
+        );
+        self.custom_assets.push(SavedAsset {
+            key: key.clone(),
+            name: name.clone(),
+            category,
+            kind,
+        });
+        Ok(format!(
+            "Saved '{name}' to Assets Library (click in Assets tab to reuse)"
+        ))
+    }
+
+    fn run_delete_asset(&mut self, json: &str) -> Result<String, String> {
+        let key = json_str(json, "key", "");
+        let before = self.custom_assets.len();
+        self.custom_assets.retain(|a| a.key != key);
+        if self.custom_assets.len() == before {
+            return Err("Only custom user assets can be removed".into());
+        }
+        Ok(format!("Removed custom asset '{key}'"))
     }
 
     /// Puts the surfaces and curves of a STEP file into the scene. The faces of a solid are one object.
