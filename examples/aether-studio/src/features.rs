@@ -549,7 +549,21 @@ impl ParametricFeature {
             FeatureRecipe::ReplaceBodySnapshot { body_id, label, .. } => {
                 format!("#{body_id} · {label}")
             }
-            FeatureRecipe::RawCommand { op, .. } => op.clone(),
+            FeatureRecipe::RawCommand { op, json } => match op.as_str() {
+                "rotate" => {
+                    format!("{:+.1}° around {}", json_f64(json, "deg", 90.0), json_str(json, "axis", "z").to_uppercase())
+                }
+                "scale" => {
+                    let [x, y, z] = ["sx", "sy", "sz"].map(|k| json_f64(json, k, 1.0));
+                    format!("×({x:.2}, {y:.2}, {z:.2})")
+                }
+                _ if crate::surface_tools::OPS.contains(&op.as_str()) => {
+                    let of: Vec<_> = target_ids_from_json(json).iter().map(|id| format!("#{id}")).collect();
+                    let live = if json_bool(json, "live", false) { " · live" } else { "" };
+                    format!("{}{live}", of.join(" + "))
+                }
+                _ => op.clone(),
+            },
         }
     }
 }

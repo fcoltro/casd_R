@@ -40,6 +40,7 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Transform", name: "Mirror Across Symmetry Plane", kbd: "Alt+X", action: "tool_mirror" },
     PaletteCmd { cat: "Transform", name: "Rectangular / Radial Array", kbd: "", action: "tool_array" },
     PaletteCmd { cat: "Transform", name: "Curve Path Array (Body + Curve)", kbd: "", action: "array_curve" },
+    PaletteCmd { cat: "Transform", name: "Apply Live Shape", kbd: "", action: "apply_shape" },
     PaletteCmd { cat: "Transform", name: "Duplicate Selected", kbd: "⇧D", action: "duplicate" },
     PaletteCmd { cat: "Select", name: "Select All Visible Bodies", kbd: "Ctrl+A", action: "select_all" },
     PaletteCmd { cat: "File", name: "Close Active Document Tab", kbd: "Ctrl+W", action: "close_tab" },
@@ -185,6 +186,7 @@ impl StudioApp {
         }
         match action {
             "move" => self.start_modal_move(),
+            "apply_shape" => self.apply_selected(),
             "rotate" => self.start_modal_rotate(),
             "scale" => self.start_modal_scale(),
             "bevel" => self.start_modal_bevel(),

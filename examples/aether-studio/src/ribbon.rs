@@ -2188,6 +2188,12 @@ impl StudioApp {
                                 Stroke::new(1.0, theme.divider),
                             );
 
+                            if self.doc.follows(bid).is_some() {
+                                badge(ui, "LIVE", TEAL);
+                                if ctx_btn(ui, StudioIcon::ContinuityCheck, "Apply", "", "Keep this shape and stop following the surfaces it was made from, so that it can be changed by hand") {
+                                    act = Some("apply_shape");
+                                }
+                            }
                             if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Interactive Move (G)") { act = Some("move"); }
                             if ctx_btn(ui, StudioIcon::Rotate, "Rotate", "R", "Interactive Rotate (R)") { act = Some("rotate"); }
                             if ctx_btn(ui, StudioIcon::Scale, "Scale", "S", "Interactive Scale (S)") { act = Some("scale"); }

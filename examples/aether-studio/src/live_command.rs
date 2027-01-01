@@ -1878,7 +1878,7 @@ impl StudioApp {
         // Moving, turning and scaling whole bodies is shown by the bodies themselves.
         let request = self
             .live_json()
-            .filter(|(ids, _)| !matches!(tool, "move" | "rotate" | "scale") || self.changes_inside(ids))
+            .filter(|(ids, _)| !matches!(tool, "move" | "rotate" | "scale") || self.changes_inside(ids) || self.doc.leads(ids))
             .map(|(ids, json)| Request { doc_rev: self.doc_rev, tool, ids, json, feature: self.changed_feature() });
         self.live_preview.update(&self.doc, &self.eng.formulas, request, ctx);
     }

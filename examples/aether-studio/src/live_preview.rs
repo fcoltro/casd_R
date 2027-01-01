@@ -108,7 +108,7 @@ impl LivePreview {
         }
         let copy = match wanted.feature {
             Some(_) => doc.without_history(),
-            None if doc.editing.is_some() => doc.without_history(),
+            None if doc.editing.is_some() || doc.leads(&wanted.ids) => doc.without_history(),
             None => doc.with_only(&wanted.ids),
         };
         let formulas = formulas.clone();

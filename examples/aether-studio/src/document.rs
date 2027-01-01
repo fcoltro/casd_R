@@ -564,6 +564,8 @@ pub struct StudioDoc {
     numbered: Vec<u64>,
     /// Curves that went into an object since the last step was recorded.
     pub(crate) absorbed: Vec<u64>,
+    /// Objects that follow others, and stay where they are while a step moves them.
+    pub(crate) held: Vec<u64>,
     /// The object that is edited on its own.
     pub editing: Option<u64>,
     /// Whether the latest undo state is the one before the running command.
@@ -571,7 +573,7 @@ pub struct StudioDoc {
     next_id: u64,
     next_feature: u64,
     next_param_feat_id: u64,
-    replaying: bool,
+    pub(crate) replaying: bool,
     undo_stack: Vec<DocSnapshot>,
     redo_stack: Vec<DocSnapshot>,
     undo_ops: Vec<HistoryOp>,
@@ -611,6 +613,7 @@ impl StudioDoc {
             unused_id: 0,
             numbered: Vec::new(),
             absorbed: Vec::new(),
+            held: Vec::new(),
             editing: None,
             fresh_undo: false,
             next_id: 1,
@@ -1238,9 +1241,11 @@ impl StudioDoc {
 
         let total = self.features.len();
         let active_limit = self.rollback_limit.unwrap_or(total).min(total);
-        let mut ok_count = 0usize;
-        let mut err_count = 0usize;
 
+        // The bodies before each linked step, and the first step to run again with the one that
+        // has changed something for it.
+        let mut before = crate::links::Before::new();
+        let mut outdated: Option<(usize, usize)> = None;
         for idx in 0..total {
             if idx >= active_limit {
                 self.features[idx].status = FeatureStatus::RolledBack;
@@ -1250,66 +1255,27 @@ impl StudioDoc {
                 self.features[idx].status = FeatureStatus::Suppressed;
                 continue;
             }
-            if let Err(bind_err) = self.features[idx].apply_formula_bindings(formulas) {
-                self.features[idx].status = FeatureStatus::Error(bind_err);
-                err_count += 1;
-                continue;
+            if outdated.is_some()
+                && self.needs_followers(idx, formulas)
+                && let Some(change) = outdated.take()
+            {
+                self.follow(change, idx, &before, &mut unused, formulas);
             }
-
-            let mut recipe = self.features[idx].recipe.clone();
-            let face_refs = self.features[idx].face_refs.clone();
-            let edge_refs = self.features[idx].edge_refs.clone();
-            let tnp_summary = match self.resolve_recipe_with_tnp(&mut recipe, &face_refs, &edge_refs) {
-                Ok(sum) => sum,
-                Err((err_msg, sum)) => {
-                    self.features[idx].tnp_summary = sum;
-                    self.features[idx].status = FeatureStatus::Error(err_msg);
-                    err_count += 1;
-                    continue;
-                }
-            };
-            self.features[idx].tnp_summary = tnp_summary;
-
-            let saved_bodies = self.bodies.clone();
-            let saved_next_feat = self.next_feature;
-            self.unused_id = unused;
-            self.reserved = self.features[idx].effect.ids.iter().rev().copied().collect();
-            self.next_id = self.reserved.pop().unwrap_or(unused);
-            self.numbered.clear();
-            self.absorbed.clear();
-
-            self.replaying = true;
-            let outcome = catch_unwind(AssertUnwindSafe(|| self.replay_single_recipe(&recipe)));
-            self.replaying = false;
-
-            match outcome {
-                Ok(Ok(())) => {
-                    self.features[idx].status = FeatureStatus::Ok;
-                    unused = self.unused_id;
-                    let effect = &mut self.features[idx].effect;
-                    let mut ids = std::mem::take(&mut effect.ids);
-                    ids.extend(self.numbered.iter().skip(ids.len()));
-                    *effect = StepEffect::between(ids, &saved_bodies, &self.bodies);
-                    effect.used = std::mem::take(&mut self.absorbed);
-                    ok_count += 1;
-                }
-                Ok(Err(err_msg)) => {
-                    self.bodies = saved_bodies;
-                    self.next_feature = saved_next_feat;
-                    self.features[idx].status = FeatureStatus::Error(err_msg);
-                    err_count += 1;
-                }
-                Err(_) => {
-                    self.bodies = saved_bodies;
-                    self.next_feature = saved_next_feat;
-                    self.features[idx].status = FeatureStatus::Error(
-                        "Kernel limit reached during regeneration (try smaller radius or thickness)"
-                            .into(),
-                    );
-                    err_count += 1;
-                }
+            if self.is_link(idx) {
+                before.insert(idx, self.bodies.clone());
+            }
+            self.replay_step(idx, &mut unused, idx, formulas);
+            if matches!(self.features[idx].status, FeatureStatus::Ok)
+                && let Some(from) = self.outdated_by(idx, formulas)
+            {
+                outdated = Some(outdated.map_or((from, idx), |(f, since)| (f.min(from), since)));
             }
         }
+        if let Some(change) = outdated {
+            self.follow(change, active_limit, &before, &mut unused, formulas);
+        }
+        let ok_count = self.features.iter().filter(|f| matches!(f.status, FeatureStatus::Ok)).count();
+        let err_count = self.features.iter().filter(|f| f.status.is_error()).count();
 
         self.reserved.clear();
         self.numbered.clear();
@@ -1337,7 +1303,72 @@ impl StudioDoc {
         (ok_count, err_count)
     }
 
-    fn replay_single_recipe(&mut self, recipe: &FeatureRecipe) -> Result<(), String> {
+    /// Runs the step `idx` again. If it is linked to other objects, it takes them as they are
+    /// before the step `until`.
+    pub(crate) fn replay_step(
+        &mut self,
+        idx: usize,
+        unused: &mut u64,
+        until: usize,
+        formulas: &FormulaSheetState,
+    ) {
+        if let Err(bind_err) = self.features[idx].apply_formula_bindings(formulas) {
+            self.features[idx].status = FeatureStatus::Error(bind_err);
+            return;
+        }
+
+        let mut recipe = self.features[idx].recipe.clone();
+        let face_refs = self.features[idx].face_refs.clone();
+        let edge_refs = self.features[idx].edge_refs.clone();
+        let tnp_summary = match self.resolve_recipe_with_tnp(&mut recipe, &face_refs, &edge_refs) {
+            Ok(sum) => sum,
+            Err((err_msg, sum)) => {
+                self.features[idx].tnp_summary = sum;
+                self.features[idx].status = FeatureStatus::Error(err_msg);
+                return;
+            }
+        };
+        self.features[idx].tnp_summary = tnp_summary;
+
+        let saved_bodies = self.bodies.clone();
+        let saved_next_feat = self.next_feature;
+        self.unused_id = *unused;
+        self.reserved = self.features[idx].effect.ids.iter().rev().copied().collect();
+        self.next_id = self.reserved.pop().unwrap_or(*unused);
+        self.numbered.clear();
+        self.absorbed.clear();
+
+        self.replaying = true;
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.replay_linked(idx, &recipe, until, formulas)));
+        self.replaying = false;
+
+        match outcome {
+            Ok(Ok(())) => {
+                self.features[idx].status = FeatureStatus::Ok;
+                *unused = self.unused_id;
+                let effect = &mut self.features[idx].effect;
+                let mut ids = std::mem::take(&mut effect.ids);
+                ids.extend(self.numbered.iter().skip(ids.len()));
+                *effect = StepEffect::between(ids, &saved_bodies, &self.bodies);
+                effect.used = std::mem::take(&mut self.absorbed);
+            }
+            Ok(Err(err_msg)) => {
+                self.bodies = saved_bodies;
+                self.next_feature = saved_next_feat;
+                self.features[idx].status = FeatureStatus::Error(err_msg);
+            }
+            Err(_) => {
+                self.bodies = saved_bodies;
+                self.next_feature = saved_next_feat;
+                self.features[idx].status = FeatureStatus::Error(
+                    "Kernel limit reached during regeneration (try smaller radius or thickness)"
+                        .into(),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn replay_single_recipe(&mut self, recipe: &FeatureRecipe) -> Result<(), String> {
         if let Some(cmd_json) = recipe.to_command_json() {
             let before = self.bodies.iter().map(|b| b.id).collect();
             self.execute_command_inner(&cmd_json)?;
@@ -1683,6 +1714,7 @@ impl StudioDoc {
             unused_id: 0,
             numbered: Vec::new(),
             absorbed: Vec::new(),
+            held: Vec::new(),
             editing: self.editing,
             fresh_undo: false,
             next_id: self.next_id,
@@ -1926,6 +1958,10 @@ impl StudioDoc {
         {
             *new = *old;
         }
+        let last = self.features[..self.rollback_limit.unwrap_or(usize::MAX).min(self.features.len())].last();
+        if let (FeatureRecipe::RawCommand { json: new, .. }, Some(last)) = (&mut recipe, last.map(|f| f.id)) {
+            crate::links::keep_what_followed(new, &self.features[idx], last);
+        }
         self.features[idx].recipe = recipe;
         self.features[idx].op = op;
         self.rebuild_features(formulas);
@@ -1988,7 +2024,7 @@ impl StudioDoc {
         Ok(msg)
     }
 
-    fn execute_command_inner(&mut self, json: &str) -> Result<String, String> {
+    pub(crate) fn execute_command_inner(&mut self, json: &str) -> Result<String, String> {
         let t0 = Instant::now();
         let op = json_str(json, "op", "");
         let msg = match op.as_str() {
@@ -6038,6 +6074,10 @@ fn build_trimmed_cache(tbrep: &TrimmedBRep, solid: &TrimmedSolid) -> DisplayCach
             }
         }
     }
+    let mut cage_lines = Vec::new();
+    if let Some(s) = single_surface(tbrep, solid) {
+        (cv_points, cage_lines) = control_net(s);
+    }
     let metrics = vec![
         ("Trimmed Faces".into(), format!("{}", solid.faces.len())),
         ("Signed Vol".into(), format!("{vol:.3}")),
@@ -6052,7 +6092,7 @@ fn build_trimmed_cache(tbrep: &TrimmedBRep, solid: &TrimmedSolid) -> DisplayCach
         tri_face_idx,
         edge_lines,
         tangent_edge_lines: Vec::new(),
-        cage_lines: Vec::new(),
+        cage_lines,
         comb_lines: Vec::new(),
         cv_points,
         faces_meta,
@@ -7672,7 +7712,18 @@ fn scale_body_kind(kind: &mut BodyKind, pivot: DVec3, f: DVec3) {
                     *tbrep = nt;
                     *solid = ns;
                 }
-                _ => {}
+                // Surfaces that were read or trimmed keep their trims.
+                _ => {
+                    let scaled = |s: &mut NurbsSurface| {
+                        for h in s.control_points_hom_mut() {
+                            let p = scale_pt(h.truncate() / h.w, pivot, f) * h.w;
+                            *h = DVec4::new(p.x, p.y, p.z, h.w);
+                        }
+                    };
+                    if let Some(k) = crate::surface_tools::with_surfaces(tbrep, solid, scaled) {
+                        *kind = k;
+                    }
+                }
             }
         }
         BodyKind::NurbsGroup { surfaces, .. } => {
@@ -8539,6 +8590,33 @@ fn bridge_two_curves(ca: &NurbsCurve, cb: &NurbsCurve, tension: f64) -> NurbsCur
     NurbsCurve::from_bezier(&bez)
 }
 
+/// The surface of a body that is a single trimmed surface.
+fn single_surface<'a>(tbrep: &'a TrimmedBRep, solid: &TrimmedSolid) -> Option<&'a NurbsSurface> {
+    let [face] = solid.faces.as_slice() else { return None };
+    match &tbrep.faces.get(*face)?.surface {
+        SurfaceGeom::Nurbs(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// Control points of a surface, and the lines between them.
+fn control_net(s: &NurbsSurface) -> (Vec<DVec3>, Vec<[DVec3; 2]>) {
+    let points: Vec<DVec3> = s.control_points_hom().iter().map(|h| h.truncate() / h.w).collect();
+    let mut lines = Vec::new();
+    for i in 0..s.nu() {
+        for j in 0..s.nv() {
+            let at = i * s.nv() + j;
+            if i + 1 < s.nu() {
+                lines.push([points[at], points[at + s.nv()]]);
+            }
+            if j + 1 < s.nv() {
+                lines.push([points[at], points[at + 1]]);
+            }
+        }
+    }
+    (points, lines)
+}
+
 fn move_body_cv(kind: &mut BodyKind, cv_index: usize, delta: DVec3) -> Result<&'static str, String> {
     match kind {
         BodyKind::Curve3D { curve, closed } => {
@@ -8609,6 +8687,22 @@ fn move_body_cv(kind: &mut BodyKind, cv_index: usize, delta: DVec3) -> Result<&'
             }
             net.vertices[cv_index] += delta;
             Ok("SubD Control Cage Vertex")
+        }
+        BodyKind::CurvedTrimmed { tbrep, solid } if single_surface(tbrep, solid).is_some() => {
+            let mut found = false;
+            let moved = |s: &mut NurbsSurface| {
+                if let Some(h) = s.control_points_hom_mut().get_mut(cv_index) {
+                    let w = h.w;
+                    *h += DVec4::new(delta.x * w, delta.y * w, delta.z * w, 0.0);
+                    found = true;
+                }
+            };
+            let new = crate::surface_tools::with_surfaces(tbrep, solid, moved);
+            let Some(new) = new.filter(|_| found) else {
+                return Err(format!("CV index {cv_index} out of range for the trimmed surface"));
+            };
+            *kind = new;
+            Ok("Trimmed Surface CV")
         }
         BodyKind::SolidBRep { .. }
         | BodyKind::CurvedTrimmed { .. }
