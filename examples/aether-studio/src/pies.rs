@@ -30,7 +30,11 @@ pub struct HeldPie {
 }
 
 const fn item(label: &'static str, action: &'static str) -> PieItem {
-    PieItem { label, kbd: "", action }
+    PieItem {
+        label,
+        kbd: "",
+        action,
+    }
 }
 
 /// The slices of a pie, clockwise from the top. An empty action leaves the slot free.
@@ -140,10 +144,15 @@ impl StudioApp {
 
     /// Follows the held pie. Returns whether the keyboard belongs to it.
     pub fn held_pie_keys(&mut self, ctx: &egui::Context) -> bool {
-        let Some(pie) = &self.held_pie else { return false };
+        let Some(pie) = &self.held_pie else {
+            return false;
+        };
         let key = pie.key;
         let (released, escape, focused) = ctx.input(|i| {
-            let up = i.events.iter().any(|e| matches!(e, Event::Key { key: k, pressed: false, .. } if *k == key));
+            let up = i
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Key { key: k, pressed: false, .. } if *k == key));
             (up, i.key_pressed(Key::Escape), i.focused)
         });
         if escape || !focused {
@@ -161,7 +170,9 @@ impl StudioApp {
 
     /// Puts back what was only tried out, and runs the chosen action.
     fn close_pie(&mut self, choice: Option<&'static str>) {
-        let Some(pie) = self.held_pie.take() else { return };
+        let Some(pie) = self.held_pie.take() else {
+            return;
+        };
         self.restore_view(pie.before);
         if let Some(action) = choice {
             self.run_action(action);
@@ -176,8 +187,12 @@ impl StudioApp {
     }
 
     pub fn show_held_pie(&mut self, ctx: &egui::Context) {
-        let Some(held) = &mut self.held_pie else { return };
-        let Some((title, items)) = pie(held.key) else { return };
+        let Some(held) = &mut self.held_pie else {
+            return;
+        };
+        let Some((title, items)) = pie(held.key) else {
+            return;
+        };
         let pos = ctx.pointer_hover_pos().unwrap_or(held.center);
         held.moved |= pos.distance(held.center) > DEAD_RADIUS;
         // Not at once, so that a tap does not flash.
@@ -188,12 +203,17 @@ impl StudioApp {
         let center = held.center;
         let theme = self.theme();
         let out = radial_pie(ctx, center, items, &theme, Some(title));
-        let Some(held) = &mut self.held_pie else { return };
+        let Some(held) = &mut self.held_pie else {
+            return;
+        };
         if held.shown != out.hovered {
             held.shown = out.hovered;
             let before = held.before.take();
             self.restore_view(before);
-            if let Some(a) = out.hovered.filter(|a| a.starts_with("sh_") || a.starts_with("view_")) {
+            if let Some(a) = out
+                .hovered
+                .filter(|a| a.starts_with("sh_") || a.starts_with("view_"))
+            {
                 let now = (self.shader_mode, self.cam.clone());
                 if let Some(held) = &mut self.held_pie {
                     held.before = Some(now);
@@ -210,12 +230,19 @@ impl StudioApp {
 
     /// The point that turning and scaling keep in place.
     pub fn pivot_point(&self, ids: &[u64]) -> kernel_math::DVec3 {
-        let one = |id: Option<&u64>| id.map_or_else(|| self.compute_selection_pivot(ids), |id| self.compute_selection_pivot(&[*id]));
+        let one = |id: Option<&u64>| {
+            id.map_or_else(
+                || self.compute_selection_pivot(ids),
+                |id| self.compute_selection_pivot(&[*id]),
+            )
+        };
         match self.pivot_mode {
             1 => one(ids.first()),
             2 => one(ids.last()),
             3 => kernel_math::DVec3::ZERO,
-            4 => self.pivot_custom.unwrap_or_else(|| self.compute_selection_pivot(ids)),
+            4 => self
+                .pivot_custom
+                .unwrap_or_else(|| self.compute_selection_pivot(ids)),
             _ => self.compute_selection_pivot(ids),
         }
     }
@@ -246,9 +273,10 @@ impl StudioApp {
 
     /// Places the pivot at a corner, edge or surface under the cursor.
     pub fn pick_pivot(&mut self, rect: Rect, pos: Pos2) {
-        let point = crate::measure::snap_measure_point(&self.doc, &self.cam, &self.last_vp, rect, pos)
-            .map(|p| p.pos)
-            .or_else(|| pick_surface_point(&self.doc, &self.cam, rect, pos));
+        let point =
+            crate::measure::snap_measure_point(&self.doc, &self.cam, &self.last_vp, rect, pos)
+                .map(|p| p.pos)
+                .or_else(|| pick_surface_point(&self.doc, &self.cam, rect, pos));
         let Some(point) = point else {
             self.set_toast("There is nothing under the cursor", true);
             return;
@@ -278,7 +306,14 @@ impl StudioApp {
                     self.prefs.skeema_keys ^= true;
                     self.persist_prefs();
                     let on = self.prefs.skeema_keys;
-                    self.set_toast(if on { "Keys: Q W E move, turn, scale" } else { "Keys: G R S move, turn, scale" }, false);
+                    self.set_toast(
+                        if on {
+                            "Keys: Q W E move, turn, scale"
+                        } else {
+                            "Keys: G R S move, turn, scale"
+                        },
+                        false,
+                    );
                 }
                 "invert_visibility" => self.invert_visibility(),
                 _ => return false,
@@ -288,7 +323,8 @@ impl StudioApp {
     }
 
     fn invert_visibility(&mut self) {
-        self.doc.push_feature_edit_undo("visibility", "Invert visibility");
+        self.doc
+            .push_feature_edit_undo("visibility", "Invert visibility");
         for b in &mut self.doc.bodies {
             b.visible = !b.visible;
         }
@@ -317,7 +353,16 @@ impl StudioApp {
 mod tests {
     use super::*;
 
-    const KEYS: [Key; 8] = [Key::A, Key::S, Key::D, Key::Z, Key::V, Key::T, Key::C, Key::Backtick];
+    const KEYS: [Key; 8] = [
+        Key::A,
+        Key::S,
+        Key::D,
+        Key::Z,
+        Key::V,
+        Key::T,
+        Key::C,
+        Key::Backtick,
+    ];
 
     /// One frame with the cursor at `pos`, in which `key` may go down or up.
     fn frame(app: &mut StudioApp, ctx: &egui::Context, pos: Pos2, key: Option<(Key, bool)>) {
@@ -330,7 +375,12 @@ mod tests {
             modifiers: Modifiers::NONE,
         }));
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0));
-        let input = egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() };
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            focused: true,
+            ..Default::default()
+        };
         let mut out = ctx.run_ui(input, |ui| {
             if let Some((key, true)) = key {
                 app.hold_pie(key, Modifiers::NONE);
@@ -346,10 +396,16 @@ mod tests {
     fn every_slice_does_something() {
         for key in KEYS {
             for slice in pie(key).unwrap().1 {
-                let arm = |end| include_str!("panels.rs").contains(&format!("\"{}\" {end}", slice.action));
+                let arm = |end| {
+                    include_str!("panels.rs").contains(&format!("\"{}\" {end}", slice.action))
+                };
                 let known = arm("=>") || arm("|");
                 let mut app = StudioApp::new_headless();
-                assert!(known || app.run_pie_action(slice.action), "{}", slice.action);
+                assert!(
+                    known || app.run_pie_action(slice.action),
+                    "{}",
+                    slice.action
+                );
             }
         }
     }
@@ -381,7 +437,10 @@ mod tests {
         app.selected_ids = vec![app.doc.bodies[0].id];
         frame(&mut app, &ctx, c, Some((Key::S, true)));
         frame(&mut app, &ctx, c, Some((Key::S, false)));
-        assert!(matches!(app.modal.as_ref().unwrap().kind, crate::app::ModalKind::Scale { .. }));
+        assert!(matches!(
+            app.modal.as_ref().unwrap().kind,
+            crate::app::ModalKind::Scale { .. }
+        ));
     }
 
     #[test]

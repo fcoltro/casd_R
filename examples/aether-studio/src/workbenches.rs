@@ -7,12 +7,14 @@ use eframe::egui::Color32;
 use kernel_class_a::{
     Continuity, DetailedSeamReport, detect_closest_surface_seam, measure_parametric_seam,
 };
-use kernel_geom::{EdgeSide, NurbsSurface, ParametricSurface, constrained_delaunay_2d, tessellate_faces};
+use kernel_geom::{
+    EdgeSide, NurbsSurface, ParametricSurface, constrained_delaunay_2d, tessellate_faces,
+};
 use kernel_math::{DVec2, DVec3};
 use kernel_mesh::{
-    DistanceQueryResult, MassProperties, MeshDiagnostics, SectionSlice, compute_mass_properties, inspect_mesh,
-    min_triangle_angle_deg, remesh_isotropic, repair_mesh, section_slice_mesh, shortest_distance_meshes,
-    simplify_mesh_qem,
+    DistanceQueryResult, MassProperties, MeshDiagnostics, SectionSlice, compute_mass_properties,
+    inspect_mesh, min_triangle_angle_deg, remesh_isotropic, repair_mesh, section_slice_mesh,
+    shortest_distance_meshes, simplify_mesh_qem,
 };
 
 use crate::camera::MAT4_IDENTITY;
@@ -116,12 +118,30 @@ impl Default for FormulaSheetState {
         let mut s = Self {
             open: false,
             rows: vec![
-                FormulaRow { name: "base_w".into(), expr: "40".into() },
-                FormulaRow { name: "base_d".into(), expr: "25".into() },
-                FormulaRow { name: "wall_t".into(), expr: "2.0".into() },
-                FormulaRow { name: "flange_h".into(), expr: "base_w * sin(rad(30))".into() },
-                FormulaRow { name: "bolt_r".into(), expr: "min(wall_t * 1.5, 4.0)".into() },
-                FormulaRow { name: "total_span".into(), expr: "base_w + 2 * flange_h".into() },
+                FormulaRow {
+                    name: "base_w".into(),
+                    expr: "40".into(),
+                },
+                FormulaRow {
+                    name: "base_d".into(),
+                    expr: "25".into(),
+                },
+                FormulaRow {
+                    name: "wall_t".into(),
+                    expr: "2.0".into(),
+                },
+                FormulaRow {
+                    name: "flange_h".into(),
+                    expr: "base_w * sin(rad(30))".into(),
+                },
+                FormulaRow {
+                    name: "bolt_r".into(),
+                    expr: "min(wall_t * 1.5, 4.0)".into(),
+                },
+                FormulaRow {
+                    name: "total_span".into(),
+                    expr: "base_w + 2 * flange_h".into(),
+                },
             ],
             evaluated: HashMap::new(),
             error: None,
@@ -234,14 +254,16 @@ impl Default for InspectState {
             remesh_target_edge: 0.75,
             mesh_diag: None,
             min_angle_deg: None,
-            last_summary: "Select 1 body to inspect its mass and mesh, or 2 bodies to Measure Distance".into(),
+            last_summary:
+                "Select 1 body to inspect its mass and mesh, or 2 bodies to Measure Distance".into(),
         }
     }
 }
 
 impl InspectState {
     pub fn compute_mass(&mut self, body: &SceneBody) -> String {
-        let mp = compute_mass_properties(&body.cache.positions, &body.cache.triangles, self.density);
+        let mp =
+            compute_mass_properties(&body.cache.positions, &body.cache.triangles, self.density);
         let msg = format!(
             "Mass {:.2} · Vol {:.3} · Area {:.2} · CoM ({:.2}, {:.2}, {:.2})",
             mp.mass, mp.volume, mp.surface_area, mp.centroid.x, mp.centroid.y, mp.centroid.z
@@ -292,7 +314,11 @@ impl InspectState {
         let msg = format!(
             "Mesh: {} tris · {} · open={} · min_ang={:.1}°",
             diag.triangle_count,
-            if diag.is_watertight_manifold { "Watertight" } else { "Open/Non-Manifold" },
+            if diag.is_watertight_manifold {
+                "Watertight"
+            } else {
+                "Open/Non-Manifold"
+            },
             diag.open_boundary_edges,
             ang
         );
@@ -326,7 +352,12 @@ impl InspectState {
         let (wp, wt, _) = repair_mesh(&body.cache.positions, &body.cache.triangles, 1e-5);
         let (rp, rt) = remesh_isotropic(&wp, &wt, self.remesh_target_edge.clamp(0.15, 4.0), 2);
         let ang = min_triangle_angle_deg(&rp, &rt);
-        let msg = format!("Isotropic Remesh: {} → {} tris (min angle {:.1}°)", wt.len(), rt.len(), ang);
+        let msg = format!(
+            "Isotropic Remesh: {} → {} tris (min angle {:.1}°)",
+            wt.len(),
+            rt.len(),
+            ang
+        );
         doc.replace_body_mesh(id, rp, Vec::new(), rt, "Botsch-Kobbelt Remesh", msg.clone())?;
         self.min_angle_deg = Some(ang);
         self.last_summary = msg.clone();
@@ -346,7 +377,14 @@ impl InspectState {
             diag.is_watertight_manifold,
             diag.open_boundary_edges
         );
-        doc.replace_body_mesh(id, rp, Vec::new(), rt, "Watertight Repaired Mesh", msg.clone())?;
+        doc.replace_body_mesh(
+            id,
+            rp,
+            Vec::new(),
+            rt,
+            "Watertight Repaired Mesh",
+            msg.clone(),
+        )?;
         self.mesh_diag = Some(diag);
         self.last_summary = msg.clone();
         Ok(msg)
@@ -460,8 +498,9 @@ impl Default for ClassADiagState {
             fair_lock_rows: 3,
             ms_tangent_scale: 1.0,
             seam_reports: Vec::new(),
-            last_summary: "Select a Class-A/NURBS pair and click 'Analyze Seams' for live G0–G3 diagnostics."
-                .into(),
+            last_summary:
+                "Select a Class-A/NURBS pair and click 'Analyze Seams' for live G0–G3 diagnostics."
+                    .into(),
         }
     }
 }
@@ -506,7 +545,14 @@ impl ClassADiagState {
             let bb = sel_surf_bodies[1];
             let sa = body_surfaces(ba);
             let sb = body_surfaces(bb);
-            let mut best = (0usize, 0usize, EdgeSide::U1, EdgeSide::U0, false, f64::INFINITY);
+            let mut best = (
+                0usize,
+                0usize,
+                EdgeSide::U1,
+                EdgeSide::U0,
+                false,
+                f64::INFINITY,
+            );
             for (i, pa) in sa.iter().enumerate() {
                 for (j, pb) in sb.iter().enumerate() {
                     let (ea, eb, flip, gap) = detect_closest_surface_seam(pa, pb);
@@ -528,7 +574,8 @@ impl ClassADiagState {
             if surfs.len() >= 2 {
                 for k in 0..(surfs.len() - 1) {
                     let (ea, eb, flip, _) = detect_closest_surface_seam(&surfs[k], &surfs[k + 1]);
-                    let report = measure_parametric_seam(&surfs[k], ea, &surfs[k + 1], eb, flip, 36);
+                    let report =
+                        measure_parametric_seam(&surfs[k], ea, &surfs[k + 1], eb, flip, 36);
                     results.push(AnalyzedSeam {
                         label: format!("{} P{k}({ea:?}) ↔ P{}({eb:?})", body.name, k + 1),
                         body_a: body.id,
@@ -537,7 +584,8 @@ impl ClassADiagState {
                     });
                 }
             } else {
-                let mut best_other: Option<(&SceneBody, EdgeSide, EdgeSide, bool, usize, f64)> = None;
+                let mut best_other: Option<(&SceneBody, EdgeSide, EdgeSide, bool, usize, f64)> =
+                    None;
                 for other in &doc.bodies {
                     if other.id == body.id || !other.in_scene() {
                         continue;
@@ -571,7 +619,8 @@ impl ClassADiagState {
                 let surfs = body_surfaces(multi);
                 for k in 0..(surfs.len() - 1) {
                     let (ea, eb, flip, _) = detect_closest_surface_seam(&surfs[k], &surfs[k + 1]);
-                    let report = measure_parametric_seam(&surfs[k], ea, &surfs[k + 1], eb, flip, 36);
+                    let report =
+                        measure_parametric_seam(&surfs[k], ea, &surfs[k + 1], eb, flip, 36);
                     results.push(AnalyzedSeam {
                         label: format!("{} P{k}({ea:?}) ↔ P{}({eb:?})", multi.name, k + 1),
                         body_a: multi.id,
@@ -851,7 +900,10 @@ impl EngineeringState {
                 ];
                 for k in 0..3 {
                     dyn_lines.push(DynamicLineBatch {
-                        segments: vec![[c - mp.principal_axes[k] * len, c + mp.principal_axes[k] * len]],
+                        segments: vec![[
+                            c - mp.principal_axes[k] * len,
+                            c + mp.principal_axes[k] * len,
+                        ]],
                         model: MAT4_IDENTITY,
                         color: cols[k],
                         width_px: 2.6,
@@ -933,8 +985,7 @@ fn point_in_poly_2d(pt: DVec2, poly: &[DVec2]) -> bool {
     for i in 0..n {
         let a = poly[i];
         let b = poly[(i + 1) % n];
-        if ((a.y > pt.y) != (b.y > pt.y))
-            && (pt.x < (b.x - a.x) * (pt.y - a.y) / (b.y - a.y) + a.x)
+        if ((a.y > pt.y) != (b.y > pt.y)) && (pt.x < (b.x - a.x) * (pt.y - a.y) / (b.y - a.y) + a.x)
         {
             inside = !inside;
         }
@@ -1002,7 +1053,10 @@ pub fn compute_live_section_data(
     let mut out = LiveSectionData::default();
 
     for b in &doc.bodies {
-        if !b.in_scene() || b.cache.triangles.is_empty() || matches!(b.kind, BodyKind::Curve3D { .. }) {
+        if !b.in_scene()
+            || b.cache.triangles.is_empty()
+            || matches!(b.kind, BodyKind::Curve3D { .. })
+        {
             continue;
         }
         let (positions, triangles) = meshes.of(b);
@@ -1145,14 +1199,8 @@ pub fn compute_live_section_data(
                     xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                     for &[s0, s1] in xs.as_chunks::<2>().0 {
                         if (s1 - s0).abs() > 1e-4 {
-                            let pa = DVec2::new(
-                                (s0 - tk) * inv_s2,
-                                (s0 + tk) * inv_s2,
-                            );
-                            let pb = DVec2::new(
-                                (s1 - tk) * inv_s2,
-                                (s1 + tk) * inv_s2,
-                            );
+                            let pa = DVec2::new((s0 - tk) * inv_s2, (s0 + tk) * inv_s2);
+                            let pb = DVec2::new((s1 - tk) * inv_s2, (s1 + tk) * inv_s2);
                             out.hatch_segs.push([lift_hatch(pa), lift_hatch(pb)]);
                         }
                     }

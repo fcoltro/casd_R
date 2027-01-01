@@ -2,10 +2,8 @@
 
 use kernel_math::{DVec3, DVec4, bspline_basis_derivs, find_knot_span};
 
-use crate::fitting::{
-    Collocation, bezier_knots, gauss_01, h_from, h_proj, linspace, ls_fit_locked, span_samples,
-    tensor_fit_rect, uniform_knots,
-};
+use crate::fitting::{Collocation, gauss_01, ls_fit_locked, tensor_fit_rect};
+use crate::numeric::{bezier_knots, h_from, h_proj, linspace, span_samples, uniform_knots};
 use crate::surfaces::bezier::EdgeSide;
 use crate::surfaces::curvature::{no_normal, robust_normal};
 use crate::surfaces::nurbs::NurbsSurface;

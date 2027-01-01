@@ -3,11 +3,11 @@
 use kernel_math::{DVec3, bspline_basis_derivs, find_knot_span};
 
 use crate::curves::nurbs::NurbsCurve;
-use crate::fitting::{
-    Collocation, SurfaceExplicitControl, linspace, ls_fit_locked, tensor_fit_rect, uniform_knots,
-};
+use crate::fitting::{Collocation, SurfaceExplicitControl, ls_fit_locked, tensor_fit_rect};
+use crate::numeric::unoriented_angle_deg;
+use crate::numeric::{linspace, uniform_knots};
 use crate::surfaces::bezier::EdgeSide;
-use crate::surfaces::curvature::{robust_normal, unoriented_angle_deg};
+use crate::surfaces::curvature::robust_normal;
 use crate::surfaces::nurbs::NurbsSurface;
 use crate::traits::{GeomError, ParametricCurve, ParametricSurface, SurfaceEval};
 

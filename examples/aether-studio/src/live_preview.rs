@@ -71,7 +71,13 @@ pub struct LivePreview {
 
 impl Default for LivePreview {
     fn default() -> Self {
-        Self { on: true, wanted: None, running: None, done: None, serial: 0 }
+        Self {
+            on: true,
+            wanted: None,
+            running: None,
+            done: None,
+            serial: 0,
+        }
     }
 }
 
@@ -136,7 +142,9 @@ impl LivePreview {
     /// The finished preview and its number, if it belongs to `tool` and this state of the model.
     /// While a value changes, the last one stays visible.
     pub fn shown(&self, doc_rev: u64, tool: &str) -> Option<(u64, &Ghost)> {
-        let (Some(wanted), Some((made, Ok(ghost)))) = (&self.wanted, &self.done) else { return None };
+        let (Some(wanted), Some((made, Ok(ghost)))) = (&self.wanted, &self.done) else {
+            return None;
+        };
         (wanted.doc_rev == doc_rev && wanted.tool == tool && wanted.same_job(made))
             .then_some((self.serial, ghost))
     }
@@ -164,18 +172,27 @@ fn build(mut doc: StudioDoc, formulas: &FormulaSheetState, request: &Request) ->
         uploads: Arc::default(),
         changed: Vec::new(),
         added: Vec::new(),
-        removed: before.iter().map(|b| b.id).filter(|id| doc.bodies.iter().all(|b| b.id != *id)).collect(),
+        removed: before
+            .iter()
+            .map(|b| b.id)
+            .filter(|id| doc.bodies.iter().all(|b| b.id != *id))
+            .collect(),
         edges: Vec::new(),
         anchor: None,
     };
     let mut uploads = Vec::new();
     for body in &doc.bodies {
         match before.iter().find(|b| b.id == body.id) {
-            Some(b) if b.cache.positions == body.cache.positions && b.cache.edge_lines == body.cache.edge_lines => {
+            Some(b)
+                if b.cache.positions == body.cache.positions
+                    && b.cache.edge_lines == body.cache.edge_lines =>
+            {
                 continue;
             }
             Some(_) => ghost.changed.push(body.id),
-            None => ghost.added.push((body.id, matches!(body.kind, BodyKind::Curve3D { .. }))),
+            None => ghost
+                .added
+                .push((body.id, matches!(body.kind, BodyKind::Curve3D { .. }))),
         }
         let cache = &body.cache;
         uploads.push(BodyUpload::of(body, &[]));
@@ -187,14 +204,16 @@ fn build(mut doc: StudioDoc, formulas: &FormulaSheetState, request: &Request) ->
             .copied()
             .collect();
         // The point of the new geometry nearest to its middle.
-        let points: Vec<DVec3> = if before.iter().any(|b| b.id == body.id) || cache.positions.is_empty() {
-            fresh.iter().map(|e| (e[0] + e[1]) * 0.5).collect()
-        } else {
-            cache.positions.clone()
-        };
+        let points: Vec<DVec3> =
+            if before.iter().any(|b| b.id == body.id) || cache.positions.is_empty() {
+                fresh.iter().map(|e| (e[0] + e[1]) * 0.5).collect()
+            } else {
+                cache.positions.clone()
+            };
         let centre = points.iter().fold(DVec3::ZERO, |a, p| a + *p) / points.len().max(1) as f64;
-        let anchor =
-            points.into_iter().min_by(|a, b| (*a - centre).length().total_cmp(&(*b - centre).length()));
+        let anchor = points
+            .into_iter()
+            .min_by(|a, b| (*a - centre).length().total_cmp(&(*b - centre).length()));
         ghost.anchor = anchor.or(ghost.anchor);
         ghost.edges.extend(fresh);
     }
@@ -213,32 +232,56 @@ mod tests {
     fn sample() -> (StudioDoc, Vec<u64>) {
         let mut doc = StudioDoc::new();
         doc.load_preset("surface_tools").unwrap();
-        let ids = doc.bodies.iter().filter(|b| b.name.starts_with("Corner")).map(|b| b.id).take(2).collect();
+        let ids = doc
+            .bodies
+            .iter()
+            .filter(|b| b.name.starts_with("Corner"))
+            .map(|b| b.id)
+            .take(2)
+            .collect();
         (doc, ids)
     }
 
     fn fillet(ids: &[u64], radius: f64) -> Request {
         let json = format!(r#"{{"op":"surface_fillet","ids":{ids:?},"r_start":{radius}}}"#);
-        Request { doc_rev: 1, tool: "surface_fillet", ids: ids.to_vec(), json, feature: None }
+        Request {
+            doc_rev: 1,
+            tool: "surface_fillet",
+            ids: ids.to_vec(),
+            json,
+            feature: None,
+        }
     }
 
     /// Updates until the preview of `r` has ended.
     fn settle(p: &mut LivePreview, doc: &StudioDoc, r: &Request) {
         let start = Instant::now();
         loop {
-            p.update(doc, &FormulaSheetState::default(), Some(r.clone()), &egui::Context::default());
+            p.update(
+                doc,
+                &FormulaSheetState::default(),
+                Some(r.clone()),
+                &egui::Context::default(),
+            );
             if p.status() != Some(Status::Working) {
                 return;
             }
-            assert!(start.elapsed() < Duration::from_secs(60), "the preview does not end");
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "the preview does not end"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
     /// Number of triangles and new edges shown.
     fn drawn(p: &LivePreview, doc_rev: u64) -> (u32, usize) {
-        p.shown(doc_rev, "surface_fillet")
-            .map_or((0, 0), |(_, g)| (g.uploads.iter().map(|u| u.tri_count).sum::<u32>() / 3, g.edges.len()))
+        p.shown(doc_rev, "surface_fillet").map_or((0, 0), |(_, g)| {
+            (
+                g.uploads.iter().map(|u| u.tri_count).sum::<u32>() / 3,
+                g.edges.len(),
+            )
+        })
     }
 
     #[test]
@@ -248,16 +291,29 @@ mod tests {
         let mut p = LivePreview::default();
         let r = fillet(&ids, 0.5);
         settle(&mut p, &doc, &r);
-        let Some(Status::Ready(message)) = p.status() else { panic!("{:?}", p.status()) };
+        let Some(Status::Ready(message)) = p.status() else {
+            panic!("{:?}", p.status())
+        };
         assert!(message.contains("size 0.500"), "{message}");
         assert_eq!((doc.bodies.len(), doc.undo_depth()), (bodies, undo));
         let (tris, lines) = drawn(&p, 1);
         doc.execute_command(&r.json).unwrap();
-        let made = doc.bodies.iter().find(|b| b.name == "Surface Fillet").unwrap();
-        let all: usize = doc.bodies.iter().filter(|b| ids.contains(&b.id) || b.id == made.id)
-            .map(|b| b.cache.triangles.len()).sum();
+        let made = doc
+            .bodies
+            .iter()
+            .find(|b| b.name == "Surface Fillet")
+            .unwrap();
+        let all: usize = doc
+            .bodies
+            .iter()
+            .filter(|b| ids.contains(&b.id) || b.id == made.id)
+            .map(|b| b.cache.triangles.len())
+            .sum();
         assert_eq!(tris as usize, all);
-        assert!(lines > made.cache.edge_lines.len(), "the trimmed surfaces are outlined too");
+        assert!(
+            lines > made.cache.edge_lines.len(),
+            "the trimmed surfaces are outlined too"
+        );
         // Another revision of the model is another model.
         assert_eq!(drawn(&p, 2), (0, 0));
     }
@@ -268,16 +324,31 @@ mod tests {
         let mut p = LivePreview::default();
         settle(&mut p, &doc, &fillet(&ids, 0.5));
         let ctx = egui::Context::default();
-        p.update(&doc, &FormulaSheetState::default(), Some(fillet(&ids, 0.6)), &ctx);
+        p.update(
+            &doc,
+            &FormulaSheetState::default(),
+            Some(fillet(&ids, 0.6)),
+            &ctx,
+        );
         assert_eq!(p.status(), Some(Status::Working));
         assert!(drawn(&p, 1).0 > 0);
         // Only the values of the moment matter, not those passed on the way.
         for k in 0..20 {
-            p.update(&doc, &FormulaSheetState::default(), Some(fillet(&ids, 0.6 + 0.001 * f64::from(k))), &ctx);
+            p.update(
+                &doc,
+                &FormulaSheetState::default(),
+                Some(fillet(&ids, 0.6 + 0.001 * f64::from(k))),
+                &ctx,
+            );
         }
         settle(&mut p, &doc, &fillet(&ids, 0.7));
         assert!(matches!(p.status(), Some(Status::Ready(m)) if m.contains("0.700")));
-        p.update(&doc, &FormulaSheetState::default(), Some(fillet(&ids[..1], 0.7)), &ctx);
+        p.update(
+            &doc,
+            &FormulaSheetState::default(),
+            Some(fillet(&ids[..1], 0.7)),
+            &ctx,
+        );
         assert_eq!(drawn(&p, 1), (0, 0));
         p.update(&doc, &FormulaSheetState::default(), None, &ctx);
         assert_eq!((p.status(), drawn(&p, 1)), (None, (0, 0)));
@@ -291,7 +362,12 @@ mod tests {
         assert!(matches!(p.status(), Some(Status::Failed(m)) if !m.is_empty()));
         assert_eq!(drawn(&p, 1), (0, 0));
         p.on = false;
-        p.update(&doc, &FormulaSheetState::default(), Some(fillet(&ids, 0.5)), &egui::Context::default());
+        p.update(
+            &doc,
+            &FormulaSheetState::default(),
+            Some(fillet(&ids, 0.5)),
+            &egui::Context::default(),
+        );
         assert_eq!(p.status(), None);
     }
 
@@ -308,7 +384,11 @@ mod tests {
         settle(&mut app.live_preview, &app.doc, &r);
         let previewed = |app: &mut StudioApp| {
             let f = app.build_viewport_frame(app.last_viewport_rect);
-            (f.preview.is_some(), f.bodies.iter().filter(|b| b.id & PREVIEW_ID != 0).count(), f.bodies.len())
+            (
+                f.preview.is_some(),
+                f.bodies.iter().filter(|b| b.id & PREVIEW_ID != 0).count(),
+                f.bodies.len(),
+            )
         };
         let n = app.doc.bodies.len();
         assert_eq!(previewed(&mut app), (true, 3, n + 1));

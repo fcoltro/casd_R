@@ -20,7 +20,9 @@ const SVG_SIZE: f64 = 10.0;
 pub fn curves_from_dxf(text: &str) -> Result<Vec<NurbsCurve>, String> {
     let curves = parse_dxf_entities(text).joined();
     if curves.is_empty() {
-        return Err("The DXF file has no lines, circles, arcs, ellipses, polylines or splines".into());
+        return Err(
+            "The DXF file has no lines, circles, arcs, ellipses, polylines or splines".into(),
+        );
     }
     Ok(curves)
 }
@@ -29,7 +31,10 @@ pub fn curves_from_dxf(text: &str) -> Result<Vec<NurbsCurve>, String> {
 pub fn curves_from_svg(text: &str) -> Result<Vec<NurbsCurve>, String> {
     let curves = parse_svg_entities(text).joined();
     let Some((lo, hi)) = bounds(&curves) else {
-        return Err("The SVG file has no shapes that can be read. Text must be turned into paths first".into());
+        return Err(
+            "The SVG file has no shapes that can be read. Text must be turned into paths first"
+                .into(),
+        );
     };
     let (middle, size) = ((lo + hi) * 0.5, (hi - lo).x.max((hi - lo).y).max(1e-9));
     let scale = SVG_SIZE / size;
@@ -39,8 +44,12 @@ pub fn curves_from_svg(text: &str) -> Result<Vec<NurbsCurve>, String> {
 }
 
 fn bounds(curves: &[NurbsCurve]) -> Option<(DVec3, DVec3)> {
-    let points = curves.iter().flat_map(|c| c.control_points_hom().iter().map(|h| h.truncate() / h.w));
-    points.fold(None, |b, p| Some(b.map_or((p, p), |(lo, hi): (DVec3, DVec3)| (lo.min(p), hi.max(p)))))
+    let points = curves
+        .iter()
+        .flat_map(|c| c.control_points_hom().iter().map(|h| h.truncate() / h.w));
+    points.fold(None, |b, p| {
+        Some(b.map_or((p, p), |(lo, hi): (DVec3, DVec3)| (lo.min(p), hi.max(p))))
+    })
 }
 
 fn flat(p: DVec2) -> DVec3 {
@@ -90,15 +99,22 @@ impl Curves {
 
     /// One curve for every row of pieces that follow one another, in either direction.
     fn joined(self) -> Vec<NurbsCurve> {
-        let Some((lo, hi)) = bounds(&self.0) else { return Vec::new() };
+        let Some((lo, hi)) = bounds(&self.0) else {
+            return Vec::new();
+        };
         let gap = GAP * (hi - lo).length();
         let mut left: Vec<Option<NurbsCurve>> = self.0.into_iter().map(Some).collect();
         let mut out = Vec::new();
         for first in 0..left.len() {
-            let Some(curve) = left[first].take() else { continue };
+            let Some(curve) = left[first].take() else {
+                continue;
+            };
             let mut row = std::collections::VecDeque::from([curve]);
             let ends = |row: &std::collections::VecDeque<NurbsCurve>| {
-                [curve_ops::ends(&row[0])[0], curve_ops::ends(&row[row.len() - 1])[1]]
+                [
+                    curve_ops::ends(&row[0])[0],
+                    curve_ops::ends(&row[row.len() - 1])[1],
+                ]
             };
             'grow: loop {
                 let [start, end] = ends(&row);
@@ -119,7 +135,11 @@ impl Curves {
                         () if near(start, a) => (false, true),
                         () => continue,
                     };
-                    let curve = if turned { curve.reverse() } else { curve.clone() };
+                    let curve = if turned {
+                        curve.reverse()
+                    } else {
+                        curve.clone()
+                    };
                     *next = None;
                     if at_end {
                         row.push_back(curve);
@@ -183,7 +203,11 @@ impl Curves {
 
         let vec_ang = |u: DVec2, v: DVec2| -> f64 {
             let dot = (u.x * v.x + u.y * v.y) / (u.length() * v.length()).max(1e-12);
-            let sign = if u.x * v.y - u.y * v.x < 0.0 { -1.0 } else { 1.0 };
+            let sign = if u.x * v.y - u.y * v.x < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
             sign * dot.clamp(-1.0, 1.0).acos()
         };
         let u = DVec2::new((x1p - cxp) / rx, (y1p - cyp) / ry);
@@ -273,7 +297,8 @@ fn parse_dxf_entities(text: &str) -> Curves {
                 }
             }
             "ARC" => {
-                let (mut cx, mut cy, mut r, mut a0, mut a1) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 90.0_f64);
+                let (mut cx, mut cy, mut r, mut a0, mut a1) =
+                    (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 90.0_f64);
                 for &(code, val) in ent {
                     match code {
                         10 => cx = val.parse().unwrap_or(cx),
@@ -287,7 +312,13 @@ fn parse_dxf_entities(text: &str) -> Curves {
                 if r > 1e-6 {
                     let sweep = (a1 - a0).rem_euclid(360.0);
                     let sweep = if sweep < 1e-9 { 360.0 } else { sweep };
-                    out.arc(DVec2::new(cx, cy), [r, r], 0.0, a0.to_radians(), sweep.to_radians());
+                    out.arc(
+                        DVec2::new(cx, cy),
+                        [r, r],
+                        0.0,
+                        a0.to_radians(),
+                        sweep.to_radians(),
+                    );
                 }
             }
             "LWPOLYLINE" => {
@@ -434,7 +465,8 @@ fn push_bulge_polyline(out: &mut Curves, verts: &[(DVec2, f64)], closed: bool) {
             let perp = DVec2::new(-d.y, d.x) / chord;
             let h = (r * r - (chord * 0.5).powi(2)).max(0.0).sqrt();
             // Positive bulge with |bulge| <= 1 puts center on left of p0->p1; >1 puts center on right
-            let sign = if bulge > 0.0 { 1.0 } else { -1.0 } * if bulge.abs() <= 1.0 { 1.0 } else { -1.0 };
+            let sign =
+                if bulge > 0.0 { 1.0 } else { -1.0 } * if bulge.abs() <= 1.0 { 1.0 } else { -1.0 };
             let center = mid + perp * (h * sign);
             let from = p0 - center;
             out.arc(center, [r, r], 0.0, from.y.atan2(from.x), theta);
@@ -490,7 +522,8 @@ fn parse_svg_entities(svg: &str) -> Curves {
                     let stretch = if rx > 0.0 && ry > 0.0 { ry / rx } else { 1.0 };
                     let corner = if ry > 0.0 { rx } else { 0.0 };
                     let middle = DVec3::new(x + 0.5 * w, y + 0.5 * h, 0.0);
-                    let round = NurbsCurve::rectangle(Axis3::world(DVec3::ZERO), w, h / stretch, corner);
+                    let round =
+                        NurbsCurve::rectangle(Axis3::world(DVec3::ZERO), w, h / stretch, corner);
                     out.add(round.map_err(|e| e.to_string()).map(|c| {
                         curve_ops::mapped(&c, |p| DVec3::new(p.x, p.y * stretch, 0.0) + middle)
                     }));
@@ -523,7 +556,11 @@ fn parse_svg_entities(svg: &str) -> Curves {
                         .map(|&[x, y]| DVec2::new(x, y))
                         .collect();
                     let closed = tag_name.eq_ignore_ascii_case("polygon");
-                    let n = if closed { pts.len() } else { pts.len().saturating_sub(1) };
+                    let n = if closed {
+                        pts.len()
+                    } else {
+                        pts.len().saturating_sub(1)
+                    };
                     for k in 0..n {
                         if pts.len() >= 2 {
                             out.line(pts[k], pts[(k + 1) % pts.len()]);
@@ -700,10 +737,18 @@ fn parse_svg_path_d(d: &str, out: &mut Curves) {
                 cmd = b'M';
             }
             b'M' | b'm' => {
-                let Some((x, ni)) = parse_svg_number_at(d, i) else { break };
-                let Some((y, ni2)) = parse_svg_number_at(d, ni) else { break };
+                let Some((x, ni)) = parse_svg_number_at(d, i) else {
+                    break;
+                };
+                let Some((y, ni2)) = parse_svg_number_at(d, ni) else {
+                    break;
+                };
                 i = ni2;
-                let p = if cmd == b'm' { cur + DVec2::new(x, y) } else { DVec2::new(x, y) };
+                let p = if cmd == b'm' {
+                    cur + DVec2::new(x, y)
+                } else {
+                    DVec2::new(x, y)
+                };
                 cur = p;
                 subpath_start = p;
                 last_cubic_ctrl = None;
@@ -712,40 +757,72 @@ fn parse_svg_path_d(d: &str, out: &mut Curves) {
                 cmd = if cmd == b'm' { b'l' } else { b'L' };
             }
             b'L' | b'l' => {
-                let Some((x, ni)) = parse_svg_number_at(d, i) else { break };
-                let Some((y, ni2)) = parse_svg_number_at(d, ni) else { break };
+                let Some((x, ni)) = parse_svg_number_at(d, i) else {
+                    break;
+                };
+                let Some((y, ni2)) = parse_svg_number_at(d, ni) else {
+                    break;
+                };
                 i = ni2;
-                let p = if cmd == b'l' { cur + DVec2::new(x, y) } else { DVec2::new(x, y) };
+                let p = if cmd == b'l' {
+                    cur + DVec2::new(x, y)
+                } else {
+                    DVec2::new(x, y)
+                };
                 out.line(cur, p);
                 cur = p;
                 last_cubic_ctrl = None;
                 last_quad_ctrl = None;
             }
             b'H' | b'h' => {
-                let Some((x, ni)) = parse_svg_number_at(d, i) else { break };
+                let Some((x, ni)) = parse_svg_number_at(d, i) else {
+                    break;
+                };
                 i = ni;
-                let p = if cmd == b'h' { DVec2::new(cur.x + x, cur.y) } else { DVec2::new(x, cur.y) };
+                let p = if cmd == b'h' {
+                    DVec2::new(cur.x + x, cur.y)
+                } else {
+                    DVec2::new(x, cur.y)
+                };
                 out.line(cur, p);
                 cur = p;
                 last_cubic_ctrl = None;
                 last_quad_ctrl = None;
             }
             b'V' | b'v' => {
-                let Some((y, ni)) = parse_svg_number_at(d, i) else { break };
+                let Some((y, ni)) = parse_svg_number_at(d, i) else {
+                    break;
+                };
                 i = ni;
-                let p = if cmd == b'v' { DVec2::new(cur.x, cur.y + y) } else { DVec2::new(cur.x, y) };
+                let p = if cmd == b'v' {
+                    DVec2::new(cur.x, cur.y + y)
+                } else {
+                    DVec2::new(cur.x, y)
+                };
                 out.line(cur, p);
                 cur = p;
                 last_cubic_ctrl = None;
                 last_quad_ctrl = None;
             }
             b'C' | b'c' => {
-                let Some((x1, i1)) = parse_svg_number_at(d, i) else { break };
-                let Some((y1, i2)) = parse_svg_number_at(d, i1) else { break };
-                let Some((x2, i3)) = parse_svg_number_at(d, i2) else { break };
-                let Some((y2, i4)) = parse_svg_number_at(d, i3) else { break };
-                let Some((x, i5)) = parse_svg_number_at(d, i4) else { break };
-                let Some((y, i6)) = parse_svg_number_at(d, i5) else { break };
+                let Some((x1, i1)) = parse_svg_number_at(d, i) else {
+                    break;
+                };
+                let Some((y1, i2)) = parse_svg_number_at(d, i1) else {
+                    break;
+                };
+                let Some((x2, i3)) = parse_svg_number_at(d, i2) else {
+                    break;
+                };
+                let Some((y2, i4)) = parse_svg_number_at(d, i3) else {
+                    break;
+                };
+                let Some((x, i5)) = parse_svg_number_at(d, i4) else {
+                    break;
+                };
+                let Some((y, i6)) = parse_svg_number_at(d, i5) else {
+                    break;
+                };
                 i = i6;
                 let base = if cmd == b'c' { cur } else { DVec2::ZERO };
                 let c1 = base + DVec2::new(x1, y1);
@@ -757,10 +834,18 @@ fn parse_svg_path_d(d: &str, out: &mut Curves) {
                 last_quad_ctrl = None;
             }
             b'S' | b's' => {
-                let Some((x2, i1)) = parse_svg_number_at(d, i) else { break };
-                let Some((y2, i2)) = parse_svg_number_at(d, i1) else { break };
-                let Some((x, i3)) = parse_svg_number_at(d, i2) else { break };
-                let Some((y, i4)) = parse_svg_number_at(d, i3) else { break };
+                let Some((x2, i1)) = parse_svg_number_at(d, i) else {
+                    break;
+                };
+                let Some((y2, i2)) = parse_svg_number_at(d, i1) else {
+                    break;
+                };
+                let Some((x, i3)) = parse_svg_number_at(d, i2) else {
+                    break;
+                };
+                let Some((y, i4)) = parse_svg_number_at(d, i3) else {
+                    break;
+                };
                 i = i4;
                 let base = if cmd == b's' { cur } else { DVec2::ZERO };
                 let c1 = last_cubic_ctrl.map(|lc| cur * 2.0 - lc).unwrap_or(cur);
@@ -772,10 +857,18 @@ fn parse_svg_path_d(d: &str, out: &mut Curves) {
                 last_quad_ctrl = None;
             }
             b'Q' | b'q' => {
-                let Some((x1, i1)) = parse_svg_number_at(d, i) else { break };
-                let Some((y1, i2)) = parse_svg_number_at(d, i1) else { break };
-                let Some((x, i3)) = parse_svg_number_at(d, i2) else { break };
-                let Some((y, i4)) = parse_svg_number_at(d, i3) else { break };
+                let Some((x1, i1)) = parse_svg_number_at(d, i) else {
+                    break;
+                };
+                let Some((y1, i2)) = parse_svg_number_at(d, i1) else {
+                    break;
+                };
+                let Some((x, i3)) = parse_svg_number_at(d, i2) else {
+                    break;
+                };
+                let Some((y, i4)) = parse_svg_number_at(d, i3) else {
+                    break;
+                };
                 i = i4;
                 let base = if cmd == b'q' { cur } else { DVec2::ZERO };
                 let c1 = base + DVec2::new(x1, y1);
@@ -786,8 +879,12 @@ fn parse_svg_path_d(d: &str, out: &mut Curves) {
                 last_cubic_ctrl = None;
             }
             b'T' | b't' => {
-                let Some((x, i1)) = parse_svg_number_at(d, i) else { break };
-                let Some((y, i2)) = parse_svg_number_at(d, i1) else { break };
+                let Some((x, i1)) = parse_svg_number_at(d, i) else {
+                    break;
+                };
+                let Some((y, i2)) = parse_svg_number_at(d, i1) else {
+                    break;
+                };
                 i = i2;
                 let base = if cmd == b't' { cur } else { DVec2::ZERO };
                 let c1 = last_quad_ctrl.map(|lq| cur * 2.0 - lq).unwrap_or(cur);
@@ -798,16 +895,42 @@ fn parse_svg_path_d(d: &str, out: &mut Curves) {
                 last_cubic_ctrl = None;
             }
             b'A' | b'a' => {
-                let Some((rx, i1)) = parse_svg_number_at(d, i) else { break };
-                let Some((ry, i2)) = parse_svg_number_at(d, i1) else { break };
-                let Some((x_rot, i3)) = parse_svg_number_at(d, i2) else { break };
-                let Some((large_arc, i4)) = parse_svg_number_at(d, i3) else { break };
-                let Some((sweep, i5)) = parse_svg_number_at(d, i4) else { break };
-                let Some((x, i6)) = parse_svg_number_at(d, i5) else { break };
-                let Some((y, i7)) = parse_svg_number_at(d, i6) else { break };
+                let Some((rx, i1)) = parse_svg_number_at(d, i) else {
+                    break;
+                };
+                let Some((ry, i2)) = parse_svg_number_at(d, i1) else {
+                    break;
+                };
+                let Some((x_rot, i3)) = parse_svg_number_at(d, i2) else {
+                    break;
+                };
+                let Some((large_arc, i4)) = parse_svg_number_at(d, i3) else {
+                    break;
+                };
+                let Some((sweep, i5)) = parse_svg_number_at(d, i4) else {
+                    break;
+                };
+                let Some((x, i6)) = parse_svg_number_at(d, i5) else {
+                    break;
+                };
+                let Some((y, i7)) = parse_svg_number_at(d, i6) else {
+                    break;
+                };
                 i = i7;
-                let p = if cmd == b'a' { cur + DVec2::new(x, y) } else { DVec2::new(x, y) };
-                out.svg_arc(cur, p, rx.abs(), ry.abs(), x_rot.to_radians(), large_arc != 0.0, sweep != 0.0);
+                let p = if cmd == b'a' {
+                    cur + DVec2::new(x, y)
+                } else {
+                    DVec2::new(x, y)
+                };
+                out.svg_arc(
+                    cur,
+                    p,
+                    rx.abs(),
+                    ry.abs(),
+                    x_rot.to_radians(),
+                    large_arc != 0.0,
+                    sweep != 0.0,
+                );
                 cur = p;
                 last_cubic_ctrl = None;
                 last_quad_ctrl = None;

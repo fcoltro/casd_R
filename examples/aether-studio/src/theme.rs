@@ -14,9 +14,11 @@ use crate::workbenches::LengthUnit;
 const THEME_PRESET_CTX_KEY: &str = "aether_studio_theme_preset";
 
 /// Embedded IBM Plex Sans Variable font (SIL Open Font License 1.1).
-const IBM_PLEX_SANS: &[u8] = include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Variable.ttf");
+const IBM_PLEX_SANS: &[u8] =
+    include_bytes!("../assets/fonts/ibm-plex-sans/IBMPlexSans-Variable.ttf");
 /// Embedded IBM Plex Mono Regular font (SIL Open Font License 1.1).
-const IBM_PLEX_MONO: &[u8] = include_bytes!("../assets/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf");
+const IBM_PLEX_MONO: &[u8] =
+    include_bytes!("../assets/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf");
 
 /// Installs IBM Plex Sans (Proportional) and IBM Plex Mono (Monospace) while preserving
 /// egui's built-in symbol/emoji fallbacks at the tail of each font family.
@@ -260,7 +262,9 @@ impl StudioTheme {
     }
 
     pub fn from_ctx(ctx: &egui::Context) -> Self {
-        if let Some(preset) = ctx.data(|d| d.get_temp::<ThemePreset>(egui::Id::unique(THEME_PRESET_CTX_KEY))) {
+        if let Some(preset) =
+            ctx.data(|d| d.get_temp::<ThemePreset>(egui::Id::unique(THEME_PRESET_CTX_KEY)))
+        {
             return Self::for_preset(preset);
         }
         let mode = if ctx.global_style().visuals.dark_mode {
@@ -318,7 +322,8 @@ impl StudioTheme {
         if self.mode == ThemeMode::Dark {
             return col;
         }
-        let lum = 0.299 * f32::from(col.r()) + 0.587 * f32::from(col.g()) + 0.114 * f32::from(col.b());
+        let lum =
+            0.299 * f32::from(col.r()) + 0.587 * f32::from(col.g()) + 0.114 * f32::from(col.b());
         if lum <= 118.0 {
             return col;
         }
@@ -337,11 +342,21 @@ pub fn apply_studio_preset(ctx: &egui::Context, preset: ThemePreset) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(THEME_PRESET_CTX_KEY), preset));
     let t = StudioTheme::for_preset(preset);
     let mut style = (*ctx.global_style()).clone();
-    style.text_styles.insert(TextStyle::Body, FontId::proportional(12.0));
-    style.text_styles.insert(TextStyle::Button, FontId::proportional(11.3));
-    style.text_styles.insert(TextStyle::Small, FontId::proportional(10.0));
-    style.text_styles.insert(TextStyle::Monospace, FontId::monospace(10.8));
-    style.text_styles.insert(TextStyle::Heading, FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::proportional(12.0));
+    style
+        .text_styles
+        .insert(TextStyle::Button, FontId::proportional(11.3));
+    style
+        .text_styles
+        .insert(TextStyle::Small, FontId::proportional(10.0));
+    style
+        .text_styles
+        .insert(TextStyle::Monospace, FontId::monospace(10.8));
+    style
+        .text_styles
+        .insert(TextStyle::Heading, FontId::proportional(13.0));
 
     style.spacing.item_spacing = egui::vec2(6.0, 5.0);
     style.spacing.button_padding = egui::vec2(8.0, 4.5);
@@ -408,7 +423,8 @@ pub fn apply_studio_preset(ctx: &egui::Context, preset: ThemePreset) {
         color: t.shadow_color,
     };
 
-    v.selection.bg_fill = Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 54);
+    v.selection.bg_fill =
+        Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 54);
     v.selection.stroke = Stroke::new(1.0, t.accent);
 
     style.visuals = v;
@@ -417,7 +433,10 @@ pub fn apply_studio_preset(ctx: &egui::Context, preset: ThemePreset) {
 
 /// Renders a crisp `1px` hairline horizontal divider inside a panel or card.
 pub fn hairline(ui: &mut egui::Ui, theme: &StudioTheme) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(8.0), 5.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(8.0), 5.0),
+        egui::Sense::hover(),
+    );
     let y = rect.center().y.round();
     ui.painter().line_segment(
         [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
@@ -447,15 +466,33 @@ pub fn card_header_band(
                 );
                 if let Some((tag, col)) = badge {
                     let ink = theme.readable_accent(col);
-                    let fill_alpha = if theme.mode == ThemeMode::Light { 24 } else { 30 };
+                    let fill_alpha = if theme.mode == ThemeMode::Light {
+                        24
+                    } else {
+                        30
+                    };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), fill_alpha))
-                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 115)))
+                            .fill(Color32::from_rgba_unmultiplied(
+                                ink.r(),
+                                ink.g(),
+                                ink.b(),
+                                fill_alpha,
+                            ))
+                            .stroke(Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 115),
+                            ))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(5, 1))
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new(tag).monospace().strong().size(9.4).color(ink));
+                                ui.label(
+                                    egui::RichText::new(tag)
+                                        .monospace()
+                                        .strong()
+                                        .size(9.4)
+                                        .color(ink),
+                                );
                             });
                     });
                 }
@@ -474,8 +511,16 @@ pub fn selection_banner(
     let mut clear_clicked = false;
     let ink = theme.readable_accent(accent);
     Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 24))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 118)))
+        .fill(Color32::from_rgba_unmultiplied(
+            ink.r(),
+            ink.g(),
+            ink.b(),
+            24,
+        ))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 118),
+        ))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
@@ -489,8 +534,16 @@ pub fn selection_banner(
                         .color(theme.text),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(ui, theme, CadIcon::Close, 18.0, Some(theme.muted), false, "Clear Selection (Esc)")
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        theme,
+                        CadIcon::Close,
+                        18.0,
+                        Some(theme.muted),
+                        false,
+                        "Clear Selection (Esc)",
+                    )
+                    .clicked()
                     {
                         clear_clicked = true;
                     }
@@ -535,21 +588,21 @@ pub fn rep_pill(ui: &mut egui::Ui, rep: RepInfo) {
 }
 
 /// Accent filled button helper with automatic readable foreground contrast.
-pub fn accent_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    bg: Color32,
-    fg: Color32,
-) -> egui::Response {
+pub fn accent_button(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32) -> egui::Response {
     let theme = StudioTheme::from_ctx(ui.ctx());
     let is_neutral = bg == theme.control_fill;
     let stroke_col = if is_neutral { theme.control_border } else { bg };
     let text_col = if is_neutral { theme.text } else { fg };
     ui.add(
-        egui::Button::new(egui::RichText::new(label).strong().size(11.0).color(text_col))
-            .fill(bg)
-            .stroke(Stroke::new(1.0, stroke_col))
-            .corner_radius(CornerRadius::same(6)),
+        egui::Button::new(
+            egui::RichText::new(label)
+                .strong()
+                .size(11.0)
+                .color(text_col),
+        )
+        .fill(bg)
+        .stroke(Stroke::new(1.0, stroke_col))
+        .corner_radius(CornerRadius::same(6)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -562,13 +615,21 @@ pub fn toggle_button(
     active: bool,
     active_bg: Color32,
 ) -> egui::Response {
-    let bg = if active { active_bg } else { theme.control_fill };
+    let bg = if active {
+        active_bg
+    } else {
+        theme.control_fill
+    };
     let fg = if active {
         StudioTheme::contrast_ink(active_bg)
     } else {
         theme.text
     };
-    let border = if active { active_bg } else { theme.control_border };
+    let border = if active {
+        active_bg
+    } else {
+        theme.control_border
+    };
     ui.add(
         egui::Button::new(egui::RichText::new(label).strong().size(10.8).color(fg))
             .fill(bg)
@@ -582,14 +643,23 @@ pub fn toggle_button(
 pub fn soft_button(ui: &mut egui::Ui, label: &str, accent: Color32) -> egui::Response {
     let theme = StudioTheme::from_ctx(ui.ctx());
     let ink = theme.readable_accent(accent);
-    let alpha = if theme.mode == ThemeMode::Light { 24 } else { 34 };
+    let alpha = if theme.mode == ThemeMode::Light {
+        24
+    } else {
+        34
+    };
     let bg = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), alpha);
     let border = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 128);
     ui.add(
-        egui::Button::new(egui::RichText::new(label).strong().size(10.8).color(theme.text))
-            .fill(bg)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(6)),
+        egui::Button::new(
+            egui::RichText::new(label)
+                .strong()
+                .size(10.8)
+                .color(theme.text),
+        )
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(6)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -608,7 +678,13 @@ pub fn section_header(ui: &mut egui::Ui, title: &str, right: Option<(&str, Color
         if let Some((tag, col)) = right {
             let ink = theme.readable_accent(col);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(tag).monospace().size(9.8).strong().color(ink));
+                ui.label(
+                    egui::RichText::new(tag)
+                        .monospace()
+                        .size(9.8)
+                        .strong()
+                        .color(ink),
+                );
             });
         }
     });
@@ -616,14 +692,22 @@ pub fn section_header(ui: &mut egui::Ui, title: &str, right: Option<(&str, Color
 
 /// Crisp `<kbd>` keyboard shortcut keycap pill for Command Palette, Help Modals, and hints.
 pub fn kbd_badge(ui: &mut egui::Ui, theme: &StudioTheme, keys: &str, accent: Option<Color32>) {
-    let fg = accent.map(|c| theme.readable_accent(c)).unwrap_or(theme.text);
+    let fg = accent
+        .map(|c| theme.readable_accent(c))
+        .unwrap_or(theme.text);
     Frame::NONE
         .fill(theme.control_fill)
         .stroke(Stroke::new(1.0, theme.control_border))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(keys).monospace().strong().size(9.6).color(fg));
+            ui.label(
+                egui::RichText::new(keys)
+                    .monospace()
+                    .strong()
+                    .size(9.6)
+                    .color(fg),
+            );
         });
 }
 

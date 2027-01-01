@@ -2,7 +2,7 @@
 
 use kernel_math::{DVec3, DVec4};
 
-use crate::fitting::h_proj;
+use crate::numeric::h_proj;
 use crate::surfaces::nurbs::NurbsSurface;
 use crate::traits::{GeomError, ParametricSurface};
 

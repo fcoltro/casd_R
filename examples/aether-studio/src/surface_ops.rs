@@ -1,8 +1,8 @@
 //! Surfaces from curves: lofts, sweeps, pipes and tapered extrusions.
 
 use kernel_geom::{
-    Axis3, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, TrimmedNurbsSurface, extrude_faces,
-    flat_face, loft_curves, sweep_one_rail,
+    Axis3, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, TrimmedNurbsSurface,
+    extrude_faces, flat_face, loft_curves, sweep_one_rail,
 };
 use kernel_math::DVec3;
 
@@ -23,7 +23,11 @@ fn with_ends(
     [first, last]: [&NurbsCurve; 2],
     [back, on]: [DVec3; 2],
 ) -> Result<Vec<TrimmedNurbsSurface>, String> {
-    let mut faces = if winding(&faces, on) < 0.0 { faces.iter().map(TrimmedNurbsSurface::reversed).collect() } else { faces };
+    let mut faces = if winding(&faces, on) < 0.0 {
+        faces.iter().map(TrimmedNurbsSurface::reversed).collect()
+    } else {
+        faces
+    };
     faces.push(flat_face(first, &[], back).map_err(failed)?);
     faces.push(flat_face(last, &[], on).map_err(failed)?);
     Ok(faces)
@@ -34,7 +38,10 @@ fn winding(faces: &[TrimmedNurbsSurface], way: DVec3) -> f64 {
     let points = |s: &NurbsSurface| -> Vec<(DVec3, DVec3)> {
         let (u, v) = (s.domain_u(), s.domain_v());
         let at = |k: u32| s.evaluate(u.0 + (u.1 - u.0) * (f64::from(k) + 0.5) / 8.0, v.0);
-        (0..8).map(at).filter_map(|e| Some((e.point, e.normal()? * e.du.length()))).collect()
+        (0..8)
+            .map(at)
+            .filter_map(|e| Some((e.point, e.normal()? * e.du.length())))
+            .collect()
     };
     let all: Vec<_> = faces.iter().flat_map(|f| points(&f.surface)).collect();
     let middle = all.iter().fold(DVec3::ZERO, |a, p| a + p.0) / all.len().max(1) as f64;
@@ -47,11 +54,17 @@ pub fn loft(curves: &[NurbsCurve], ends: bool) -> Result<Vec<TrimmedNurbsSurface
     let pieces: Vec<Vec<NurbsCurve>> = curves.iter().map(NurbsCurve::smooth_pieces).collect();
     let n = pieces[0].len();
     let rows: Vec<Vec<&NurbsCurve>> = if pieces.iter().all(|p| p.len() == n) {
-        (0..n).map(|k| pieces.iter().map(|p| &p[k]).collect()).collect()
+        (0..n)
+            .map(|k| pieces.iter().map(|p| &p[k]).collect())
+            .collect()
     } else {
         vec![curves.iter().collect()]
     };
-    let face = |row: &Vec<&NurbsCurve>| loft_curves(row, 3).map(TrimmedNurbsSurface::untrimmed).map_err(failed);
+    let face = |row: &Vec<&NurbsCurve>| {
+        loft_curves(row, 3)
+            .map(TrimmedNurbsSurface::untrimmed)
+            .map_err(failed)
+    };
     let faces = rows.iter().map(face).collect::<Result<Vec<_>, _>>()?;
     if !ends {
         return Ok(faces);
@@ -67,22 +80,35 @@ pub fn loft(curves: &[NurbsCurve], ends: bool) -> Result<Vec<TrimmedNurbsSurface
 
 /// A profile where its middle is the origin and its plane that of x and y.
 fn at_origin(profile: &NurbsCurve) -> Result<NurbsCurve, String> {
-    let frame = Axis3::from_origin_z(middle(profile), plane_normal(&profile.outline())).map_err(failed)?;
+    let frame =
+        Axis3::from_origin_z(middle(profile), plane_normal(&profile.outline())).map_err(failed)?;
     Ok(mapped(profile, |p| {
         let d = p - frame.origin;
-        DVec3::new(d.dot(frame.x_axis), d.dot(frame.y_axis), d.dot(frame.z_axis))
+        DVec3::new(
+            d.dot(frame.x_axis),
+            d.dot(frame.y_axis),
+            d.dot(frame.z_axis),
+        )
     }))
 }
 
 /// Takes a profile along a curve, one face for each of its smooth pieces.
 pub fn sweep(rail: &NurbsCurve, profile: &NurbsCurve) -> Result<Vec<TrimmedNurbsSurface>, String> {
     let pieces = at_origin(profile)?.smooth_pieces();
-    let face = |p| sweep_one_rail(rail, p, 24, 24).map(TrimmedNurbsSurface::untrimmed).map_err(failed);
+    let face = |p| {
+        sweep_one_rail(rail, p, 24, 24)
+            .map(TrimmedNurbsSurface::untrimmed)
+            .map_err(failed)
+    };
     pieces.iter().map(face).collect()
 }
 
 /// A round tube along a curve. With `ends` the ends of an open one are closed.
-pub fn pipe(rail: &NurbsCurve, radius: f64, ends: bool) -> Result<Vec<TrimmedNurbsSurface>, String> {
+pub fn pipe(
+    rail: &NurbsCurve,
+    radius: f64,
+    ends: bool,
+) -> Result<Vec<TrimmedNurbsSurface>, String> {
     let circle = NurbsCurve::circle(Axis3::world(DVec3::ZERO), radius).map_err(failed)?;
     let tube = sweep_one_rail(rail, &circle, 24, 24).map_err(failed)?;
     if !ends || is_closed(rail) {
@@ -90,25 +116,40 @@ pub fn pipe(rail: &NurbsCurve, radius: f64, ends: bool) -> Result<Vec<TrimmedNur
     }
     let (v0, v1) = tube.domain_v();
     let rims = [v0, v1].map(|v| tube.extract_iso_v(v));
-    let [Ok(first), Ok(last)] = rims else { return Err("The ends of the pipe have no outline".into()) };
+    let [Ok(first), Ok(last)] = rims else {
+        return Err("The ends of the pipe have no outline".into());
+    };
     let (t0, t1) = rail.domain();
     let ways = [-rail.evaluate(t0).d1, rail.evaluate(t1).d1];
-    with_ends(vec![TrimmedNurbsSurface::untrimmed(tube)], [&first, &last], ways)
+    with_ends(
+        vec![TrimmedNurbsSurface::untrimmed(tube)],
+        [&first, &last],
+        ways,
+    )
 }
 
 /// Pulls a curve straight up into faces that lean inwards by an angle, if it is closed.
-pub fn extrude(curve: &NurbsCurve, way: DVec3, lean: f64, ends: bool) -> Result<Vec<TrimmedNurbsSurface>, String> {
+pub fn extrude(
+    curve: &NurbsCurve,
+    way: DVec3,
+    lean: f64,
+    ends: bool,
+) -> Result<Vec<TrimmedNurbsSurface>, String> {
     if lean.abs() < 1e-9 {
         return extrude_faces(curve, way, ends).map_err(failed);
     }
     let steps = OffsetSteps::of(curve, -way.length() * lean.tan())?;
     if steps.corners.iter().any(|c| !c.is_empty()) {
-        return Err("The draft angle needs a curve whose corners lie between straight lines".into());
+        return Err(
+            "The draft angle needs a curve whose corners lie between straight lines".into(),
+        );
     }
     let up = |c: &NurbsCurve| mapped(c, |p| p + way);
     let mut faces = Vec::new();
     for (low, high) in steps.from.iter().zip(&steps.parts) {
-        faces.push(TrimmedNurbsSurface::untrimmed(loft_curves(&[low, &up(high)], 1).map_err(failed)?));
+        faces.push(TrimmedNurbsSurface::untrimmed(
+            loft_curves(&[low, &up(high)], 1).map_err(failed)?,
+        ));
     }
     if !(ends && is_closed(curve)) {
         return Ok(faces);
@@ -137,8 +178,14 @@ mod tests {
     fn closed_lofts_pipes_and_leaning_boxes_look_outwards() {
         let square = NurbsCurve::rectangle(Axis3::world(DVec3::ZERO), 4.0, 2.0, 0.0).unwrap();
         let near = |a: f64, b: f64| assert!((a - b).abs() < 0.02 * b, "{a} {b}");
-        near(volume(extrude(&square, DVec3::Z * 3.0, 0.0, true).unwrap()), 24.0);
-        near(volume(extrude(&square, DVec3::Z * -3.0, 0.0, true).unwrap()), 24.0);
+        near(
+            volume(extrude(&square, DVec3::Z * 3.0, 0.0, true).unwrap()),
+            24.0,
+        );
+        near(
+            volume(extrude(&square, DVec3::Z * -3.0, 0.0, true).unwrap()),
+            24.0,
+        );
         let top = (4.0 - 2.0 * 0.5) * (2.0 - 2.0 * 0.5);
         let frustum = (8.0 + top + (8.0_f64 * top + 0.0).sqrt()) / 3.0;
         let lean = volume(extrude(&square, DVec3::Z, 0.5_f64.atan(), true).unwrap());
@@ -146,16 +193,25 @@ mod tests {
         // Also outwards, where the corners move away from each other.
         let wide = volume(extrude(&square, DVec3::Z, -(0.5_f64.atan()), true).unwrap());
         let top = 5.0 * 3.0;
-        assert!((wide - (8.0 + top + (8.0_f64 * top).sqrt()) / 3.0).abs() < 0.1, "{wide}");
+        assert!(
+            (wide - (8.0 + top + (8.0_f64 * top).sqrt()) / 3.0).abs() < 0.1,
+            "{wide}"
+        );
         // A slot has lines and arcs without corners between them.
         let slot = NurbsCurve::rectangle(Axis3::world(DVec3::ZERO), 4.0, 2.0, 1.0).unwrap();
         let faces = extrude(&slot, DVec3::Z, 0.5_f64.atan(), true).unwrap();
         for f in &faces[..4] {
             let (u, v) = (f.surface.domain_u(), f.surface.domain_v());
             for k in 0..=20 {
-                let p = f.surface.evaluate(u.0 + (u.1 - u.0) * f64::from(k) / 20.0, v.1).point;
+                let p = f
+                    .surface
+                    .evaluate(u.0 + (u.1 - u.0) * f64::from(k) / 20.0, v.1)
+                    .point;
                 let from = (p.x - p.x.clamp(-1.0, 1.0)).hypot(p.y);
-                assert!((from - 0.5).abs() < 1e-9 && (p.z - 1.0).abs() < 1e-9, "{p:?}");
+                assert!(
+                    (from - 0.5).abs() < 1e-9 && (p.z - 1.0).abs() < 1e-9,
+                    "{p:?}"
+                );
             }
         }
         volume(faces);
@@ -164,6 +220,9 @@ mod tests {
             near(volume(loft(&c, true).unwrap()), std::f64::consts::TAU);
         }
         let rail = NurbsCurve::line(DVec3::new(1.0, 0.0, 0.0), DVec3::new(1.0, 5.0, 0.0)).unwrap();
-        near(volume(pipe(&rail, 0.5, true).unwrap()), 0.25 * 5.0 * std::f64::consts::PI);
+        near(
+            volume(pipe(&rail, 0.5, true).unwrap()),
+            0.25 * 5.0 * std::f64::consts::PI,
+        );
     }
 }

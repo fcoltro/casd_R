@@ -14,7 +14,9 @@ use crate::camera::Camera;
 use crate::document::StudioDoc;
 use crate::project_io::{NamedCameraView, decode_project, encode_project};
 use crate::ribbon::RibbonTab;
-use crate::theme::{ORANGE, RED, StudioTheme, ThemeMode, ThemePreset, accent_button, card_header_band};
+use crate::theme::{
+    ORANGE, RED, StudioTheme, ThemeMode, ThemePreset, accent_button, card_header_band,
+};
 use crate::widgets::NavWidgetMode;
 use crate::workbenches::{EngineeringState, LengthUnit};
 
@@ -203,13 +205,16 @@ impl StudioApp {
                         active: true,
                     })
                 } else {
-                    self.bg_tabs.iter().find(|t| t.id == id).map(|t| TabSummary {
-                        id: t.id,
-                        title: t.title.clone(),
-                        dirty: t.doc.undo_depth() > 0,
-                        body_count: t.doc.bodies.len(),
-                        active: false,
-                    })
+                    self.bg_tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| TabSummary {
+                            id: t.id,
+                            title: t.title.clone(),
+                            dirty: t.doc.undo_depth() > 0,
+                            body_count: t.doc.bodies.len(),
+                            active: false,
+                        })
                 }
             })
             .collect()
@@ -463,7 +468,10 @@ impl StudioApp {
             let bytes = encode_project(&self.doc, &self.cam, &self.named_views, &self.eng);
             match std::fs::write(&path_str, &bytes) {
                 Ok(()) => {
-                    let short = Path::new(&path_str).file_name().and_then(|s| s.to_str()).unwrap_or(&path_str);
+                    let short = Path::new(&path_str)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&path_str);
                     let text = format!("Saved '{short}' ({} KB)", bytes.len().div_ceil(1024));
                     self.prefs.record_recent(&path_str);
                     self.persist_prefs();
@@ -484,7 +492,11 @@ impl StudioApp {
             "{}.aetherproj",
             self.active_tab_title
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                })
                 .collect::<String>()
         );
         if let Some(path) = rfd::FileDialog::new()
@@ -502,7 +514,11 @@ impl StudioApp {
                     self.prefs.record_recent(&p_str);
                     self.persist_prefs();
                     self.set_toast(
-                        format!("Saved project '{}' ({} KB)", path.display(), bytes.len().div_ceil(1024)),
+                        format!(
+                            "Saved project '{}' ({} KB)",
+                            path.display(),
+                            bytes.len().div_ceil(1024)
+                        ),
                         false,
                     );
                 }
@@ -526,7 +542,8 @@ impl StudioApp {
     pub fn load_project_bytes(&mut self, title: &str, bytes: &[u8]) -> Result<String, String> {
         let proj = decode_project(bytes)?;
         let (n_bodies, n_steps) = (proj.bodies.len(), proj.features.len());
-        self.doc.load_project(proj.bodies, proj.seed, proj.features, proj.rollback_limit);
+        self.doc
+            .load_project(proj.bodies, proj.seed, proj.features, proj.rollback_limit);
         let view = proj.view;
         (self.cam.yaw, self.cam.pitch, self.cam.dist) = (view.yaw, view.pitch, view.dist);
         (self.cam.target, self.cam.ortho) = (view.target, view.ortho);
@@ -538,7 +555,9 @@ impl StudioApp {
         self.clear_selection();
         self.measure.clear_all();
         self.sync_doc_changed();
-        Ok(format!("Opened project '{title}' ({n_bodies} objects, {n_steps} steps)"))
+        Ok(format!(
+            "Opened project '{title}' ({n_bodies} objects, {n_steps} steps)"
+        ))
     }
 
     /// Imports any supported CAD/Mesh/Project file by path (used by Drag-and-Drop & Recent Files).
@@ -611,9 +630,8 @@ impl StudioApp {
 
     /// Processes OS drag-and-drop CAD/Mesh file drops onto the viewport & renders a sleek drop overlay.
     pub fn handle_file_drops(&mut self, ctx: &egui::Context) {
-        let (hovering, dropped) = ctx.input(|i| {
-            (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone())
-        });
+        let (hovering, dropped) =
+            ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()));
         if hovering {
             let theme: StudioTheme = self.theme();
             let screen = ctx.content_rect();

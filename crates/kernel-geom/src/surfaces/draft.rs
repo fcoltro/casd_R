@@ -3,7 +3,8 @@
 use kernel_math::DVec3;
 
 use crate::curves::nurbs::NurbsCurve;
-use crate::fitting::{Collocation, bezier_knots, h_proj, ls_fit_locked};
+use crate::fitting::{Collocation, ls_fit_locked};
+use crate::numeric::{bezier_knots, h_proj};
 use crate::surfaces::bezier::EdgeSide;
 use crate::surfaces::curvature::{no_normal, robust_normal};
 use crate::surfaces::nurbs::NurbsSurface;

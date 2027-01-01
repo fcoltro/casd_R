@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use kernel_class_a::measure_surface_seam;
 use kernel_diag::{ZebraConfig, tessellate_surface};
 use kernel_geom::{
-    BezierCurve, BezierSurface, EdgeSide, GeomError, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface,
-    TrimmedNurbsSurface, constrained_delaunay_2d, principal_curvatures,
+    BezierCurve, BezierSurface, EdgeSide, GeomError, NurbsCurve, NurbsSurface, ParametricCurve,
+    ParametricSurface, TrimmedNurbsSurface, constrained_delaunay_2d, principal_curvatures,
 };
 use kernel_math::{DVec2, DVec3, DVec4};
 use kernel_mesh::compute_mass_properties;
@@ -160,12 +160,21 @@ impl BodyKind {
     }
 
     pub fn surfaces(surfaces: Vec<NurbsSurface>) -> Self {
-        Self::Surfaces { faces: surfaces.into_iter().map(TrimmedNurbsSurface::untrimmed).collect() }
+        Self::Surfaces {
+            faces: surfaces
+                .into_iter()
+                .map(TrimmedNurbsSurface::untrimmed)
+                .collect(),
+        }
     }
 
     /// The NURBS faces it has, none for curves and meshes.
     pub fn faces(&self) -> Vec<TrimmedNurbsSurface> {
-        let whole = |p: &[BezierSurface]| p.iter().map(|p| TrimmedNurbsSurface::untrimmed(p.to_nurbs())).collect();
+        let whole = |p: &[BezierSurface]| {
+            p.iter()
+                .map(|p| TrimmedNurbsSurface::untrimmed(p.to_nurbs()))
+                .collect()
+        };
         match self {
             Self::Surfaces { faces } => faces.clone(),
             Self::BezierGroup { patches, .. } => whole(patches),
@@ -178,14 +187,26 @@ impl BodyKind {
             Self::Curve3D { closed, .. } => RepInfo {
                 pill: if *closed { "CLOSED CURVE" } else { "CURVE" },
                 category: "curve",
-                title: if *closed { "Closed NURBS curve" } else { "NURBS curve" },
+                title: if *closed {
+                    "Closed NURBS curve"
+                } else {
+                    "NURBS curve"
+                },
                 ops: "Extrude, revolve, pipe, loft, sweep, offset, edit control points",
                 rgb: [0.16, 0.86, 0.90],
             },
             Self::Surfaces { faces } => RepInfo {
-                pill: if faces.len() == 1 { "SURFACE" } else { "JOINED" },
+                pill: if faces.len() == 1 {
+                    "SURFACE"
+                } else {
+                    "JOINED"
+                },
                 category: "nurbs",
-                title: if faces.len() == 1 { "NURBS surface" } else { "Joined NURBS surfaces" },
+                title: if faces.len() == 1 {
+                    "NURBS surface"
+                } else {
+                    "Joined NURBS surfaces"
+                },
                 ops: "Fillet, blend, thicken, join, edit control points",
                 rgb: [0.65, 0.55, 0.98],
             },
@@ -241,12 +262,23 @@ impl BodyKind {
                 }
             }
             Self::BezierGroup { patches, .. } => patches.iter_mut().for_each(patch),
-            Self::MultiSided { patch: p, .. } => *p = transform_multisided_patch(p, map.point, map.vector),
-            Self::PolygonMesh { positions, normals, triangles, .. } => {
+            Self::MultiSided { patch: p, .. } => {
+                *p = transform_multisided_patch(p, map.point, map.vector)
+            }
+            Self::PolygonMesh {
+                positions,
+                normals,
+                triangles,
+                ..
+            } => {
                 positions.iter_mut().for_each(|p| *p = point(*p));
                 for n in normals {
                     let to = (map.normal)(*n);
-                    *n = if to.length_squared() > 0.0 { to.normalize() } else { *n };
+                    *n = if to.length_squared() > 0.0 {
+                        to.normalize()
+                    } else {
+                        *n
+                    };
                 }
                 if map.mirrors {
                     triangles.iter_mut().for_each(|t| t.swap(1, 2));
@@ -256,12 +288,22 @@ impl BodyKind {
     }
 
     pub(crate) fn translate(&mut self, by: DVec3) {
-        self.apply(&Map { point: &|p| p + by, vector: &|v| v, normal: &|n| n, mirrors: false });
+        self.apply(&Map {
+            point: &|p| p + by,
+            vector: &|v| v,
+            normal: &|n| n,
+            mirrors: false,
+        });
     }
 
     pub(crate) fn rotate(&mut self, pivot: DVec3, axis: DVec3, angle: f64) {
         let turn = |v| rotated(v, axis, angle);
-        self.apply(&Map { point: &|p| pivot + turn(p - pivot), vector: &turn, normal: &turn, mirrors: false });
+        self.apply(&Map {
+            point: &|p| pivot + turn(p - pivot),
+            vector: &turn,
+            normal: &turn,
+            mirrors: false,
+        });
     }
 
     pub(crate) fn scale(&mut self, pivot: DVec3, f: DVec3) {
@@ -275,7 +317,12 @@ impl BodyKind {
 
     pub(crate) fn mirror(&mut self, origin: DVec3, n: DVec3) {
         let flip = |v| reflected(v, n);
-        self.apply(&Map { point: &|p| origin + flip(p - origin), vector: &flip, normal: &flip, mirrors: true });
+        self.apply(&Map {
+            point: &|p| origin + flip(p - origin),
+            vector: &flip,
+            normal: &flip,
+            mirrors: true,
+        });
     }
 
     /// Moves a control point, counted through all surfaces.
@@ -335,7 +382,12 @@ fn corners(surface: &NurbsSurface, uv: &[DVec2], points: &[DVec3]) -> Vec<usize>
     let on = |k: usize| {
         let p = uv[k];
         let near = |x: f64, at: f64, d: (f64, f64)| (x - at).abs() <= 1e-9 * (d.1 - d.0);
-        [near(p.x, us.0, us), near(p.x, us.1, us), near(p.y, vs.0, vs), near(p.y, vs.1, vs)]
+        [
+            near(p.x, us.0, us),
+            near(p.x, us.1, us),
+            near(p.y, vs.0, vs),
+            near(p.y, vs.1, vs),
+        ]
     };
     (0..n)
         .filter(|&k| {
@@ -365,7 +417,13 @@ impl FaceEdge {
     fn new(side: Option<EdgeSide>, uv: Vec<DVec2>, points: Vec<DVec3>) -> Self {
         let length = points.windows(2).map(|w| (w[1] - w[0]).length()).sum();
         let middle = half_way(&points, length);
-        Self { side, uv, points, length, middle }
+        Self {
+            side,
+            uv,
+            points,
+            length,
+            middle,
+        }
     }
 
     /// Whether both are the same line in space, in any direction.
@@ -377,16 +435,30 @@ impl FaceEdge {
         // Lines without ends may start at different points.
         let round = same(a, b) && same(c, d);
         let apart = || {
-            let on = |p: DVec3| o.points.windows(2).map(|w| to_line(p, w[0], w[1])).fold(f64::INFINITY, f64::min);
-            self.points.iter().step_by(1 + self.points.len() / 8).map(|p| on(*p)).fold(0.0, f64::max)
+            let on = |p: DVec3| {
+                o.points
+                    .windows(2)
+                    .map(|w| to_line(p, w[0], w[1]))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            self.points
+                .iter()
+                .step_by(1 + self.points.len() / 8)
+                .map(|p| on(*p))
+                .fold(0.0, f64::max)
         };
-        (self.length - o.length).abs() < near && (ends && same(self.middle, o.middle) || round && apart() < near)
+        (self.length - o.length).abs() < near
+            && (ends && same(self.middle, o.middle) || round && apart() < near)
     }
 }
 
 fn to_line(p: DVec3, a: DVec3, b: DVec3) -> f64 {
     let d = b - a;
-    let t = if d.length_squared() > 0.0 { ((p - a).dot(d) / d.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+    let t = if d.length_squared() > 0.0 {
+        ((p - a).dot(d) / d.length_squared()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     (a + d * t - p).length()
 }
 
@@ -427,7 +499,9 @@ fn all_face_edges(face: &TrimmedNurbsSurface, tolerance: f64) -> Vec<FaceEdge> {
                     EdgeSide::V0 => s.evaluate(t, v0).point,
                     EdgeSide::V1 => s.evaluate(t, v1).point,
                 };
-                let mut stops: Vec<f64> = (0..=12).map(|k| d.0 + (d.1 - d.0) * f64::from(k) / 12.0).collect();
+                let mut stops: Vec<f64> = (0..=12)
+                    .map(|k| d.0 + (d.1 - d.0) * f64::from(k) / 12.0)
+                    .collect();
                 stops.extend(along.iter().copied().filter(|k| *k > d.0 && *k < d.1));
                 stops.sort_by(f64::total_cmp);
                 stops.dedup_by(|a, b| (*a - *b).abs() < 1e-9 * (d.1 - d.0));
@@ -475,7 +549,10 @@ fn all_face_edges(face: &TrimmedNurbsSurface, tolerance: f64) -> Vec<FaceEdge> {
 
 /// A point near the middle of a face, and the normal there.
 fn middle_of(face: &TrimmedNurbsSurface, uv: &[DVec2], triangles: &[[u32; 3]]) -> (DVec3, DVec3) {
-    let (lo, hi) = face.outer_loop.uv_bounds().unwrap_or((DVec2::ZERO, DVec2::ZERO));
+    let (lo, hi) = face
+        .outer_loop
+        .uv_bounds()
+        .unwrap_or((DVec2::ZERO, DVec2::ZERO));
     let mut at = (lo + hi) * 0.5;
     if !face.contains_uv(at.x, at.y) {
         let of = |t: &[u32; 3]| t.map(|i| uv[i as usize]);
@@ -510,7 +587,9 @@ fn is_flat(s: &NurbsSurface) -> bool {
         (h.truncate() / h.w, h.w)
     };
     let (a, b, c, d) = (p(0, 0), p(1, 0), p(0, 1), p(1, 1));
-    let even = [b, c, d].iter().all(|q| (q.1 - a.1).abs() < 1e-12 * a.1.abs());
+    let even = [b, c, d]
+        .iter()
+        .all(|q| (q.1 - a.1).abs() < 1e-12 * a.1.abs());
     even && (a.0 + d.0 - b.0 - c.0).length() < 1e-9 * (d.0 - a.0).length()
 }
 
@@ -520,7 +599,10 @@ fn faces_cache(faces: &[TrimmedNurbsSurface]) -> DisplayCache {
         let s = &f.surface;
         let first = c.positions.len() as u32;
         let flat = is_flat(s);
-        let (nu, nv) = (steps(s.deg_u(), s.nu(), flat), steps(s.deg_v(), s.nv(), flat));
+        let (nu, nv) = (
+            steps(s.deg_u(), s.nu(), flat),
+            steps(s.deg_v(), s.nv(), flat),
+        );
         let (uv, triangles): (Vec<DVec2>, Vec<[u32; 3]>) = if f.is_whole() {
             let m = tessellate_surface(s, nu, nv, ZebraConfig::default());
             for v in &m.vertices {
@@ -532,17 +614,29 @@ fn faces_cache(faces: &[TrimmedNurbsSurface]) -> DisplayCache {
         } else {
             let m = f.tessellate(nu.min(28), nv.min(28));
             for p in &m.uv {
-                let k = if flat { None } else { principal_curvatures(&s.evaluate(p.x, p.y)) };
-                c.curvatures_kh.push(k.map_or((0.0, 0.0), |(a, b)| ((a * b) as f32, (0.5 * (a + b)) as f32)));
+                let k = if flat {
+                    None
+                } else {
+                    principal_curvatures(&s.evaluate(p.x, p.y))
+                };
+                c.curvatures_kh.push(k.map_or((0.0, 0.0), |(a, b)| {
+                    ((a * b) as f32, (0.5 * (a + b)) as f32)
+                }));
             }
             c.positions.extend(m.positions);
             c.normals.extend(m.normals);
             (m.uv, m.triangles)
         };
         let (centroid, normal) = middle_of(f, &uv, &triangles);
-        c.triangles.extend(triangles.iter().map(|t| t.map(|i| i + first)));
+        c.triangles
+            .extend(triangles.iter().map(|t| t.map(|i| i + first)));
         c.tri_face_idx.resize(c.triangles.len(), index as i32);
-        c.faces_meta.push(FaceMeta { face_index: index, normal, centroid, boundary_segments: Vec::new() });
+        c.faces_meta.push(FaceMeta {
+            face_index: index,
+            normal,
+            centroid,
+            boundary_segments: Vec::new(),
+        });
         let (points, lines) = control_net(s);
         c.cv_points.extend(points);
         c.cage_lines.extend(lines);
@@ -560,11 +654,14 @@ fn faces_cache(faces: &[TrimmedNurbsSurface]) -> DisplayCache {
     ];
     if let [f] = faces {
         let s = &f.surface;
-        c.metrics.push(("Degree".into(), format!("{} × {}", s.deg_u(), s.deg_v())));
-        c.metrics.push(("Control points".into(), format!("{} × {}", s.nu(), s.nv())));
+        c.metrics
+            .push(("Degree".into(), format!("{} × {}", s.deg_u(), s.deg_v())));
+        c.metrics
+            .push(("Control points".into(), format!("{} × {}", s.nu(), s.nv())));
     }
     if c.closed {
-        c.metrics.push(("Volume".into(), format!("{:.3}", mass.volume.abs())));
+        c.metrics
+            .push(("Volume".into(), format!("{:.3}", mass.volume.abs())));
     }
     c
 }
@@ -601,14 +698,23 @@ fn add_edges(c: &mut DisplayCache, faces: &[TrimmedNurbsSurface]) {
             count.push(1);
             c.edge_lines.extend(lines);
             let (points, length) = (e.points.clone(), e.length);
-            c.edges_meta.push(EdgeMeta { edge_index, face_index: index, side: e.side, points, length });
+            c.edges_meta.push(EdgeMeta {
+                edge_index,
+                face_index: index,
+                side: e.side,
+                points,
+                length,
+            });
         }
     }
     c.closed = !faces.is_empty() && count.iter().all(|n| *n == 2);
 }
 
 /// The curve along an edge: exact for a side of a surface, or else through its points.
-pub(crate) fn edge_curve(faces: &[TrimmedNurbsSurface], edge: &EdgeMeta) -> Result<NurbsCurve, GeomError> {
+pub(crate) fn edge_curve(
+    faces: &[TrimmedNurbsSurface],
+    edge: &EdgeMeta,
+) -> Result<NurbsCurve, GeomError> {
     if let (Some(side), Some(f)) = (edge.side, faces.get(edge.face_index)) {
         let s = &f.surface;
         return match side {
@@ -618,7 +724,8 @@ pub(crate) fn edge_curve(faces: &[TrimmedNurbsSurface], edge: &EdgeMeta) -> Resu
             EdgeSide::V1 => s.extract_iso_v(s.domain_v().1),
         };
     }
-    let straight = edge.points.len() < 3 || (edge.length - (edge.end() - edge.start()).length()).abs() < 1e-9 * edge.length;
+    let straight = edge.points.len() < 3
+        || (edge.length - (edge.end() - edge.start()).length()).abs() < 1e-9 * edge.length;
     if straight {
         return NurbsCurve::line(edge.start(), edge.end());
     }
@@ -642,20 +749,34 @@ pub(crate) fn build_display_cache(kind: &BodyKind) -> DisplayCache {
     match kind {
         BodyKind::Curve3D { curve, closed } => build_curve_cache(curve, *closed),
         BodyKind::Surfaces { faces } => faces_cache(faces),
-        BodyKind::BezierGroup { patches, continuity } => {
+        BodyKind::BezierGroup {
+            patches,
+            continuity,
+        } => {
             let mut c = faces_cache(&kind.faces());
             c.metrics.push(("Continuity".into(), continuity.clone()));
             if let [a, b, ..] = patches.as_slice() {
                 let rep = measure_surface_seam(a, EdgeSide::U1, b, EdgeSide::U0, false, 36);
-                c.metrics.push(("G1 Angle".into(), format!("{:.2e}°", rep.max_normal_angle_deg)));
-                c.metrics.push(("G2 Curv Δ".into(), format!("{:.2e}", rep.max_cross_curvature_diff)));
+                c.metrics.push((
+                    "G1 Angle".into(),
+                    format!("{:.2e}°", rep.max_normal_angle_deg),
+                ));
+                c.metrics.push((
+                    "G2 Curv Δ".into(),
+                    format!("{:.2e}", rep.max_cross_curvature_diff),
+                ));
             }
             c
         }
-        BodyKind::MultiSided { patch, continuity, .. } => build_multisided_cache(patch, continuity),
-        BodyKind::PolygonMesh { positions, normals, triangles, source } => {
-            build_polygon_mesh_cache(positions, normals, triangles, source)
-        }
+        BodyKind::MultiSided {
+            patch, continuity, ..
+        } => build_multisided_cache(patch, continuity),
+        BodyKind::PolygonMesh {
+            positions,
+            normals,
+            triangles,
+            source,
+        } => build_polygon_mesh_cache(positions, normals, triangles, source),
     }
 }
 
@@ -752,7 +873,9 @@ fn compute_aabb(pts: &[DVec3]) -> (DVec3, DVec3) {
 
 fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
     let (t0, t1) = curve.domain();
-    let coarse: Vec<f64> = (0..=96).map(|k| t0 + (t1 - t0) * (f64::from(k) / 96.0)).collect();
+    let coarse: Vec<f64> = (0..=96)
+        .map(|k| t0 + (t1 - t0) * (f64::from(k) / 96.0))
+        .collect();
     // The knots are where a curve can have corners.
     let mut stops = coarse.clone();
     stops.extend(curve.knots().iter().copied().filter(|k| *k > t0 && *k < t1));
@@ -783,22 +906,44 @@ fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
     compute_curve_combs(curve, diag * 0.22, &mut comb_lines);
 
     // If closed planar loop, tessellate a translucent clickable region mesh!
-    let (mut positions, mut normals, mut triangles): (Vec<DVec3>, Vec<DVec3>, Vec<[u32; 3]>) = Default::default();
+    let (mut positions, mut normals, mut triangles): (Vec<DVec3>, Vec<DVec3>, Vec<[u32; 3]>) =
+        Default::default();
     if closed && let Some((origin, normal)) = curve.plane() {
         // Seen from above, if the curve lies flat.
         let normal = if normal.z < -0.5 { -normal } else { normal };
-        let x = if normal.x.abs() < 0.9 { DVec3::X } else { DVec3::Y }.cross(normal).normalize();
+        let x = if normal.x.abs() < 0.9 {
+            DVec3::X
+        } else {
+            DVec3::Y
+        }
+        .cross(normal)
+        .normalize();
         let y = normal.cross(x);
-        let flat: Vec<DVec2> = curve.outline().iter().map(|p| DVec2::new((*p - origin).dot(x), (*p - origin).dot(y))).collect();
+        let flat: Vec<DVec2> = curve
+            .outline()
+            .iter()
+            .map(|p| DVec2::new((*p - origin).dot(x), (*p - origin).dot(y)))
+            .collect();
         let mesh = constrained_delaunay_2d(&flat, &[], &[], 0.0);
-        positions = mesh.vertices.iter().map(|p| origin + x * p.x + y * p.y).collect();
+        positions = mesh
+            .vertices
+            .iter()
+            .map(|p| origin + x * p.x + y * p.y)
+            .collect();
         normals = vec![normal; positions.len()];
         triangles = mesh.triangles.iter().map(|t| t.map(|i| i as u32)).collect();
     }
     let curvatures_kh = vec![(0.0, 0.0); positions.len()];
     let tri_face_idx = vec![-1; triangles.len()];
     let metrics = vec![
-        ("Curve Type".into(), if closed { "Closed Region".into() } else { "Open 3D NURBS".into() }),
+        (
+            "Curve Type".into(),
+            if closed {
+                "Closed Region".into()
+            } else {
+                "Open 3D NURBS".into()
+            },
+        ),
         ("Degree".into(), format!("Deg-{}", curve.degree())),
         ("Control Pts".into(), format!("{} CVs", cv_points.len())),
         ("Arc Length".into(), format!("{length:.3}")),
@@ -829,7 +974,10 @@ pub const MULTI_SIDED_RINGS: usize = 40;
 fn build_multisided_cache(patch: &MultiSidedPatch, continuity: &str) -> DisplayCache {
     let mut c = faces_cache(&[]);
     let mesh = tessellate_multi_sided(patch, MULTI_SIDED_RINGS);
-    debug_assert_eq!(mesh.triangles.len(), patch.ribbons().len() * MULTI_SIDED_RINGS.pow(2));
+    debug_assert_eq!(
+        mesh.triangles.len(),
+        patch.ribbons().len() * MULTI_SIDED_RINGS.pow(2)
+    );
     let n_verts = mesh.positions.len();
     // Estimate per-vertex Gaussian & Mean curvature via local neighbor quadratic Weingarten shape approximation
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
@@ -877,14 +1025,21 @@ fn build_multisided_cache(patch: &MultiSidedPatch, continuity: &str) -> DisplayC
     c.cv_points = vec![patch.center_point];
     c.cage_lines.clear();
     for r in patch.ribbons() {
-        let points: Vec<DVec3> = (0..=20).map(|k| r.position.evaluate(f64::from(k) / 20.0).point).collect();
+        let points: Vec<DVec3> = (0..=20)
+            .map(|k| r.position.evaluate(f64::from(k) / 20.0).point)
+            .collect();
         c.edge_lines.extend(points.windows(2).map(|w| [w[0], w[1]]));
-        c.cage_lines.push([patch.center_point, r.position.evaluate(0.5).point]);
+        c.cage_lines
+            .push([patch.center_point, r.position.evaluate(0.5).point]);
     }
     (c.aabb_min, c.aabb_max) = compute_aabb(&c.positions);
     let size = (c.aabb_max - c.aabb_min).length().max(1.0);
     for r in patch.ribbons() {
-        compute_curve_combs(&NurbsCurve::from_bezier(&r.position), size * 0.14, &mut c.comb_lines);
+        compute_curve_combs(
+            &NurbsCurve::from_bezier(&r.position),
+            size * 0.14,
+            &mut c.comb_lines,
+        );
     }
     c.closed = false;
     c.metrics = vec![
@@ -935,7 +1090,11 @@ fn compute_curve_combs<C: ParametricCurve>(curve: &C, max_height: f64, out: &mut
 }
 
 /// Computes Auto-Scale 3D normal-curvature combs along `u=0, 0.5, 1` and `v=0, 0.5, 1` isoparametric curves.
-fn compute_surface_combs<S: ParametricSurface>(surf: &S, max_height: f64, out: &mut Vec<[DVec3; 2]>) {
+fn compute_surface_combs<S: ParametricSurface>(
+    surf: &S,
+    max_height: f64,
+    out: &mut Vec<[DVec3; 2]>,
+) {
     let (u0, u1) = surf.domain_u();
     let (v0, v1) = surf.domain_v();
     let steps = 28usize;
@@ -989,7 +1148,11 @@ fn compute_surface_combs<S: ParametricSurface>(surf: &S, max_height: f64, out: &
 
 /// Control points of a surface, and the lines between them.
 fn control_net(s: &NurbsSurface) -> (Vec<DVec3>, Vec<[DVec3; 2]>) {
-    let points: Vec<DVec3> = s.control_points_hom().iter().map(|h| h.truncate() / h.w).collect();
+    let points: Vec<DVec3> = s
+        .control_points_hom()
+        .iter()
+        .map(|h| h.truncate() / h.w)
+        .collect();
     let mut lines = Vec::new();
     for i in 0..s.nu() {
         for j in 0..s.nv() {
@@ -1014,7 +1177,12 @@ fn transform_multisided_patch(
         .ribbons()
         .iter()
         .map(|r| {
-            let pos_pts: Vec<DVec3> = r.position.control_points().iter().map(|&p| f_pt(p)).collect();
+            let pos_pts: Vec<DVec3> = r
+                .position
+                .control_points()
+                .iter()
+                .map(|&p| f_pt(p))
+                .collect();
             let pos = BezierCurve::new(pos_pts).expect("transformed ribbon pos");
             let d1 = r.cross_d1.as_ref().map(|c| {
                 let pts: Vec<DVec3> = c.control_points().iter().map(|&v| f_vec(v)).collect();

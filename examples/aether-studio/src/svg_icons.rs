@@ -126,7 +126,7 @@ pub enum StudioIcon {
 
 impl StudioIcon {
     /// All 94 original vector icons in the catalog (useful for prewarm/validation).
-        #[cfg(test)]
+    #[cfg(test)]
     pub const ALL: [Self; 67] = [
         Self::AetherMark,
         Self::WorkspaceDesign,
@@ -229,14 +229,11 @@ impl StudioIcon {
             | Self::CurvatureComb
             | Self::CurveTrim
             | Self::CurveExtend => IconAccent::Orange,
-            Self::IsoGrid
-            | Self::Group => IconAccent::Gold,
-            Self::FormulaFx
-            | Self::SurfaceMatch
-            | Self::CurveOffset
-            | Self::BomTable => IconAccent::Teal,
-            Self::ZebraStripes
-            | Self::RepColors => IconAccent::Violet,
+            Self::IsoGrid | Self::Group => IconAccent::Gold,
+            Self::FormulaFx | Self::SurfaceMatch | Self::CurveOffset | Self::BomTable => {
+                IconAccent::Teal
+            }
+            Self::ZebraStripes | Self::RepColors => IconAccent::Violet,
             _ => IconAccent::Blue,
         }
     }
@@ -682,7 +679,14 @@ impl IconCanvas {
         }
     }
 
-    fn circle(&mut self, cx: f32, cy: f32, r: f32, fill: Option<Role>, stroke: Option<(Role, f32)>) {
+    fn circle(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        fill: Option<Role>,
+        stroke: Option<(Role, f32)>,
+    ) {
         if let Some(p) = sk::PathBuilder::from_circle(cx, cy, r) {
             if let Some(f) = fill {
                 self.fill_path(&p, f, 1.0);
@@ -881,13 +885,30 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
                     (32.0 + 23.0 * a.cos(), 32.0 + 23.0 * a.sin())
                 })
                 .collect();
-            c.fill_stroke_poly(&[hex[5], hex[0], (32.0, 32.0), hex[4]], Role::A1, Role::Outline, 1.8);
-            c.fill_stroke_poly(&[hex[0], hex[1], hex[2], (32.0, 32.0)], Role::A2, Role::Outline, 1.8);
-            c.fill_stroke_poly(&[(32.0, 32.0), hex[2], hex[3], hex[4]], Role::A3, Role::Outline, 1.8);
+            c.fill_stroke_poly(
+                &[hex[5], hex[0], (32.0, 32.0), hex[4]],
+                Role::A1,
+                Role::Outline,
+                1.8,
+            );
+            c.fill_stroke_poly(
+                &[hex[0], hex[1], hex[2], (32.0, 32.0)],
+                Role::A2,
+                Role::Outline,
+                1.8,
+            );
+            c.fill_stroke_poly(
+                &[(32.0, 32.0), hex[2], hex[3], hex[4]],
+                Role::A3,
+                Role::Outline,
+                1.8,
+            );
             c.stroke_poly(&hex, true, Role::Outline, 2.0);
             // Crisp white geometric A-chevron
             let white = rgba8(248, 252, 255, 250);
-            if let Some(p) = IconCanvas::poly_path(&[(20.5, 44.0), (32.0, 17.0), (43.5, 44.0)], false) {
+            if let Some(p) =
+                IconCanvas::poly_path(&[(20.5, 44.0), (32.0, 17.0), (43.5, 44.0)], false)
+            {
                 c.stroke_path_color(&p, white, 4.0, None);
             }
             if let Some(bar) = IconCanvas::poly_path(&[(24.5, 36.0), (39.5, 36.0)], false) {
@@ -897,7 +918,9 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         StudioIcon::WorkspaceDesign => {
             // Distinct Design Workspace badge: solid cube perched on a drafting grid corner
             c.ground_shadow(32.0, 52.0, 19.0, 6.5);
-            c.iso_box(-11.0, 11.0, -11.0, 11.0, -10.0, -6.5, 1.05, 32.0, 42.0, false);
+            c.iso_box(
+                -11.0, 11.0, -11.0, 11.0, -10.0, -6.5, 1.05, 32.0, 42.0, false,
+            );
             c.iso_box(-7.5, 7.5, -7.5, 7.5, -6.5, 11.0, 1.05, 32.0, 42.0, true);
         }
 
@@ -926,8 +949,24 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         }
         StudioIcon::Slot => {
             let mut pts = Vec::new();
-            pts.extend(IconCanvas::arc_pts(43.0, 32.0, 11.5, 11.5, -PI * 0.5, PI * 0.5, 16));
-            pts.extend(IconCanvas::arc_pts(21.0, 32.0, 11.5, 11.5, PI * 0.5, PI * 1.5, 16));
+            pts.extend(IconCanvas::arc_pts(
+                43.0,
+                32.0,
+                11.5,
+                11.5,
+                -PI * 0.5,
+                PI * 0.5,
+                16,
+            ));
+            pts.extend(IconCanvas::arc_pts(
+                21.0,
+                32.0,
+                11.5,
+                11.5,
+                PI * 0.5,
+                PI * 1.5,
+                16,
+            ));
             if let Some(p) = IconCanvas::poly_path(&pts, true) {
                 c.fill_path(&p, Role::A1, 0.42);
                 c.stroke_path(&p, Role::AccentStroke, 3.4, None);
@@ -937,7 +976,12 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             c.circle(43.0, 32.0, 3.1, Some(Role::A1), Some((Role::Outline, 1.8)));
         }
         StudioIcon::LinePoly => {
-            c.stroke_poly(&[(10.0, 48.0), (26.0, 16.0), (41.0, 36.0), (54.0, 16.0)], false, Role::AccentStroke, 3.6);
+            c.stroke_poly(
+                &[(10.0, 48.0), (26.0, 16.0), (41.0, 36.0), (54.0, 16.0)],
+                false,
+                Role::AccentStroke,
+                3.6,
+            );
             for (x, y) in [(10.0, 48.0), (26.0, 16.0), (41.0, 36.0), (54.0, 16.0)] {
                 c.circle(x, y, 3.5, Some(Role::A1), Some((Role::Outline, 1.9)));
             }
@@ -974,10 +1018,21 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             }
             c.stroke_poly(&hex, true, Role::AccentStroke, 3.3);
             c.circle(32.0, 32.0, 3.2, Some(Role::A1), Some((Role::Outline, 1.8)));
-            c.circle(hex[0].0, hex[0].1, 3.0, Some(Role::A1), Some((Role::Outline, 1.8)));
+            c.circle(
+                hex[0].0,
+                hex[0].1,
+                3.0,
+                Some(Role::A1),
+                Some((Role::Outline, 1.8)),
+            );
         }
         StudioIcon::CurveExtend => {
-            c.stroke_poly(&[(8.0, 50.0), (20.0, 45.0), (32.0, 34.0)], false, Role::Ink, 3.4);
+            c.stroke_poly(
+                &[(8.0, 50.0), (20.0, 45.0), (32.0, 34.0)],
+                false,
+                Role::Ink,
+                3.4,
+            );
             c.dashed((32.0, 34.0), (46.0, 18.0), Role::Guide, 2.6);
             c.arrow((40.0, 25.0), (54.0, 9.0), Role::AccentStroke, 3.2, 7.0);
             c.circle(32.0, 34.0, 3.4, Some(Role::A1), Some((Role::Outline, 1.8)));
@@ -1017,7 +1072,9 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         // ===================== Solid Create =====================
         StudioIcon::Box => {
             c.ground_shadow(32.0, 54.0, 19.0, 6.0);
-            c.iso_box(-11.0, 11.0, -11.0, 11.0, -10.0, 10.0, 1.12, 32.0, 34.0, true);
+            c.iso_box(
+                -11.0, 11.0, -11.0, 11.0, -10.0, 10.0, 1.12, 32.0, 34.0, true,
+            );
         }
         StudioIcon::Cylinder => {
             c.ground_shadow(32.0, 54.0, 17.0, 6.0);
@@ -1042,7 +1099,9 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         }
         StudioIcon::Extrude => {
             c.ground_shadow(32.0, 55.0, 19.0, 5.5);
-            c.iso_box(-11.0, 11.0, -11.0, 11.0, -11.0, -6.5, 1.08, 32.0, 41.0, false);
+            c.iso_box(
+                -11.0, 11.0, -11.0, 11.0, -11.0, -6.5, 1.08, 32.0, 41.0, false,
+            );
             c.iso_box(-7.0, 7.0, -7.0, 7.0, -6.5, 11.0, 1.08, 32.0, 41.0, true);
             c.arrow((32.0, 24.0), (32.0, 6.5), Role::AccentStroke, 3.4, 7.2);
         }
@@ -1104,7 +1163,9 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         StudioIcon::Fillet => {
             // Machined grey block with a true curved Bézier rounded top-front fillet blend!
             c.ground_shadow(32.0, 54.0, 19.0, 5.5);
-            c.iso_box(-11.0, 11.0, -11.0, 11.0, -10.0, 10.0, 1.1, 32.0, 34.0, false);
+            c.iso_box(
+                -11.0, 11.0, -11.0, 11.0, -10.0, 10.0, 1.1, 32.0, 34.0, false,
+            );
             let p = |x, y, z| IconCanvas::iso(x, y, z, 1.1, 32.0, 34.0);
             let a = p(-11.0, 3.5, 10.0);
             let b = p(11.0, 3.5, 10.0);
@@ -1139,9 +1200,24 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             c.iso_box(-11.0, 8.0, -10.0, 9.0, -10.0, 8.0, 1.0, 27.0, 37.0, false);
             // Ghosted subtracting tool cube with translucent fill + crisp dashed edges
             let p = |x, y, z| IconCanvas::iso(x, y, z, 1.0, 35.0, 28.0);
-            let top = [p(-8.0, -8.0, 9.0), p(9.0, -8.0, 9.0), p(9.0, 9.0, 9.0), p(-8.0, 9.0, 9.0)];
-            let left = [p(-8.0, 9.0, 9.0), p(9.0, 9.0, 9.0), p(9.0, 9.0, -8.0), p(-8.0, 9.0, -8.0)];
-            let right = [p(9.0, -8.0, 9.0), p(9.0, 9.0, 9.0), p(9.0, 9.0, -8.0), p(9.0, -8.0, -8.0)];
+            let top = [
+                p(-8.0, -8.0, 9.0),
+                p(9.0, -8.0, 9.0),
+                p(9.0, 9.0, 9.0),
+                p(-8.0, 9.0, 9.0),
+            ];
+            let left = [
+                p(-8.0, 9.0, 9.0),
+                p(9.0, 9.0, 9.0),
+                p(9.0, 9.0, -8.0),
+                p(-8.0, 9.0, -8.0),
+            ];
+            let right = [
+                p(9.0, -8.0, 9.0),
+                p(9.0, 9.0, 9.0),
+                p(9.0, 9.0, -8.0),
+                p(9.0, -8.0, -8.0),
+            ];
             c.fill_poly_alpha(&left, Role::A2, 0.34);
             c.fill_poly_alpha(&right, Role::A3, 0.34);
             c.fill_poly_alpha(&top, Role::A1, 0.42);
@@ -1176,8 +1252,18 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             c.arrow((32.0, 32.0), (50.0, 14.0), Role::AccentStroke, 3.4, 7.5);
         }
         StudioIcon::Mirror => {
-            c.fill_stroke_poly(&[(9.0, 17.0), (26.0, 24.0), (26.0, 48.0), (9.0, 42.0)], Role::P2, Role::Outline, 2.1);
-            c.fill_stroke_poly(&[(55.0, 17.0), (38.0, 24.0), (38.0, 48.0), (55.0, 42.0)], Role::A2, Role::Outline, 2.1);
+            c.fill_stroke_poly(
+                &[(9.0, 17.0), (26.0, 24.0), (26.0, 48.0), (9.0, 42.0)],
+                Role::P2,
+                Role::Outline,
+                2.1,
+            );
+            c.fill_stroke_poly(
+                &[(55.0, 17.0), (38.0, 24.0), (38.0, 48.0), (55.0, 42.0)],
+                Role::A2,
+                Role::Outline,
+                2.1,
+            );
             c.dashed((32.0, 8.0), (32.0, 56.0), Role::AccentStroke, 3.0);
         }
         StudioIcon::Array => {
@@ -1185,7 +1271,11 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
                 for col in 0..2 {
                     let x = 11.0 + col as f32 * 25.0;
                     let y = 11.0 + r as f32 * 25.0;
-                    let fill = if r == 0 && col == 0 { Role::P1 } else { Role::A2 };
+                    let fill = if r == 0 && col == 0 {
+                        Role::P1
+                    } else {
+                        Role::A2
+                    };
                     if let Some(cell) = IconCanvas::round_rect_path(x, y, 17.0, 17.0, 3.0) {
                         c.fill_path(&cell, fill, 1.0);
                         c.stroke_path(&cell, Role::Outline, 2.0, None);
@@ -1252,15 +1342,32 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         }
         StudioIcon::SurfaceMatch => {
             // Two curved NURBS sheets snapping together across a glowing G2 seam with opposing vectors
-            c.fill_stroke_poly(&[(8.0, 20.0), (30.0, 14.0), (30.0, 48.0), (8.0, 44.0)], Role::P2, Role::Outline, 2.0);
-            c.fill_stroke_poly(&[(34.0, 14.0), (56.0, 20.0), (56.0, 44.0), (34.0, 48.0)], Role::A2, Role::Outline, 2.0);
+            c.fill_stroke_poly(
+                &[(8.0, 20.0), (30.0, 14.0), (30.0, 48.0), (8.0, 44.0)],
+                Role::P2,
+                Role::Outline,
+                2.0,
+            );
+            c.fill_stroke_poly(
+                &[(34.0, 14.0), (56.0, 20.0), (56.0, 44.0), (34.0, 48.0)],
+                Role::A2,
+                Role::Outline,
+                2.0,
+            );
             c.line((32.0, 10.0), (32.0, 54.0), Role::AccentStroke, 3.2);
             c.arrow((17.0, 31.0), (29.0, 31.0), Role::AccentStroke, 2.6, 5.2);
             c.arrow((47.0, 31.0), (35.0, 31.0), Role::AccentStroke, 2.6, 5.2);
         }
         StudioIcon::SurfaceFair => {
             // Noisy dashed wavy curve smoothing into a silky clean low-energy Bézier spline
-            let wavy = [(10.0, 46.0), (19.0, 22.0), (28.0, 44.0), (38.0, 18.0), (46.0, 36.0), (54.0, 16.0)];
+            let wavy = [
+                (10.0, 46.0),
+                (19.0, 22.0),
+                (28.0, 44.0),
+                (38.0, 18.0),
+                (46.0, 36.0),
+                (54.0, 16.0),
+            ];
             if let Some(wp) = IconCanvas::poly_path(&wavy, false) {
                 c.stroke_path(&wp, Role::Guide, 2.2, Some(&[3.5, 3.0]));
             }
@@ -1296,8 +1403,18 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         }
         StudioIcon::G2Fillet => {
             // Smooth cubic-Bézier G2 saddle bridge seamlessly spanning two passive slabs
-            c.fill_stroke_poly(&[(8.0, 48.0), (22.0, 48.0), (22.0, 26.0), (8.0, 26.0)], Role::P2, Role::Outline, 2.0);
-            c.fill_stroke_poly(&[(42.0, 48.0), (56.0, 48.0), (56.0, 26.0), (42.0, 26.0)], Role::P2, Role::Outline, 2.0);
+            c.fill_stroke_poly(
+                &[(8.0, 48.0), (22.0, 48.0), (22.0, 26.0), (8.0, 26.0)],
+                Role::P2,
+                Role::Outline,
+                2.0,
+            );
+            c.fill_stroke_poly(
+                &[(42.0, 48.0), (56.0, 48.0), (56.0, 26.0), (42.0, 26.0)],
+                Role::P2,
+                Role::Outline,
+                2.0,
+            );
             let mut pb = sk::PathBuilder::new();
             pb.move_to(22.0, 26.0);
             pb.cubic_to(26.0, 14.0, 38.0, 14.0, 42.0, 26.0);
@@ -1318,8 +1435,18 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         }
         StudioIcon::SurfFillet => {
             // Two walls meeting in a rolled inner corner, with the ball that sets it
-            c.fill_stroke_poly(&[(8.0, 10.0), (20.0, 16.0), (20.0, 42.0), (8.0, 36.0)], Role::P2, Role::Outline, 2.0);
-            c.fill_stroke_poly(&[(32.0, 54.0), (58.0, 54.0), (50.0, 44.0), (34.0, 44.0)], Role::P2, Role::Outline, 2.0);
+            c.fill_stroke_poly(
+                &[(8.0, 10.0), (20.0, 16.0), (20.0, 42.0), (8.0, 36.0)],
+                Role::P2,
+                Role::Outline,
+                2.0,
+            );
+            c.fill_stroke_poly(
+                &[(32.0, 54.0), (58.0, 54.0), (50.0, 44.0), (34.0, 44.0)],
+                Role::P2,
+                Role::Outline,
+                2.0,
+            );
             let mut pb = sk::PathBuilder::new();
             pb.move_to(20.0, 30.0);
             pb.quad_to(20.0, 44.0, 36.0, 44.0);
@@ -1336,8 +1463,18 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         }
         StudioIcon::FreeBlend => {
             // An S-shaped strip joining a low and a high edge
-            c.fill_stroke_poly(&[(5.0, 42.0), (19.0, 42.0), (19.0, 56.0), (5.0, 56.0)], Role::P2, Role::Outline, 2.0);
-            c.fill_stroke_poly(&[(45.0, 8.0), (59.0, 8.0), (59.0, 22.0), (45.0, 22.0)], Role::P2, Role::Outline, 2.0);
+            c.fill_stroke_poly(
+                &[(5.0, 42.0), (19.0, 42.0), (19.0, 56.0), (5.0, 56.0)],
+                Role::P2,
+                Role::Outline,
+                2.0,
+            );
+            c.fill_stroke_poly(
+                &[(45.0, 8.0), (59.0, 8.0), (59.0, 22.0), (45.0, 22.0)],
+                Role::P2,
+                Role::Outline,
+                2.0,
+            );
             let mut pb = sk::PathBuilder::new();
             pb.move_to(19.0, 42.0);
             pb.cubic_to(36.0, 42.0, 28.0, 8.0, 45.0, 8.0);
@@ -1351,7 +1488,12 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         }
         StudioIcon::TubeOffset => {
             // A tube along a curve with its two rails
-            c.fill_stroke_poly(&[(6.0, 40.0), (40.0, 16.0), (58.0, 28.0), (24.0, 54.0)], Role::P2, Role::Outline, 2.0);
+            c.fill_stroke_poly(
+                &[(6.0, 40.0), (40.0, 16.0), (58.0, 28.0), (24.0, 54.0)],
+                Role::P2,
+                Role::Outline,
+                2.0,
+            );
             c.line((14.0, 47.0), (48.0, 21.5), Role::A1, 15.0);
             c.line((14.0, 47.0), (48.0, 21.5), Role::Outline, 2.0);
             c.line((9.0, 42.5), (43.0, 18.0), Role::AccentStroke, 2.6);
@@ -1360,11 +1502,20 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         }
         StudioIcon::CornerBlend => {
             // Three fillets running into a rounded corner patch
-            for (a, b) in [((32.0, 32.0), (32.0, 6.0)), ((32.0, 32.0), (8.0, 50.0)), ((32.0, 32.0), (56.0, 50.0))] {
+            for (a, b) in [
+                ((32.0, 32.0), (32.0, 6.0)),
+                ((32.0, 32.0), (8.0, 50.0)),
+                ((32.0, 32.0), (56.0, 50.0)),
+            ] {
                 c.line(a, b, Role::Outline, 15.0);
                 c.line(a, b, Role::P2, 11.0);
             }
-            c.fill_stroke_poly(&[(32.0, 48.0), (17.0, 24.0), (47.0, 24.0)], Role::A2, Role::Outline, 2.2);
+            c.fill_stroke_poly(
+                &[(32.0, 48.0), (17.0, 24.0), (47.0, 24.0)],
+                Role::A2,
+                Role::Outline,
+                2.2,
+            );
             c.circle(32.0, 32.0, 3.4, Some(Role::A1), Some((Role::Outline, 1.5)));
         }
         StudioIcon::FillSurface => {
@@ -1384,7 +1535,12 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             for k in 0..6 {
                 let x = 9.0 + 6.0 * k as f32;
                 let h = [6.0, 11.0, 15.0, 15.0, 11.0, 6.0][k];
-                c.line((x, 50.0 - 0.6 * h), (x, 46.0 - 1.9 * h), Role::AccentStroke, 2.0);
+                c.line(
+                    (x, 50.0 - 0.6 * h),
+                    (x, 46.0 - 1.9 * h),
+                    Role::AccentStroke,
+                    2.0,
+                );
             }
             let mut pb = sk::PathBuilder::new();
             pb.move_to(6.0, 50.0);
@@ -1397,28 +1553,75 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         }
         StudioIcon::Thicken => {
             c.ground_shadow(32.0, 54.0, 19.0, 5.0);
-            c.fill_stroke_poly(&[(10.0, 36.0), (32.0, 24.0), (54.0, 36.0), (32.0, 48.0)], Role::P2, Role::Outline, 2.0);
-            c.fill_stroke_poly(&[(10.0, 24.0), (32.0, 12.0), (54.0, 24.0), (32.0, 36.0)], Role::A1, Role::Outline, 2.0);
-            c.fill_stroke_poly(&[(10.0, 24.0), (32.0, 36.0), (32.0, 48.0), (10.0, 36.0)], Role::A2, Role::Outline, 2.0);
-            c.fill_stroke_poly(&[(54.0, 24.0), (32.0, 36.0), (32.0, 48.0), (54.0, 36.0)], Role::A3, Role::Outline, 2.0);
+            c.fill_stroke_poly(
+                &[(10.0, 36.0), (32.0, 24.0), (54.0, 36.0), (32.0, 48.0)],
+                Role::P2,
+                Role::Outline,
+                2.0,
+            );
+            c.fill_stroke_poly(
+                &[(10.0, 24.0), (32.0, 12.0), (54.0, 24.0), (32.0, 36.0)],
+                Role::A1,
+                Role::Outline,
+                2.0,
+            );
+            c.fill_stroke_poly(
+                &[(10.0, 24.0), (32.0, 36.0), (32.0, 48.0), (10.0, 36.0)],
+                Role::A2,
+                Role::Outline,
+                2.0,
+            );
+            c.fill_stroke_poly(
+                &[(54.0, 24.0), (32.0, 36.0), (32.0, 48.0), (54.0, 36.0)],
+                Role::A3,
+                Role::Outline,
+                2.0,
+            );
         }
         StudioIcon::ContinuityCheck => {
             // Two surfaces meeting at a seam with matching normal vectors + G2 check ring
             let arc = IconCanvas::arc_pts(32.0, 54.0, 28.0, 24.0, PI * 1.15, PI * 1.85, 22);
             c.stroke_poly(&arc, false, Role::Ink, 3.0);
             let mid = arc[arc.len() / 2];
-            c.arrow((mid.0 - 4.0, mid.1), (mid.0 - 11.0, mid.1 - 15.0), Role::AccentStroke, 2.6, 5.2);
-            c.arrow((mid.0 + 4.0, mid.1), (mid.0 + 11.0, mid.1 - 15.0), Role::AccentStroke, 2.6, 5.2);
-            c.circle(mid.0, mid.1, 4.2, Some(Role::A2), Some((Role::Outline, 1.9)));
+            c.arrow(
+                (mid.0 - 4.0, mid.1),
+                (mid.0 - 11.0, mid.1 - 15.0),
+                Role::AccentStroke,
+                2.6,
+                5.2,
+            );
+            c.arrow(
+                (mid.0 + 4.0, mid.1),
+                (mid.0 + 11.0, mid.1 - 15.0),
+                Role::AccentStroke,
+                2.6,
+                5.2,
+            );
+            c.circle(
+                mid.0,
+                mid.1,
+                4.2,
+                Some(Role::A2),
+                Some((Role::Outline, 1.9)),
+            );
             // Crisp green checkmark badge at top
-            c.stroke_poly(&[(24.0, 17.0), (30.0, 23.0), (42.0, 11.0)], false, Role::AccentStroke, 3.4);
+            c.stroke_poly(
+                &[(24.0, 17.0), (30.0, 23.0), (42.0, 11.0)],
+                false,
+                Role::AccentStroke,
+                3.4,
+            );
         }
         StudioIcon::ZebraStripes => {
             // Shaded reflection sphere striped with crisp high-contrast Zebra reflection bands
             if let Some(circ) = sk::PathBuilder::from_circle(32.0, 32.0, 21.0) {
                 c.fill_path(&circ, Role::P1, 1.0);
                 // Bold curved reflection stripes
-                let stripe_col = if dark { rgba8(28, 34, 48, 255) } else { rgba8(30, 38, 52, 255) };
+                let stripe_col = if dark {
+                    rgba8(28, 34, 48, 255)
+                } else {
+                    rgba8(30, 38, 52, 255)
+                };
                 for y_off in [-11.0_f32, 0.0, 11.0] {
                     let span = (21.0_f32 * 21.0 - y_off * y_off).max(4.0).sqrt();
                     let mut pb = sk::PathBuilder::new();
@@ -1507,7 +1710,12 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
                 c.fill_path(&tbl, Role::P1, 1.0);
                 c.stroke_path(&tbl, Role::Outline, 2.1, None);
             }
-            c.fill_stroke_poly(&[(9.0, 11.0), (55.0, 11.0), (55.0, 22.0), (9.0, 22.0)], Role::A2, Role::Outline, 2.0);
+            c.fill_stroke_poly(
+                &[(9.0, 11.0), (55.0, 11.0), (55.0, 22.0), (9.0, 22.0)],
+                Role::A2,
+                Role::Outline,
+                2.0,
+            );
             for y in [32.0, 42.0] {
                 c.line((10.0, y), (54.0, y), Role::Guide, 1.7);
             }
@@ -1525,10 +1733,26 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             }
             // Alternating filled CG quadrants (classic engineering CG symbol!)
             let mut q1 = vec![(32.0, 32.0)];
-            q1.extend(IconCanvas::arc_pts(32.0, 32.0, 15.0, 15.0, -PI * 0.5, 0.0, 12));
+            q1.extend(IconCanvas::arc_pts(
+                32.0,
+                32.0,
+                15.0,
+                15.0,
+                -PI * 0.5,
+                0.0,
+                12,
+            ));
             c.fill_poly(&q1, Role::A2);
             let mut q3 = vec![(32.0, 32.0)];
-            q3.extend(IconCanvas::arc_pts(32.0, 32.0, 15.0, 15.0, PI * 0.5, PI, 12));
+            q3.extend(IconCanvas::arc_pts(
+                32.0,
+                32.0,
+                15.0,
+                15.0,
+                PI * 0.5,
+                PI,
+                12,
+            ));
             c.fill_poly(&q3, Role::A2);
             c.line((32.0, 8.0), (32.0, 56.0), Role::Outline, 2.2);
             c.line((8.0, 32.0), (56.0, 32.0), Role::Outline, 2.2);
@@ -1576,9 +1800,24 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         StudioIcon::RepColors => {
             // Tri-colored Bézier (blue) / NURBS (violet) / Mesh (amber) isometric swatch cube
             let p = |x, y, z| IconCanvas::iso(x, y, z, 1.1, 32.0, 34.0);
-            let top = [p(-10.5, -10.5, 10.0), p(10.5, -10.5, 10.0), p(10.5, 10.5, 10.0), p(-10.5, 10.5, 10.0)];
-            let left = [p(-10.5, 10.5, 10.0), p(10.5, 10.5, 10.0), p(10.5, 10.5, -10.0), p(-10.5, 10.5, -10.0)];
-            let right = [p(10.5, -10.5, 10.0), p(10.5, 10.5, 10.0), p(10.5, 10.5, -10.0), p(10.5, -10.5, -10.0)];
+            let top = [
+                p(-10.5, -10.5, 10.0),
+                p(10.5, -10.5, 10.0),
+                p(10.5, 10.5, 10.0),
+                p(-10.5, 10.5, 10.0),
+            ];
+            let left = [
+                p(-10.5, 10.5, 10.0),
+                p(10.5, 10.5, 10.0),
+                p(10.5, 10.5, -10.0),
+                p(-10.5, 10.5, -10.0),
+            ];
+            let right = [
+                p(10.5, -10.5, 10.0),
+                p(10.5, 10.5, 10.0),
+                p(10.5, 10.5, -10.0),
+                p(10.5, -10.5, -10.0),
+            ];
             for (poly, col) in [
                 (&top[..], rgba8(66, 156, 252, 250)),
                 (&left[..], rgba8(158, 122, 248, 250)),
@@ -1605,27 +1844,90 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
         }
         StudioIcon::ExportFile => {
             // Clean technical CAD document sheet with bold outward export arrow
-            let sheet = [(11.0, 10.0), (35.0, 10.0), (45.0, 20.0), (45.0, 54.0), (11.0, 54.0)];
+            let sheet = [
+                (11.0, 10.0),
+                (35.0, 10.0),
+                (45.0, 20.0),
+                (45.0, 54.0),
+                (11.0, 54.0),
+            ];
             c.fill_stroke_poly(&sheet, Role::P1, Role::Outline, 2.1);
-            c.fill_stroke_poly(&[(35.0, 10.0), (35.0, 20.0), (45.0, 20.0)], Role::P2, Role::Outline, 1.9);
+            c.fill_stroke_poly(
+                &[(35.0, 10.0), (35.0, 20.0), (45.0, 20.0)],
+                Role::P2,
+                Role::Outline,
+                1.9,
+            );
             // Export arrow badge breaking out right
             c.arrow((28.0, 37.0), (55.0, 37.0), Role::AccentStroke, 4.0, 8.5);
         }
 
         // ===================== Flat Monochrome App Bar & Navigation Icons =====================
         StudioIcon::FlatHome => {
-            c.stroke_poly(&[(10.0, 30.0), (32.0, 11.0), (54.0, 30.0)], false, Role::Line, 4.2);
-            c.stroke_poly(&[(17.0, 26.0), (17.0, 52.0), (47.0, 52.0), (47.0, 26.0)], false, Role::Line, 4.0);
-            c.stroke_poly(&[(27.0, 52.0), (27.0, 37.0), (37.0, 37.0), (37.0, 52.0)], false, Role::Line, 3.4);
+            c.stroke_poly(
+                &[(10.0, 30.0), (32.0, 11.0), (54.0, 30.0)],
+                false,
+                Role::Line,
+                4.2,
+            );
+            c.stroke_poly(
+                &[(17.0, 26.0), (17.0, 52.0), (47.0, 52.0), (47.0, 26.0)],
+                false,
+                Role::Line,
+                4.0,
+            );
+            c.stroke_poly(
+                &[(27.0, 52.0), (27.0, 37.0), (37.0, 37.0), (37.0, 52.0)],
+                false,
+                Role::Line,
+                3.4,
+            );
         }
         StudioIcon::FlatFile => {
-            c.stroke_poly(&[(14.0, 10.0), (38.0, 10.0), (50.0, 22.0), (50.0, 54.0), (14.0, 54.0)], true, Role::Line, 4.0);
-            c.stroke_poly(&[(38.0, 10.0), (38.0, 22.0), (50.0, 22.0)], false, Role::Line, 3.6);
+            c.stroke_poly(
+                &[
+                    (14.0, 10.0),
+                    (38.0, 10.0),
+                    (50.0, 22.0),
+                    (50.0, 54.0),
+                    (14.0, 54.0),
+                ],
+                true,
+                Role::Line,
+                4.0,
+            );
+            c.stroke_poly(
+                &[(38.0, 10.0), (38.0, 22.0), (50.0, 22.0)],
+                false,
+                Role::Line,
+                3.6,
+            );
         }
         StudioIcon::FlatSave => {
-            c.stroke_poly(&[(12.0, 12.0), (44.0, 12.0), (52.0, 20.0), (52.0, 52.0), (12.0, 52.0)], true, Role::Line, 4.0);
-            c.stroke_poly(&[(20.0, 12.0), (20.0, 26.0), (41.0, 26.0), (41.0, 12.0)], false, Role::Line, 3.4);
-            c.stroke_poly(&[(20.0, 52.0), (20.0, 36.0), (44.0, 36.0), (44.0, 52.0)], false, Role::Line, 3.4);
+            c.stroke_poly(
+                &[
+                    (12.0, 12.0),
+                    (44.0, 12.0),
+                    (52.0, 20.0),
+                    (52.0, 52.0),
+                    (12.0, 52.0),
+                ],
+                true,
+                Role::Line,
+                4.0,
+            );
+            c.stroke_poly(
+                &[(20.0, 12.0), (20.0, 26.0), (41.0, 26.0), (41.0, 12.0)],
+                false,
+                Role::Line,
+                3.4,
+            );
+            c.stroke_poly(
+                &[(20.0, 52.0), (20.0, 36.0), (44.0, 36.0), (44.0, 52.0)],
+                false,
+                Role::Line,
+                3.4,
+            );
         }
         StudioIcon::FlatUndo => {
             // Smooth connected cubic-Bézier return curve + crisp chevron arrowhead
@@ -1637,7 +1939,12 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             if let Some(p) = pb.finish() {
                 c.stroke_path(&p, Role::Line, 4.4, None);
             }
-            c.stroke_poly(&[(24.0, 14.0), (13.0, 24.0), (24.0, 34.0)], false, Role::Line, 4.4);
+            c.stroke_poly(
+                &[(24.0, 14.0), (13.0, 24.0), (24.0, 34.0)],
+                false,
+                Role::Line,
+                4.4,
+            );
         }
         StudioIcon::FlatRedo => {
             let mut pb = sk::PathBuilder::new();
@@ -1648,7 +1955,12 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             if let Some(p) = pb.finish() {
                 c.stroke_path(&p, Role::Line, 4.4, None);
             }
-            c.stroke_poly(&[(40.0, 14.0), (51.0, 24.0), (40.0, 34.0)], false, Role::Line, 4.4);
+            c.stroke_poly(
+                &[(40.0, 14.0), (51.0, 24.0), (40.0, 34.0)],
+                false,
+                Role::Line,
+                4.4,
+            );
         }
         StudioIcon::FlatSearch => {
             c.circle(27.0, 27.0, 15.0, None, Some((Role::Line, 4.2)));
@@ -1658,29 +1970,62 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
                 let cx = 32.0 + sx * 20.0;
                 let cy = 32.0 + sy * 20.0;
-                c.stroke_poly(&[(cx - sx * 9.0, cy), (cx, cy), (cx, cy - sy * 9.0)], false, Role::Line, 4.2);
+                c.stroke_poly(
+                    &[(cx - sx * 9.0, cy), (cx, cy), (cx, cy - sy * 9.0)],
+                    false,
+                    Role::Line,
+                    4.2,
+                );
             }
-            c.stroke_poly(&[(24.0, 24.0), (40.0, 24.0), (40.0, 40.0), (24.0, 40.0)], true, Role::AccentStroke, 3.4);
+            c.stroke_poly(
+                &[(24.0, 24.0), (40.0, 24.0), (40.0, 40.0), (24.0, 40.0)],
+                true,
+                Role::AccentStroke,
+                3.4,
+            );
         }
         StudioIcon::FlatOrtho => {
-            c.stroke_poly(&[(14.0, 20.0), (32.0, 10.0), (50.0, 20.0), (50.0, 44.0), (32.0, 54.0), (14.0, 44.0)], true, Role::Line, 3.8);
+            c.stroke_poly(
+                &[
+                    (14.0, 20.0),
+                    (32.0, 10.0),
+                    (50.0, 20.0),
+                    (50.0, 44.0),
+                    (32.0, 54.0),
+                    (14.0, 44.0),
+                ],
+                true,
+                Role::Line,
+                3.8,
+            );
             c.line((14.0, 20.0), (32.0, 30.0), Role::Line, 3.4);
             c.line((50.0, 20.0), (32.0, 30.0), Role::Line, 3.4);
             c.line((32.0, 30.0), (32.0, 54.0), Role::Line, 3.4);
         }
         StudioIcon::FlatDisplay => {
             c.circle(32.0, 32.0, 20.0, None, Some((Role::Line, 4.0)));
-            let half: Vec<(f32, f32)> = IconCanvas::arc_pts(32.0, 32.0, 18.0, 18.0, -PI * 0.5, PI * 0.5, 20);
+            let half: Vec<(f32, f32)> =
+                IconCanvas::arc_pts(32.0, 32.0, 18.0, 18.0, -PI * 0.5, PI * 0.5, 20);
             c.fill_poly(&half, Role::A2);
         }
         StudioIcon::FlatWireframe => {
-            c.stroke_poly(&[(12.0, 14.0), (52.0, 14.0), (52.0, 50.0), (12.0, 50.0)], true, Role::Line, 3.6);
+            c.stroke_poly(
+                &[(12.0, 14.0), (52.0, 14.0), (52.0, 50.0), (12.0, 50.0)],
+                true,
+                Role::Line,
+                3.6,
+            );
             c.line((12.0, 14.0), (52.0, 50.0), Role::Line, 3.0);
             c.line((52.0, 14.0), (12.0, 50.0), Role::Line, 3.0);
             c.line((32.0, 14.0), (32.0, 50.0), Role::Line, 2.8);
         }
         StudioIcon::FlatCPlane => {
-            c.stroke_poly(&[(8.0, 34.0), (32.0, 18.0), (56.0, 34.0), (32.0, 50.0)], true, Role::AccentStroke, 3.8);
+            c.stroke_poly(
+                &[(8.0, 34.0), (32.0, 18.0), (56.0, 34.0), (32.0, 50.0)],
+                true,
+                Role::AccentStroke,
+                3.8,
+            );
             c.line((20.0, 26.0), (44.0, 42.0), Role::Line, 2.6);
             c.line((44.0, 26.0), (20.0, 42.0), Role::Line, 2.6);
         }

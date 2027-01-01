@@ -2,9 +2,8 @@
 
 use kernel_math::{DVec3, DVec4, MAX_BEZIER_DEGREE};
 
-use crate::fitting::{
-    SurfaceExplicitControl, fit_surface_sampler, fit_surface_sampler_knots, linspace, span_count,
-};
+use crate::fitting::{SurfaceExplicitControl, fit_surface_sampler, fit_surface_sampler_knots};
+use crate::numeric::{linspace, span_count};
 use crate::surfaces::curvature::{min_principal_radius, no_normal, robust_normal};
 use crate::surfaces::nurbs::NurbsSurface;
 use crate::surfaces::strips::surface_from_hom;

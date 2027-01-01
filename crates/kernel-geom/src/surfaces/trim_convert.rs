@@ -1,5 +1,6 @@
 //! A trimmed part with four sides as a surface of its own without trims.
 
+use crate::numeric::uniform_knots;
 use kernel_math::{DVec2, DVec3, bspline_basis_derivs, find_knot_span, solve_spd_multi_rhs};
 
 use crate::surfaces::nurbs::NurbsSurface;
@@ -174,8 +175,8 @@ pub fn trim_convert_four_sided(
 
     let nu = deg_u + spans_u;
     let nv = deg_v + spans_v;
-    let knots_u = uniform_clamped_knots(deg_u, spans_u);
-    let knots_v = uniform_clamped_knots(deg_v, spans_v);
+    let knots_u = uniform_knots(deg_u, spans_u, 0.0, 1.0);
+    let knots_v = uniform_knots(deg_v, spans_v, 0.0, 1.0);
 
     let ms = (nu * 4).max(25);
     let mt = (nv * 4).max(25);
@@ -453,16 +454,6 @@ impl Polyline2D {
         let alpha = ((u - self.params[lo]) / span).clamp(0.0, 1.0);
         (1.0 - alpha) * self.pts[lo] + alpha * self.pts[hi]
     }
-}
-
-fn uniform_clamped_knots(deg: usize, spans: usize) -> Vec<f64> {
-    let mut knots = Vec::with_capacity(deg + spans + deg + 1);
-    knots.extend(std::iter::repeat_n(0.0, deg + 1));
-    for i in 1..spans {
-        knots.push((i as f64) / (spans as f64));
-    }
-    knots.extend(std::iter::repeat_n(1.0, deg + 1));
-    knots
 }
 
 fn build_basis_matrix(n_ctrl: usize, deg: usize, knots: &[f64], params: &[f64]) -> Vec<f64> {

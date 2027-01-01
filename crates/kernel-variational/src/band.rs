@@ -1,5 +1,4 @@
-//! Symmetric positive-definite banded solver used by the fill solver. The factorization is kept so
-//! that many right-hand sides can be solved against one constraint layout.
+//! Banded symmetric systems.
 
 #[derive(Debug, Clone)]
 pub(crate) struct BandMatrix {
@@ -109,12 +108,14 @@ mod tests {
         }
         let expected: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).sin()).collect();
         let at = |i: i64| -> f64 {
-            usize::try_from(i).ok().and_then(|k| expected.get(k)).copied().unwrap_or(0.0)
+            usize::try_from(i)
+                .ok()
+                .and_then(|k| expected.get(k))
+                .copied()
+                .unwrap_or(0.0)
         };
         let rhs: Vec<f64> = (0..n as i64)
-            .map(|i| {
-                6.5 * at(i) - 4.0 * (at(i - 1) + at(i + 1)) + at(i - 2) + at(i + 2)
-            })
+            .map(|i| 6.5 * at(i) - 4.0 * (at(i - 1) + at(i + 1)) + at(i - 2) + at(i + 2))
             .collect();
         let x = m.factor().unwrap().solve(&rhs);
         for (a, b) in x.iter().zip(&expected) {

@@ -6,13 +6,10 @@ use eframe::egui::{
     Stroke, Vec2,
 };
 
-use crate::live_command::{can_reopen, step_title};
-use crate::app::{
-    OutlinerTab,
-    CreateTool, SelectMode, StudioApp, TimelineMode, TopPopover,
-};
+use crate::app::{CreateTool, OutlinerTab, SelectMode, StudioApp, TimelineMode, TopPopover};
 use crate::camera::{GizmoKind, GizmoMode};
 use crate::features::FeatureStatus;
+use crate::live_command::{can_reopen, step_title};
 use crate::svg_icons::{IconAccent, StudioIcon, icon_for_body_kind, paint_studio_icon};
 use crate::theme::{
     ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, ThemePreset, VIOLET, hairline,
@@ -30,11 +27,7 @@ pub enum RibbonTab {
 }
 
 impl RibbonTab {
-    pub const ALL: [Self; 3] = [
-        Self::Model,
-        Self::Surface,
-        Self::Inspect,
-    ];
+    pub const ALL: [Self; 3] = [Self::Model, Self::Surface, Self::Inspect];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -159,7 +152,11 @@ pub(crate) fn flat_svg_btn_enabled(
     accent: Color32,
     tooltip: &str,
 ) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), sense);
     let bg = if !enabled {
         Color32::TRANSPARENT
@@ -358,7 +355,10 @@ fn dropdown_cmd_row(
         ui.painter()
             .rect_filled(rect, CornerRadius::same(5), theme.control_hover_fill);
     }
-    let ico_rect = Rect::from_min_size(Pos2::new(rect.left() + 6.0, rect.top() + 4.5), Vec2::splat(16.0));
+    let ico_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 6.0, rect.top() + 4.5),
+        Vec2::splat(16.0),
+    );
     paint_studio_icon(ui, ico_rect, icon, None, is_dark, Color32::WHITE);
     ui.painter().text(
         Pos2::new(rect.left() + 28.0, rect.center().y),
@@ -415,16 +415,66 @@ fn dark_bar_menu_button<R>(
 
 /// Icon, name, action and help of the tools that draw a curve.
 const CURVE_TOOLS: &[(StudioIcon, &str, &str, &str)] = &[
-    (StudioIcon::LinePoly, "Line", "tool_line", "Click the two ends"),
-    (StudioIcon::LinePoly, "Polyline", "tool_polyline", "Click point after point, Enter ends it"),
-    (StudioIcon::Spline, "Spline", "tool_spline", "Click points on the curve, or its control points"),
-    (StudioIcon::Arc, "Arc", "tool_arc", "Click the two ends and a point in between"),
-    (StudioIcon::Circle, "Circle", "tool_circle", "Click the middle and the radius"),
-    (StudioIcon::Rectangle, "Rectangle", "tool_rect", "Click two opposite corners"),
-    (StudioIcon::Polygon, "Polygon", "tool_polygon", "Click the middle and a corner. N sets the number of sides"),
-    (StudioIcon::Circle, "Ellipse", "tool_ellipse", "Click the middle and both radii"),
-    (StudioIcon::Slot, "Slot", "tool_slot", "Click the middles of both ends and the width"),
-    (StudioIcon::CircularPattern, "Helix", "tool_helix", "Click the middle, the radius and the height"),
+    (
+        StudioIcon::LinePoly,
+        "Line",
+        "tool_line",
+        "Click the two ends",
+    ),
+    (
+        StudioIcon::LinePoly,
+        "Polyline",
+        "tool_polyline",
+        "Click point after point, Enter ends it",
+    ),
+    (
+        StudioIcon::Spline,
+        "Spline",
+        "tool_spline",
+        "Click points on the curve, or its control points",
+    ),
+    (
+        StudioIcon::Arc,
+        "Arc",
+        "tool_arc",
+        "Click the two ends and a point in between",
+    ),
+    (
+        StudioIcon::Circle,
+        "Circle",
+        "tool_circle",
+        "Click the middle and the radius",
+    ),
+    (
+        StudioIcon::Rectangle,
+        "Rectangle",
+        "tool_rect",
+        "Click two opposite corners",
+    ),
+    (
+        StudioIcon::Polygon,
+        "Polygon",
+        "tool_polygon",
+        "Click the middle and a corner. N sets the number of sides",
+    ),
+    (
+        StudioIcon::Circle,
+        "Ellipse",
+        "tool_ellipse",
+        "Click the middle and both radii",
+    ),
+    (
+        StudioIcon::Slot,
+        "Slot",
+        "tool_slot",
+        "Click the middles of both ends and the width",
+    ),
+    (
+        StudioIcon::CircularPattern,
+        "Helix",
+        "tool_helix",
+        "Click the middle, the radius and the height",
+    ),
 ];
 
 impl StudioApp {
@@ -1340,7 +1390,9 @@ impl StudioApp {
             return;
         };
         let screen = ctx.content_rect();
-        let x = self.ribbon_dropdown_x.clamp(screen.left() + 8.0, (screen.right() - 252.0).max(8.0));
+        let x = self
+            .ribbon_dropdown_x
+            .clamp(screen.left() + 8.0, (screen.right() - 252.0).max(8.0));
         let mut close_now = false;
         let is_dark = theme.mode == ThemeMode::Dark;
 
@@ -1352,14 +1404,25 @@ impl StudioApp {
                     ui.set_width(244.0);
                     match group {
                         "__workspace" => {
-                            ui.label(RichText::new("SWITCH WORKSPACE").size(9.4).strong().color(theme.muted));
+                            ui.label(
+                                RichText::new("SWITCH WORKSPACE")
+                                    .size(9.4)
+                                    .strong()
+                                    .color(theme.muted),
+                            );
                             hairline(ui, theme);
                             for wb in ActiveWorkbench::ALL {
                                 let active = self.eng.workbench == wb;
                                 let w = ui.available_width();
-                                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+                                let (r, resp) =
+                                    ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
                                 let bg = if active {
-                                    Color32::from_rgba_unmultiplied(wb.accent().r(), wb.accent().g(), wb.accent().b(), 34)
+                                    Color32::from_rgba_unmultiplied(
+                                        wb.accent().r(),
+                                        wb.accent().g(),
+                                        wb.accent().b(),
+                                        34,
+                                    )
                                 } else if resp.hovered() {
                                     theme.control_hover_fill
                                 } else {
@@ -1370,7 +1433,10 @@ impl StudioApp {
                                 }
                                 paint_studio_icon(
                                     ui,
-                                    Rect::from_min_size(Pos2::new(r.left() + 6.0, r.top() + 5.0), Vec2::splat(20.0)),
+                                    Rect::from_min_size(
+                                        Pos2::new(r.left() + 6.0, r.top() + 5.0),
+                                        Vec2::splat(20.0),
+                                    ),
                                     workbench_icon(wb),
                                     None,
                                     is_dark,
@@ -1381,7 +1447,11 @@ impl StudioApp {
                                     Align2::LEFT_CENTER,
                                     wb.title(),
                                     egui::FontId::proportional(10.8),
-                                    if active { theme.readable_accent(wb.accent()) } else { theme.text },
+                                    if active {
+                                        theme.readable_accent(wb.accent())
+                                    } else {
+                                        theme.text
+                                    },
                                 );
                                 ui.painter().text(
                                     Pos2::new(r.right() - 6.0, r.center().y),
@@ -1404,13 +1474,26 @@ impl StudioApp {
                             }
                         }
                         "Create" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Extrude, "Extrude Curve", "E") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Extrude,
+                                "Extrude Curve",
+                                "E",
+                            ) {
                                 *pending_action = Some("extrude_curve");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Revolve, "Revolve Curve", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Revolve, "Revolve Curve", "")
+                            {
                                 *pending_action = Some("revolve_curve");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Sweep, "1/2-Rail Sweep", "⇧P") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Sweep,
+                                "1/2-Rail Sweep",
+                                "⇧P",
+                            ) {
                                 *pending_action = Some("sweep");
                             }
                             hairline(ui, theme);
@@ -1425,16 +1508,30 @@ impl StudioApp {
                             }
                         }
                         "Modify" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::CurveTrim, "Trim Curve", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::CurveTrim, "Trim Curve", "")
+                            {
                                 *pending_tool = Some(CreateTool::TrimCurve);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::CurveExtend, "Extend Curve", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::CurveExtend,
+                                "Extend Curve",
+                                "",
+                            ) {
                                 *pending_tool = Some(CreateTool::ExtendCurve);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Fillet, "Round Corners", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Fillet, "Round Corners", "")
+                            {
                                 *pending_tool = Some(CreateTool::RoundCurves);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::CurveOffset, "Offset Curve", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::CurveOffset,
+                                "Offset Curve",
+                                "",
+                            ) {
                                 *pending_action = Some("offset_curve");
                             }
                             if dropdown_cmd_row(ui, theme, StudioIcon::Spline, "Join Curves", "") {
@@ -1443,108 +1540,289 @@ impl StudioApp {
                             if dropdown_cmd_row(ui, theme, StudioIcon::Spline, "Split Curve", "") {
                                 *pending_action = Some("split_curve");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::G2Fillet, "Bridge Two Curves", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::G2Fillet,
+                                "Bridge Two Curves",
+                                "",
+                            ) {
                                 *pending_action = Some("bridge_curves");
                             }
                         }
                         "Arrange" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Move, "Move / Drag CV Live", "G") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Move,
+                                "Move / Drag CV Live",
+                                "G",
+                            ) {
                                 *pending_action = Some("move");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Rotate, "Rotate Selected", "R") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Rotate,
+                                "Rotate Selected",
+                                "R",
+                            ) {
                                 *pending_action = Some("rotate");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Scale, "Scale Selected", "S") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Scale, "Scale Selected", "S")
+                            {
                                 *pending_action = Some("scale");
                             }
                             hairline(ui, theme);
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Mirror, "Mirror Across Plane", "Alt+X") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Mirror,
+                                "Mirror Across Plane",
+                                "Alt+X",
+                            ) {
                                 *pending_tool = Some(CreateTool::Mirror);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Array, "Rectangular / Radial Array", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Array,
+                                "Rectangular / Radial Array",
+                                "",
+                            ) {
                                 *pending_tool = Some(CreateTool::Array);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Spline, "Curve Path Array", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Spline,
+                                "Curve Path Array",
+                                "",
+                            ) {
                                 *pending_action = Some("array_curve");
                             }
                         }
                         "Surface" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Loft, "NURBS Loft Surface", "L") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Loft,
+                                "NURBS Loft Surface",
+                                "L",
+                            ) {
                                 *pending_action = Some("loft");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Sweep, "1/2-Rail Sweep Surface", "⇧P") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Sweep,
+                                "1/2-Rail Sweep Surface",
+                                "⇧P",
+                            ) {
                                 *pending_action = Some("sweep");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::CoonsSquare, "4-Sided Coons Square Patch", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::CoonsSquare,
+                                "4-Sided Coons Square Patch",
+                                "",
+                            ) {
                                 *pending_action = Some("square");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Xnurbs, "xNURBS Multi-Sided (3–6)", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Xnurbs,
+                                "xNURBS Multi-Sided (3–6)",
+                                "",
+                            ) {
                                 *pending_tool = Some(CreateTool::Xnurbs);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Spline, "Bridge Two Curves (G1)", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Spline,
+                                "Bridge Two Curves (G1)",
+                                "",
+                            ) {
                                 *pending_action = Some("bridge_curves");
                             }
                         }
                         "Blend" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::SurfFillet, "Fillet Two Surfaces (G1–G3)", "B") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::SurfFillet,
+                                "Fillet Two Surfaces (G1–G3)",
+                                "B",
+                            ) {
                                 *pending_tool = Some(CreateTool::SurfaceFillet);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::FreeBlend, "Freeform Blend (G0–G3)", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::FreeBlend,
+                                "Freeform Blend (G0–G3)",
+                                "",
+                            ) {
                                 *pending_tool = Some(CreateTool::FreeformBlend);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::TubeOffset, "Tubular Offset Rails", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::TubeOffset,
+                                "Tubular Offset Rails",
+                                "",
+                            ) {
                                 *pending_tool = Some(CreateTool::TubeOffset);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::CornerBlend, "Corner Blend", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::CornerBlend,
+                                "Corner Blend",
+                                "",
+                            ) {
                                 *pending_tool = Some(CreateTool::CornerBlend);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::FillSurface, "Fill Surface", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::FillSurface,
+                                "Fill Surface",
+                                "",
+                            ) {
                                 *pending_tool = Some(CreateTool::FillSurface);
                             }
                         }
                         "ClassA" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::ClassA, "Class-A G3 Fender Pair", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::ClassA,
+                                "Class-A G3 Fender Pair",
+                                "",
+                            ) {
                                 *pending_tool = Some(CreateTool::ClassA);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Thicken, "Thicken Surface", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Thicken,
+                                "Thicken Surface",
+                                "",
+                            ) {
                                 *pending_tool = Some(CreateTool::Thicken);
                             }
                         }
                         "Analyze" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Evaluate, "Evaluate Curves & Surfaces…", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Evaluate,
+                                "Evaluate Curves & Surfaces…",
+                                "",
+                            ) {
                                 *pending_tool = Some(CreateTool::Evaluate);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::ContinuityCheck, "Class-A Seam Continuity Check (G0–G3)", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::ContinuityCheck,
+                                "Class-A Seam Continuity Check (G0–G3)",
+                                "",
+                            ) {
                                 *pending_action = Some("class_a_analyze");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::CurvatureComb, "Toggle 3D Curvature Combs", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::CurvatureComb,
+                                "Toggle 3D Curvature Combs",
+                                "",
+                            ) {
                                 *pending_action = Some("toggle_combs");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::IsoGrid, "Toggle Parametric U/V Iso-Grid", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::IsoGrid,
+                                "Toggle Parametric U/V Iso-Grid",
+                                "",
+                            ) {
                                 *pending_action = Some("toggle_iso_grid");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::ZebraStripes, "Zebra Reflection Stripes", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::ZebraStripes,
+                                "Zebra Reflection Stripes",
+                                "",
+                            ) {
                                 *pending_action = Some("sh_1");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Isophotes, "Isophote Reflection Contours", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Isophotes,
+                                "Isophote Reflection Contours",
+                                "",
+                            ) {
                                 *pending_action = Some("sh_12");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Gaussian Curvature K", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::FlatDisplay,
+                                "Gaussian Curvature K",
+                                "",
+                            ) {
                                 *pending_action = Some("sh_3");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Mean Curvature H", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::FlatDisplay,
+                                "Mean Curvature H",
+                                "",
+                            ) {
                                 *pending_action = Some("sh_9");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Max Principal Curvature κ", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::FlatDisplay,
+                                "Max Principal Curvature κ",
+                                "",
+                            ) {
                                 *pending_action = Some("sh_10");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::DraftMap, "Draft Angle (+Z)", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::DraftMap,
+                                "Draft Angle (+Z)",
+                                "",
+                            ) {
                                 *pending_action = Some("sh_11");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::RepColors, "Geometry Rep Colors (T)", "T") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::RepColors,
+                                "Geometry Rep Colors (T)",
+                                "T",
+                            ) {
                                 *pending_action = Some("toggle_rep");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::FlatDisplay, "Reset Studio Shading", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::FlatDisplay,
+                                "Reset Studio Shading",
+                                "",
+                            ) {
                                 *pending_action = Some("sh_0");
                             }
                         }
@@ -1583,8 +1861,16 @@ impl StudioApp {
             "insp_dist" => {
                 if self.selected_ids.len() >= 2
                     && let (Some(a), Some(b)) = (
-                        self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0]).cloned(),
-                        self.doc.bodies.iter().find(|x| x.id == self.selected_ids[1]).cloned(),
+                        self.doc
+                            .bodies
+                            .iter()
+                            .find(|x| x.id == self.selected_ids[0])
+                            .cloned(),
+                        self.doc
+                            .bodies
+                            .iter()
+                            .find(|x| x.id == self.selected_ids[1])
+                            .cloned(),
                     )
                 {
                     match self.eng.inspect.measure_between(&a, &b) {
@@ -1621,12 +1907,18 @@ impl StudioApp {
             || self.pie_open
             || self.palette_open
             || self.marquee_drag.is_some()
-            || matches!(self.open_popover, Some(TopPopover::Shade | TopPopover::Snap))
+            || matches!(
+                self.open_popover,
+                Some(TopPopover::Shade | TopPopover::Snap)
+            )
         {
             return false;
         }
         self.picked_face.is_some()
-            || self.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty())
+            || self
+                .picked_edges
+                .as_ref()
+                .is_some_and(|p| !p.edge_indices.is_empty())
             || self.picked_cv.is_some()
             || !self.selected_ids.is_empty()
     }
@@ -1646,21 +1938,29 @@ impl StudioApp {
         }
 
         let theme = self.theme();
-        let top_y = TOP_CHROME_H + if self.has_viewport_status_pills() { 34.0 } else { 8.0 };
+        let top_y = TOP_CHROME_H
+            + if self.has_viewport_status_pills() {
+                34.0
+            } else {
+                8.0
+            };
 
         let mut cancel_active = false;
         let mut clear_measure_pins = false;
 
         let preset_chip = |ui: &mut egui::Ui, lbl: &str, active: bool, accent: Color32| -> bool {
-            let btn = egui::Button::new(
-                RichText::new(lbl)
-                    .monospace()
-                    .strong()
-                    .size(9.6)
-                    .color(if active { StudioTheme::contrast_ink(accent) } else { theme.text }),
-            )
+            let btn = egui::Button::new(RichText::new(lbl).monospace().strong().size(9.6).color(
+                if active {
+                    StudioTheme::contrast_ink(accent)
+                } else {
+                    theme.text
+                },
+            ))
             .fill(if active { accent } else { theme.control_fill })
-            .stroke(Stroke::new(1.0, if active { accent } else { theme.divider }))
+            .stroke(Stroke::new(
+                1.0,
+                if active { accent } else { theme.divider },
+            ))
             .corner_radius(CornerRadius::same(4));
             ui.add(btn)
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -1775,55 +2075,56 @@ impl StudioApp {
         let mut run_insp_dist = false;
         let mut set_gizmo: Option<GizmoMode> = None;
 
-        let ctx_btn = |ui: &mut egui::Ui,
-                       icon: StudioIcon,
-                       label: &str,
-                       kbd: &str,
-                       tip: &str|
-         -> bool {
-            let (rect, resp) = ui.allocate_exact_size(
-                Vec2::new(
-                    if compact {
-                        (label.len() as f32 * 5.8 + 26.0).clamp(48.0, 96.0)
-                    } else {
-                        (label.len() as f32 * 6.0 + if kbd.is_empty() { 30.0 } else { 44.0 }).clamp(56.0, 126.0)
-                    },
-                    24.0,
-                ),
-                Sense::click(),
-            );
-            let hov = resp.hovered();
-            if hov {
-                ui.painter().rect_filled(rect, CornerRadius::same(5), theme.control_hover_fill);
-                ui.painter().rect_stroke(
-                    rect,
-                    CornerRadius::same(5),
-                    Stroke::new(1.0, theme.divider),
-                    egui::StrokeKind::Inside,
+        let ctx_btn =
+            |ui: &mut egui::Ui, icon: StudioIcon, label: &str, kbd: &str, tip: &str| -> bool {
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(
+                        if compact {
+                            (label.len() as f32 * 5.8 + 26.0).clamp(48.0, 96.0)
+                        } else {
+                            (label.len() as f32 * 6.0 + if kbd.is_empty() { 30.0 } else { 44.0 })
+                                .clamp(56.0, 126.0)
+                        },
+                        24.0,
+                    ),
+                    Sense::click(),
                 );
-            }
-            let icon_r = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.center().y - 7.5), Vec2::splat(15.0));
-            paint_studio_icon(ui, icon_r, icon, None, is_dark, Color32::WHITE);
-            ui.painter().text(
-                Pos2::new(icon_r.right() + 4.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                label,
-                egui::FontId::proportional(10.0),
-                theme.text,
-            );
-            if !compact && !kbd.is_empty() {
+                let hov = resp.hovered();
+                if hov {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(5), theme.control_hover_fill);
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(5),
+                        Stroke::new(1.0, theme.divider),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let icon_r = Rect::from_min_size(
+                    Pos2::new(rect.left() + 4.0, rect.center().y - 7.5),
+                    Vec2::splat(15.0),
+                );
+                paint_studio_icon(ui, icon_r, icon, None, is_dark, Color32::WHITE);
                 ui.painter().text(
-                    Pos2::new(rect.right() - 5.0, rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    kbd,
-                    egui::FontId::monospace(8.6),
-                    theme.muted,
+                    Pos2::new(icon_r.right() + 4.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(10.0),
+                    theme.text,
                 );
-            }
-            resp.on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(tip)
-                .clicked()
-        };
+                if !compact && !kbd.is_empty() {
+                    ui.painter().text(
+                        Pos2::new(rect.right() - 5.0, rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        kbd,
+                        egui::FontId::monospace(8.6),
+                        theme.muted,
+                    );
+                }
+                resp.on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tip)
+                    .clicked()
+            };
 
         let sel_curves = self.selected_curve_ids();
 
@@ -2015,18 +2316,22 @@ impl StudioApp {
         // Rep Type floating legend when shader_mode == 6
         if self.shader_mode == 6 {
             egui::Area::new(egui::Id::unique("aether_rep_legend"))
-                .anchor(Align2::LEFT_BOTTOM, Vec2::new(12.0, -(HISTORY_BAR_H + 12.0)))
+                .anchor(
+                    Align2::LEFT_BOTTOM,
+                    Vec2::new(12.0, -(HISTORY_BAR_H + 12.0)),
+                )
                 .show(ctx, |ui| {
                     theme.modal_frame(8).show(ui, |ui| {
                         crate::theme::section_header(ui, "Viewport: Rep Type", None);
                         let rows = [
-                            (TEAL,   "CURVE · 3D",     "NURBS Curve"),
+                            (TEAL, "CURVE · 3D", "NURBS Curve"),
                             (VIOLET, "NURBS / xNURBS", "Parametric Sheet"),
-                            (RED,    "POLY MESH",      "Triangle Mesh"),
+                            (RED, "POLY MESH", "Triangle Mesh"),
                         ];
                         for (col, k, v) in rows {
                             ui.horizontal(|ui| {
-                                let (sw, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                                let (sw, _) =
+                                    ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
                                 ui.painter().rect_filled(sw, CornerRadius::same(2), col);
                                 ui.label(RichText::new(k).strong().size(10.0).color(theme.text));
                                 ui.label(RichText::new(v).size(9.5).color(theme.muted));
@@ -2047,7 +2352,10 @@ impl StudioApp {
         };
         if !self.toast.is_empty()
             && toast_alpha > 0.02
-            && !matches!(self.open_popover, Some(TopPopover::Shade | TopPopover::Snap))
+            && !matches!(
+                self.open_popover,
+                Some(TopPopover::Shade | TopPopover::Snap)
+            )
         {
             egui::Area::new(egui::Id::unique("aether_toast"))
                 .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -toast_bottom_offset))
@@ -2058,8 +2366,12 @@ impl StudioApp {
                             .panel_frame(5)
                             .fill(
                                 match theme.mode {
-                                    ThemeMode::Dark => Color32::from_rgba_unmultiplied(54, 18, 24, 240),
-                                    ThemeMode::Light => Color32::from_rgba_unmultiplied(254, 236, 238, 246),
+                                    ThemeMode::Dark => {
+                                        Color32::from_rgba_unmultiplied(54, 18, 24, 240)
+                                    }
+                                    ThemeMode::Light => {
+                                        Color32::from_rgba_unmultiplied(254, 236, 238, 246)
+                                    }
                                 }
                                 .gamma_multiply(toast_alpha),
                             )
@@ -2079,7 +2391,8 @@ impl StudioApp {
                                 theme.readable_accent(GREEN)
                             }
                             .gamma_multiply(toast_alpha);
-                            let (dot_r, _) = ui.allocate_exact_size(Vec2::new(8.0, 12.0), Sense::hover());
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(Vec2::new(8.0, 12.0), Sense::hover());
                             ui.painter().circle_filled(dot_r.center(), 3.2, dot_col);
                             let msg_col = if self.toast_err {
                                 match theme.mode {
@@ -2090,12 +2403,19 @@ impl StudioApp {
                                 theme.text
                             }
                             .gamma_multiply(toast_alpha);
-                            ui.add(egui::Label::new(RichText::new(&self.toast).size(10.4).color(msg_col)).wrap());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.toast).size(10.4).color(msg_col),
+                                )
+                                .wrap(),
+                            );
                             if self.toast_err
                                 && ui
                                     .add(
-                                        egui::Label::new(RichText::new("×").size(11.5).strong().color(msg_col))
-                                            .sense(Sense::click()),
+                                        egui::Label::new(
+                                            RichText::new("×").size(11.5).strong().color(msg_col),
+                                        )
+                                        .sense(Sense::click()),
                                     )
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .on_hover_text("Dismiss alert")
@@ -2353,7 +2673,6 @@ impl StudioApp {
                     });
                 });
             });
-
     }
 
     /// Renders a Right-Click 3D Viewport / Browser Context Menu tailored to
@@ -2369,10 +2688,20 @@ impl StudioApp {
         let theme = self.theme();
         let screen = ctx.content_rect();
         let menu_w = 232.0;
-        let menu_h_est = if self.selected_ids.len() == 1 { 440.0 } else { 250.0 };
+        let menu_h_est = if self.selected_ids.len() == 1 {
+            440.0
+        } else {
+            250.0
+        };
         let pos = Pos2::new(
-            anchor_pos.x.clamp(screen.left() + 8.0, (screen.right() - menu_w - 8.0).max(8.0)),
-            anchor_pos.y.clamp(screen.top() + TOP_CHROME_H + 4.0, (screen.bottom() - menu_h_est - HISTORY_BAR_H).max(40.0)),
+            anchor_pos.x.clamp(
+                screen.left() + 8.0,
+                (screen.right() - menu_w - 8.0).max(8.0),
+            ),
+            anchor_pos.y.clamp(
+                screen.top() + TOP_CHROME_H + 4.0,
+                (screen.bottom() - menu_h_est - HISTORY_BAR_H).max(40.0),
+            ),
         );
 
         let mut act: Option<&'static str> = None;
@@ -2388,22 +2717,74 @@ impl StudioApp {
             .show(ctx, |ui| {
                 theme.modal_frame(6).show(ui, |ui| {
                     ui.set_width(menu_w);
-                    if self.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty()) {
-                        ui.label(RichText::new("EDGE ACTIONS").size(9.2).strong().color(theme.readable_accent(GOLD)));
+                    if self
+                        .picked_edges
+                        .as_ref()
+                        .is_some_and(|p| !p.edge_indices.is_empty())
+                    {
+                        ui.label(
+                            RichText::new("EDGE ACTIONS")
+                                .size(9.2)
+                                .strong()
+                                .color(theme.readable_accent(GOLD)),
+                        );
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Spline, "Extract Edge -> 3D Curve", "") { act = Some("extract_edge_curve"); }
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::Spline,
+                            "Extract Edge -> 3D Curve",
+                            "",
+                        ) {
+                            act = Some("extract_edge_curve");
+                        }
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Select Parent Body", "^4") { act = Some("conv_body"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Select Parent Body", "^4")
+                        {
+                            act = Some("conv_body");
+                        }
                     } else if self.picked_face.is_some() {
-                        ui.label(RichText::new("FACE ACTIONS").size(9.2).strong().color(theme.readable_accent(ORANGE)));
+                        ui.label(
+                            RichText::new("FACE ACTIONS")
+                                .size(9.2)
+                                .strong()
+                                .color(theme.readable_accent(ORANGE)),
+                        );
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatCPlane, "Align Construction Plane", "␣") { act = Some("cplane"); }
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::FlatCPlane,
+                            "Align Construction Plane",
+                            "␣",
+                        ) {
+                            act = Some("cplane");
+                        }
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Fillet, "Select Boundary Edges", "^2") { act = Some("conv_edge"); }
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::Fillet,
+                            "Select Boundary Edges",
+                            "^2",
+                        ) {
+                            act = Some("conv_edge");
+                        }
                     } else if self.selected_ids.len() == 2 {
-                        ui.label(RichText::new("PAIR ACTIONS").size(9.2).strong().color(theme.readable_accent(ORANGE)));
+                        ui.label(
+                            RichText::new("PAIR ACTIONS")
+                                .size(9.2)
+                                .strong()
+                                .color(theme.readable_accent(ORANGE)),
+                        );
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::MeasureDist, "Measure Shortest Distance", "") {
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::MeasureDist,
+                            "Measure Shortest Distance",
+                            "",
+                        ) {
                             self.set_workbench(ActiveWorkbench::Inspect);
                             self.exec_workbench_ribbon_op("insp_dist");
                             close_now = true;
@@ -2415,64 +2796,197 @@ impl StudioApp {
                         }
                     } else if !self.selected_ids.is_empty() {
                         let first_id = self.selected_ids[0];
-                        ui.label(RichText::new("BODY ACTIONS").size(9.2).strong().color(theme.readable_accent(theme.accent)));
+                        ui.label(
+                            RichText::new("BODY ACTIONS")
+                                .size(9.2)
+                                .strong()
+                                .color(theme.readable_accent(theme.accent)),
+                        );
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Move, "Move / Translate", "G") { act = Some("move"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Rotate, "Rotate", "R") { act = Some("rotate"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Scale, "Scale", "S") { act = Some("scale"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Mirror, "Mirror Across Plane", "Alt+X") { act = Some("tool_mirror"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Move, "Move / Translate", "G") {
+                            act = Some("move");
+                        }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Rotate, "Rotate", "R") {
+                            act = Some("rotate");
+                        }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Scale, "Scale", "S") {
+                            act = Some("scale");
+                        }
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::Mirror,
+                            "Mirror Across Plane",
+                            "Alt+X",
+                        ) {
+                            act = Some("tool_mirror");
+                        }
                         hairline(ui, &theme);
                         // The steps that built this body, as far as they have a dialog.
                         let nodes = self.doc.nodes_of(first_id);
-                        let steps = nodes.iter().enumerate().rev().map(|(n, node)| (n + 1, &self.doc.features[node.index]));
+                        let steps = nodes
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .map(|(n, node)| (n + 1, &self.doc.features[node.index]));
                         let steps: Vec<_> = steps.filter(|(_, f)| can_reopen(f)).take(4).collect();
                         if !steps.is_empty() {
-                            ui.label(RichText::new("NODES").size(9.2).strong().color(theme.readable_accent(TEAL)));
+                            ui.label(
+                                RichText::new("NODES")
+                                    .size(9.2)
+                                    .strong()
+                                    .color(theme.readable_accent(TEAL)),
+                            );
                             for (n, f) in steps {
                                 let text = format!("{n} · {}", step_title(f));
-                                if dropdown_cmd_row(ui, &theme, icon_for_history_op(&f.op), &text, "") { reopen = Some(f.id); }
+                                if dropdown_cmd_row(
+                                    ui,
+                                    &theme,
+                                    icon_for_history_op(&f.op),
+                                    &text,
+                                    "",
+                                ) {
+                                    reopen = Some(f.id);
+                                }
                             }
                         }
                         if !nodes.is_empty() {
-                            if dropdown_cmd_row(ui, &theme, StudioIcon::FlatDisplay, "All Nodes...", "") {
+                            if dropdown_cmd_row(
+                                ui,
+                                &theme,
+                                StudioIcon::FlatDisplay,
+                                "All Nodes...",
+                                "",
+                            ) {
                                 self.ol_tab = OutlinerTab::Features;
                                 self.ol_collapsed = false;
                                 close_now = true;
                             }
                             hairline(ui, &theme);
                         }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::FormulaFx, "Rename Body", "F2") { rename_id = Some(first_id); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, if self.changes_inside(&self.selected_ids) { "Take Out" } else { "Duplicate" }, "⇧D") { act = Some("duplicate"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatDisplay, "Isolate Selected", ".") { act = Some("isolate"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatCPlane, "3D Snaps & Gizmo...", "N") { open_snap = true; }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::FormulaFx, "Rename Body", "F2")
+                        {
+                            rename_id = Some(first_id);
+                        }
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::Box,
+                            if self.changes_inside(&self.selected_ids) {
+                                "Take Out"
+                            } else {
+                                "Duplicate"
+                            },
+                            "⇧D",
+                        ) {
+                            act = Some("duplicate");
+                        }
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::FlatDisplay,
+                            "Isolate Selected",
+                            ".",
+                        ) {
+                            act = Some("isolate");
+                        }
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::FlatCPlane,
+                            "3D Snaps & Gizmo...",
+                            "N",
+                        ) {
+                            open_snap = true;
+                        }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::FlatFit, "Fit Selection", "/") {
                             self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
                             close_now = true;
                         }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Delete, "Delete Selected", "X") { act = Some("delete"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Delete, "Delete Selected", "X")
+                        {
+                            act = Some("delete");
+                        }
                     } else {
-                        ui.label(RichText::new("VIEWPORT ACTIONS").size(9.2).strong().color(theme.readable_accent(theme.accent)));
+                        ui.label(
+                            RichText::new("VIEWPORT ACTIONS")
+                                .size(9.2)
+                                .strong()
+                                .color(theme.readable_accent(theme.accent)),
+                        );
                         hairline(ui, &theme);
                         for (icon, label, action, _) in CURVE_TOOLS.iter().take(7) {
-                            if dropdown_cmd_row(ui, &theme, *icon, label, "") { act = Some(action); }
+                            if dropdown_cmd_row(ui, &theme, *icon, label, "") {
+                                act = Some(action);
+                            }
                         }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Box", "") { act = Some("tool_box"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Cylinder, "Cylinder", "") { act = Some("tool_cyl"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Sphere, "Sphere", "") { act = Some("tool_sph"); }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Box", "") {
+                            act = Some("tool_box");
+                        }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Cylinder, "Cylinder", "") {
+                            act = Some("tool_cyl");
+                        }
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Sphere, "Sphere", "") {
+                            act = Some("tool_sph");
+                        }
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::MeasureDist, "3D Caliper Measure", "M") { act = Some("measure"); }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatCPlane, "3D Snaps & Gizmo...", "N") { open_snap = true; }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatFit, "Fit Entire Scene", "/") {
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::MeasureDist,
+                            "3D Caliper Measure",
+                            "M",
+                        ) {
+                            act = Some("measure");
+                        }
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::FlatCPlane,
+                            "3D Snaps & Gizmo...",
+                            "N",
+                        ) {
+                            open_snap = true;
+                        }
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::FlatFit,
+                            "Fit Entire Scene",
+                            "/",
+                        ) {
                             self.cam.frame_scene_animated(&self.doc, &[]);
                             close_now = true;
                         }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatHome, "Isometric Home View", "") {
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::FlatHome,
+                            "Isometric Home View",
+                            "",
+                        ) {
                             self.cam.snap_view_animated("iso");
                             self.cam.frame_scene_animated(&self.doc, &[]);
                             close_now = true;
                         }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatDisplay, "Display & Shading...", "") { open_shade = true; }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::FlatSearch, "Command Palette...", "F") { act = Some("search"); }
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::FlatDisplay,
+                            "Display & Shading...",
+                            "",
+                        ) {
+                            open_shade = true;
+                        }
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::FlatSearch,
+                            "Command Palette...",
+                            "F",
+                        ) {
+                            act = Some("search");
+                        }
                     }
                 });
             });
@@ -2530,7 +3044,11 @@ impl StudioApp {
         let total_ops = past_ops.len() + future_ops.len();
         let cur_step = past_ops.len();
         let feat_count = self.doc.features.len();
-        let active_feat_limit = self.doc.rollback_limit.unwrap_or(feat_count).min(feat_count);
+        let active_feat_limit = self
+            .doc
+            .rollback_limit
+            .unwrap_or(feat_count)
+            .min(feat_count);
 
         let bar_frame = Frame::NONE
             .fill(theme.panel_header)
@@ -3003,7 +3521,7 @@ impl StudioApp {
                 });
             });
 
-if let Some(fid) = open_edit_feat {
+        if let Some(fid) = open_edit_feat {
             self.open_feature_editor(fid);
         }
         if let Some(fid) = toggle_suppress_feat

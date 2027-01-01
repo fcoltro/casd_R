@@ -1,3 +1,5 @@
+//! A surface at a distance from another, exactly.
+
 use kernel_geom::{ParametricSurface, SurfaceEval};
 use kernel_math::{DVec3, IntervalBox3};
 

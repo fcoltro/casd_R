@@ -8,8 +8,8 @@ use crate::document::{BodyKind, json_bool, json_f64, json_str};
 use crate::live_command::{Kind, Param, Spec};
 use crate::surface_evaluate::{Measurement, evaluate};
 use crate::theme::{
-    GOLD, GREEN, ORANGE, StudioTheme, TEAL, VIOLET, card_header_band, hairline,
-    prop_row, soft_button, toggle_button, unit_slider,
+    GOLD, GREEN, ORANGE, StudioTheme, TEAL, VIOLET, card_header_band, hairline, prop_row,
+    soft_button, toggle_button, unit_slider,
 };
 
 #[derive(Debug, Clone)]
@@ -92,7 +92,9 @@ impl SurfaceToolParams {
     pub fn spec(&self, tool: CreateTool) -> Option<Spec> {
         use Kind::{Choice, Count, Length, Number};
         let edge_names = Choice(&["Nearest", "U start", "U end", "V start", "V end"]);
-        let level = |id, label, key, value: &str| Param::new(id, label, key, Choice(LEVELS), place(LEVELS, value));
+        let level = |id, label, key, value: &str| {
+            Param::new(id, label, key, Choice(LEVELS), place(LEVELS, value))
+        };
         let (tool, title, hint, apply, mut params) = match tool {
             CreateTool::SurfaceFillet => {
                 let chordal = self.section == "chordal";
@@ -194,11 +196,16 @@ impl SurfaceToolParams {
             ),
             _ => return None,
         };
-        params.push(
-            Param::toggle("live", "Live", Key::L, self.live)
-                .help("Follows the surfaces when they are moved or reshaped later. Off keeps it as it is"),
-        );
-        Some(Spec { tool, title: title.into(), hint, apply, params })
+        params.push(Param::toggle("live", "Live", Key::L, self.live).help(
+            "Follows the surfaces when they are moved or reshaped later. Off keeps it as it is",
+        ));
+        Some(Spec {
+            tool,
+            title: title.into(),
+            hint,
+            apply,
+            params,
+        })
     }
 
     /// Sets an option of [`Self::spec`].
@@ -311,13 +318,19 @@ impl SurfaceToolParams {
                 ("freeform_blend", options)
             }
             CreateTool::TubeOffset => {
-                let options =
-                    format!(r#""radius":{:.6},"trim":{},"keep_tube":{}"#, p.tube_r, p.tube_trim, p.keep_tube);
+                let options = format!(
+                    r#""radius":{:.6},"trim":{},"keep_tube":{}"#,
+                    p.tube_r, p.tube_trim, p.keep_tube
+                );
                 ("tube_offset", options)
             }
-            CreateTool::CornerBlend => {
-                ("corner_blend", format!(r#""continuity":"{}","setback":{:.6}"#, p.corner_cont, p.setback))
-            }
+            CreateTool::CornerBlend => (
+                "corner_blend",
+                format!(
+                    r#""continuity":"{}","setback":{:.6}"#,
+                    p.corner_cont, p.setback
+                ),
+            ),
             CreateTool::FillSurface => {
                 let options = format!(
                     r#""continuity":"{}","bubble":{:.6},"tension":{:.4},"tolerance":{:.8},"loop":{},"patches":{}"#,
@@ -327,7 +340,10 @@ impl SurfaceToolParams {
             }
             _ => return None,
         };
-        Some(format!(r#"{{"op":"{op}","ids":{ids},{options},"live":{}}}"#, p.live))
+        Some(format!(
+            r#"{{"op":"{op}","ids":{ids},{options},"live":{}}}"#,
+            p.live
+        ))
     }
 }
 
@@ -354,7 +370,12 @@ fn choice<T: Copy + PartialEq>(
 impl StudioApp {
     pub fn selection_line(&self, ui: &mut egui::Ui, theme: &StudioTheme) {
         let (mut surfaces, mut curves, mut other) = (0, 0, 0);
-        for b in self.doc.bodies.iter().filter(|b| self.selected_ids.contains(&b.id)) {
+        for b in self
+            .doc
+            .bodies
+            .iter()
+            .filter(|b| self.selected_ids.contains(&b.id))
+        {
             match &b.kind {
                 BodyKind::Surfaces { faces } => surfaces += faces.len(),
                 BodyKind::BezierGroup { patches, .. } => surfaces += patches.len(),
@@ -366,8 +387,16 @@ impl StudioApp {
         if other > 0 {
             text += &format!(", {other} unsuitable");
         }
-        let color = if surfaces + curves == 0 || other > 0 { GOLD } else { TEAL };
-        ui.label(RichText::new(text).size(9.8).color(theme.readable_accent(color)));
+        let color = if surfaces + curves == 0 || other > 0 {
+            GOLD
+        } else {
+            TEAL
+        };
+        ui.label(
+            RichText::new(text)
+                .size(9.8)
+                .color(theme.readable_accent(color)),
+        );
     }
 
     pub fn show_evaluate_panel(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
@@ -399,7 +428,12 @@ impl StudioApp {
         let mut live = false;
         match run.or(active) {
             Some(Measurement::Continuity) => {
-                let levels = [Continuity::G0, Continuity::G1, Continuity::G2, Continuity::G3];
+                let levels = [
+                    Continuity::G0,
+                    Continuity::G1,
+                    Continuity::G2,
+                    Continuity::G3,
+                ];
                 let levels = levels.map(|l| (l, ["G0", "G1", "G2", "G3"][l as usize]));
                 choice(ui, theme, "Wanted", &levels, &mut o.target, VIOLET);
                 prop_row(ui, theme, "Search within", |ui| {
@@ -408,11 +442,19 @@ impl StudioApp {
             }
             Some(Measurement::Comb) => {
                 live |= prop_row(ui, theme, "Comb size", |ui| {
-                    ui.add(egui::Slider::new(&mut o.comb_scale, 0.02..=1.0)).changed()
+                    ui.add(egui::Slider::new(&mut o.comb_scale, 0.02..=1.0))
+                        .changed()
                 });
             }
             Some(Measurement::Draft) => {
-                choice(ui, theme, "Pull", &[(0, "X"), (1, "Y"), (2, "Z")], &mut o.pull_axis, GREEN);
+                choice(
+                    ui,
+                    theme,
+                    "Pull",
+                    &[(0, "X"), (1, "Y"), (2, "Z")],
+                    &mut o.pull_axis,
+                    GREEN,
+                );
                 prop_row(ui, theme, "Required", |ui| {
                     ui.add(egui::Slider::new(&mut o.draft_deg, 0.0..=30.0).suffix("°"))
                 });
@@ -421,10 +463,12 @@ impl StudioApp {
             }
             Some(Measurement::Highlight) => {
                 live |= prop_row(ui, theme, "Lines", |ui| {
-                    ui.add(egui::Slider::new(&mut o.highlight_lines, 2..=60)).changed()
+                    ui.add(egui::Slider::new(&mut o.highlight_lines, 2..=60))
+                        .changed()
                 });
                 live |= prop_row(ui, theme, "Turned by", |ui| {
-                    ui.add(egui::Slider::new(&mut o.highlight_deg, 0.0..=180.0).suffix("°")).changed()
+                    ui.add(egui::Slider::new(&mut o.highlight_deg, 0.0..=180.0).suffix("°"))
+                        .changed()
                 });
             }
             _ => {}
@@ -453,7 +497,10 @@ impl StudioApp {
                         let c = [r, g, b].map(|x| (x * 255.0) as u8);
                         theme.readable_accent(Color32::from_rgb(c[0], c[1], c[2]))
                     });
-                    ui.add(egui::Label::new(RichText::new(&r.text).monospace().size(9.6).color(color)).wrap());
+                    ui.add(
+                        egui::Label::new(RichText::new(&r.text).monospace().size(9.6).color(color))
+                            .wrap(),
+                    );
                 }
             });
         } else if self.eng.evaluate.result.is_some() {

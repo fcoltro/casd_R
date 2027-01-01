@@ -11,7 +11,10 @@ pub enum VariationalError {
 impl fmt::Display for VariationalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidDegree(d) => write!(f, "invalid variational degree {d} (must be in 2..={MAX_BEZIER_DEGREE})"),
+            Self::InvalidDegree(d) => write!(
+                f,
+                "invalid variational degree {d} (must be in 2..={MAX_BEZIER_DEGREE})"
+            ),
             Self::SolverFailed(msg) => write!(f, "variational solver failed: {msg}"),
         }
     }

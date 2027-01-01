@@ -51,7 +51,11 @@ impl Default for SnapSettings {
 impl SnapSettings {
     pub fn quantize_linear(&self, raw: f64, fine: bool) -> f64 {
         if !self.enabled {
-            return if fine { (raw * 100.0).round() * 0.01 } else { raw };
+            return if fine {
+                (raw * 100.0).round() * 0.01
+            } else {
+                raw
+            };
         }
         let step = if fine {
             (self.linear_step * 0.2).max(0.01)
@@ -63,9 +67,17 @@ impl SnapSettings {
 
     pub fn quantize_angle(&self, raw_deg: f64, fine: bool) -> f64 {
         if !self.enabled {
-            return if fine { (raw_deg * 2.0).round() * 0.5 } else { raw_deg };
+            return if fine {
+                (raw_deg * 2.0).round() * 0.5
+            } else {
+                raw_deg
+            };
         }
-        let step = if fine { 1.0 } else { self.angle_step_deg.max(1.0) };
+        let step = if fine {
+            1.0
+        } else {
+            self.angle_step_deg.max(1.0)
+        };
         (raw_deg / step).round() * step
     }
 
@@ -73,7 +85,11 @@ impl SnapSettings {
         if !self.enabled {
             return raw.clamp(0.1, 10.0);
         }
-        let step = if fine { 0.01 } else { self.scale_step.max(0.01) };
+        let step = if fine {
+            0.01
+        } else {
+            self.scale_step.max(0.01)
+        };
         ((raw / step).round() * step).clamp(0.1, 10.0)
     }
 
@@ -393,7 +409,11 @@ pub fn snap_measure_point(
         for &pt in &b.cache.cv_points {
             if let Some((sp, z)) = project_to_screen(pt, vp, rect) {
                 let d = sp.distance(screen_pos);
-                if d <= 12.0 && best_vtx.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
+                if d <= 12.0
+                    && best_vtx.is_none_or(|cur| {
+                        d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)
+                    })
+                {
                     best_vtx = Some((d, z, pt));
                 }
             }
@@ -402,7 +422,11 @@ pub fn snap_measure_point(
             for pt in [em.start(), em.end()] {
                 if let Some((sp, z)) = project_to_screen(pt, vp, rect) {
                     let d = sp.distance(screen_pos);
-                    if d <= 12.0 && best_vtx.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
+                    if d <= 12.0
+                        && best_vtx.is_none_or(|cur| {
+                            d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)
+                        })
+                    {
                         best_vtx = Some((d, z, pt));
                     }
                 }
@@ -410,7 +434,11 @@ pub fn snap_measure_point(
             let mid = em.middle();
             if let Some((sp, z)) = project_to_screen(mid, vp, rect) {
                 let d = sp.distance(screen_pos);
-                if d <= 11.0 && best_mid.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
+                if d <= 11.0
+                    && best_mid.is_none_or(|cur| {
+                        d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)
+                    })
+                {
                     best_mid = Some((d, z, mid));
                 }
             }
@@ -418,7 +446,11 @@ pub fn snap_measure_point(
         for fm in &b.cache.faces_meta {
             if let Some((sp, z)) = project_to_screen(fm.centroid, vp, rect) {
                 let d = sp.distance(screen_pos);
-                if d <= 12.0 && best_fc.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
+                if d <= 12.0
+                    && best_fc.is_none_or(|cur| {
+                        d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)
+                    })
+                {
                     best_fc = Some((d, z, fm.centroid));
                 }
             }
@@ -515,7 +547,11 @@ pub fn snap_3d_object_point(
             for &pt in &b.cache.cv_points {
                 if let Some((sp, z)) = project_to_screen(pt, vp, rect) {
                     let d = sp.distance(screen_pos);
-                    if d <= 14.0 && best_vtx.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
+                    if d <= 14.0
+                        && best_vtx.is_none_or(|cur| {
+                            d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)
+                        })
+                    {
                         best_vtx = Some((d, z, pt));
                     }
                 }
@@ -524,7 +560,11 @@ pub fn snap_3d_object_point(
                 for pt in [em.start(), em.end()] {
                     if let Some((sp, z)) = project_to_screen(pt, vp, rect) {
                         let d = sp.distance(screen_pos);
-                        if d <= 14.0 && best_vtx.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
+                        if d <= 14.0
+                            && best_vtx.is_none_or(|cur| {
+                                d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)
+                            })
+                        {
                             best_vtx = Some((d, z, pt));
                         }
                     }
@@ -536,7 +576,11 @@ pub fn snap_3d_object_point(
                 let mid = em.middle();
                 if let Some((sp, z)) = project_to_screen(mid, vp, rect) {
                     let d = sp.distance(screen_pos);
-                    if d <= 13.0 && best_mid.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
+                    if d <= 13.0
+                        && best_mid.is_none_or(|cur| {
+                            d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)
+                        })
+                    {
                         best_mid = Some((d, z, mid));
                     }
                 }
@@ -546,7 +590,11 @@ pub fn snap_3d_object_point(
             for fm in &b.cache.faces_meta {
                 if let Some((sp, z)) = project_to_screen(fm.centroid, vp, rect) {
                     let d = sp.distance(screen_pos);
-                    if d <= 13.0 && best_fc.is_none_or(|cur| d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)) {
+                    if d <= 13.0
+                        && best_fc.is_none_or(|cur| {
+                            d < cur.0 - 1.5 || ((d - cur.0).abs() <= 1.5 && z < cur.1)
+                        })
+                    {
                         best_fc = Some((d, z, fm.centroid));
                     }
                 }
@@ -626,8 +674,14 @@ pub fn paint_3d_snap_glyph(
         }
         MeasureSnapKind::FaceCenter => {
             painter.circle_stroke(sp, 6.5, stroke);
-            painter.line_segment([sp - Vec2::new(4.0, 0.0), sp + Vec2::new(4.0, 0.0)], Stroke::new(1.2, col));
-            painter.line_segment([sp - Vec2::new(0.0, 4.0), sp + Vec2::new(0.0, 4.0)], Stroke::new(1.2, col));
+            painter.line_segment(
+                [sp - Vec2::new(4.0, 0.0), sp + Vec2::new(4.0, 0.0)],
+                Stroke::new(1.2, col),
+            );
+            painter.line_segment(
+                [sp - Vec2::new(0.0, 4.0), sp + Vec2::new(0.0, 4.0)],
+                Stroke::new(1.2, col),
+            );
         }
         MeasureSnapKind::Surface | MeasureSnapKind::Grid => {
             painter.line_segment([sp - Vec2::new(6.0, 0.0), sp + Vec2::new(6.0, 0.0)], stroke);
@@ -637,7 +691,12 @@ pub fn paint_3d_snap_glyph(
     }
     let tag_r = Rect::from_center_size(sp + Vec2::new(22.0, -14.0), Vec2::new(32.0, 15.0));
     painter.rect_filled(tag_r, CornerRadius::same(3), theme.panel_bg);
-    painter.rect_stroke(tag_r, CornerRadius::same(3), Stroke::new(1.0, col), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        tag_r,
+        CornerRadius::same(3),
+        Stroke::new(1.0, col),
+        egui::StrokeKind::Inside,
+    );
     painter.text(
         tag_r.center(),
         Align2::CENTER_CENTER,
@@ -746,23 +805,32 @@ pub fn paint_modern_3d_gizmo(
         .map(|(idx, h)| {
             let sh = shift_for(h.body_id);
             let probe = match &h.kind {
-                GizmoKind::TranslatePlane { axis_u, axis_v, offset, size } => {
-                    h.origin + sh + (*axis_u + *axis_v) * (*offset + *size * 0.5)
-                }
-                GizmoKind::RotateRing { axis_u, axis_v, radius, start_rad, end_rad } => {
+                GizmoKind::TranslatePlane {
+                    axis_u,
+                    axis_v,
+                    offset,
+                    size,
+                } => h.origin + sh + (*axis_u + *axis_v) * (*offset + *size * 0.5),
+                GizmoKind::RotateRing {
+                    axis_u,
+                    axis_v,
+                    radius,
+                    start_rad,
+                    end_rad,
+                } => {
                     let mid = 0.5 * (*start_rad + *end_rad);
                     h.origin + sh + (*axis_u * mid.cos() + *axis_v * mid.sin()) * *radius
                 }
                 GizmoKind::ScaleUniform { .. } => h.origin + sh,
                 _ => h.tip + sh,
             };
-            let depth = project_to_screen(probe, vp, rect).map(|(_, d)| d).unwrap_or(0.5);
+            let depth = project_to_screen(probe, vp, rect)
+                .map(|(_, d)| d)
+                .unwrap_or(0.5);
             let layer = match &h.kind {
                 GizmoKind::SectionPlane { .. } | GizmoKind::TranslatePlane { .. } => 0,
                 GizmoKind::RotateRing { .. } => 1,
-                GizmoKind::TranslateAxis
-                | GizmoKind::ScaleAxis
-                | GizmoKind::ExtrudeCurve => 2,
+                GizmoKind::TranslateAxis | GizmoKind::ScaleAxis | GizmoKind::ExtrudeCurve => 2,
                 GizmoKind::ScaleUniform { .. } => 3,
             };
             (idx, depth, layer)
@@ -786,9 +854,12 @@ pub fn paint_modern_3d_gizmo(
             .gizmo_drag
             .as_ref()
             .is_some_and(|gd| gd.handle.axis_name == h.axis_name);
-        let is_hot = is_active
-            || (!dragging_any && app.hovered_gizmo_axis == Some(h.axis_name));
-        let alpha_mul = if dragging_any && !is_active { 0.28 } else { 1.0 };
+        let is_hot = is_active || (!dragging_any && app.hovered_gizmo_axis == Some(h.axis_name));
+        let alpha_mul = if dragging_any && !is_active {
+            0.28
+        } else {
+            1.0
+        };
         let fg = if is_hot {
             hot_col
         } else {
@@ -808,7 +879,12 @@ pub fn paint_modern_3d_gizmo(
         }
 
         match &h.kind {
-            GizmoKind::TranslatePlane { axis_u, axis_v, offset, size } => {
+            GizmoKind::TranslatePlane {
+                axis_u,
+                axis_v,
+                offset,
+                size,
+            } => {
                 let q0 = origin + *axis_u * *offset + *axis_v * *offset;
                 let q1 = q0 + *axis_u * *size;
                 let q2 = q1 + *axis_v * *size;
@@ -819,11 +895,16 @@ pub fn paint_modern_3d_gizmo(
                     project_to_screen(q2, vp, rect),
                     project_to_screen(q3, vp, rect),
                 ) {
-                    let area2 = ((s1.x - s0.x) * (s3.y - s0.y) - (s1.y - s0.y) * (s3.x - s0.x)).abs();
+                    let area2 =
+                        ((s1.x - s0.x) * (s3.y - s0.y) - (s1.y - s0.y) * (s3.x - s0.x)).abs();
                     if area2 < 24.0 {
                         continue;
                     }
-                    let fill_alpha = if is_hot { 155 } else { (54.0 * alpha_mul) as u8 };
+                    let fill_alpha = if is_hot {
+                        155
+                    } else {
+                        (54.0 * alpha_mul) as u8
+                    };
                     let fill = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), fill_alpha);
                     let border_w = if is_hot { 2.0 } else { 1.4 };
                     painter.add(egui::Shape::convex_polygon(
@@ -833,7 +914,13 @@ pub fn paint_modern_3d_gizmo(
                     ));
                 }
             }
-            GizmoKind::RotateRing { axis_u, axis_v, radius, start_rad, end_rad } => {
+            GizmoKind::RotateRing {
+                axis_u,
+                axis_v,
+                radius,
+                start_rad,
+                end_rad,
+            } => {
                 let span = (*end_rad - *start_rad).abs();
                 let is_full = span > std::f64::consts::PI * 1.5;
                 let segs = if is_full { 56usize } else { 22usize };
@@ -863,7 +950,8 @@ pub fn paint_modern_3d_gizmo(
                         }
                     }
                     if pts.len() >= 3 {
-                        let sector_fill = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 64);
+                        let sector_fill =
+                            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 64);
                         // Draw triangle fan so even >180° concave sweeps render flawlessly
                         for w in pts[1..].windows(2) {
                             painter.add(egui::Shape::convex_polygon(
@@ -876,7 +964,10 @@ pub fn paint_modern_3d_gizmo(
                     if let Some(ps) = p_start_s {
                         painter.line_segment(
                             [p0, ps],
-                            Stroke::new(1.4, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 150)),
+                            Stroke::new(
+                                1.4,
+                                Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 150),
+                            ),
                         );
                     }
                     if let Some(pe) = p_end_s {
@@ -905,7 +996,8 @@ pub fn paint_modern_3d_gizmo(
                         for w in projected.windows(2) {
                             let avg_d = 0.5 * (w[0].1 + w[1].1);
                             if avg_d <= orig_depth + 0.002 {
-                                painter.line_segment([w[0].0, w[1].0], Stroke::new(fg_w + 1.8, halo));
+                                painter
+                                    .line_segment([w[0].0, w[1].0], Stroke::new(fg_w + 1.8, halo));
                                 painter.line_segment([w[0].0, w[1].0], Stroke::new(fg_w, fg));
                             } else {
                                 painter.line_segment([w[0].0, w[1].0], Stroke::new(1.3, back_col));
@@ -913,7 +1005,10 @@ pub fn paint_modern_3d_gizmo(
                         }
                     } else {
                         let poly: Vec<Pos2> = projected.iter().map(|(p, _)| *p).collect();
-                        painter.add(egui::Shape::line(poly.clone(), Stroke::new(fg_w + 2.0, halo)));
+                        painter.add(egui::Shape::line(
+                            poly.clone(),
+                            Stroke::new(fg_w + 2.0, halo),
+                        ));
                         painter.add(egui::Shape::line(poly.clone(), Stroke::new(fg_w, fg)));
                         // Crisp rounded endcaps on quarter-arc tips
                         if let (Some(&first), Some(&last)) = (poly.first(), poly.last()) {
@@ -926,8 +1021,7 @@ pub fn paint_modern_3d_gizmo(
                     }
                 }
             }
-            GizmoKind::TranslateAxis
-            | GizmoKind::ExtrudeCurve => {
+            GizmoKind::TranslateAxis | GizmoKind::ExtrudeCurve => {
                 let Some((p1, _)) = project_to_screen(tip, vp, rect) else {
                     continue;
                 };
@@ -968,7 +1062,8 @@ pub fn paint_modern_3d_gizmo(
                     Stroke::new(0.8, halo),
                 ));
                 // Subtle bright specular spine along leading half
-                let spec = Color32::from_rgba_unmultiplied(255, 255, 255, if is_hot { 165 } else { 105 });
+                let spec =
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if is_hot { 165 } else { 105 });
                 painter.line_segment([p1, notch], Stroke::new(1.0, spec));
 
                 // Show crisp compact label cleanly beyond tip when hovered/active or for feature handles
@@ -1024,12 +1119,24 @@ pub fn paint_modern_3d_gizmo(
                 painter.circle_filled(
                     p0,
                     rad - 1.0,
-                    Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), if is_hot { 95 } else { 36 }),
+                    Color32::from_rgba_unmultiplied(
+                        fg.r(),
+                        fg.g(),
+                        fg.b(),
+                        if is_hot { 95 } else { 36 },
+                    ),
                 );
                 painter.circle_stroke(p0, rad, Stroke::new(2.1, fg));
                 painter.circle_filled(p0, 2.4, fg);
             }
-            GizmoKind::SectionPlane { center, u_axis, v_axis, half_u, half_v, .. } => {
+            GizmoKind::SectionPlane {
+                center,
+                u_axis,
+                v_axis,
+                half_u,
+                half_v,
+                ..
+            } => {
                 // Translucent 3D section cutaway frame rectangle
                 let c0 = *center - *u_axis * *half_u - *v_axis * *half_v;
                 let c1 = *center + *u_axis * *half_u - *v_axis * *half_v;
@@ -1134,7 +1241,8 @@ pub fn paint_live_viewport_hud(
 ) {
     // 1. Modern Anti-Aliased Vector 3D Gizmo + Caliper Overlays + Active 3D Object Snap Glyph
     paint_modern_3d_gizmo(app, painter, vp, rect, theme);
-    app.measure.paint_viewport_overlays(painter, vp, rect, app.eng.unit, theme);
+    app.measure
+        .paint_viewport_overlays(painter, vp, rect, app.eng.unit, theme);
     if let Some(snap_pt) = app.active_snap_pt {
         paint_3d_snap_glyph(painter, vp, rect, snap_pt, theme);
     }
@@ -1331,11 +1439,17 @@ pub fn select_edges_in_marquee(
         let mut matched: Vec<usize> = Vec::new();
         let mut depth_sum = 0.0_f32;
         for em in &b.cache.edges_meta {
-            let Some(on): Option<Vec<_>> = em.points.iter().map(|p| project_to_screen(*p, vp, rect)).collect() else {
+            let Some(on): Option<Vec<_>> = em
+                .points
+                .iter()
+                .map(|p| project_to_screen(*p, vp, rect))
+                .collect()
+            else {
                 continue;
             };
             let hit = if crossing {
-                on.windows(2).any(|w| seg_intersects_rect_2d(w[0].0, w[1].0, mrect))
+                on.windows(2)
+                    .any(|w| seg_intersects_rect_2d(w[0].0, w[1].0, mrect))
             } else {
                 on.iter().all(|(p, _)| mrect.contains(*p))
             };
@@ -1360,11 +1474,7 @@ pub fn select_edges_in_marquee(
         let (bid, edges, _) = candidates.swap_remove(pos);
         return Some((bid, edges));
     }
-    candidates.sort_by(|a, b| {
-        b.1.len()
-            .cmp(&a.1.len())
-            .then_with(|| a.2.total_cmp(&b.2))
-    });
+    candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.2.total_cmp(&b.2)));
     let (bid, edges, _) = candidates.remove(0);
     Some((bid, edges))
 }
@@ -1401,7 +1511,10 @@ pub fn select_faces_in_marquee(
             } else if crossing {
                 mrect.contains(pc)
                     || fm.boundary_segments.iter().any(|&[s0, s1]| {
-                        match (project_to_screen(s0, vp, rect), project_to_screen(s1, vp, rect)) {
+                        match (
+                            project_to_screen(s0, vp, rect),
+                            project_to_screen(s1, vp, rect),
+                        ) {
                             (Some((pa, _)), Some((pb, _))) => seg_intersects_rect_2d(pa, pb, mrect),
                             _ => false,
                         }
@@ -1410,8 +1523,12 @@ pub fn select_faces_in_marquee(
                 let mut all_in = mrect.contains(pc);
                 if all_in {
                     for &[s0, s1] in &fm.boundary_segments {
-                        match (project_to_screen(s0, vp, rect), project_to_screen(s1, vp, rect)) {
-                            (Some((pa, _)), Some((pb, _))) if mrect.contains(pa) && mrect.contains(pb) => {}
+                        match (
+                            project_to_screen(s0, vp, rect),
+                            project_to_screen(s1, vp, rect),
+                        ) {
+                            (Some((pa, _)), Some((pb, _)))
+                                if mrect.contains(pa) && mrect.contains(pb) => {}
                             _ => {
                                 all_in = false;
                                 break;
@@ -1442,11 +1559,7 @@ pub fn select_faces_in_marquee(
         let (bid, faces, _) = candidates.swap_remove(pos);
         return Some((bid, faces));
     }
-    candidates.sort_by(|a, b| {
-        b.1.len()
-            .cmp(&a.1.len())
-            .then_with(|| a.2.total_cmp(&b.2))
-    });
+    candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.2.total_cmp(&b.2)));
     let (bid, faces, _) = candidates.remove(0);
     Some((bid, faces))
 }
@@ -1496,11 +1609,7 @@ pub fn select_cvs_in_marquee(
         let (bid, cvs, _) = candidates.swap_remove(pos);
         return Some((bid, cvs));
     }
-    candidates.sort_by(|a, b| {
-        b.1.len()
-            .cmp(&a.1.len())
-            .then_with(|| a.2.total_cmp(&b.2))
-    });
+    candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.2.total_cmp(&b.2)));
     let (bid, cvs, _) = candidates.remove(0);
     Some((bid, cvs))
 }

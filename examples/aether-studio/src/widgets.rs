@@ -54,12 +54,42 @@ struct CubeFace {
 }
 
 const CUBE_FACES: [CubeFace; 6] = [
-    CubeFace { id: "top",   label: "TOP",   n: [0.0, 0.0, 1.0],  vi: [4, 5, 6, 7] },
-    CubeFace { id: "bot",   label: "BOT",   n: [0.0, 0.0, -1.0], vi: [0, 3, 2, 1] },
-    CubeFace { id: "front", label: "FRONT", n: [0.0, -1.0, 0.0], vi: [0, 1, 5, 4] },
-    CubeFace { id: "back",  label: "BACK",  n: [0.0, 1.0, 0.0],  vi: [2, 3, 7, 6] },
-    CubeFace { id: "right", label: "RIGHT", n: [1.0, 0.0, 0.0],  vi: [1, 2, 6, 5] },
-    CubeFace { id: "left",  label: "LEFT",  n: [-1.0, 0.0, 0.0], vi: [3, 0, 4, 7] },
+    CubeFace {
+        id: "top",
+        label: "TOP",
+        n: [0.0, 0.0, 1.0],
+        vi: [4, 5, 6, 7],
+    },
+    CubeFace {
+        id: "bot",
+        label: "BOT",
+        n: [0.0, 0.0, -1.0],
+        vi: [0, 3, 2, 1],
+    },
+    CubeFace {
+        id: "front",
+        label: "FRONT",
+        n: [0.0, -1.0, 0.0],
+        vi: [0, 1, 5, 4],
+    },
+    CubeFace {
+        id: "back",
+        label: "BACK",
+        n: [0.0, 1.0, 0.0],
+        vi: [2, 3, 7, 6],
+    },
+    CubeFace {
+        id: "right",
+        label: "RIGHT",
+        n: [1.0, 0.0, 0.0],
+        vi: [1, 2, 6, 5],
+    },
+    CubeFace {
+        id: "left",
+        label: "LEFT",
+        n: [-1.0, 0.0, 0.0],
+        vi: [3, 0, 4, 7],
+    },
 ];
 
 /// Renders the View Navigator (either interactive 3D View Cube or 6-Axis View Compass)
@@ -291,12 +321,48 @@ pub fn show_view_compass(ui: &mut egui::Ui, cam: &mut Camera, theme: &StudioThem
     }
 
     let tips = [
-        AxisTip { view_id: "right", label: "X",  dir: DVec3::X,  color: x_col, positive: true },
-        AxisTip { view_id: "left",  label: "-X", dir: -DVec3::X, color: x_col, positive: false },
-        AxisTip { view_id: "back",  label: "Y",  dir: DVec3::Y,  color: y_col, positive: true },
-        AxisTip { view_id: "front", label: "-Y", dir: -DVec3::Y, color: y_col, positive: false },
-        AxisTip { view_id: "top",   label: "Z",  dir: DVec3::Z,  color: z_col, positive: true },
-        AxisTip { view_id: "bot",   label: "-Z", dir: -DVec3::Z, color: z_col, positive: false },
+        AxisTip {
+            view_id: "right",
+            label: "X",
+            dir: DVec3::X,
+            color: x_col,
+            positive: true,
+        },
+        AxisTip {
+            view_id: "left",
+            label: "-X",
+            dir: -DVec3::X,
+            color: x_col,
+            positive: false,
+        },
+        AxisTip {
+            view_id: "back",
+            label: "Y",
+            dir: DVec3::Y,
+            color: y_col,
+            positive: true,
+        },
+        AxisTip {
+            view_id: "front",
+            label: "-Y",
+            dir: -DVec3::Y,
+            color: y_col,
+            positive: false,
+        },
+        AxisTip {
+            view_id: "top",
+            label: "Z",
+            dir: DVec3::Z,
+            color: z_col,
+            positive: true,
+        },
+        AxisTip {
+            view_id: "bot",
+            label: "-Z",
+            dir: -DVec3::Z,
+            color: z_col,
+            positive: false,
+        },
     ];
 
     let mut projected: Vec<(&AxisTip, Pos2, f64)> = tips
@@ -341,11 +407,7 @@ pub fn show_view_compass(ui: &mut egui::Ui, cam: &mut Camera, theme: &StudioThem
             );
         } else {
             let r = if is_hov { 7.6 } else { 6.2 };
-            let fill = if is_hov {
-                tip.color
-            } else {
-                theme.panel_bg
-            };
+            let fill = if is_hov { tip.color } else { theme.panel_bg };
             painter.circle(*pos, r, fill, Stroke::new(1.4, col));
             if is_hov {
                 painter.text(
@@ -414,7 +476,10 @@ pub fn show_viewport_status_pills(
     }
     let mut dismissed: Option<&'static str> = None;
     egui::Area::new(egui::Id::unique("aether_vp_status_pills"))
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, crate::ribbon::TOP_CHROME_H + 8.0))
+        .anchor(
+            Align2::CENTER_TOP,
+            Vec2::new(0.0, crate::ribbon::TOP_CHROME_H + 8.0),
+        )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -453,7 +518,13 @@ pub fn show_viewport_status_pills(
                                 } else {
                                     theme.muted
                                 };
-                                paint_icon(ui.painter(), x_rect.shrink(2.0), CadIcon::Close, x_col, 1.4);
+                                paint_icon(
+                                    ui.painter(),
+                                    x_rect.shrink(2.0),
+                                    CadIcon::Close,
+                                    x_col,
+                                    1.4,
+                                );
                                 if x_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .on_hover_text(pill.tooltip)
@@ -504,12 +575,19 @@ pub fn radial_pie(
     theme: &StudioTheme,
     held: Option<&str>,
 ) -> PieOutcome {
-    let mut out = PieOutcome { hovered: None, clicked: false };
+    let mut out = PieOutcome {
+        hovered: None,
+        clicked: false,
+    };
     let screen = ctx.content_rect();
     let r_in = 34.0_f32;
     let r_out = 122.0_f32;
-    let cx = center.x.clamp(screen.left() + r_out + 12.0, screen.right() - r_out - 12.0);
-    let cy = center.y.clamp(screen.top() + r_out + 12.0, screen.bottom() - r_out - 12.0);
+    let cx = center
+        .x
+        .clamp(screen.left() + r_out + 12.0, screen.right() - r_out - 12.0);
+    let cy = center
+        .y
+        .clamp(screen.top() + r_out + 12.0, screen.bottom() - r_out - 12.0);
     let c = Pos2::new(cx, cy);
 
     egui::Area::new(egui::Id::unique("aether_pie_overlay"))
@@ -534,7 +612,11 @@ pub fn radial_pie(
             let hovered_idx = ptr.and_then(|p| {
                 let d = p - if held.is_some() { center } else { c };
                 let dist = d.length();
-                let range = if held.is_some() { crate::pies::DEAD_RADIUS..=f32::INFINITY } else { r_in..=r_out + 6.0 };
+                let range = if held.is_some() {
+                    crate::pies::DEAD_RADIUS..=f32::INFINITY
+                } else {
+                    r_in..=r_out + 6.0
+                };
                 if !range.contains(&dist) {
                     return None;
                 }
@@ -552,15 +634,8 @@ pub fn radial_pie(
                 let is_hov = hovered_idx == Some(i);
 
                 let segs = 12usize;
-                let fill = if is_hov {
-                    theme.accent
-                } else {
-                    theme.panel_bg
-                };
-                let stroke = Stroke::new(
-                    1.2,
-                    if is_hov { theme.accent } else { theme.border },
-                );
+                let fill = if is_hov { theme.accent } else { theme.panel_bg };
+                let stroke = Stroke::new(1.2, if is_hov { theme.accent } else { theme.border });
 
                 // Exact quad-strip annular mesh (concave inner arc never clips or self-intersects)
                 let mut mesh = egui::Mesh::default();
@@ -605,7 +680,11 @@ pub fn radial_pie(
                         Align2::CENTER_CENTER,
                         item.kbd,
                         FontId::monospace(8.5),
-                        if is_hov { theme.accent_ink } else { theme.accent },
+                        if is_hov {
+                            theme.accent_ink
+                        } else {
+                            theme.accent
+                        },
                     );
                 }
             }
@@ -618,8 +697,20 @@ pub fn radial_pie(
                 Stroke::new(1.5, theme.border_hi),
             );
             match held {
-                None => painter.text(c, Align2::CENTER_CENTER, "ESC", FontId::monospace(9.5), theme.muted),
-                Some(title) => painter.text(c, Align2::CENTER_CENTER, title, FontId::proportional(9.5), theme.text),
+                None => painter.text(
+                    c,
+                    Align2::CENTER_CENTER,
+                    "ESC",
+                    FontId::monospace(9.5),
+                    theme.muted,
+                ),
+                Some(title) => painter.text(
+                    c,
+                    Align2::CENTER_CENTER,
+                    title,
+                    FontId::proportional(9.5),
+                    theme.text,
+                ),
             };
             out.hovered = hovered_idx.map(|i| items[i].action);
             out.clicked = resp.clicked();
@@ -679,10 +770,22 @@ pub fn show_viewport_scale_bar(
             let x1 = x0 + bar_px;
             let xm = 0.5 * (x0 + x1);
             let ink = theme.text.gamma_multiply(0.84);
-            p.line_segment([Pos2::new(x0, y_base), Pos2::new(x1, y_base)], Stroke::new(1.5, ink));
-            p.line_segment([Pos2::new(x0, y_base - 6.0), Pos2::new(x0, y_base)], Stroke::new(1.5, ink));
-            p.line_segment([Pos2::new(xm, y_base - 3.5), Pos2::new(xm, y_base)], Stroke::new(1.1, theme.muted));
-            p.line_segment([Pos2::new(x1, y_base - 6.0), Pos2::new(x1, y_base)], Stroke::new(1.5, ink));
+            p.line_segment(
+                [Pos2::new(x0, y_base), Pos2::new(x1, y_base)],
+                Stroke::new(1.5, ink),
+            );
+            p.line_segment(
+                [Pos2::new(x0, y_base - 6.0), Pos2::new(x0, y_base)],
+                Stroke::new(1.5, ink),
+            );
+            p.line_segment(
+                [Pos2::new(xm, y_base - 3.5), Pos2::new(xm, y_base)],
+                Stroke::new(1.1, theme.muted),
+            );
+            p.line_segment(
+                [Pos2::new(x1, y_base - 6.0), Pos2::new(x1, y_base)],
+                Stroke::new(1.5, ink),
+            );
             p.text(
                 Pos2::new(xm, y_base - 11.0),
                 Align2::CENTER_CENTER,

@@ -8,8 +8,8 @@
 use kernel_geom::{NurbsSurface, ParametricSurface, TrimmedNurbsSurface};
 use kernel_math::{DVec2, DVec3};
 
-use crate::camera::Mat4;
 use crate::body::{BodyKind, DisplayCache, MULTI_SIDED_RINGS};
+use crate::camera::Mat4;
 
 /// The highest degree the shader can do. Anything above is drawn with triangles.
 pub const MAX_DEGREE: usize = 12;
@@ -71,7 +71,11 @@ fn bend(at: impl Fn(f64) -> DVec3) -> Bend {
         let second = (w[0] - w[1] * 2.0 + w[2]).length();
         error = error.max(second * (SAMPLES * SAMPLES) as f64 / 8.0);
     }
-    Bend { mid: f3(mid), radius: radius as f32, error: error as f32 }
+    Bend {
+        mid: f3(mid),
+        radius: radius as f32,
+        error: error as f32,
+    }
 }
 
 /// The part of a line inside of the unit square, a little smaller so that lines on its sides, which
@@ -96,13 +100,19 @@ fn crosses_cell(a: DVec2, b: DVec2) -> bool {
 
 fn distance(p: DVec2, a: DVec2, b: DVec2) -> f64 {
     let d = b - a;
-    let t = if d.length_squared() > 0.0 { ((p - a).dot(d) / d.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+    let t = if d.length_squared() > 0.0 {
+        ((p - a).dot(d) / d.length_squared()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     (a + d * t - p).length()
 }
 
 /// Whether a point is inside of loops given by their lines.
 fn inside(p: DVec2, lines: &[[DVec2; 2]]) -> bool {
-    let crossed = |[a, b]: &[DVec2; 2]| (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y);
+    let crossed = |[a, b]: &[DVec2; 2]| {
+        (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y)
+    };
     lines.iter().filter(|l| crossed(l)).count() % 2 == 1
 }
 
@@ -143,7 +153,9 @@ impl ExactSurfaces {
     pub fn of(kind: &BodyKind, cache: &DisplayCache) -> Option<Self> {
         let mut out = Self::default();
         match kind {
-            BodyKind::Surfaces { .. } | BodyKind::BezierGroup { .. } | BodyKind::MultiSided { .. } => {
+            BodyKind::Surfaces { .. }
+            | BodyKind::BezierGroup { .. }
+            | BodyKind::MultiSided { .. } => {
                 let tolerance = tolerance(cache.aabb_min, cache.aabb_max);
                 for f in &kind.faces() {
                     out.add_face(f, tolerance)?;
@@ -155,19 +167,37 @@ impl ExactSurfaces {
             // The region in a closed flat curve.
             BodyKind::Curve3D { closed: true, .. } if !cache.positions.is_empty() => {
                 let (at, normal) = (cache.positions[0], cache.normals[0]);
-                let side = if normal.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+                let side = if normal.x.abs() < 0.9 {
+                    DVec3::X
+                } else {
+                    DVec3::Y
+                };
                 let x = side.cross(normal).normalize();
                 let y = normal.cross(x);
                 let on = |p: DVec3| DVec2::new((p - at).dot(x), (p - at).dot(y));
-                let lines: Vec<_> = cache.edge_lines.iter().map(|[a, b]| [on(*a), on(*b)]).filter(|[a, b]| a != b).collect();
-                let (mut lo, mut hi) = (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY));
+                let lines: Vec<_> = cache
+                    .edge_lines
+                    .iter()
+                    .map(|[a, b]| [on(*a), on(*b)])
+                    .filter(|[a, b]| a != b)
+                    .collect();
+                let (mut lo, mut hi) =
+                    (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY));
                 for p in lines.iter().flatten() {
                     (lo, hi) = (lo.min(*p), hi.max(*p));
                 }
                 let corner = |u: f64, v: f64| at + x * u + y * v;
-                let corners = [corner(lo.x, lo.y), corner(lo.x, hi.y), corner(hi.x, lo.y), corner(hi.x, hi.y)];
+                let corners = [
+                    corner(lo.x, lo.y),
+                    corner(lo.x, hi.y),
+                    corner(hi.x, lo.y),
+                    corner(hi.x, hi.y),
+                ];
                 let (us, vs) = (vec![lo.x, lo.x, hi.x, hi.x], vec![lo.y, lo.y, hi.y, hi.y]);
-                out.add_nurbs(&NurbsSurface::new(1, 1, us, vs, 2, 2, &corners, &[1.0; 4]).ok()?, &lines)?;
+                out.add_nurbs(
+                    &NurbsSurface::new(1, 1, us, vs, 2, 2, &corners, &[1.0; 4]).ok()?,
+                    &lines,
+                )?;
             }
             _ => return None,
         }
@@ -203,7 +233,8 @@ impl ExactSurfaces {
                     return None;
                 }
                 let all = piece.control_points_hom().iter();
-                self.points.extend(all.map(|h| [h.x as f32, h.y as f32, h.z as f32, h.w as f32]));
+                self.points
+                    .extend(all.map(|h| [h.x as f32, h.y as f32, h.z as f32, h.w as f32]));
             }
         }
         let size = ((p + 1) * (q + 1)) as u32;
@@ -235,7 +266,11 @@ impl ExactSurfaces {
         };
         // Cells with trims are kept small, so that a pixel has to look at a few lines only.
         let split = grid.each_ref().map(|g| {
-            if lines.iter().all(on_sides) { 1 } else { 24usize.div_ceil(g.len() - 1).max(1) }
+            if lines.iter().all(on_sides) {
+                1
+            } else {
+                24usize.div_ceil(g.len() - 1).max(1)
+            }
         });
         let fine = [refine(&grid[0], split[0]), refine(&grid[1], split[1])];
         let counts = [fine[0].len() - 1, fine[1].len() - 1];
@@ -269,19 +304,37 @@ impl ExactSurfaces {
                     .map(|k| lines[*k as usize].map(|p| to_cell(p, i, j)))
                     .collect();
                 // A point away from the trims, from where the pixels count how many they cross.
-                let clear = |p: &DVec2| local.iter().map(|l| distance(*p, l[0], l[1])).fold(f64::INFINITY, f64::min);
-                let known = [[0.47, 0.53], [0.13, 0.21], [0.83, 0.17], [0.19, 0.87], [0.79, 0.81]]
-                    .map(|[x, y]| DVec2::new(x, y))
-                    .into_iter()
-                    .max_by(|a, b| clear(a).total_cmp(&clear(b)))
-                    .unwrap_or(DVec2::splat(0.5));
-                let global = DVec2::new(u[0] + (u[1] - u[0]) * known.x, v[0] + (v[1] - v[0]) * known.y);
+                let clear = |p: &DVec2| {
+                    local
+                        .iter()
+                        .map(|l| distance(*p, l[0], l[1]))
+                        .fold(f64::INFINITY, f64::min)
+                };
+                let known = [
+                    [0.47, 0.53],
+                    [0.13, 0.21],
+                    [0.83, 0.17],
+                    [0.19, 0.87],
+                    [0.79, 0.81],
+                ]
+                .map(|[x, y]| DVec2::new(x, y))
+                .into_iter()
+                .max_by(|a, b| clear(a).total_cmp(&clear(b)))
+                .unwrap_or(DVec2::splat(0.5));
+                let global = DVec2::new(
+                    u[0] + (u[1] - u[0]) * known.x,
+                    v[0] + (v[1] - v[0]) * known.y,
+                );
                 let is_in = lines.is_empty() || inside(global, lines);
                 if !is_in && local.is_empty() {
                     continue;
                 }
                 let first = self.trims.len() as u32;
-                self.trims.extend(local.iter().map(|[a, b]| [a.x as f32, a.y as f32, b.x as f32, b.y as f32]));
+                self.trims.extend(
+                    local
+                        .iter()
+                        .map(|[a, b]| [a.x as f32, a.y as f32, b.x as f32, b.y as f32]),
+                );
                 let p = piece(i / split[0], j / split[1]);
                 let rect = [
                     (u[0] - p.from[0]) / p.size[0],
@@ -310,25 +363,49 @@ impl ExactSurfaces {
                 ]);
                 let on = |s: f64, t: f64| at(u[0] + (u[1] - u[0]) * s, v[0] + (v[1] - v[0]) * t);
                 let mut middle = bend(|t| on(t, 0.5));
-                let across = [bend(|t| on(0.5, t)), bend(|t| on(t, t)), bend(|t| on(t, 1.0 - t))];
+                let across = [
+                    bend(|t| on(0.5, t)),
+                    bend(|t| on(t, t)),
+                    bend(|t| on(t, 1.0 - t)),
+                ];
                 for b in across {
                     middle.error = middle.error.max(b.error);
                     middle.radius = middle.radius.max(b.radius);
                 }
-                let sides = [bend(|t| on(t, 0.0)), bend(|t| on(t, 1.0)), bend(|t| on(0.0, t)), bend(|t| on(1.0, t))];
-                self.shapes.push(Cell { bends: [sides[0], sides[1], sides[2], sides[3], middle] });
+                let sides = [
+                    bend(|t| on(t, 0.0)),
+                    bend(|t| on(t, 1.0)),
+                    bend(|t| on(0.0, t)),
+                    bend(|t| on(1.0, t)),
+                ];
+                self.shapes.push(Cell {
+                    bends: [sides[0], sides[1], sides[2], sides[3], middle],
+                });
             }
         }
     }
 }
 
 impl ExactSurfaces {
-    fn add_wires(&mut self, grid: &[Vec<f64>; 2], at: impl Fn(f64, f64) -> DVec3, lines: &[[DVec2; 2]]) {
-        let fine = grid.each_ref().map(|g| refine(g, 8usize.div_ceil(g.len() - 1)));
+    fn add_wires(
+        &mut self,
+        grid: &[Vec<f64>; 2],
+        at: impl Fn(f64, f64) -> DVec3,
+        lines: &[[DVec2; 2]],
+    ) {
+        let fine = grid
+            .each_ref()
+            .map(|g| refine(g, 8usize.div_ceil(g.len() - 1)));
         for (k, stops) in fine.iter().enumerate() {
             let across = &grid[1 - k];
             let (lo, hi) = (across[0], across[across.len() - 1]);
-            let uv = |s: f64, t: f64| if k == 0 { DVec2::new(s, t) } else { DVec2::new(t, s) };
+            let uv = |s: f64, t: f64| {
+                if k == 0 {
+                    DVec2::new(s, t)
+                } else {
+                    DVec2::new(t, s)
+                }
+            };
             for &s in &stops[1..stops.len() - 1] {
                 let steps = refine(&[lo, hi], 96);
                 for w in steps.windows(2) {
@@ -386,7 +463,9 @@ pub fn smooth_trim(surface: &NurbsSurface, points: &[DVec2], tolerance: f64) -> 
     ) {
         let t = (a.0 + b.0) * 0.5;
         let (m, straight) = (at(t), (a.1 + b.1) * 0.5);
-        let off = (surface.evaluate(m.x, m.y).point - surface.evaluate(straight.x, straight.y).point).length();
+        let off = (surface.evaluate(m.x, m.y).point
+            - surface.evaluate(straight.x, straight.y).point)
+            .length();
         if deep > 0 && off > tolerance {
             split(surface, at, (a, (t, m)), tolerance, deep - 1, out);
             split(surface, at, ((t, m), b), tolerance, deep - 1, out);
@@ -434,10 +513,16 @@ pub struct Lens {
 impl Lens {
     /// For a body at `model`, seen through `vp` on a screen of this height.
     pub fn new(vp: &Mat4, model: &Mat4, height: f32) -> Self {
-        let clip: Mat4 =
-            std::array::from_fn(|c| std::array::from_fn(|r| (0..4).map(|k| vp[k][r] * model[c][k]).sum()));
+        let clip: Mat4 = std::array::from_fn(|c| {
+            std::array::from_fn(|r| (0..4).map(|k| vp[k][r] * model[c][k]).sum())
+        });
         let row = |r: usize| (0..3).map(|c| clip[c][r] * clip[c][r]).sum::<f32>().sqrt();
-        Self { clip, scale: row(1) * height * 0.5, slope: row(3), wide: row(0).max(row(1)) }
+        Self {
+            clip,
+            scale: row(1) * height * 0.5,
+            slope: row(3),
+            wide: row(0).max(row(1)),
+        }
     }
 
     fn at(&self, p: [f32; 3], r: usize) -> f32 {
@@ -462,13 +547,23 @@ impl Cell {
     /// to the same result for the side between them, so that there is no gap.
     pub fn levels(&self, lens: &Lens) -> Option<(u32, u32)> {
         let [a, b, c, d, middle] = &self.bends;
-        let around = Bend { radius: middle.radius * 1.5 + middle.error, ..*middle };
+        let around = Bend {
+            radius: middle.radius * 1.5 + middle.error,
+            ..*middle
+        };
         if !lens.sees(&around) {
             return None;
         }
         let sides = [a, b, c, d].map(|s| lens.level(s));
-        let most = sides.into_iter().chain([lens.level(middle)]).max().unwrap_or(0);
-        Some((most, sides[0] | sides[1] << 8 | sides[2] << 16 | sides[3] << 24))
+        let most = sides
+            .into_iter()
+            .chain([lens.level(middle)])
+            .max()
+            .unwrap_or(0);
+        Some((
+            most,
+            sides[0] | sides[1] << 8 | sides[2] << 16 | sides[3] << 24,
+        ))
     }
 }
 
@@ -478,18 +573,36 @@ pub fn grid_indices(level: u32) -> Vec<u32> {
     let at = |i: u32, j: u32| i * (n + 1) + j;
     (0..n)
         .flat_map(|i| (0..n).map(move |j| (i, j)))
-        .flat_map(|(i, j)| [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j), at(i + 1, j + 1), at(i, j + 1)])
+        .flat_map(|(i, j)| {
+            [
+                at(i, j),
+                at(i + 1, j),
+                at(i + 1, j + 1),
+                at(i, j),
+                at(i + 1, j + 1),
+                at(i, j + 1),
+            ]
+        })
         .collect()
 }
 
 /// Points on a curve as far apart as they can be while the lines between them stay within
 /// `tolerance` of it.
 pub fn follow_curve(at: impl Fn(f64) -> DVec3, stops: &[f64], tolerance: f64) -> Vec<DVec3> {
-    fn split(at: &dyn Fn(f64) -> DVec3, a: (f64, DVec3), b: (f64, DVec3), tol: f64, deep: u32, out: &mut Vec<DVec3>) {
+    fn split(
+        at: &dyn Fn(f64) -> DVec3,
+        a: (f64, DVec3),
+        b: (f64, DVec3),
+        tol: f64,
+        deep: u32,
+        out: &mut Vec<DVec3>,
+    ) {
         let t = (a.0 + b.0) * 0.5;
         let m = (t, at(t));
         let off = |s: f64| (at(a.0 + (b.0 - a.0) * s) - (a.1 + (b.1 - a.1) * s)).length();
-        let off = off(0.25).max((m.1 - (a.1 + b.1) * 0.5).length()).max(off(0.75));
+        let off = off(0.25)
+            .max((m.1 - (a.1 + b.1) * 0.5).length())
+            .max(off(0.75));
         if deep > 0 && off > tol {
             split(at, a, m, tol, deep - 1, out);
             split(at, m, b, tol, deep - 1, out);
@@ -499,7 +612,14 @@ pub fn follow_curve(at: impl Fn(f64) -> DVec3, stops: &[f64], tolerance: f64) ->
     }
     let mut out = vec![at(stops[0])];
     for w in stops.windows(2) {
-        split(&at, (w[0], at(w[0])), (w[1], at(w[1])), tolerance, 10, &mut out);
+        split(
+            &at,
+            (w[0], at(w[0])),
+            (w[1], at(w[1])),
+            tolerance,
+            10,
+            &mut out,
+        );
     }
     out
 }

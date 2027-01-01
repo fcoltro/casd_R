@@ -7,30 +7,34 @@ use std::time::Instant;
 pub use crate::body::*;
 use crate::curve_ops;
 use crate::drawing_import::{curves_from_dxf, curves_from_svg};
-use crate::features::{FeatureRecipe, FeatureStatus, ParametricFeature, is_recordable_feature_op, with_field};
+use crate::features::{
+    FeatureRecipe, FeatureStatus, ParametricFeature, is_recordable_feature_op, with_field,
+};
 use crate::nodes::StepEffect;
 use crate::surface_ops;
 use crate::workbenches::FormulaSheetState;
 
 use kernel_class_a::{
-    Continuity, FairingLockMask, SurfaceAlignOptions, align_bezier_surface, detect_closest_surface_seam,
-    fair_bezier_surface, measure_parametric_seam, measure_surface_seam, nurbs_to_single_span_bezier,
+    Continuity, FairingLockMask, SurfaceAlignOptions, align_bezier_surface,
+    detect_closest_surface_seam, fair_bezier_surface, measure_parametric_seam,
+    measure_surface_seam, nurbs_to_single_span_bezier,
 };
 use kernel_geom::{
-    Axis3, BezierCurve, BezierSurface, CurveContinuity, CurveEnd, CurveExtendMode, CurveFilletMode, EdgeSide,
-    HelixSpec, NurbsCurve, NurbsSurface, ParametricCurve, Parameterization, TrimmedNurbsSurface, box_faces,
-    compute_bishop_frames, coons_patch, extend_curve, extrude_faces, join_nurbs_curves, rebuild_curve, revolve_faces,
-    sweep_two_rails,
+    Axis3, BezierCurve, BezierSurface, CurveContinuity, CurveEnd, CurveExtendMode, CurveFilletMode,
+    EdgeSide, HelixSpec, NurbsCurve, NurbsSurface, Parameterization, ParametricCurve,
+    TrimmedNurbsSurface, box_faces, compute_bishop_frames, coons_patch, extend_curve,
+    extrude_faces, join_nurbs_curves, rebuild_curve, revolve_faces, sweep_two_rails,
 };
 use kernel_io::{
     NurbsModelRef, export_mesh_3mf_zip, export_mesh_glb, export_mesh_obj, export_mesh_ply_ascii,
-    export_mesh_ply_binary, export_mesh_stl_binary, export_nurbs_model_iges, export_nurbs_model_step,
-    import_iges_file, import_mesh_obj, import_mesh_ply, import_step_nurbs,
+    export_mesh_ply_binary, export_mesh_stl_binary, export_nurbs_model_iges,
+    export_nurbs_model_step, import_iges_file, import_mesh_obj, import_mesh_ply, import_step_nurbs,
 };
 use kernel_math::{DVec2, DVec3};
 use kernel_mesh::compute_mass_properties;
 use kernel_variational::{
-    AdaptiveXnurbsConfig, BoundaryRibbon, GeometricConstraint, MultiSidedPatch, solve_adaptive_xnurbs,
+    AdaptiveXnurbsConfig, BoundaryRibbon, GeometricConstraint, MultiSidedPatch,
+    solve_adaptive_xnurbs,
 };
 
 /// Reusable saved asset entry in the Outliner Assets library.
@@ -365,8 +369,11 @@ impl StudioDoc {
         self.features = features;
         self.next_id = self.feature_seed_next_id.max(1);
         self.keep_ids_free();
-        self.last_message =
-            format!("Opened project ({} objects, {} steps)", self.bodies.len(), self.features.len());
+        self.last_message = format!(
+            "Opened project ({} objects, {} steps)",
+            self.bodies.len(),
+            self.features.len()
+        );
     }
 
     /// Returns `(past_ops, future_redo_ops)` in chronological order for timeline scrubbing.
@@ -419,7 +426,9 @@ impl StudioDoc {
         let target = target_undo_depth.min(max_depth);
         let mut steps = 0usize;
         while self.undo_stack.len() > target {
-            let Some(prev) = self.undo_stack.pop() else { break };
+            let Some(prev) = self.undo_stack.pop() else {
+                break;
+            };
             let op = self.undo_ops.pop().unwrap_or(HistoryOp {
                 op: "edit".into(),
                 label: "Edit".into(),
@@ -430,7 +439,9 @@ impl StudioDoc {
             steps += 1;
         }
         while self.undo_stack.len() < target {
-            let Some(next) = self.redo_stack.pop() else { break };
+            let Some(next) = self.redo_stack.pop() else {
+                break;
+            };
             let op = self.redo_ops.pop().unwrap_or(HistoryOp {
                 op: "edit".into(),
                 label: "Edit".into(),
@@ -441,7 +452,11 @@ impl StudioDoc {
             steps += 1;
         }
         if steps > 0 {
-            self.last_message = format!("Timeline jumped to step {}/{}", self.undo_stack.len(), max_depth);
+            self.last_message = format!(
+                "Timeline jumped to step {}/{}",
+                self.undo_stack.len(),
+                max_depth
+            );
         }
         steps
     }
@@ -457,7 +472,12 @@ impl StudioDoc {
         self.features.iter().any(|f| f.has_fx_bindings())
     }
 
-    fn record_parametric_feature(&mut self, op: &str, name: impl Into<String>, recipe: FeatureRecipe) {
+    fn record_parametric_feature(
+        &mut self,
+        op: &str,
+        name: impl Into<String>,
+        recipe: FeatureRecipe,
+    ) {
         if self.replaying {
             return;
         }
@@ -466,9 +486,13 @@ impl StudioDoc {
         }
         let id = self.new_step_id();
         let ids = std::mem::take(&mut self.numbered);
-        let before = self.undo_stack.last().filter(|_| std::mem::take(&mut self.fresh_undo));
-        let mut effect =
-            before.map_or_else(StepEffect::default, |b| StepEffect::between(ids, &b.bodies, &self.bodies));
+        let before = self
+            .undo_stack
+            .last()
+            .filter(|_| std::mem::take(&mut self.fresh_undo));
+        let mut effect = before.map_or_else(StepEffect::default, |b| {
+            StepEffect::between(ids, &b.bodies, &self.bodies)
+        });
         effect.used = std::mem::take(&mut self.absorbed);
         self.features.push(ParametricFeature {
             id,
@@ -486,7 +510,10 @@ impl StudioDoc {
 
     /// Makes sure that new objects do not get the number of one in the history.
     pub(crate) fn keep_ids_free(&mut self) {
-        let used = self.features.iter().flat_map(|f| f.effect.ids.iter().copied());
+        let used = self
+            .features
+            .iter()
+            .flat_map(|f| f.effect.ids.iter().copied());
         let used = used.chain(self.bodies.iter().map(|b| b.id)).max();
         self.next_id = self.next_id.max(used.map_or(0, |id| id + 1));
     }
@@ -507,7 +534,11 @@ impl StudioDoc {
         self.bodies = self.feature_seed_bodies.clone();
         let numbered = self.features.iter().any(|f| !f.effect.ids.is_empty());
         self.keep_ids_free();
-        let mut unused = if numbered { self.next_id } else { self.feature_seed_next_id };
+        let mut unused = if numbered {
+            self.next_id
+        } else {
+            self.feature_seed_next_id
+        };
 
         let total = self.features.len();
         let active_limit = self.rollback_limit.unwrap_or(total).min(total);
@@ -548,7 +579,11 @@ impl StudioDoc {
         if let Some(change) = outdated {
             self.follow(change, active_limit, &before, &mut unused, formulas);
         }
-        let ok_count = self.features.iter().filter(|f| matches!(f.status, FeatureStatus::Ok)).count();
+        let ok_count = self
+            .features
+            .iter()
+            .filter(|f| matches!(f.status, FeatureStatus::Ok))
+            .count();
         let err_count = self.features.iter().filter(|f| f.status.is_error()).count();
 
         self.reserved.clear();
@@ -594,13 +629,21 @@ impl StudioDoc {
         let recipe = self.features[idx].recipe.clone();
         let saved_bodies = self.bodies.clone();
         self.unused_id = *unused;
-        self.reserved = self.features[idx].effect.ids.iter().rev().copied().collect();
+        self.reserved = self.features[idx]
+            .effect
+            .ids
+            .iter()
+            .rev()
+            .copied()
+            .collect();
         self.next_id = self.reserved.pop().unwrap_or(*unused);
         self.numbered.clear();
         self.absorbed.clear();
 
         self.replaying = true;
-        let outcome = catch_unwind(AssertUnwindSafe(|| self.replay_linked(idx, &recipe, until, formulas)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            self.replay_linked(idx, &recipe, until, formulas)
+        }));
         self.replaying = false;
 
         match outcome {
@@ -803,7 +846,11 @@ impl StudioDoc {
 
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
-        self.unused_id = if self.replaying { self.unused_id.max(id + 1) } else { id + 1 };
+        self.unused_id = if self.replaying {
+            self.unused_id.max(id + 1)
+        } else {
+            id + 1
+        };
         self.next_id = self.reserved.pop().unwrap_or(self.unused_id);
         self.numbered.push(id);
         id
@@ -812,7 +859,12 @@ impl StudioDoc {
     /// A document of its own with copies of `ids`, without history, that numbers new bodies alike.
     pub(crate) fn with_only(&self, ids: &[u64]) -> Self {
         Self {
-            bodies: self.bodies.iter().filter(|b| ids.contains(&b.id)).cloned().collect(),
+            bodies: self
+                .bodies
+                .iter()
+                .filter(|b| ids.contains(&b.id))
+                .cloned()
+                .collect(),
             custom_assets: Vec::new(),
             feature_seed_bodies: Vec::new(),
             feature_seed_next_id: self.feature_seed_next_id,
@@ -910,24 +962,46 @@ impl StudioDoc {
                         continuity: "G3".into(),
                     },
                 );
-                self.last_message = "Loaded Class-A G3 Fender Pair (switch to Zebra shader!)".into();
+                self.last_message =
+                    "Loaded Class-A G3 Fender Pair (switch to Zebra shader!)".into();
             }
             "surface_tools" => {
                 for (name, kind) in crate::surface_tools::sample_scene() {
                     self.add_body(name, kind);
                 }
-                self.last_message = "Loaded Surface Tools (try Blend & Fill on the Surface tab)".into();
+                self.last_message =
+                    "Loaded Surface Tools (try Blend & Fill on the Surface tab)".into();
             }
             "surfacing" => {
-                for (k, (y, z, span, height)) in
-                    [(-2.0, 0.0, 4.0, 0.6), (0.0, 1.3, 3.2, 1.15), (2.0, 0.3, 4.0, 0.45)].into_iter().enumerate()
+                for (k, (y, z, span, height)) in [
+                    (-2.0, 0.0, 4.0, 0.6),
+                    (0.0, 1.3, 3.2, 1.15),
+                    (2.0, 0.3, 4.0, 0.45),
+                ]
+                .into_iter()
+                .enumerate()
                 {
-                    let curve = curve_ops::wave(Axis3::world(DVec3::new(-4.5, y, z)), span, height)?;
-                    self.add_body(format!("Section {}", k + 1), BodyKind::Curve3D { curve, closed: false });
+                    let curve =
+                        curve_ops::wave(Axis3::world(DVec3::new(-4.5, y, z)), span, height)?;
+                    self.add_body(
+                        format!("Section {}", k + 1),
+                        BodyKind::Curve3D {
+                            curve,
+                            closed: false,
+                        },
+                    );
                 }
-                let patch = build_multisided_xnurbs_patch(DVec3::new(3.2, 0.6, 0.0), 6, "G2", 0.6, 0.55)?;
-                self.add_body("xNURBS 6 Sides", BodyKind::MultiSided { patch, continuity: "G2".into() });
-                let dome = build_adaptive_xnurbs_patch(DVec3::new(0.0, -4.4, 0.4), "G2", 0.55, 0.5)?;
+                let patch =
+                    build_multisided_xnurbs_patch(DVec3::new(3.2, 0.6, 0.0), 6, "G2", 0.6, 0.55)?;
+                self.add_body(
+                    "xNURBS 6 Sides",
+                    BodyKind::MultiSided {
+                        patch,
+                        continuity: "G2".into(),
+                    },
+                );
+                let dome =
+                    build_adaptive_xnurbs_patch(DVec3::new(0.0, -4.4, 0.4), "G2", 0.55, 0.5)?;
                 self.add_body("xNURBS Dome", BodyKind::surface(dome.surface));
                 self.last_message = "Select the three curves and press L for a loft".into();
             }
@@ -936,13 +1010,27 @@ impl StudioDoc {
                 let at = |x: f64, y: f64, z: f64| Axis3::world(DVec3::new(x, y, z));
                 let sections = [(0.0, 1.3), (1.2, 0.7), (2.6, 1.1), (3.4, 1.0)]
                     .map(|(z, r)| NurbsCurve::circle(at(-3.4, 0.0, z), r));
-                let sections: Vec<_> = sections.into_iter().collect::<Result<_, _>>().map_err(fail)?;
-                self.add_body("Vase", BodyKind::Surfaces { faces: surface_ops::loft(&sections, false)? });
+                let sections: Vec<_> = sections
+                    .into_iter()
+                    .collect::<Result<_, _>>()
+                    .map_err(fail)?;
+                self.add_body(
+                    "Vase",
+                    BodyKind::Surfaces {
+                        faces: surface_ops::loft(&sections, false)?,
+                    },
+                );
                 let corner = DVec3::new(-1.2, -1.2, 0.0);
                 let faces = box_faces(corner, corner + DVec3::new(2.4, 2.4, 1.6)).map_err(fail)?;
                 self.add_body("Box", BodyKind::Surfaces { faces });
                 let curve = curve_ops::wave(at(3.8, 0.0, 0.0), 3.2, 0.8)?;
-                self.add_body("Curve", BodyKind::Curve3D { curve, closed: false });
+                self.add_body(
+                    "Curve",
+                    BodyKind::Curve3D {
+                        curve,
+                        closed: false,
+                    },
+                );
                 self.last_message = "Draw curves and make surfaces of them".into();
             }
         }
@@ -957,8 +1045,17 @@ impl StudioDoc {
     }
 
     /// Gives a feature a new command and rebuilds everything after it.
-    pub fn change_feature(&mut self, id: u64, json: &str, formulas: &FormulaSheetState) -> Result<String, String> {
-        let idx = self.features.iter().position(|f| f.id == id).ok_or("This step is no longer in the history")?;
+    pub fn change_feature(
+        &mut self,
+        id: u64,
+        json: &str,
+        formulas: &FormulaSheetState,
+    ) -> Result<String, String> {
+        let idx = self
+            .features
+            .iter()
+            .position(|f| f.id == id)
+            .ok_or("This step is no longer in the history")?;
         let broken = |doc: &Self| doc.features.iter().filter(|f| f.status.is_error()).count();
         let before = broken(self);
         let op = json_str(json, "op", "");
@@ -970,7 +1067,11 @@ impl StudioDoc {
         {
             json = with_dir(&json, dir);
         }
-        let last = self.features[..self.rollback_limit.unwrap_or(usize::MAX).min(self.features.len())].last();
+        let last = self.features[..self
+            .rollback_limit
+            .unwrap_or(usize::MAX)
+            .min(self.features.len())]
+            .last();
         if let Some(last) = last.map(|f| f.id) {
             crate::links::keep_what_followed(&mut json, &self.features[idx], last);
         }
@@ -982,11 +1083,17 @@ impl StudioDoc {
             FeatureStatus::RolledBack => return Err("This step is behind the rollback bar".into()),
             _ => {}
         }
-        let (later, lost) = (self.features.len() - idx - 1, broken(self).saturating_sub(before));
+        let (later, lost) = (
+            self.features.len() - idx - 1,
+            broken(self).saturating_sub(before),
+        );
         Ok(match (later, lost) {
             (0, _) => format!("Updated step {}", idx + 1),
             (_, 0) => format!("Updated step {} and {later} after it", idx + 1),
-            _ => format!("Updated step {}, but {lost} after it no longer work", idx + 1),
+            _ => format!(
+                "Updated step {}, but {lost} after it no longer work",
+                idx + 1
+            ),
         })
     }
 
@@ -1009,7 +1116,10 @@ impl StudioDoc {
         if op == "extrude_curve"
             && extrude_dir(json).is_none()
             && let Some(b) = self.bodies.iter().find(|b| b.id == json_u64(json, "id", 0))
-            && let BodyKind::Curve3D { curve, closed: false } = &b.kind
+            && let BodyKind::Curve3D {
+                curve,
+                closed: false,
+            } = &b.kind
         {
             recorded = recorded.map(|json| with_dir(&json, curve_ops::natural_way(curve)));
         }
@@ -1036,12 +1146,18 @@ impl StudioDoc {
             BodyKind::Curve3D { curve, .. } => Some((id, curve.clone())),
             _ => None,
         };
-        target_ids_from_json(json).into_iter().filter_map(curve).collect()
+        target_ids_from_json(json)
+            .into_iter()
+            .filter_map(curve)
+            .collect()
     }
 
     /// The curve that a command names as `key` or as the first of its bodies.
     fn curve_of(&self, json: &str, key: &str) -> Result<(usize, NurbsCurve), String> {
-        let id = target_ids_from_json(json).first().copied().unwrap_or_else(|| json_u64(json, key, 0));
+        let id = target_ids_from_json(json)
+            .first()
+            .copied()
+            .unwrap_or_else(|| json_u64(json, key, 0));
         let idx = self.find_idx(id)?;
         match &self.bodies[idx].kind {
             BodyKind::Curve3D { curve, .. } => Ok((idx, curve.clone())),
@@ -1090,27 +1206,42 @@ impl StudioDoc {
                 "Redo applied".into()
             }
             "create_box" => {
-                let [w, d, h] = [("w", 3.0), ("d", 3.0), ("h", 2.0)].map(|(k, v)| json_f64(json, k, v).clamp(1e-3, 1e4));
+                let [w, d, h] = [("w", 3.0), ("d", 3.0), ("h", 2.0)]
+                    .map(|(k, v)| json_f64(json, k, v).clamp(1e-3, 1e4));
                 let p = json_position(json, 0.0);
                 let from = p - DVec3::new(0.5 * w, 0.5 * d, 0.0);
-                let faces = box_faces(from, from + DVec3::new(w, d, h)).map_err(|e| e.to_string())?;
+                let faces =
+                    box_faces(from, from + DVec3::new(w, d, h)).map_err(|e| e.to_string())?;
                 self.push_undo();
-                let id = self.add_body(format!("Box #{}", self.next_id), BodyKind::Surfaces { faces });
+                let id = self.add_body(
+                    format!("Box #{}", self.next_id),
+                    BodyKind::Surfaces { faces },
+                );
                 format!("Created Box #{id} ({w:.1}×{d:.1}×{h:.1})")
             }
             "create_cylinder" => {
-                let [r, h] = [("r", 1.0), ("h", 3.0)].map(|(k, v)| json_f64(json, k, v).clamp(1e-3, 1e4));
-                let circle = NurbsCurve::circle(Axis3::world(json_position(json, 0.0)), r).map_err(|e| e.to_string())?;
-                let faces = extrude_faces(&circle, DVec3::Z * h, true).map_err(|e| e.to_string())?;
+                let [r, h] =
+                    [("r", 1.0), ("h", 3.0)].map(|(k, v)| json_f64(json, k, v).clamp(1e-3, 1e4));
+                let circle = NurbsCurve::circle(Axis3::world(json_position(json, 0.0)), r)
+                    .map_err(|e| e.to_string())?;
+                let faces =
+                    extrude_faces(&circle, DVec3::Z * h, true).map_err(|e| e.to_string())?;
                 self.push_undo();
-                let id = self.add_body(format!("Cylinder #{}", self.next_id), BodyKind::Surfaces { faces });
+                let id = self.add_body(
+                    format!("Cylinder #{}", self.next_id),
+                    BodyKind::Surfaces { faces },
+                );
                 format!("Created Cylinder #{id} (R={r:.2}, H={h:.2})")
             }
             "create_sphere" => {
                 let r = json_f64(json, "r", 1.8).clamp(1e-3, 1e4);
-                let sphere = NurbsSurface::sphere(Axis3::world(json_position(json, r)), r).map_err(|e| e.to_string())?;
+                let sphere = NurbsSurface::sphere(Axis3::world(json_position(json, r)), r)
+                    .map_err(|e| e.to_string())?;
                 self.push_undo();
-                let id = self.add_body(format!("Sphere #{}", self.next_id), BodyKind::surface(sphere));
+                let id = self.add_body(
+                    format!("Sphere #{}", self.next_id),
+                    BodyKind::surface(sphere),
+                );
                 format!("Created Sphere #{id} (R={r:.2})")
             }
 
@@ -1151,7 +1282,11 @@ impl StudioDoc {
                 };
                 let idx = self.find_idx(id)?;
                 self.push_undo();
-                if let BodyKind::BezierGroup { patches, continuity } = &mut self.bodies[idx].kind {
+                if let BodyKind::BezierGroup {
+                    patches,
+                    continuity,
+                } = &mut self.bodies[idx].kind
+                {
                     if patches.len() < 2 {
                         return Err("Class-A alignment requires a 2-patch seam body".into());
                     }
@@ -1165,8 +1300,16 @@ impl StudioDoc {
                             *patches[1].cp_mut(0, j) = mid;
                         }
                     }
-                    let aligned = align_pair_with_opts(&patches[0], &patches[1], &cont, fair, beta1);
-                    let rep = measure_surface_seam(&patches[0], EdgeSide::U1, &aligned, EdgeSide::U0, false, 40);
+                    let aligned =
+                        align_pair_with_opts(&patches[0], &patches[1], &cont, fair, beta1);
+                    let rep = measure_surface_seam(
+                        &patches[0],
+                        EdgeSide::U1,
+                        &aligned,
+                        EdgeSide::U0,
+                        false,
+                        40,
+                    );
                     patches[1] = aligned;
                     *continuity = cont.clone();
                     self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
@@ -1218,7 +1361,10 @@ impl StudioDoc {
                 } else {
                     self.undo_stack.pop();
                     self.undo_ops.pop();
-                    return Err("Select a Class-A Bézier surface (or Promote NURBS -> Class-A first)".into());
+                    return Err(
+                        "Select a Class-A Bézier surface (or Promote NURBS -> Class-A first)"
+                            .into(),
+                    );
                 }
             }
             "elevate_class_a" => {
@@ -1299,7 +1445,9 @@ impl StudioDoc {
                             continuity: "G2".into(),
                         };
                         self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                        format!("Promoted #{id} -> Class-A Single-Span Bézier ({np} patch(es), Deg {du}×{dv})")
+                        format!(
+                            "Promoted #{id} -> Class-A Single-Span Bézier ({np} patch(es), Deg {du}×{dv})"
+                        )
                     }
                     Err(e) => {
                         self.undo_stack.pop();
@@ -1335,7 +1483,10 @@ impl StudioDoc {
                     BodyKind::BezierGroup { patches, .. } if !patches.is_empty() => patches.clone(),
                     BodyKind::Surfaces { faces } if !faces.is_empty() => faces
                         .iter()
-                        .map(|f| nurbs_to_single_span_bezier(&f.surface, 5, 5).map_err(|e| format!("{e}")))
+                        .map(|f| {
+                            nurbs_to_single_span_bezier(&f.surface, 5, 5)
+                                .map_err(|e| format!("{e}"))
+                        })
                         .collect::<Result<Vec<_>, _>>()?,
                     _ => return Err("Target body must be a Class-A Bézier or NURBS surface".into()),
                 };
@@ -1356,7 +1507,14 @@ impl StudioDoc {
                 };
 
                 // Auto-detect closest patch pair & boundary edges across Target <-> Slave
-                let mut best = (0usize, 0usize, EdgeSide::U1, EdgeSide::U0, false, f64::INFINITY);
+                let mut best = (
+                    0usize,
+                    0usize,
+                    EdgeSide::U1,
+                    EdgeSide::U0,
+                    false,
+                    f64::INFINITY,
+                );
                 for (pi, tp) in target_patches.iter().enumerate() {
                     for (pj, sp) in slave_patches.iter().enumerate() {
                         let (ea, eb, flip, gap) = detect_closest_surface_seam(tp, sp);
@@ -1369,7 +1527,11 @@ impl StudioDoc {
                 let opts = SurfaceAlignOptions {
                     auto_elevate: true,
                     flip_seam_dir: flip,
-                    beta1: if beta1_raw > 0.05 { Some(beta1_raw.clamp(0.25, 2.5)) } else { None },
+                    beta1: if beta1_raw > 0.05 {
+                        Some(beta1_raw.clamp(0.25, 2.5))
+                    } else {
+                        None
+                    },
                     beta2,
                     beta3,
                     fair_interior,
@@ -1421,9 +1583,18 @@ impl StudioDoc {
                     self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
                 }
                 if ids.len() == 1 {
-                    format!("Moved #{} by ({:.2}, {:.2}, {:.2})", ids[0], delta.x, delta.y, delta.z)
+                    format!(
+                        "Moved #{} by ({:.2}, {:.2}, {:.2})",
+                        ids[0], delta.x, delta.y, delta.z
+                    )
                 } else {
-                    format!("Moved {} bodies by ({:.2}, {:.2}, {:.2})", ids.len(), delta.x, delta.y, delta.z)
+                    format!(
+                        "Moved {} bodies by ({:.2}, {:.2}, {:.2})",
+                        ids.len(),
+                        delta.x,
+                        delta.y,
+                        delta.z
+                    )
                 }
             }
             "rotate" => {
@@ -1438,7 +1609,8 @@ impl StudioDoc {
                 let mut pivot_sum = DVec3::ZERO;
                 for id in &ids {
                     let idx = self.find_idx(*id)?;
-                    pivot_sum += (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+                    pivot_sum +=
+                        (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
                     indices.push(idx);
                 }
                 let middle = pivot_sum / (indices.len() as f64);
@@ -1454,9 +1626,17 @@ impl StudioDoc {
                     self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
                 }
                 if ids.len() == 1 {
-                    format!("Rotated #{} by {deg:+.1}° around {} axis", ids[0], axis_str.to_uppercase())
+                    format!(
+                        "Rotated #{} by {deg:+.1}° around {} axis",
+                        ids[0],
+                        axis_str.to_uppercase()
+                    )
                 } else {
-                    format!("Rotated {} bodies by {deg:+.1}° around {}", ids.len(), axis_str.to_uppercase())
+                    format!(
+                        "Rotated {} bodies by {deg:+.1}° around {}",
+                        ids.len(),
+                        axis_str.to_uppercase()
+                    )
                 }
             }
             "scale" => {
@@ -1473,7 +1653,8 @@ impl StudioDoc {
                 let mut pivot_sum = DVec3::ZERO;
                 for id in &ids {
                     let idx = self.find_idx(*id)?;
-                    pivot_sum += (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+                    pivot_sum +=
+                        (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
                     indices.push(idx);
                 }
                 let middle = pivot_sum / (indices.len() as f64);
@@ -1489,9 +1670,18 @@ impl StudioDoc {
                     self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
                 }
                 if ids.len() == 1 {
-                    format!("Scaled #{} by ({:.2}, {:.2}, {:.2})", ids[0], factor.x, factor.y, factor.z)
+                    format!(
+                        "Scaled #{} by ({:.2}, {:.2}, {:.2})",
+                        ids[0], factor.x, factor.y, factor.z
+                    )
                 } else {
-                    format!("Scaled {} bodies by ({:.2}, {:.2}, {:.2})", ids.len(), factor.x, factor.y, factor.z)
+                    format!(
+                        "Scaled {} bodies by ({:.2}, {:.2}, {:.2})",
+                        ids.len(),
+                        factor.x,
+                        factor.y,
+                        factor.z
+                    )
                 }
             }
             "duplicate" => {
@@ -1640,13 +1830,20 @@ impl StudioDoc {
                     for b in &mut self.bodies {
                         b.visible = b.inside.is_some() || ids.contains(&b.id);
                     }
-                    format!("Isolated {} body(s) (press . again to restore all)", ids.len())
+                    format!(
+                        "Isolated {} body(s) (press . again to restore all)",
+                        ids.len()
+                    )
                 }
             }
             "rename" => {
                 let id = json_u64(json, "id", 0);
                 let name = json_str(json, "name", "Body").trim().to_string();
-                let name = if name.is_empty() { "Body".to_string() } else { name };
+                let name = if name.is_empty() {
+                    "Body".to_string()
+                } else {
+                    name
+                };
                 let idx = self.find_idx(id)?;
                 self.push_undo();
                 self.bodies[idx].name = name.clone();
@@ -1688,9 +1885,7 @@ impl StudioDoc {
                 self.push_undo();
                 for idx in &indices {
                     self.bodies[*idx].material = preset;
-                    if !keep_color
-                        && let Some(rgb) = preset.default_rgb()
-                    {
+                    if !keep_color && let Some(rgb) = preset.default_rgb() {
                         self.bodies[*idx].color = rgb;
                     }
                 }
@@ -1718,7 +1913,11 @@ impl StudioDoc {
                 let (curve, closed, label) = match kind.as_str() {
                     "circle" => {
                         let r = size("r", 1.6);
-                        (NurbsCurve::circle(frame, r).map_err(failed)?, true, format!("Circle R{r:.2}"))
+                        (
+                            NurbsCurve::circle(frame, r).map_err(failed)?,
+                            true,
+                            format!("Circle R{r:.2}"),
+                        )
                     }
                     "rect" | "rectangle" => {
                         let w = size("w", 3.6);
@@ -1745,7 +1944,11 @@ impl StudioDoc {
                     "slot" => {
                         let len = size("len", 4.2);
                         let w = size("w", 1.4).min(len * 0.999);
-                        (NurbsCurve::rectangle(frame, len, w, 0.5 * w).map_err(failed)?, true, format!("Slot {len:.1}×{w:.1}"))
+                        (
+                            NurbsCurve::rectangle(frame, len, w, 0.5 * w).map_err(failed)?,
+                            true,
+                            format!("Slot {len:.1}×{w:.1}"),
+                        )
                     }
                     "line" | "polyline" if points.len() > 1 => {
                         let closed = json_bool(json, "closed", false) && points.len() > 2;
@@ -1754,7 +1957,11 @@ impl StudioDoc {
                             points.push(points[0]);
                         }
                         let name = if points.len() > 2 { "Polyline" } else { "Line" };
-                        (curve_ops::through(&points, 1)?, closed, format!("{name} #{}", self.next_id))
+                        (
+                            curve_ops::through(&points, 1)?,
+                            closed,
+                            format!("{name} #{}", self.next_id),
+                        )
                     }
                     "polyline" => return Err("A polyline needs at least two points".into()),
                     "spline" if points.len() > 1 => {
@@ -1805,7 +2012,11 @@ impl StudioDoc {
                             turns,
                             right_handed: !json_bool(json, "left", false),
                         };
-                        (NurbsCurve::helix(spec).map_err(failed)?, false, format!("Helix {turns:.1}T"))
+                        (
+                            NurbsCurve::helix(spec).map_err(failed)?,
+                            false,
+                            format!("Helix {turns:.1}T"),
+                        )
                     }
                     _ => {
                         let pts2 = json_vec2_array(json, "points");
@@ -1825,19 +2036,34 @@ impl StudioDoc {
                 };
                 self.push_undo();
                 let id = self.add_body(label.clone(), BodyKind::Curve3D { curve, closed });
-                format!("Created {label}{}", if label.contains('#') { String::new() } else { format!(" #{id}") })
+                format!(
+                    "Created {label}{}",
+                    if label.contains('#') {
+                        String::new()
+                    } else {
+                        format!(" #{id}")
+                    }
+                )
             }
             "extrude_curve" => {
                 let (idx, curve) = self.curve_of(json, "id")?;
                 let depth = json_f64(json, "depth", 2.0).clamp(-1e4, 1e4);
                 let lean = json_f64(json, "draft_deg", 0.0).clamp(0.0, 80.0);
                 let ends = json_bool(json, "solid", true) && curve_ops::is_closed(&curve);
-                let way = extrude_dir(json).unwrap_or_else(|| curve_ops::natural_way(&curve)) * depth;
+                let way =
+                    extrude_dir(json).unwrap_or_else(|| curve_ops::natural_way(&curve)) * depth;
                 let both = json_bool(json, "symmetric", false);
-                let start = if both { curve_ops::mapped(&curve, |p| p - way * 0.5) } else { curve };
+                let start = if both {
+                    curve_ops::mapped(&curve, |p| p - way * 0.5)
+                } else {
+                    curve
+                };
                 let faces = surface_ops::extrude(&start, way, lean.to_radians(), ends)
                     .map_err(|e| format!("Extrude failed: {e}"))?;
-                let (id, name) = (self.bodies[idx].id, format!("{} Extruded", self.bodies[idx].name));
+                let (id, name) = (
+                    self.bodies[idx].id,
+                    format!("{} Extruded", self.bodies[idx].name),
+                );
                 let n = faces.len();
                 self.push_undo();
                 let new_id = self.add_body(name, BodyKind::Surfaces { faces });
@@ -1849,25 +2075,42 @@ impl StudioDoc {
                 let angle = json_f64(json, "angle_deg", 360.0).clamp(-360.0, 360.0);
                 let ends = json_bool(json, "solid", true) && curve_ops::is_closed(&curve);
                 let axis = json_axis(&axis_str);
-                let origin = DVec3::new(json_f64(json, "px", 0.0), json_f64(json, "py", 0.0), json_f64(json, "pz", 0.0));
+                let origin = DVec3::new(
+                    json_f64(json, "px", 0.0),
+                    json_f64(json, "py", 0.0),
+                    json_f64(json, "pz", 0.0),
+                );
                 let faces = revolve_faces(&curve, origin, axis, angle.to_radians(), ends)
                     .map_err(|e| format!("Revolve failed: {e}"))?;
-                let (id, name) = (self.bodies[idx].id, format!("{} Revolved", self.bodies[idx].name));
+                let (id, name) = (
+                    self.bodies[idx].id,
+                    format!("{} Revolved", self.bodies[idx].name),
+                );
                 self.push_undo();
                 let new_id = self.add_body(name, BodyKind::Surfaces { faces });
-                format!("Revolved Curve #{id} ({angle:.0}° around {}) -> #{new_id}", axis_str.to_uppercase())
+                format!(
+                    "Revolved Curve #{id} ({angle:.0}° around {}) -> #{new_id}",
+                    axis_str.to_uppercase()
+                )
             }
             "split_curve" => {
                 let (idx, curve) = self.curve_of(json, "id")?;
                 let share = json_f64(json, "t", 0.5).clamp(0.001, 0.999);
                 let (t0, t1) = curve.domain();
-                let (left, right) =
-                    curve.split(t0 + share * (t1 - t0)).map_err(|e| format!("Split failed: {e}"))?;
+                let (left, right) = curve
+                    .split(t0 + share * (t1 - t0))
+                    .map_err(|e| format!("Split failed: {e}"))?;
                 let (id, name) = (self.bodies[idx].id, self.bodies[idx].name.clone());
                 self.push_undo();
                 self.bodies[idx].name = format!("{name} [A]");
                 self.set_curve(idx, left);
-                let new_id = self.add_body(format!("{name} [B]"), BodyKind::Curve3D { curve: right, closed: false });
+                let new_id = self.add_body(
+                    format!("{name} [B]"),
+                    BodyKind::Curve3D {
+                        curve: right,
+                        closed: false,
+                    },
+                );
                 format!("Split Curve #{id} at t={share:.2} -> #{id} & #{new_id}")
             }
             "trim_curve" => {
@@ -1883,7 +2126,9 @@ impl StudioDoc {
                         _ => None,
                     })
                     .collect();
-                let mut left = curve_ops::trim(&curve, &others, json_f64(json, "t", 0.5).clamp(0.0, 1.0))?.into_iter();
+                let mut left =
+                    curve_ops::trim(&curve, &others, json_f64(json, "t", 0.5).clamp(0.0, 1.0))?
+                        .into_iter();
                 let name = self.bodies[idx].name.clone();
                 self.push_undo();
                 match left.next() {
@@ -1891,7 +2136,13 @@ impl StudioDoc {
                     None => return Err("Nothing would be left of the curve".into()),
                 }
                 for curve in left {
-                    self.add_body(format!("{name} [B]"), BodyKind::Curve3D { curve, closed: false });
+                    self.add_body(
+                        format!("{name} [B]"),
+                        BodyKind::Curve3D {
+                            curve,
+                            closed: false,
+                        },
+                    );
                 }
                 format!("Trimmed {name}")
             }
@@ -1910,7 +2161,8 @@ impl StudioDoc {
                 let mut longer = curve;
                 for (name, end) in [("start", CurveEnd::Start), ("end", CurveEnd::End)] {
                     if side == name || side == "both" {
-                        longer = extend_curve(&longer, end, length, mode).map_err(|e| format!("Extend failed: {e}"))?;
+                        longer = extend_curve(&longer, end, length, mode)
+                            .map_err(|e| format!("Extend failed: {e}"))?;
                     }
                 }
                 self.push_undo();
@@ -1920,7 +2172,10 @@ impl StudioDoc {
             "round_curves" => {
                 let radius = json_f64(json, "radius", 0.3).clamp(1e-4, 1e4);
                 let mode = match json_str(json, "section", "arc").as_str() {
-                    "g2" => CurveFilletMode::CurvatureG2 { radius, form_factor: 1.0 },
+                    "g2" => CurveFilletMode::CurvatureG2 {
+                        radius,
+                        form_factor: 1.0,
+                    },
                     _ => CurveFilletMode::CircularG1 { radius },
                 };
                 match self.curves_of(json).as_slice() {
@@ -1929,7 +2184,10 @@ impl StudioDoc {
                         let idx = self.find_idx(*id)?;
                         self.push_undo();
                         self.set_curve(idx, curve);
-                        format!("Rounded {n} corner(s) of {} (R={radius:.2})", self.bodies[idx].name)
+                        format!(
+                            "Rounded {n} corner(s) of {} (R={radius:.2})",
+                            self.bodies[idx].name
+                        )
                     }
                     [(ia, a), (ib, b)] => {
                         let [a, round, b] = curve_ops::round_between(a, b, mode)?;
@@ -1949,7 +2207,13 @@ impl StudioDoc {
                             self.set_curve(i, a);
                             self.set_curve(j, b);
                             let name = format!("Corner #{}", self.next_id);
-                            self.add_body(name, BodyKind::Curve3D { curve: round, closed: false });
+                            self.add_body(
+                                name,
+                                BodyKind::Curve3D {
+                                    curve: round,
+                                    closed: false,
+                                },
+                            );
                         }
                         format!("Rounded the corner between #{ia} and #{ib} (R={radius:.2})")
                     }
@@ -1976,7 +2240,8 @@ impl StudioDoc {
                 let joined = join_nurbs_curves(&refs, tol)
                     .map_err(|e| format!("Join Curves failed: {e:?}"))?;
                 let (t0, t1) = joined.domain();
-                let is_closed = (joined.evaluate(t0).point - joined.evaluate(t1).point).length() < tol;
+                let is_closed =
+                    (joined.evaluate(t0).point - joined.evaluate(t1).point).length() < tol;
                 self.push_undo();
                 let new_id = self.add_body(
                     format!("Joined Curve #{}", self.next_id),
@@ -2017,9 +2282,13 @@ impl StudioDoc {
                 let body = &self.bodies[idx];
                 let faces = body.kind.faces();
                 let edges = json_usize_array(json, "edges");
-                let picked = edges.iter().filter_map(|e| body.cache.edges_meta.iter().find(|m| m.edge_index == *e));
-                let curves: Vec<NurbsCurve> =
-                    picked.map(|e| edge_curve(&faces, e)).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+                let picked = edges
+                    .iter()
+                    .filter_map(|e| body.cache.edges_meta.iter().find(|m| m.edge_index == *e));
+                let curves: Vec<NurbsCurve> = picked
+                    .map(|e| edge_curve(&faces, e))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.to_string())?;
                 if curves.is_empty() {
                     return Err("Select one or more edges of a surface".into());
                 }
@@ -2045,9 +2314,13 @@ impl StudioDoc {
                 if distance.abs() < 1e-6 {
                     return Err("The distance must not be zero".into());
                 }
-                let curve = curve_ops::offset(&curve, distance).map_err(|e| format!("Offset failed: {e}"))?;
+                let curve = curve_ops::offset(&curve, distance)
+                    .map_err(|e| format!("Offset failed: {e}"))?;
                 let closed = curve_ops::is_closed(&curve);
-                let (id, name) = (self.bodies[idx].id, format!("{} Offset {distance:+.2}", self.bodies[idx].name));
+                let (id, name) = (
+                    self.bodies[idx].id,
+                    format!("{} Offset {distance:+.2}", self.bodies[idx].name),
+                );
                 self.push_undo();
                 let new_id = self.add_body(name, BodyKind::Curve3D { curve, closed });
                 format!("Offset Curve #{id} by {distance:+.2} -> Curve #{new_id}")
@@ -2063,10 +2336,17 @@ impl StudioDoc {
                     _ => CurveContinuity::G2,
                 };
                 let strength = json_f64(json, "strength", 1.0).clamp(0.1, 5.0);
-                let curve = curve_ops::bridge(a, b, level, strength).map_err(|e| format!("Bridge failed: {e}"))?;
+                let curve = curve_ops::bridge(a, b, level, strength)
+                    .map_err(|e| format!("Bridge failed: {e}"))?;
                 let text = format!("between #{ia} and #{ib} ({level:?})");
                 self.push_undo();
-                let id = self.add_body(format!("Bridge #{}", self.next_id), BodyKind::Curve3D { curve, closed: false });
+                let id = self.add_body(
+                    format!("Bridge #{}", self.next_id),
+                    BodyKind::Curve3D {
+                        curve,
+                        closed: false,
+                    },
+                );
                 format!("Made Curve #{id} {text}")
             }
             "rebuild_curve" => {
@@ -2078,7 +2358,10 @@ impl StudioDoc {
                 self.push_undo();
                 self.set_curve(idx, r.curve);
                 let name = &self.bodies[idx].name;
-                format!("Rebuilt {name} (degree {degree}, {spans} spans, off by {:.1e})", r.max_position_deviation)
+                format!(
+                    "Rebuilt {name} (degree {degree}, {spans} spans, off by {:.1e})",
+                    r.max_position_deviation
+                )
             }
             "move_cv" => {
                 let id = json_u64(json, "id", 0);
@@ -2132,9 +2415,22 @@ impl StudioDoc {
                     "xz" | "y" => (DVec3::ZERO, DVec3::Y),
                     "xy" | "z" => (DVec3::ZERO, DVec3::Z),
                     "custom" => {
-                        let at = |k: [&str; 3]| DVec3::new(json_f64(json, k[0], 0.0), json_f64(json, k[1], 0.0), json_f64(json, k[2], 0.0));
+                        let at = |k: [&str; 3]| {
+                            DVec3::new(
+                                json_f64(json, k[0], 0.0),
+                                json_f64(json, k[1], 0.0),
+                                json_f64(json, k[2], 0.0),
+                            )
+                        };
                         let n = at(["nx", "ny", "nz"]);
-                        (at(["ox", "oy", "oz"]), if n.length_squared() > 1e-12 { n.normalize() } else { DVec3::X })
+                        (
+                            at(["ox", "oy", "oz"]),
+                            if n.length_squared() > 1e-12 {
+                                n.normalize()
+                            } else {
+                                DVec3::X
+                            },
+                        )
                     }
                     _ => (DVec3::ZERO, DVec3::X),
                 };
@@ -2163,7 +2459,11 @@ impl StudioDoc {
                         b.carry(|p| origin + reflected(p - origin, normal));
                     }
                 }
-                format!("Mirrored {} object(s) across {}", ids.len(), plane.to_uppercase())
+                format!(
+                    "Mirrored {} object(s) across {}",
+                    ids.len(),
+                    plane.to_uppercase()
+                )
             }
             "array_linear" => {
                 let ids = target_ids_from_json(json);
@@ -2197,7 +2497,10 @@ impl StudioDoc {
                         created += 1;
                     }
                 }
-                format!("Rectangular Array: created {created} instance(s) ({count} total, step {:.2},{:.2},{:.2})", step.x, step.y, step.z)
+                format!(
+                    "Rectangular Array: created {created} instance(s) ({count} total, step {:.2},{:.2},{:.2})",
+                    step.x, step.y, step.z
+                )
             }
             "array_radial" => {
                 let ids = target_ids_from_json(json);
@@ -2239,7 +2542,10 @@ impl StudioDoc {
                         created += 1;
                     }
                 }
-                format!("Radial Array: created {created} copy(s) ({count} total around {} axis)", axis_str.to_uppercase())
+                format!(
+                    "Radial Array: created {created} copy(s) ({count} total around {} axis)",
+                    axis_str.to_uppercase()
+                )
             }
             "array_curve" => {
                 let ids = target_ids_from_json(json);
@@ -2273,12 +2579,7 @@ impl StudioDoc {
                     c.name = format!("{} Path[{}]", src.name, k + 1);
                     c.color = self.next_color();
                     if let Some((rot_axis, rot_angle)) = axis_angle_between_frames(
-                        f0.r_axis,
-                        f0.s_axis,
-                        f0.tangent,
-                        fr.r_axis,
-                        fr.s_axis,
-                        fr.tangent,
+                        f0.r_axis, f0.s_axis, f0.tangent, fr.r_axis, fr.s_axis, fr.tangent,
                     ) {
                         c.kind.rotate(src_center, rot_axis, rot_angle);
                     }
@@ -2287,14 +2588,19 @@ impl StudioDoc {
                     self.bodies.push(c);
                     created += 1;
                 }
-                format!("Curve Array: placed {created} Bishop-frame oriented instances along Curve #{curve_id}")
+                format!(
+                    "Curve Array: placed {created} Bishop-frame oriented instances along Curve #{curve_id}"
+                )
             }
             "pipe" => {
                 let (idx, curve) = self.curve_of(json, "curve_id")?;
                 let radius = json_f64(json, "radius", 0.35).clamp(1e-3, 1e3);
                 let faces = surface_ops::pipe(&curve, radius, json_bool(json, "solid", true))
                     .map_err(|e| format!("Pipe failed: {e}"))?;
-                let (id, name) = (self.bodies[idx].id, format!("{} Pipe", self.bodies[idx].name));
+                let (id, name) = (
+                    self.bodies[idx].id,
+                    format!("{} Pipe", self.bodies[idx].name),
+                );
                 self.push_undo();
                 let new_id = self.add_body(name, BodyKind::Surfaces { faces });
                 format!("Created Pipe #{new_id} along Curve #{id} (R={radius:.2})")
@@ -2307,7 +2613,8 @@ impl StudioDoc {
                 if faces.is_empty() {
                     return Err("Select a surface to thicken".into());
                 }
-                let faces = crate::thicken::thicken(&faces, thickness).map_err(|e| format!("Thicken failed: {e}"))?;
+                let faces = crate::thicken::thicken(&faces, thickness)
+                    .map_err(|e| format!("Thicken failed: {e}"))?;
                 let name = format!("{} Thickened", self.bodies[idx].name);
                 self.push_undo();
                 let new_id = self.add_body(name, BodyKind::Surfaces { faces });
@@ -2329,14 +2636,19 @@ impl StudioDoc {
                 let all: Option<Vec<_>> = kinds.iter().map(patches).collect();
                 let kind = match (all, &kinds[0]) {
                     (Some(all), BodyKind::BezierGroup { continuity, .. }) => {
-                        BodyKind::BezierGroup { patches: all.concat(), continuity: continuity.clone() }
+                        BodyKind::BezierGroup {
+                            patches: all.concat(),
+                            continuity: continuity.clone(),
+                        }
                     }
                     _ => {
                         let faces: Vec<_> = kinds.iter().map(BodyKind::faces).collect();
                         if faces.iter().any(Vec::is_empty) {
                             return Err("Only surfaces can be joined".into());
                         }
-                        BodyKind::Surfaces { faces: faces.concat() }
+                        BodyKind::Surfaces {
+                            faces: faces.concat(),
+                        }
                     }
                 };
                 self.push_undo();
@@ -2350,12 +2662,19 @@ impl StudioDoc {
                 let id = json_u64(json, "id", 0);
                 let idx = self.find_idx(id)?;
                 let parts: Vec<BodyKind> = match self.bodies[idx].kind.clone() {
-                    BodyKind::Surfaces { faces } => {
-                        faces.into_iter().map(|f| BodyKind::Surfaces { faces: vec![f] }).collect()
-                    }
-                    BodyKind::BezierGroup { patches, continuity } => patches
+                    BodyKind::Surfaces { faces } => faces
                         .into_iter()
-                        .map(|p| BodyKind::BezierGroup { patches: vec![p], continuity: continuity.clone() })
+                        .map(|f| BodyKind::Surfaces { faces: vec![f] })
+                        .collect(),
+                    BodyKind::BezierGroup {
+                        patches,
+                        continuity,
+                    } => patches
+                        .into_iter()
+                        .map(|p| BodyKind::BezierGroup {
+                            patches: vec![p],
+                            continuity: continuity.clone(),
+                        })
                         .collect(),
                     _ => Vec::new(),
                 };
@@ -2376,38 +2695,55 @@ impl StudioDoc {
                 format!("Took #{id} apart into {n} surfaces")
             }
             "loft" => {
-                let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
+                let curves: Vec<NurbsCurve> =
+                    self.curves_of(json).into_iter().map(|c| c.1).collect();
                 if curves.len() < 2 {
                     return Err("Select two or more curves in order".into());
                 }
                 let faces = surface_ops::loft(&curves, json_bool(json, "solid", false))
                     .map_err(|e| format!("Loft failed: {e}"))?;
                 self.push_undo();
-                let id = self.add_body(format!("Loft #{}", self.next_id), BodyKind::Surfaces { faces });
+                let id = self.add_body(
+                    format!("Loft #{}", self.next_id),
+                    BodyKind::Surfaces { faces },
+                );
                 format!("Created Loft #{id} through {} curves", curves.len())
             }
             "sweep" => {
-                let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
+                let curves: Vec<NurbsCurve> =
+                    self.curves_of(json).into_iter().map(|c| c.1).collect();
                 let faces = match curves.as_slice() {
                     [rail, profile] => surface_ops::sweep(rail, profile),
                     [a, b, profile, ..] => sweep_two_rails(a, b, profile, 24, 24)
                         .map(|s| vec![TrimmedNurbsSurface::untrimmed(s)])
                         .map_err(|e| e.to_string()),
-                    _ => return Err("Select a path and a profile, or two rails and then the profile".into()),
+                    _ => {
+                        return Err(
+                            "Select a path and a profile, or two rails and then the profile".into(),
+                        );
+                    }
                 };
                 let faces = faces.map_err(|e| format!("Sweep failed: {e}"))?;
                 self.push_undo();
-                let id = self.add_body(format!("Sweep #{}", self.next_id), BodyKind::Surfaces { faces });
+                let id = self.add_body(
+                    format!("Sweep #{}", self.next_id),
+                    BodyKind::Surfaces { faces },
+                );
                 format!("Created Sweep #{id}")
             }
             "square_patch" => {
-                let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
+                let curves: Vec<NurbsCurve> =
+                    self.curves_of(json).into_iter().map(|c| c.1).collect();
                 let [a, b, c, d] = curves.as_slice() else {
                     return Err("Select the four curves around the patch".into());
                 };
-                let surface = coons_patch(a, b, c, d, 18, 18).map_err(|e| format!("Patch failed: {e}"))?;
+                let surface =
+                    coons_patch(a, b, c, d, 18, 18).map_err(|e| format!("Patch failed: {e}"))?;
                 self.push_undo();
-                let id = self.add_body(format!("Patch #{}", self.next_id), BodyKind::surface(surface));
+                let id = self.add_body(
+                    format!("Patch #{}", self.next_id),
+                    BodyKind::surface(surface),
+                );
                 format!("Created four-sided Patch #{id}")
             }
             "xnurbs_patch" => {
@@ -2422,10 +2758,12 @@ impl StudioDoc {
                 );
                 // If user selected 3..=6 real 3D curves, fit a genuine N-sided Várady-Salvi-Vaitkus
                 // transfinite ribbon xNURBS patch across the ACTUAL selected boundary curves!
-                let user_curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
+                let user_curves: Vec<NurbsCurve> =
+                    self.curves_of(json).into_iter().map(|c| c.1).collect();
                 if (3..=6).contains(&user_curves.len()) {
                     let n_c = user_curves.len();
-                    let patch = build_multisided_patch_from_curves(&user_curves, &cont, bubble, tension)?;
+                    let patch =
+                        build_multisided_patch_from_curves(&user_curves, &cont, bubble, tension)?;
                     self.push_undo();
                     let new_id = self.add_body(
                         format!("xNURBS {n_c}-Curve {cont} #{}", self.next_id),
@@ -2449,7 +2787,8 @@ impl StudioDoc {
                         res.iterations, res.max_position_residual, res.max_g1_angle_deg
                     )
                 } else {
-                    let patch = build_multisided_xnurbs_patch(origin, sides, &cont, bubble, tension)?;
+                    let patch =
+                        build_multisided_xnurbs_patch(origin, sides, &cont, bubble, tension)?;
                     self.push_undo();
                     let new_id = self.add_body(
                         format!("xNURBS {sides}-Sided {cont} #{}", self.next_id),
@@ -2472,7 +2811,10 @@ impl StudioDoc {
                 let opt_interior = json_bool(json, "optimize", false);
                 let idx = self.find_idx(id)?;
                 self.push_undo();
-                if let BodyKind::MultiSided { patch, continuity, .. } = &mut self.bodies[idx].kind {
+                if let BodyKind::MultiSided {
+                    patch, continuity, ..
+                } = &mut self.bodies[idx].kind
+                {
                     if !cont_opt.is_empty() {
                         let lvl = match cont_opt.as_str() {
                             "G0" => Continuity::G0,
@@ -2524,7 +2866,11 @@ impl StudioDoc {
                     json_f64(json, "y", 0.0),
                     json_f64(json, "z", 0.0),
                 );
-                let asset = self.custom_assets.iter().find(|a| a.key == key).ok_or("This asset does not exist")?;
+                let asset = self
+                    .custom_assets
+                    .iter()
+                    .find(|a| a.key == key)
+                    .ok_or("This asset does not exist")?;
                 let (label, mut kind) = (asset.name.clone(), asset.kind.clone());
                 if pos.length_squared() > 1e-12 {
                     kind.translate(pos);
@@ -2544,9 +2890,18 @@ impl StudioDoc {
                 };
                 let category = json_str(json, "category", "Custom");
                 let mut kind = self.bodies[idx].kind.clone();
-                let center = (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
-                kind.translate(-DVec3::new(center.x, center.y, self.bodies[idx].cache.aabb_min.z));
-                let key = format!("user_{}_{}", sanitize_stem(&name), self.custom_assets.len() + 1);
+                let center =
+                    (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
+                kind.translate(-DVec3::new(
+                    center.x,
+                    center.y,
+                    self.bodies[idx].cache.aabb_min.z,
+                ));
+                let key = format!(
+                    "user_{}_{}",
+                    sanitize_stem(&name),
+                    self.custom_assets.len() + 1
+                );
                 self.custom_assets.push(SavedAsset {
                     key: key.clone(),
                     name: name.clone(),
@@ -2575,8 +2930,16 @@ impl StudioDoc {
     pub fn import_step(&mut self, filename: &str, step_text: &str) -> Result<String, String> {
         let t0 = Instant::now();
         let imp = import_step_nurbs(step_text).map_err(|e| format!("STEP import failed: {e}"))?;
-        let name = imp.product_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| filename.to_owned());
-        let mut kinds: Vec<BodyKind> = imp.bodies.into_iter().map(|faces| BodyKind::Surfaces { faces }).collect();
+        let name = imp
+            .product_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| filename.to_owned());
+        let mut kinds: Vec<BodyKind> = imp
+            .bodies
+            .into_iter()
+            .map(|faces| BodyKind::Surfaces { faces })
+            .collect();
         kinds.extend(imp.surfaces.into_iter().map(BodyKind::surface));
         kinds.extend(imp.curves.into_iter().map(|curve| {
             let closed = curve_ops::is_closed(&curve);
@@ -2591,17 +2954,34 @@ impl StudioDoc {
         }
         let missing: usize = imp.skipped_faces.values().sum();
         if missing + imp.warnings.len() > 0 {
-            notes += &format!(" · WARNING: {missing} face(s) are missing, {} other problem(s)", imp.warnings.len());
+            notes += &format!(
+                " · WARNING: {missing} face(s) are missing, {} other problem(s)",
+                imp.warnings.len()
+            );
         }
         self.add_imported(&name, kinds, "STEP", notes, t0)
     }
 
     /// Adds what a file has as one step.
-    fn add_imported(&mut self, name: &str, kinds: Vec<BodyKind>, format: &str, notes: String, t0: Instant) -> Result<String, String> {
+    fn add_imported(
+        &mut self,
+        name: &str,
+        kinds: Vec<BodyKind>,
+        format: &str,
+        notes: String,
+        t0: Instant,
+    ) -> Result<String, String> {
         self.push_undo();
         let (first, n) = (self.bodies.len(), kinds.len());
         for (k, kind) in kinds.into_iter().enumerate() {
-            self.add_body(if n == 1 { name.to_owned() } else { format!("{name} {}", k + 1) }, kind);
+            self.add_body(
+                if n == 1 {
+                    name.to_owned()
+                } else {
+                    format!("{name} {}", k + 1)
+                },
+                kind,
+            );
         }
         let label = format!("{format}: {name}");
         self.stamp_last_op("import", &label);
@@ -2642,13 +3022,24 @@ impl StudioDoc {
         }
         let (whole, trimmed): (Vec<_>, Vec<_>) = faces.iter().partition(|f| f.is_whole());
         let surfaces: Vec<&NurbsSurface> = whole.iter().map(|f| &f.surface).collect();
-        let text = write(&stem, &NurbsModelRef { surfaces: &surfaces, trimmed: &trimmed, curves: &curves });
+        let text = write(
+            &stem,
+            &NurbsModelRef {
+                surfaces: &surfaces,
+                trimmed: &trimmed,
+                curves: &curves,
+            },
+        );
         Ok((stem, text))
     }
 
     /// An object, or all visible ones, and a name for the file.
     fn exported(&self, id: Option<u64>) -> Result<(String, Vec<&SceneBody>), String> {
-        let list: Vec<&SceneBody> = self.bodies.iter().filter(|b| id.map_or_else(|| b.in_scene(), |id| b.id == id)).collect();
+        let list: Vec<&SceneBody> = self
+            .bodies
+            .iter()
+            .filter(|b| id.map_or_else(|| b.in_scene(), |id| b.id == id))
+            .collect();
         match list.as_slice() {
             [] => Err("There is nothing visible to export".into()),
             [one] => Ok((sanitize_stem(&one.name), list)),
@@ -2668,8 +3059,17 @@ impl StudioDoc {
         let (stem, list) = self.exported(id)?;
 
         // Match the WebGL2 camera basis: eye dir from target = (cos(pitch)*sin(yaw), -cos(pitch)*cos(yaw), sin(pitch))
-        let view_dir = DVec3::new(pitch.cos() * yaw.sin(), -pitch.cos() * yaw.cos(), pitch.sin()).normalize();
-        let up_hint = if view_dir.z.abs() > 0.98 { DVec3::Y } else { DVec3::Z };
+        let view_dir = DVec3::new(
+            pitch.cos() * yaw.sin(),
+            -pitch.cos() * yaw.cos(),
+            pitch.sin(),
+        )
+        .normalize();
+        let up_hint = if view_dir.z.abs() > 0.98 {
+            DVec3::Y
+        } else {
+            DVec3::Z
+        };
         let right = up_hint.cross(view_dir).normalize();
         let cam_up = view_dir.cross(right).normalize();
 
@@ -2733,7 +3133,10 @@ impl StudioDoc {
         let cy = 0.5 * (min_y + max_y);
         let to_svg = |p: DVec3| -> (f64, f64) {
             let (px, py, _) = proj(p);
-            (width * 0.5 + (px - cx) * scale, height * 0.5 - (py - cy) * scale)
+            (
+                width * 0.5 + (px - cx) * scale,
+                height * 0.5 - (py - cy) * scale,
+            )
         };
 
         // Precompute triangle 2D AABBs in camera (right, cam_up) space for fast ray pruning
@@ -2801,10 +3204,7 @@ impl StudioDoc {
         }
 
         let mut svg = String::with_capacity((visible_lines.len() + hidden_lines.len()) * 64 + 1024);
-        let _ = writeln!(
-            svg,
-            r#"<?xml version="1.0" encoding="UTF-8"?>"#
-        );
+        let _ = writeln!(svg, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
         let _ = writeln!(
             svg,
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width:.0} {height:.0}" width="{width:.0}" height="{height:.0}">"#
@@ -2823,7 +3223,10 @@ impl StudioDoc {
                 r##"  <g id="hidden-lines" fill="none" stroke="#94a3b8" stroke-width="0.9" stroke-dasharray="5,4" stroke-linecap="round">"##
             );
             for (x0, y0, x1, y1) in &hidden_lines {
-                let _ = writeln!(svg, r#"    <line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#);
+                let _ = writeln!(
+                    svg,
+                    r#"    <line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#
+                );
             }
             let _ = writeln!(svg, "  </g>");
         }
@@ -2833,7 +3236,10 @@ impl StudioDoc {
                 r##"  <g id="tangent-lines" fill="none" stroke="#64748b" stroke-width="0.65" stroke-linecap="round">"##
             );
             for (x0, y0, x1, y1) in &tangent_lines {
-                let _ = writeln!(svg, r#"    <line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#);
+                let _ = writeln!(
+                    svg,
+                    r#"    <line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#
+                );
             }
             let _ = writeln!(svg, "  </g>");
         }
@@ -2842,7 +3248,10 @@ impl StudioDoc {
             r##"  <g id="visible-lines" fill="none" stroke="#0f172a" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">"##
         );
         for (x0, y0, x1, y1) in &visible_lines {
-            let _ = writeln!(svg, r#"    <line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#);
+            let _ = writeln!(
+                svg,
+                r#"    <line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#
+            );
         }
         let _ = writeln!(svg, "  </g>");
         let _ = writeln!(
@@ -2873,7 +3282,11 @@ impl StudioDoc {
     /// Exports a specific body (or all visible bodies merged) to Wavefront `.obj`.
     pub fn export_obj(&self, id: Option<u64>) -> Result<(String, String), String> {
         let (stem, (pos, nrm, tris)) = self.collect_mesh_for_export(id)?;
-        let nrm_opt = if nrm.len() == pos.len() { Some(nrm.as_slice()) } else { None };
+        let nrm_opt = if nrm.len() == pos.len() {
+            Some(nrm.as_slice())
+        } else {
+            None
+        };
         let out = export_mesh_obj(&stem, &pos, nrm_opt, &tris);
         Ok((stem, out))
     }
@@ -2900,7 +3313,12 @@ impl StudioDoc {
         let t0 = Instant::now();
         let imp = import_iges_file(text).map_err(|e| format!("IGES import failed: {e}"))?;
         let mut kinds = Vec::new();
-        let faces: Vec<_> = imp.surfaces.into_iter().map(TrimmedNurbsSurface::untrimmed).chain(imp.trimmed).collect();
+        let faces: Vec<_> = imp
+            .surfaces
+            .into_iter()
+            .map(TrimmedNurbsSurface::untrimmed)
+            .chain(imp.trimmed)
+            .collect();
         if !faces.is_empty() {
             kinds.push(BodyKind::Surfaces { faces });
         }
@@ -2912,19 +3330,33 @@ impl StudioDoc {
             return Err("The IGES file has no surfaces (128, 144) or curves (126)".into());
         }
         let problems = imp.warnings.len() + imp.skipped.values().sum::<usize>();
-        let notes = if problems > 0 { format!(" · WARNING: {problems} item(s) could not be read fully") } else { String::new() };
+        let notes = if problems > 0 {
+            format!(" · WARNING: {problems} item(s) could not be read fully")
+        } else {
+            String::new()
+        };
         self.add_imported(name, kinds, "IGES", notes, t0)
     }
 
     /// Puts the curves of a DXF or SVG drawing into the XY plane.
     pub fn import_drawing(&mut self, name: &str, text: &str, svg: bool) -> Result<String, String> {
         let t0 = Instant::now();
-        let curves = if svg { curves_from_svg(text)? } else { curves_from_dxf(text)? };
+        let curves = if svg {
+            curves_from_svg(text)?
+        } else {
+            curves_from_dxf(text)?
+        };
         let kinds = curves.into_iter().map(|curve| {
             let closed = curve_ops::is_closed(&curve);
             BodyKind::Curve3D { curve, closed }
         });
-        self.add_imported(name, kinds.collect(), if svg { "SVG" } else { "DXF" }, String::new(), t0)
+        self.add_imported(
+            name,
+            kinds.collect(),
+            if svg { "SVG" } else { "DXF" },
+            String::new(),
+            t0,
+        )
     }
 
     /// Imports an indexed triangle mesh from Wavefront `.obj` text.
@@ -2934,7 +3366,13 @@ impl StudioDoc {
             return Err("OBJ file contained no valid vertices or faces".into());
         }
         let n_tris = mesh.triangles.len();
-        let id = self.insert_polygon_mesh(name, mesh.positions, mesh.normals, mesh.triangles, "Wavefront OBJ");
+        let id = self.insert_polygon_mesh(
+            name,
+            mesh.positions,
+            mesh.normals,
+            mesh.triangles,
+            "Wavefront OBJ",
+        );
         Ok(format!("Imported OBJ '{name}' (#{id}, {n_tris} tris)"))
     }
 
@@ -2945,7 +3383,13 @@ impl StudioDoc {
             return Err("PLY file contained no valid vertices or faces".into());
         }
         let n_tris = mesh.triangles.len();
-        let id = self.insert_polygon_mesh(name, mesh.positions, mesh.normals, mesh.triangles, "Stanford PLY");
+        let id = self.insert_polygon_mesh(
+            name,
+            mesh.positions,
+            mesh.normals,
+            mesh.triangles,
+            "Stanford PLY",
+        );
         Ok(format!("Imported PLY '{name}' (#{id}, {n_tris} tris)"))
     }
 
@@ -2974,7 +3418,6 @@ impl StudioDoc {
             .position(|b| b.id == id)
             .ok_or_else(|| format!("Body #{id} not found"))
     }
-
 }
 
 // ============================= Direct-Modeling Kernel Helpers =============================
@@ -3025,8 +3468,15 @@ fn align_pair_with_opts(
         "G2" => Continuity::G2,
         _ => Continuity::G3,
     };
-    align_bezier_surface(primary, EdgeSide::U1, secondary_raw, EdgeSide::U0, level, opts)
-        .unwrap_or_else(|_| secondary_raw.clone())
+    align_bezier_surface(
+        primary,
+        EdgeSide::U1,
+        secondary_raw,
+        EdgeSide::U0,
+        level,
+        opts,
+    )
+    .unwrap_or_else(|_| secondary_raw.clone())
 }
 
 // ======================== Phase 2 & Phase 3 Geometry Builders & Helpers ========================
@@ -3053,7 +3503,11 @@ fn cplane_frame_from_json(json: &str) -> Axis3 {
     let x_axis = if u_raw.length_squared() > 1e-12 {
         (u_raw - u_raw.dot(z_axis) * z_axis).normalize()
     } else {
-        let hint = if z_axis.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+        let hint = if z_axis.x.abs() < 0.9 {
+            DVec3::X
+        } else {
+            DVec3::Y
+        };
         hint.cross(z_axis).normalize()
     };
     let y_axis = z_axis.cross(x_axis).normalize();
@@ -3067,18 +3521,28 @@ fn cplane_frame_from_json(json: &str) -> Axis3 {
 
 /// The direction given in an `extrude_curve` command.
 fn extrude_dir(json: &str) -> Option<DVec3> {
-    let d = DVec3::new(json_f64(json, "dir_x", 0.0), json_f64(json, "dir_y", 0.0), json_f64(json, "dir_z", 0.0));
+    let d = DVec3::new(
+        json_f64(json, "dir_x", 0.0),
+        json_f64(json, "dir_y", 0.0),
+        json_f64(json, "dir_z", 0.0),
+    );
     (d.length_squared() > 1e-12).then(|| d.normalize())
 }
 
 fn with_dir(json: &str, dir: DVec3) -> String {
     let add = |json: String, (name, v): (&str, f64)| with_field(&json, name, &format!("{v:?}"));
-    [("dir_x", dir.x), ("dir_y", dir.y), ("dir_z", dir.z)].into_iter().fold(json.to_owned(), add)
+    [("dir_x", dir.x), ("dir_y", dir.y), ("dir_z", dir.z)]
+        .into_iter()
+        .fold(json.to_owned(), add)
 }
 
 /// The position in a command, with a height of its own if none is given.
 fn json_position(json: &str, z: f64) -> DVec3 {
-    DVec3::new(json_f64(json, "x", 0.0), json_f64(json, "y", 0.0), json_f64(json, "z", z))
+    DVec3::new(
+        json_f64(json, "x", 0.0),
+        json_f64(json, "y", 0.0),
+        json_f64(json, "z", z),
+    )
 }
 
 fn json_axis(name: &str) -> DVec3 {
@@ -3207,8 +3671,11 @@ fn build_multisided_xnurbs_patch(
             }
             _ => {
                 let d1 = BezierCurve::new(vec![inward, inward]).map_err(|e| format!("{e:?}"))?;
-                let d2 = BezierCurve::new(vec![DVec3::Z * (-0.35 * bubble), DVec3::Z * (-0.35 * bubble)])
-                    .map_err(|e| format!("{e:?}"))?;
+                let d2 = BezierCurve::new(vec![
+                    DVec3::Z * (-0.35 * bubble),
+                    DVec3::Z * (-0.35 * bubble),
+                ])
+                .map_err(|e| format!("{e:?}"))?;
                 BoundaryRibbon::from_curve_g2(pos, d1, d2)
             }
         };
@@ -3293,7 +3760,6 @@ impl StudioDoc {
         }
         rep
     }
-
 }
 
 /// Computes exact axis-angle `(axis, angle_rad)` rotating right-handed frame `[r0, s0, t0]`
@@ -3430,11 +3896,9 @@ fn build_multisided_patch_from_curves(
             }
             _ => {
                 let d1 = BezierCurve::new(vec![inward, inward]).map_err(|e| format!("{e:?}"))?;
-                let d2 = BezierCurve::new(vec![
-                    loop_n * (-0.35 * bubble),
-                    loop_n * (-0.35 * bubble),
-                ])
-                .map_err(|e| format!("{e:?}"))?;
+                let d2 =
+                    BezierCurve::new(vec![loop_n * (-0.35 * bubble), loop_n * (-0.35 * bubble)])
+                        .map_err(|e| format!("{e:?}"))?;
                 BoundaryRibbon::from_curve_g2(pos, d1, d2)
             }
         };
@@ -3568,8 +4032,17 @@ fn json_vec2_array(json: &str, key: &str) -> Vec<DVec2> {
 /// The points of a list of coordinates, `"points3":[x,y,z,x,y,z]`.
 fn json_points(json: &str, key: &str) -> Vec<DVec3> {
     let list = json_find_val(json, key).and_then(|v| v.strip_prefix('[')?.split(']').next());
-    let numbers: Vec<f64> = list.into_iter().flat_map(|l| l.split(',')).filter_map(|v| v.trim().parse().ok()).collect();
-    numbers.as_chunks::<3>().0.iter().map(|c| DVec3::new(c[0], c[1], c[2])).collect()
+    let numbers: Vec<f64> = list
+        .into_iter()
+        .flat_map(|l| l.split(','))
+        .filter_map(|v| v.trim().parse().ok())
+        .collect();
+    numbers
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|c| DVec3::new(c[0], c[1], c[2]))
+        .collect()
 }
 
 /// Parses `"edges":[0,1,2]` numeric array into `Vec<usize>`.
@@ -3658,7 +4131,10 @@ mod tests {
     /// The volume inside, negative if the faces look inwards.
     fn mesh_signed_volume(c: &crate::body::DisplayCache) -> f64 {
         let p = |i: u32| c.positions[i as usize];
-        c.triangles.iter().map(|&[a, b, c]| p(a).dot(p(b).cross(p(c))) / 6.0).sum()
+        c.triangles
+            .iter()
+            .map(|&[a, b, c]| p(a).dot(p(b).cross(p(c))) / 6.0)
+            .sum()
     }
 
     #[test]
@@ -3680,22 +4156,50 @@ mod tests {
                  #{}=ADVANCED_FACE('',(#{}),#{},.T.);\n\
                  #{}=CLOSED_SHELL('',(#{}));\n\
                  #{}=MANIFOLD_SOLID_BREP('',#{});\n",
-                id(1), id(2), id(3), id(4), id(1), id(2), id(3), id(5), id(4), id(6), id(7), id(6),
-                id(8), id(7), id(9), id(8), id(10), id(9), id(5), id(11), id(10), id(12), id(11)
+                id(1),
+                id(2),
+                id(3),
+                id(4),
+                id(1),
+                id(2),
+                id(3),
+                id(5),
+                id(4),
+                id(6),
+                id(7),
+                id(6),
+                id(8),
+                id(7),
+                id(9),
+                id(8),
+                id(10),
+                id(9),
+                id(5),
+                id(11),
+                id(10),
+                id(12),
+                id(11)
             ));
         }
         step.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
 
         let mut doc = StudioDoc::new();
         let before = doc.bodies.len();
-        doc.import_step("two_balls.step", &step).expect("import succeeds");
+        doc.import_step("two_balls.step", &step)
+            .expect("import succeeds");
         let added = &doc.bodies[before..];
         assert_eq!(added.len(), 2);
         for (body, x) in added.iter().zip([0.0, 10.0]) {
             assert!(matches!(&body.kind, BodyKind::Surfaces { faces } if faces.len() == 1));
             let want = 4.0 / 3.0 * std::f64::consts::PI * 8.0;
-            let got = doc.measure_selection(&[body.id], None).volume.expect("it is closed");
-            assert!((got - want).abs() < 0.02 * want, "got {got}, expected {want}");
+            let got = doc
+                .measure_selection(&[body.id], None)
+                .volume
+                .expect("it is closed");
+            assert!(
+                (got - want).abs() < 0.02 * want,
+                "got {got}, expected {want}"
+            );
             let (lo, hi) = (body.cache.aabb_min, body.cache.aabb_max);
             assert!((lo.x - (x - 2.0)).abs() < 0.05 && (hi.x - (x + 2.0)).abs() < 0.05);
         }
@@ -3748,7 +4252,6 @@ mod tests {
         doc.execute_command(r#"{"op":"ungroup","ids":[1,2]}"#)
             .expect("ungroup succeeds");
         assert!(doc.bodies[0].group.is_none() && doc.bodies[1].group.is_none());
-
     }
 
     #[test]
@@ -3761,47 +4264,83 @@ mod tests {
         doc.execute_command(r#"{"op":"create_curve","kind":"slot","len":4.4,"w":1.4}"#)
             .expect("create slot curve");
         let slot_id = doc.bodies.last().unwrap().id;
-        assert!(!doc.bodies.last().unwrap().cache.triangles.is_empty(), "closed slot emits clickable region mesh");
-        assert!(!doc.bodies.last().unwrap().cache.comb_lines.is_empty(), "curved slot emits curvature comb lines");
+        assert!(
+            !doc.bodies.last().unwrap().cache.triangles.is_empty(),
+            "closed slot emits clickable region mesh"
+        );
+        assert!(
+            !doc.bodies.last().unwrap().cache.comb_lines.is_empty(),
+            "curved slot emits curvature comb lines"
+        );
 
         // The closed slot with its ends closes off a volume.
-        doc.execute_command(&format!(r#"{{"op":"extrude_curve","id":{slot_id},"depth":1.5,"draft_deg":2.0}}"#))
-            .expect("extrude closed slot curve");
+        doc.execute_command(&format!(
+            r#"{{"op":"extrude_curve","id":{slot_id},"depth":1.5,"draft_deg":2.0}}"#
+        ))
+        .expect("extrude closed slot curve");
         assert!(doc.bodies.last().unwrap().cache.closed);
         // The curve is now in that object, so the next commands take a new one.
-        doc.execute_command(r#"{"op":"create_curve","kind":"slot","len":4.4,"w":1.4}"#).expect("create slot curve");
+        doc.execute_command(r#"{"op":"create_curve","kind":"slot","len":4.4,"w":1.4}"#)
+            .expect("create slot curve");
         let slot_id = doc.bodies.last().unwrap().id;
 
         // Offset Curve + Rebuild Curve + Bridge 2 Splines
-        doc.execute_command(&format!(r#"{{"op":"offset_curve","id":{slot_id},"distance":0.35}}"#))
-            .expect("offset_curve succeeds");
-        doc.execute_command(r#"{"op":"create_curve","kind":"spline","len":4.0,"amp":0.8,"oz":0.5}"#)
-            .expect("create spline A");
+        doc.execute_command(&format!(
+            r#"{{"op":"offset_curve","id":{slot_id},"distance":0.35}}"#
+        ))
+        .expect("offset_curve succeeds");
+        doc.execute_command(
+            r#"{"op":"create_curve","kind":"spline","len":4.0,"amp":0.8,"oz":0.5}"#,
+        )
+        .expect("create spline A");
         let sp_a = doc.bodies.last().unwrap().id;
-        doc.execute_command(r#"{"op":"create_curve","kind":"spline","len":4.0,"amp":0.6,"ox":5.5,"oz":1.0}"#)
-            .expect("create spline B");
+        doc.execute_command(
+            r#"{"op":"create_curve","kind":"spline","len":4.0,"amp":0.6,"ox":5.5,"oz":1.0}"#,
+        )
+        .expect("create spline B");
         let sp_b = doc.bodies.last().unwrap().id;
-        doc.execute_command(&format!(r#"{{"op":"bridge_curves","ids":[{sp_a},{sp_b}],"tension":0.45}}"#))
-            .expect("bridge_curves succeeds");
-        doc.execute_command(&format!(r#"{{"op":"rebuild_curve","id":{sp_a},"degree":3,"spans":5}}"#))
-            .expect("rebuild_curve succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"bridge_curves","ids":[{sp_a},{sp_b}],"tension":0.45}}"#
+        ))
+        .expect("bridge_curves succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"rebuild_curve","id":{sp_a},"degree":3,"spans":5}}"#
+        ))
+        .expect("rebuild_curve succeeds");
 
         // Live 3D CV Drag Editing (`move_cv`) on Curve3D!
-        let before_cv = doc.bodies.iter().find(|b| b.id == sp_a).unwrap().cache.cv_points[2];
+        let before_cv = doc
+            .bodies
+            .iter()
+            .find(|b| b.id == sp_a)
+            .unwrap()
+            .cache
+            .cv_points[2];
         doc.execute_command(&format!(
             r#"{{"op":"move_cv","id":{sp_a},"cv_index":2,"dx":0.0,"dy":0.25,"dz":0.75}}"#
         ))
         .expect("move_cv on Curve3D succeeds");
-        let after_cv = doc.bodies.iter().find(|b| b.id == sp_a).unwrap().cache.cv_points[2];
+        let after_cv = doc
+            .bodies
+            .iter()
+            .find(|b| b.id == sp_a)
+            .unwrap()
+            .cache
+            .cv_points[2];
         assert!((after_cv.z - (before_cv.z + 0.75)).abs() < 1e-6);
 
         // Pipe (`P`) along 3D Spline -> exact Bishop-RMF NURBS Tube!
-        doc.execute_command(&format!(r#"{{"op":"pipe","curve_id":{sp_a},"radius":0.32}}"#)).expect("pipe");
+        doc.execute_command(&format!(
+            r#"{{"op":"pipe","curve_id":{sp_a},"radius":0.32}}"#
+        ))
+        .expect("pipe");
         assert!(doc.bodies.last().unwrap().cache.closed, "it has ends");
 
         // Exact Mirror (`Alt+X`) which still looks outwards
-        doc.execute_command(r#"{"op":"create_box","w":2.0,"d":2.0,"h":2.0,"x":3.0,"y":0.0,"z":0.0}"#)
-            .expect("create box for mirror");
+        doc.execute_command(
+            r#"{"op":"create_box","w":2.0,"d":2.0,"h":2.0,"x":3.0,"y":0.0,"z":0.0}"#,
+        )
+        .expect("create box for mirror");
         let mbox_id = doc.bodies.last().unwrap().id;
         doc.execute_command(&format!(
             r#"{{"op":"mirror","ids":[{mbox_id}],"plane":"yz","keep_original":true}}"#
@@ -3814,30 +4353,48 @@ mod tests {
 
         // Rectangular, Radial & Curve Arrays!
         let pre_arr = doc.bodies.len();
-        doc.execute_command(&format!(r#"{{"op":"array_linear","ids":[{mbox_id}],"count":3,"dx":2.5,"dy":0,"dz":0}}"#))
-            .expect("array_linear succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"array_linear","ids":[{mbox_id}],"count":3,"dx":2.5,"dy":0,"dz":0}}"#
+        ))
+        .expect("array_linear succeeds");
         assert_eq!(doc.bodies.len(), pre_arr + 2);
-        doc.execute_command(&format!(r#"{{"op":"array_radial","ids":[{mbox_id}],"count":4,"axis":"z","total_deg":360}}"#))
-            .expect("array_radial succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"array_radial","ids":[{mbox_id}],"count":4,"axis":"z","total_deg":360}}"#
+        ))
+        .expect("array_radial succeeds");
         assert_eq!(doc.bodies.len(), pre_arr + 5);
-        doc.execute_command(&format!(r#"{{"op":"array_curve","ids":[{mbox_id},{sp_b}],"count":4}}"#))
-            .expect("array_curve succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"array_curve","ids":[{mbox_id},{sp_b}],"count":4}}"#
+        ))
+        .expect("array_curve succeeds");
         assert_eq!(doc.bodies.len(), pre_arr + 9);
 
         // Assets: Save custom asset + Re-spawn + Delete custom
-        doc.execute_command(&format!(r#"{{"op":"save_asset","id":{mbox_id},"name":"Custom Block","category":"User"}}"#))
-            .expect("save custom asset");
+        doc.execute_command(&format!(
+            r#"{{"op":"save_asset","id":{mbox_id},"name":"Custom Block","category":"User"}}"#
+        ))
+        .expect("save custom asset");
         let saved_key = doc.custom_assets[0].key.clone();
-        doc.execute_command(&format!(r#"{{"op":"spawn_asset","key":"{saved_key}","x":-4,"y":5,"z":0}}"#))
-            .expect("spawn saved user asset");
+        doc.execute_command(&format!(
+            r#"{{"op":"spawn_asset","key":"{saved_key}","x":-4,"y":5,"z":0}}"#
+        ))
+        .expect("spawn saved user asset");
         doc.execute_command(&format!(r#"{{"op":"delete_asset","key":"{saved_key}"}}"#))
             .expect("delete custom asset");
 
         // Hidden-Line 2D Technical Vector Drawing (.SVG) Export!
-        let (_, svg) = doc.export_svg(None, 0.72, 0.48, true).expect("export_svg succeeds");
+        let (_, svg) = doc
+            .export_svg(None, 0.72, 0.48, true)
+            .expect("export_svg succeeds");
         assert!(svg.contains("<svg "), "missing svg root");
-        assert!(svg.contains(r#"id="visible-lines""#), "missing visible-lines layer");
-        assert!(svg.contains(r#"id="hidden-lines""#), "missing occluded dashed hidden-lines layer");
+        assert!(
+            svg.contains(r#"id="visible-lines""#),
+            "missing visible-lines layer"
+        );
+        assert!(
+            svg.contains(r#"id="hidden-lines""#),
+            "missing occluded dashed hidden-lines layer"
+        );
     }
 
     #[test]
@@ -3845,14 +4402,20 @@ mod tests {
         let mut doc = StudioDoc::new();
         doc.execute_command(r#"{"op":"preset","preset":"surfacing"}"#)
             .expect("load surfacing showcase preset");
-        assert!(doc.bodies.len() >= 5, "surfacing preset has 3 curves and 2 patches");
+        assert!(
+            doc.bodies.len() >= 5,
+            "surfacing preset has 3 curves and 2 patches"
+        );
 
         // 1. Loft the 3 selected curves -> Exact NURBS Surface with analytical curvature combs!
         let sections: Vec<u64> = doc.bodies[..3].iter().map(|b| b.id).collect();
         let loft_msg = doc
             .execute_command(&format!(r#"{{"op":"loft","ids":{sections:?}}}"#))
             .expect("loft 3 curves succeeds");
-        assert!(loft_msg.contains("through 3 curves"), "loft_msg = {loft_msg}");
+        assert!(
+            loft_msg.contains("through 3 curves"),
+            "loft_msg = {loft_msg}"
+        );
         let loft_id = doc.bodies.last().unwrap().id;
         assert!(
             !doc.bodies.last().unwrap().cache.comb_lines.is_empty(),
@@ -3860,50 +4423,93 @@ mod tests {
         );
 
         // 2. Live 3D CV editing on a NURBS surface (`move_cv`) + Thicken into 6-patch closed NURBS shell + Unjoin + Re-Join!
-        doc.execute_command(&format!(r#"{{"op":"move_cv","id":{loft_id},"cv_index":4,"dx":0,"dy":0,"dz":0.6}}"#))
-            .expect("move_cv on NURBS surface succeeds");
-        doc.execute_command(&format!(r#"{{"op":"thicken","id":{loft_id},"thickness":0.25}}"#))
-            .expect("thicken NURBS sheet succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"move_cv","id":{loft_id},"cv_index":4,"dx":0,"dy":0,"dz":0.6}}"#
+        ))
+        .expect("move_cv on NURBS surface succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"thicken","id":{loft_id},"thickness":0.25}}"#
+        ))
+        .expect("thicken NURBS sheet succeeds");
         assert!(doc.bodies.last().unwrap().cache.closed);
         let thick_id = doc.bodies.last().unwrap().id;
-        let (_, step_thick) = doc.export_step(Some(thick_id)).expect("thickened NURBS exports to STEP AP242");
+        let (_, step_thick) = doc
+            .export_step(Some(thick_id))
+            .expect("thickened NURBS exports to STEP AP242");
         assert!(step_thick.contains("B_SPLINE_SURFACE"));
         let pre_unjoin = doc.bodies.len();
         doc.execute_command(&format!(r#"{{"op":"unjoin_body","id":{thick_id}}}"#))
             .expect("unjoin 6-patch NURBS succeeds");
         assert_eq!(doc.bodies.len(), pre_unjoin + 5);
-        let last_two: Vec<u64> = doc.bodies[doc.bodies.len() - 2..].iter().map(|b| b.id).collect();
-        doc.execute_command(&format!(r#"{{"op":"join_bodies","ids":[{},{}]}}"#, last_two[0], last_two[1]))
-            .expect("join 2 NURBS sheets succeeds");
+        let last_two: Vec<u64> = doc.bodies[doc.bodies.len() - 2..]
+            .iter()
+            .map(|b| b.id)
+            .collect();
+        doc.execute_command(&format!(
+            r#"{{"op":"join_bodies","ids":[{},{}]}}"#,
+            last_two[0], last_two[1]
+        ))
+        .expect("join 2 NURBS sheets succeeds");
 
         // 3. 1-Rail & 2-Rail Sweep + Square Coons Patch
         let p = |x: f64, y: f64| DVec3::new(x, y, 0.3 * x * y);
-        let sides = [[p(0.0, 0.0), p(4.0, 0.0)], [p(0.0, 3.0), p(4.0, 3.0)], [p(0.0, 0.0), p(0.0, 3.0)], [p(4.0, 0.0), p(4.0, 3.0)]]
-            .map(|e| doc.add_body("Side", BodyKind::Curve3D { curve: curve_ops::through(&e, 1).unwrap(), closed: false }));
+        let sides = [
+            [p(0.0, 0.0), p(4.0, 0.0)],
+            [p(0.0, 3.0), p(4.0, 3.0)],
+            [p(0.0, 0.0), p(0.0, 3.0)],
+            [p(4.0, 0.0), p(4.0, 3.0)],
+        ]
+        .map(|e| {
+            doc.add_body(
+                "Side",
+                BodyKind::Curve3D {
+                    curve: curve_ops::through(&e, 1).unwrap(),
+                    closed: false,
+                },
+            )
+        });
         for (op, ids) in [("sweep", &sides[..3]), ("square_patch", &sides)] {
-            doc.execute_command(&format!(r#"{{"op":"{op}","ids":{ids:?}}}"#)).unwrap_or_else(|e| panic!("{op}: {e}"));
+            doc.execute_command(&format!(r#"{{"op":"{op}","ids":{ids:?}}}"#))
+                .unwrap_or_else(|e| panic!("{op}: {e}"));
             let c = &doc.bodies.last().unwrap().cache;
-            assert!((c.aabb_max - p(4.0, 3.0)).length() < 1e-6, "{op}: {:?}", c.aabb_max);
+            assert!(
+                (c.aabb_max - p(4.0, 3.0)).length() < 1e-6,
+                "{op}: {:?}",
+                c.aabb_max
+            );
         }
 
         // 4. Adaptive 4-sided xNURBS + Genuine 5-sided Ribbon xNURBS + Live Bubble Sculpt
         let xn4 = doc
-            .execute_command(r#"{"op":"xnurbs_patch","sides":4,"continuity":"G2","bubble":0.5,"tension":0.55}"#)
+            .execute_command(
+                r#"{"op":"xnurbs_patch","sides":4,"continuity":"G2","bubble":0.5,"tension":0.55}"#,
+            )
             .expect("4-sided adaptive xNURBS succeeds");
         assert!(xn4.contains("G2"), "xn4 = {xn4}");
         let xn5 = doc
-            .execute_command(r#"{"op":"xnurbs_patch","sides":5,"continuity":"G2","bubble":0.65,"tension":0.50}"#)
+            .execute_command(
+                r#"{"op":"xnurbs_patch","sides":5,"continuity":"G2","bubble":0.65,"tension":0.50}"#,
+            )
             .expect("5-sided Várady-Salvi-Vaitkus xNURBS succeeds");
-        assert!(matches!(doc.bodies.last().unwrap().kind, BodyKind::MultiSided { .. }), "xn5 = {xn5}");
+        assert!(
+            matches!(doc.bodies.last().unwrap().kind, BodyKind::MultiSided { .. }),
+            "xn5 = {xn5}"
+        );
         let xn5_id = doc.bodies.last().unwrap().id;
-        doc.execute_command(&format!(r#"{{"op":"update_multisided","id":{xn5_id},"bubble":0.95,"fullness":0.62}}"#))
-            .expect("live update_multisided sculpt succeeds");
-        doc.execute_command(&format!(r#"{{"op":"move_cv","id":{xn5_id},"cv_index":0,"dx":0,"dy":0,"dz":0.2}}"#))
-            .expect("live CV drag on MultiSided bubble center succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"update_multisided","id":{xn5_id},"bubble":0.95,"fullness":0.62}}"#
+        ))
+        .expect("live update_multisided sculpt succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"move_cv","id":{xn5_id},"cv_index":0,"dx":0,"dy":0,"dz":0.2}}"#
+        ))
+        .expect("live CV drag on MultiSided bubble center succeeds");
 
         // 6. Symmetric & Collinear Class-A Edge Align modes
-        doc.execute_command(r#"{"op":"create_class_a","crown_a":0.4,"crown_b":-0.7,"continuity":"G2","fair":true}"#)
-            .expect("create_class_a succeeds");
+        doc.execute_command(
+            r#"{"op":"create_class_a","crown_a":0.4,"crown_b":-0.7,"continuity":"G2","fair":true}"#,
+        )
+        .expect("create_class_a succeeds");
         let ca_id = doc.bodies.last().unwrap().id;
         doc.execute_command(&format!(
             r#"{{"op":"align_class_a","id":{ca_id},"continuity":"G3","mode":"symmetric","fair":true}}"#
@@ -3913,7 +4519,6 @@ mod tests {
             r#"{{"op":"align_class_a","id":{ca_id},"continuity":"G2","mode":"collinear","fair":true}}"#
         ))
         .expect("collinear Class-A edge align succeeds");
-
     }
 
     #[test]
@@ -3922,7 +4527,10 @@ mod tests {
         let hole = kernel_geom::TrimLoop2D::rectangle((2.0, 4.0), (1.0, 5.0), false).unwrap();
         let mut t = TrimmedNurbsSurface::untrimmed(sheet.unwrap());
         t.add_hole_loop(hole).unwrap();
-        let model = NurbsModelRef { trimmed: &[&t], ..NurbsModelRef::default() };
+        let model = NurbsModelRef {
+            trimmed: &[&t],
+            ..NurbsModelRef::default()
+        };
         let mut doc = StudioDoc::new();
         doc.bodies.clear();
         let text = export_nurbs_model_iges("plate", &model);
@@ -3937,61 +4545,94 @@ mod tests {
     #[test]
     fn curve_commands_arrays_mirrors_patches_and_measures() {
         let mut doc = StudioDoc::new();
-        doc.execute_command(r#"{"op":"preset","preset":"empty"}"#).unwrap();
+        doc.execute_command(r#"{"op":"preset","preset":"empty"}"#)
+            .unwrap();
 
         // Edges become curves
-        doc.execute_command(r#"{"op":"create_box","w":3.0,"d":3.0,"h":2.5,"x":0.0,"y":8.0,"z":0.0}"#).unwrap();
+        doc.execute_command(
+            r#"{"op":"create_box","w":3.0,"d":3.0,"h":2.5,"x":0.0,"y":8.0,"z":0.0}"#,
+        )
+        .unwrap();
         let dbox_id = doc.bodies.last().unwrap().id;
         let ext_c_msg = doc
-            .execute_command(&format!(r#"{{"op":"extract_edge_curve","id":{dbox_id},"edges":[0,1]}}"#))
+            .execute_command(&format!(
+                r#"{{"op":"extract_edge_curve","id":{dbox_id},"edges":[0,1]}}"#
+            ))
             .expect("extract_edge_curve succeeds");
-        assert!(matches!(doc.bodies.last().unwrap().kind, BodyKind::Curve3D { .. }), "{ext_c_msg}");
+        assert!(
+            matches!(doc.bodies.last().unwrap().kind, BodyKind::Curve3D { .. }),
+            "{ext_c_msg}"
+        );
 
         // 4. Open Curve Extrude -> Ruled NURBS Sheet + Split Curve -> Join Curves + Flip Curve
-        doc.execute_command(r#"{"op":"create_curve","kind":"arc","r":2.0,"sweep_deg":120}"#).unwrap();
+        doc.execute_command(r#"{"op":"create_curve","kind":"arc","r":2.0,"sweep_deg":120}"#)
+            .unwrap();
         let arc_id = doc.bodies.last().unwrap().id;
-        doc.execute_command(&format!(r#"{{"op":"extrude_curve","id":{arc_id},"depth":2.0}}"#))
-            .expect("open curve extrude into ruled NURBS sheet must succeed!");
+        doc.execute_command(&format!(
+            r#"{{"op":"extrude_curve","id":{arc_id},"depth":2.0}}"#
+        ))
+        .expect("open curve extrude into ruled NURBS sheet must succeed!");
         let sheet = doc.bodies.last().unwrap();
         assert!(sheet.kind.faces().len() == 1 && !sheet.cache.closed);
-        doc.execute_command(r#"{"op":"create_curve","kind":"arc","r":2.0,"sweep_deg":120}"#).unwrap();
+        doc.execute_command(r#"{"op":"create_curve","kind":"arc","r":2.0,"sweep_deg":120}"#)
+            .unwrap();
         let arc_id = doc.bodies.last().unwrap().id;
 
         // Offset open curve on VERTICAL XZ plane (previously hardcoded DVec3::Z!)
-        doc.execute_command(r#"{"op":"create_curve","kind":"arc","r":2.0,"sweep_deg":90,"nx":0,"ny":1,"nz":0}"#).unwrap();
+        doc.execute_command(
+            r#"{"op":"create_curve","kind":"arc","r":2.0,"sweep_deg":90,"nx":0,"ny":1,"nz":0}"#,
+        )
+        .unwrap();
         let xz_arc_id = doc.bodies.last().unwrap().id;
-        doc.execute_command(&format!(r#"{{"op":"offset_curve","id":{xz_arc_id},"distance":0.4}}"#))
-            .expect("offset open curve in vertical XZ CPlane succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"offset_curve","id":{xz_arc_id},"distance":0.4}}"#
+        ))
+        .expect("offset open curve in vertical XZ CPlane succeeds");
         let off_xz = doc.bodies.last().unwrap();
         // Every point of the offset curve on XZ plane must stay in y ≈ 0 (NOT kicked out along Y)!
         if let BodyKind::Curve3D { curve, .. } = &off_xz.kind {
             let p_mid = curve.evaluate(0.5).point;
-            assert!(p_mid.y.abs() < 1e-3, "XZ open curve offset left its plane! p_mid={p_mid:?}");
+            assert!(
+                p_mid.y.abs() < 1e-3,
+                "XZ open curve offset left its plane! p_mid={p_mid:?}"
+            );
         }
 
         // Offset closed degree-1 rectangle must stay exact degree-1 sharp polygon!
-        doc.execute_command(r#"{"op":"create_curve","kind":"rect","w":4.0,"h":2.0}"#).unwrap();
+        doc.execute_command(r#"{"op":"create_curve","kind":"rect","w":4.0,"h":2.0}"#)
+            .unwrap();
         let rect_cid = doc.bodies.last().unwrap().id;
-        doc.execute_command(&format!(r#"{{"op":"offset_curve","id":{rect_cid},"distance":0.5}}"#))
-            .expect("sharp polygon offset succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"offset_curve","id":{rect_cid},"distance":0.5}}"#
+        ))
+        .expect("sharp polygon offset succeeds");
         if let BodyKind::Curve3D { curve, closed } = &doc.bodies.last().unwrap().kind {
-            assert!(*closed && curve.degree() == 1, "closed rect offset must stay degree-1 sharp polygon");
+            assert!(
+                *closed && curve.degree() == 1,
+                "closed rect offset must stay degree-1 sharp polygon"
+            );
         }
 
         // Split -> Flip -> Join curves back together
-        doc.execute_command(&format!(r#"{{"op":"split_curve","id":{arc_id},"t":0.5}}"#)).unwrap();
+        doc.execute_command(&format!(r#"{{"op":"split_curve","id":{arc_id},"t":0.5}}"#))
+            .unwrap();
         let arc_b_id = doc.bodies.last().unwrap().id;
-        doc.execute_command(&format!(r#"{{"op":"flip_curve","ids":[{arc_b_id}]}}"#)).unwrap();
+        doc.execute_command(&format!(r#"{{"op":"flip_curve","ids":[{arc_b_id}]}}"#))
+            .unwrap();
         let join_msg = doc
-            .execute_command(&format!(r#"{{"op":"join_curves","ids":[{arc_id},{arc_b_id}]}}"#))
+            .execute_command(&format!(
+                r#"{{"op":"join_curves","ids":[{arc_id},{arc_b_id}]}}"#
+            ))
             .expect("join_curves after split & flip succeeds");
         assert!(join_msg.contains("Joined 2 curves"), "join_msg={join_msg}");
 
         // 5. A revolved curve
         doc.execute_command(r#"{"op":"create_curve","kind":"rect","w":1.0,"h":2.0,"ox":2.0,"oy":0.0,"oz":1.0,"nx":0,"ny":1,"nz":0}"#).unwrap();
         let prof_cid = doc.bodies.last().unwrap().id;
-        doc.execute_command(&format!(r#"{{"op":"revolve_curve","id":{prof_cid},"axis":"z","angle_deg":360,"solid":true}}"#))
-            .expect("revolve_curve succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"revolve_curve","id":{prof_cid},"axis":"z","angle_deg":360,"solid":true}}"#
+        ))
+        .expect("revolve_curve succeeds");
         let ring = doc.bodies.last().unwrap();
         assert!(ring.cache.closed);
         // The area of the profile along the way of its middle.
@@ -3999,12 +4640,18 @@ mod tests {
         assert!((volume - 2.0 * 2.0 * PI * 2.0).abs() < 0.1, "{volume}");
 
         // 6. Bishop-Frame Array Curve must ROTATE instances along a 90° curved arc!
-        doc.execute_command(r#"{"op":"create_box","w":1.6,"d":0.3,"h":0.3,"x":0.0,"y":0.0,"z":0.0}"#).unwrap();
+        doc.execute_command(
+            r#"{"op":"create_box","w":1.6,"d":0.3,"h":0.3,"x":0.0,"y":0.0,"z":0.0}"#,
+        )
+        .unwrap();
         let bar_id = doc.bodies.last().unwrap().id;
-        doc.execute_command(r#"{"op":"create_curve","kind":"arc","r":4.0,"sweep_deg":90}"#).unwrap();
+        doc.execute_command(r#"{"op":"create_curve","kind":"arc","r":4.0,"sweep_deg":90}"#)
+            .unwrap();
         let path_arc_id = doc.bodies.last().unwrap().id;
-        doc.execute_command(&format!(r#"{{"op":"array_curve","ids":[{bar_id},{path_arc_id}],"count":3}}"#))
-            .expect("Bishop-frame curve array succeeds");
+        doc.execute_command(&format!(
+            r#"{{"op":"array_curve","ids":[{bar_id},{path_arc_id}],"count":3}}"#
+        ))
+        .expect("Bishop-frame curve array succeeds");
         let inst0 = &doc.bodies[doc.bodies.len() - 3];
         let inst_last = doc.bodies.last().unwrap();
         let dim0 = inst0.cache.aabb_max - inst0.cache.aabb_min;
@@ -4025,17 +4672,30 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        doc.execute_command(&format!(r#"{{"op":"mirror","ids":[{sheet}],"plane":"yz","keep_original":true}}"#)).unwrap();
+        doc.execute_command(&format!(
+            r#"{{"op":"mirror","ids":[{sheet}],"plane":"yz","keep_original":true}}"#
+        ))
+        .unwrap();
         let mirrored = doc.bodies.last().unwrap().kind.faces()[0].clone();
         let got = mirrored.surface.evaluate(0.5, 0.5).normal().unwrap();
-        assert!(got.dot(DVec3::new(-normal.x, normal.y, normal.z)) > 0.99, "{got:?} {normal:?}");
+        assert!(
+            got.dot(DVec3::new(-normal.x, normal.y, normal.z)) > 0.99,
+            "{got:?} {normal:?}"
+        );
 
         // 8. Real-Curve xNURBS Patch across 4 actual user curves!
-        doc.execute_command(r#"{"op":"preset","preset":"empty"}"#).unwrap();
+        doc.execute_command(r#"{"op":"preset","preset":"empty"}"#)
+            .unwrap();
         let make_edge_curve = |doc: &mut StudioDoc, a: DVec3, b: DVec3| -> u64 {
             let mid = (a + b) * 0.5 + DVec3::new(0.0, 0.0, 0.3);
             let c = curve_ops::through(&[a, mid, b], 2).unwrap();
-            doc.add_body("Edge", BodyKind::Curve3D { curve: c, closed: false })
+            doc.add_body(
+                "Edge",
+                BodyKind::Curve3D {
+                    curve: c,
+                    closed: false,
+                },
+            )
         };
         let p0 = DVec3::new(-2.0, -2.0, 0.0);
         let p1 = DVec3::new(2.0, -2.0, 0.0);
@@ -4053,9 +4713,15 @@ mod tests {
         assert!(xn_msg.contains("4 user boundary curves"), "xn_msg={xn_msg}");
 
         // 9. Exact Mass Properties & Measurement
-        doc.execute_command(r#"{"op":"create_box","w":2.0,"d":3.0,"h":4.0,"x":0.0,"y":0.0,"z":0.0}"#).unwrap();
+        doc.execute_command(
+            r#"{"op":"create_box","w":2.0,"d":3.0,"h":4.0,"x":0.0,"y":0.0,"z":0.0}"#,
+        )
+        .unwrap();
         let mb1 = doc.bodies.last().unwrap().id;
-        doc.execute_command(r#"{"op":"create_box","w":2.0,"d":3.0,"h":4.0,"x":5.0,"y":0.0,"z":0.0}"#).unwrap();
+        doc.execute_command(
+            r#"{"op":"create_box","w":2.0,"d":3.0,"h":4.0,"x":5.0,"y":0.0,"z":0.0}"#,
+        )
+        .unwrap();
         let mb2 = doc.bodies.last().unwrap().id;
         let m1 = doc.measure_selection(&[mb1], None);
         assert!((m1.volume.unwrap() - 24.0).abs() < 1e-4);

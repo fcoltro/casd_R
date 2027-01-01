@@ -23,9 +23,9 @@ use crate::ribbon::RibbonTab;
 use crate::theme::{
     StudioTheme, ThemeMode, ThemePreset, apply_studio_preset, install_studio_fonts,
 };
-use crate::viewport::{PREVIEW_ID, 
-    BodyDrawCmd, BodyUpload, DynamicLineBatch, DynamicPointBatch, ViewportFrame, build_doc_uploads,
-    init_viewport_renderer, viewport_paint_callback,
+use crate::viewport::{
+    BodyDrawCmd, BodyUpload, DynamicLineBatch, DynamicPointBatch, PREVIEW_ID, ViewportFrame,
+    build_doc_uploads, init_viewport_renderer, viewport_paint_callback,
 };
 use crate::widgets::{NavWidgetMode, show_viewport_scale_bar};
 use crate::workbenches::{ActiveWorkbench, EngineeringState};
@@ -264,13 +264,50 @@ pub enum ModalAxis {
 
 #[derive(Debug, Clone)]
 pub enum ModalKind {
-    Move { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, vec: DVec3, value: f64 },
-    MoveCv { body_id: u64, cv_index: usize, extra_indices: Vec<usize>, pivot: DVec3, axis: ModalAxis, vec: DVec3, value: f64 },
-    Rotate { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, deg: f64 },
-    Scale { ids: Vec<u64>, pivot: DVec3, axis: ModalAxis, factor: f64 },
-    ExtrudeCurve { body_id: u64, depth: f64, draft_deg: f64, both: bool, ends: bool },
-    Pipe { body_id: u64, radius: f64, ends: bool },
-    OffsetCurve { body_id: u64, distance: f64 },
+    Move {
+        ids: Vec<u64>,
+        pivot: DVec3,
+        axis: ModalAxis,
+        vec: DVec3,
+        value: f64,
+    },
+    MoveCv {
+        body_id: u64,
+        cv_index: usize,
+        extra_indices: Vec<usize>,
+        pivot: DVec3,
+        axis: ModalAxis,
+        vec: DVec3,
+        value: f64,
+    },
+    Rotate {
+        ids: Vec<u64>,
+        pivot: DVec3,
+        axis: ModalAxis,
+        deg: f64,
+    },
+    Scale {
+        ids: Vec<u64>,
+        pivot: DVec3,
+        axis: ModalAxis,
+        factor: f64,
+    },
+    ExtrudeCurve {
+        body_id: u64,
+        depth: f64,
+        draft_deg: f64,
+        both: bool,
+        ends: bool,
+    },
+    Pipe {
+        body_id: u64,
+        radius: f64,
+        ends: bool,
+    },
+    OffsetCurve {
+        body_id: u64,
+        distance: f64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -687,7 +724,10 @@ impl StudioApp {
     /// Refreshes GPU uploads and reconciles selection after a direct `StudioDoc` mutation.
     pub fn sync_doc_changed(&mut self) {
         self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
-        self.cached_uploads = Some(build_doc_uploads(&self.doc, self.cached_uploads.as_deref().map_or(&[], |u| u)));
+        self.cached_uploads = Some(build_doc_uploads(
+            &self.doc,
+            self.cached_uploads.as_deref().map_or(&[], |u| u),
+        ));
         self.reconcile_selection();
     }
 
@@ -744,7 +784,10 @@ impl StudioApp {
             .save_file()
         {
             match std::fs::write(&path, csv) {
-                Ok(()) => self.set_toast(format!("Exported Design Table CSV to {}", path.display()), false),
+                Ok(()) => self.set_toast(
+                    format!("Exported Design Table CSV to {}", path.display()),
+                    false,
+                ),
                 Err(e) => self.set_toast(format!("Failed exporting Design Table CSV: {e}"), true),
             }
         }
@@ -786,7 +829,11 @@ impl StudioApp {
                 Ok((n, _)) => {
                     self.sync_doc_changed();
                     self.set_toast(
-                        format!("Batch exported {n} {} file(s) to {}", fmt.label(), dir.display()),
+                        format!(
+                            "Batch exported {n} {} file(s) to {}",
+                            fmt.label(),
+                            dir.display()
+                        ),
                         n == 0,
                     );
                 }
@@ -860,7 +907,8 @@ impl StudioApp {
     pub fn save_named_view(&mut self) {
         let idx = self.named_views.len() + 1;
         let label = format!("View {idx}");
-        self.named_views.push(NamedCameraView::from_camera(&label, &self.cam));
+        self.named_views
+            .push(NamedCameraView::from_camera(&label, &self.cam));
         self.set_toast(format!("Saved camera bookmark '{label}'"), false);
     }
 
@@ -895,12 +943,12 @@ impl StudioApp {
         let Some(bid) = self.renaming_body_id.take() else {
             return;
         };
-        let cleaned = self
-            .rename_buf
-            .trim()
-            .replace(['"', '\\', '\n', '\r'], "");
+        let cleaned = self.rename_buf.trim().replace(['"', '\\', '\n', '\r'], "");
         if !cleaned.is_empty() {
-            self.exec_cmd(&format!(r#"{{"op":"rename","id":{bid},"name":"{cleaned}"}}"#), false);
+            self.exec_cmd(
+                &format!(r#"{{"op":"rename","id":{bid},"name":"{cleaned}"}}"#),
+                false,
+            );
         }
     }
 
@@ -936,7 +984,10 @@ impl StudioApp {
         if self.selected_ids.is_empty() {
             self.set_toast("No selectable bodies in scene", false);
         } else {
-            self.set_toast(format!("Selected all {} body(s) (Ctrl+A)", self.selected_ids.len()), false);
+            self.set_toast(
+                format!("Selected all {} body(s) (Ctrl+A)", self.selected_ids.len()),
+                false,
+            );
         }
     }
 
@@ -984,11 +1035,16 @@ impl StudioApp {
                 let old = std::mem::replace(&mut self.doc, working);
                 // What is new belongs to the scene, so that is where to go.
                 let new = |b: &crate::document::SceneBody| old.bodies.iter().all(|o| o.id != b.id);
-                if crate::document::json_str(json, "op", "") != "duplicate" && self.doc.bodies.iter().any(new) {
+                if crate::document::json_str(json, "op", "") != "duplicate"
+                    && self.doc.bodies.iter().any(new)
+                {
                     self.doc.editing = None;
                 }
                 self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
-                self.cached_uploads = Some(build_doc_uploads(&self.doc, self.cached_uploads.as_deref().map_or(&[], |u| u)));
+                self.cached_uploads = Some(build_doc_uploads(
+                    &self.doc,
+                    self.cached_uploads.as_deref().map_or(&[], |u| u),
+                ));
                 self.fail_flash = None;
                 self.set_toast(msg, false);
                 self.reconcile_selection();
@@ -1003,10 +1059,7 @@ impl StudioApp {
                 false
             }
             Err(_) => {
-                self.set_toast(
-                    "Kernel operation aborted safely (try other values)",
-                    true,
-                );
+                self.set_toast("Kernel operation aborted safely (try other values)", true);
                 self.trigger_fail_flash_from_selection();
                 false
             }
@@ -1047,10 +1100,18 @@ impl StudioApp {
         {
             self.editing_feature_id = None;
         }
-        if self.picked_face.as_ref().is_some_and(|p| !live.contains(&p.body_id)) {
+        if self
+            .picked_face
+            .as_ref()
+            .is_some_and(|p| !live.contains(&p.body_id))
+        {
             self.picked_face = None;
         }
-        if self.picked_edges.as_ref().is_some_and(|p| !live.contains(&p.body_id)) {
+        if self
+            .picked_edges
+            .as_ref()
+            .is_some_and(|p| !live.contains(&p.body_id))
+        {
             self.picked_edges = None;
         }
         if let Some(cv) = &mut self.picked_cv {
@@ -1090,7 +1151,11 @@ impl StudioApp {
 
     pub fn sync_multisided_sliders(&mut self) {
         if self.selected_ids.len() == 1
-            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0])
+            && let Some(b) = self
+                .doc
+                .bodies
+                .iter()
+                .find(|x| x.id == self.selected_ids[0])
             && let BodyKind::MultiSided { patch, .. } = &b.kind
         {
             let mut bc = DVec3::ZERO;
@@ -1138,10 +1203,18 @@ impl StudioApp {
             self.picked_edges = None;
         }
         let msg = match mode {
-            SelectMode::Cv => "CV Mode (1): Click a control point of a curve or surface → press G to drag it",
-            SelectMode::Edge => "Edge Mode (2): Click an edge → extract it as a curve, or use it for a blend",
-            SelectMode::Face => "Face Mode (3): Click a face → put the construction plane on it (Space)",
-            SelectMode::Body => "Body Mode (4): Move (G), Rotate (R), Scale (S), Mirror (Alt+X), Fillet (B), Loft (L), Pipe (P)",
+            SelectMode::Cv => {
+                "CV Mode (1): Click a control point of a curve or surface → press G to drag it"
+            }
+            SelectMode::Edge => {
+                "Edge Mode (2): Click an edge → extract it as a curve, or use it for a blend"
+            }
+            SelectMode::Face => {
+                "Face Mode (3): Click a face → put the construction plane on it (Space)"
+            }
+            SelectMode::Body => {
+                "Body Mode (4): Move (G), Rotate (R), Scale (S), Mirror (Alt+X), Fillet (B), Loft (L), Pipe (P)"
+            }
             SelectMode::All => "Smart All Mode (5): Picks edges, curves, faces and objects",
         };
         self.set_toast(msg, false);
@@ -1151,26 +1224,43 @@ impl StudioApp {
         if target == SelectMode::Edge {
             if let Some(pf) = &self.picked_face
                 && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
-                && let edges = b.cache.edges_meta.iter().filter(|e| e.face_index == pf.face_index)
+                && let edges = b
+                    .cache
+                    .edges_meta
+                    .iter()
+                    .filter(|e| e.face_index == pf.face_index)
                 && let edges = edges.map(|e| e.edge_index).collect::<Vec<_>>()
                 && !edges.is_empty()
             {
                 let bid = b.id;
                 let fi = pf.face_index;
                 self.picked_face = None;
-                self.picked_edges = Some(PickedEdges { body_id: bid, edge_indices: edges.clone() });
+                self.picked_edges = Some(PickedEdges {
+                    body_id: bid,
+                    edge_indices: edges.clone(),
+                });
                 self.set_select_mode(SelectMode::Edge);
-                self.set_toast(format!("Converted Face #{fi} → {} boundary edge(s)", edges.len()), false);
+                self.set_toast(
+                    format!("Converted Face #{fi} → {} boundary edge(s)", edges.len()),
+                    false,
+                );
                 return;
             }
             if self.selected_ids.len() == 1
-                && let Some(b) = self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0])
+                && let Some(b) = self
+                    .doc
+                    .bodies
+                    .iter()
+                    .find(|x| x.id == self.selected_ids[0])
                 && !b.cache.edges_meta.is_empty()
             {
                 let edges: Vec<usize> = b.cache.edges_meta.iter().map(|e| e.edge_index).collect();
                 let bid = b.id;
                 self.picked_face = None;
-                self.picked_edges = Some(PickedEdges { body_id: bid, edge_indices: edges.clone() });
+                self.picked_edges = Some(PickedEdges {
+                    body_id: bid,
+                    edge_indices: edges.clone(),
+                });
                 self.set_select_mode(SelectMode::Edge);
                 self.set_toast(format!("Converted Object → {} edges", edges.len()), false);
                 return;
@@ -1200,7 +1290,11 @@ impl StudioApp {
         }
         if let Some(pf) = &self.picked_face
             && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
-            && let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == pf.face_index)
+            && let Some(fm) = b
+                .cache
+                .faces_meta
+                .iter()
+                .find(|f| f.face_index == pf.face_index)
         {
             let n = fm.normal.normalize();
             let hint = if n.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
@@ -1214,13 +1308,20 @@ impl StudioApp {
                 label: format!("Face #{}", fm.face_index),
             });
             self.set_toast(
-                format!("Construction Plane aligned to Face #{} (Space resets)", fm.face_index),
+                format!(
+                    "Construction Plane aligned to Face #{} (Space resets)",
+                    fm.face_index
+                ),
                 false,
             );
             return;
         }
         if self.selected_ids.len() == 1
-            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0])
+            && let Some(b) = self
+                .doc
+                .bodies
+                .iter()
+                .find(|x| x.id == self.selected_ids[0])
         {
             let c = DVec3::new(
                 0.5 * (b.cache.aabb_min.x + b.cache.aabb_max.x),
@@ -1234,7 +1335,13 @@ impl StudioApp {
                 n: DVec3::Z,
                 label: format!("{} Top", b.name),
             });
-            self.set_toast(format!("Construction Plane placed on top of {} (Z={:.2})", b.name, c.z), false);
+            self.set_toast(
+                format!(
+                    "Construction Plane placed on top of {} (Z={:.2})",
+                    b.name, c.z
+                ),
+                false,
+            );
             return;
         }
         if self.cplane.is_some() {
@@ -1274,8 +1381,16 @@ impl StudioApp {
         for &id in ids {
             if let Some(b) = self.doc.bodies.iter().find(|x| x.id == id) {
                 any = true;
-                mn = DVec3::new(mn.x.min(b.cache.aabb_min.x), mn.y.min(b.cache.aabb_min.y), mn.z.min(b.cache.aabb_min.z));
-                mx = DVec3::new(mx.x.max(b.cache.aabb_max.x), mx.y.max(b.cache.aabb_max.y), mx.z.max(b.cache.aabb_max.z));
+                mn = DVec3::new(
+                    mn.x.min(b.cache.aabb_min.x),
+                    mn.y.min(b.cache.aabb_min.y),
+                    mn.z.min(b.cache.aabb_min.z),
+                );
+                mx = DVec3::new(
+                    mx.x.max(b.cache.aabb_max.x),
+                    mx.y.max(b.cache.aabb_max.y),
+                    mx.z.max(b.cache.aabb_max.z),
+                );
             }
         }
         if any { (mn + mx) * 0.5 } else { DVec3::ZERO }
@@ -1293,7 +1408,11 @@ impl StudioApp {
     /// Lets the selected objects keep their shape, so that they can be changed by hand.
     pub fn apply_selected(&mut self) {
         for id in self.selected_ids.clone() {
-            let last = self.doc.nodes_of(id).last().map(|n| self.doc.features[n.index].id);
+            let last = self
+                .doc
+                .nodes_of(id)
+                .last()
+                .map(|n| self.doc.features[n.index].id);
             if let Some(step) = last.filter(|_| self.doc.follows(id).is_some()) {
                 self.apply_node(step, id);
             }
@@ -1301,7 +1420,10 @@ impl StudioApp {
     }
 
     pub fn start_modal_move(&mut self) {
-        let ids = self.picked_cv.as_ref().map_or_else(|| self.selected_ids.clone(), |cv| vec![cv.body_id]);
+        let ids = self
+            .picked_cv
+            .as_ref()
+            .map_or_else(|| self.selected_ids.clone(), |cv| vec![cv.body_id]);
         if self.refuses_change(&ids) {
             return;
         }
@@ -1336,7 +1458,13 @@ impl StudioApp {
         let ids = self.selected_ids.clone();
         let pivot = self.compute_selection_pivot(&ids);
         self.modal = Some(ModalOp {
-            kind: ModalKind::Move { ids, pivot, axis: ModalAxis::Free, vec: DVec3::ZERO, value: 0.0 },
+            kind: ModalKind::Move {
+                ids,
+                pivot,
+                axis: ModalAxis::Free,
+                vec: DVec3::ZERO,
+                value: 0.0,
+            },
             start_pos: self.last_pointer,
             focus_num: false,
             feature: None,
@@ -1356,7 +1484,12 @@ impl StudioApp {
         let ids = self.selected_ids.clone();
         let pivot = self.pivot_point(&ids);
         self.modal = Some(ModalOp {
-            kind: ModalKind::Rotate { ids, pivot, axis: ModalAxis::Z, deg: 0.0 },
+            kind: ModalKind::Rotate {
+                ids,
+                pivot,
+                axis: ModalAxis::Z,
+                deg: 0.0,
+            },
             start_pos: self.last_pointer,
             focus_num: false,
             feature: None,
@@ -1376,7 +1509,12 @@ impl StudioApp {
         let ids = self.selected_ids.clone();
         let pivot = self.pivot_point(&ids);
         self.modal = Some(ModalOp {
-            kind: ModalKind::Scale { ids, pivot, axis: ModalAxis::Xyz, factor: 1.0 },
+            kind: ModalKind::Scale {
+                ids,
+                pivot,
+                axis: ModalAxis::Xyz,
+                factor: 1.0,
+            },
             start_pos: self.last_pointer,
             focus_num: false,
             feature: None,
@@ -1387,7 +1525,13 @@ impl StudioApp {
         self.create_tool = None;
         self.insp_collapsed = false;
         self.modal = Some(ModalOp {
-            kind: ModalKind::ExtrudeCurve { body_id, depth: 2.0, draft_deg: 0.0, both: false, ends: true },
+            kind: ModalKind::ExtrudeCurve {
+                body_id,
+                depth: 2.0,
+                draft_deg: 0.0,
+                both: false,
+                ends: true,
+            },
             start_pos: self.last_pointer,
             focus_num: false,
             feature: None,
@@ -1398,7 +1542,11 @@ impl StudioApp {
         self.create_tool = None;
         self.insp_collapsed = false;
         self.modal = Some(ModalOp {
-            kind: ModalKind::Pipe { body_id, radius: 0.35, ends: true },
+            kind: ModalKind::Pipe {
+                body_id,
+                radius: 0.35,
+                ends: true,
+            },
             start_pos: self.last_pointer,
             focus_num: false,
             feature: None,
@@ -1409,7 +1557,10 @@ impl StudioApp {
         self.create_tool = None;
         self.insp_collapsed = false;
         self.modal = Some(ModalOp {
-            kind: ModalKind::OffsetCurve { body_id, distance: 0.40 },
+            kind: ModalKind::OffsetCurve {
+                body_id,
+                distance: 0.40,
+            },
             start_pos: self.last_pointer,
             focus_num: false,
             feature: None,
@@ -1442,7 +1593,9 @@ impl StudioApp {
         }
         match m.kind {
             _ if m.feature.is_some() => {}
-            ModalKind::ExtrudeCurve { .. } | ModalKind::Pipe { .. } | ModalKind::OffsetCurve { .. } => {
+            ModalKind::ExtrudeCurve { .. }
+            | ModalKind::Pipe { .. }
+            | ModalKind::OffsetCurve { .. } => {
                 if let Some(last) = self.doc.bodies.last() {
                     self.select_body(last.id, false);
                 }
@@ -1533,7 +1686,10 @@ impl StudioApp {
                         Ok(msg) => {
                             self.doc = working;
                             self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
-                            self.cached_uploads = Some(build_doc_uploads(&self.doc, self.cached_uploads.as_deref().map_or(&[], |u| u)));
+                            self.cached_uploads = Some(build_doc_uploads(
+                                &self.doc,
+                                self.cached_uploads.as_deref().map_or(&[], |u| u),
+                            ));
                             self.reconcile_selection();
                             self.cam.frame_scene(&self.doc, &[]);
                             self.set_toast(msg, false);
@@ -1554,7 +1710,10 @@ impl StudioApp {
         {
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
-                    let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("iges_part");
+                    let fname = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("iges_part");
                     match self.doc.import_iges_text(fname, &text) {
                         Ok(msg) => {
                             self.sync_doc_changed();
@@ -1571,11 +1730,25 @@ impl StudioApp {
 
     pub fn import_drawing_dialog(&mut self) {
         self.open_popover = None;
-        let Some(path) = rfd::FileDialog::new().add_filter("2D drawing", &["dxf", "svg"]).pick_file() else { return };
-        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("drawing").to_owned();
-        let svg = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("2D drawing", &["dxf", "svg"])
+            .pick_file()
+        else {
+            return;
+        };
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("drawing")
+            .to_owned();
+        let svg = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
         let text = std::fs::read(&path).map_err(|e| format!("The drawing cannot be read: {e}"));
-        match text.and_then(|t| self.doc.import_drawing(&name, &String::from_utf8_lossy(&t), svg)) {
+        match text.and_then(|t| {
+            self.doc
+                .import_drawing(&name, &String::from_utf8_lossy(&t), svg)
+        }) {
             Ok(msg) => {
                 self.sync_doc_changed();
                 self.cam.frame_scene(&self.doc, &[]);
@@ -1652,8 +1825,14 @@ impl StudioApp {
             None
         };
         let prepared: Result<(String, Vec<u8>, &str), String> = match fmt {
-            "step" => self.doc.export_step(sel_id).map(|(s, t)| (s, t.into_bytes(), "step")),
-            "igs" => self.doc.export_iges(sel_id).map(|(s, t)| (s, t.into_bytes(), "igs")),
+            "step" => self
+                .doc
+                .export_step(sel_id)
+                .map(|(s, t)| (s, t.into_bytes(), "step")),
+            "igs" => self
+                .doc
+                .export_iges(sel_id)
+                .map(|(s, t)| (s, t.into_bytes(), "igs")),
             "3mf" => self.doc.export_3mf(sel_id).map(|(s, b)| (s, b, "3mf")),
             "svg" => self
                 .doc
@@ -1661,8 +1840,14 @@ impl StudioApp {
                 .map(|(s, t)| (s, t.into_bytes(), "svg")),
             "glb" => self.doc.export_glb(sel_id).map(|(s, b)| (s, b, "glb")),
             "stl" => self.doc.export_stl(sel_id).map(|(s, b)| (s, b, "stl")),
-            "obj" => self.doc.export_obj(sel_id).map(|(s, t)| (s, t.into_bytes(), "obj")),
-            "ply" => self.doc.export_ply(sel_id, true).map(|(s, b)| (s, b, "ply")),
+            "obj" => self
+                .doc
+                .export_obj(sel_id)
+                .map(|(s, t)| (s, t.into_bytes(), "obj")),
+            "ply" => self
+                .doc
+                .export_ply(sel_id, true)
+                .map(|(s, b)| (s, b, "ply")),
             _ => Err("Unknown export format".into()),
         };
         match prepared {
@@ -1769,7 +1954,11 @@ impl StudioApp {
             && self.selected_ids.len() == 1
             && self.picked_edges.is_none()
             && self.picked_face.is_none()
-            && let Some(b) = self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0])
+            && let Some(b) = self
+                .doc
+                .bodies
+                .iter()
+                .find(|x| x.id == self.selected_ids[0])
             && b.visible
             && !b.locked
         {
@@ -1913,7 +2102,11 @@ impl StudioApp {
                     return mat4_translate(gd.delta_vec);
                 }
                 GizmoKind::RotateRing { .. } => {
-                    return mat4_rotate_pivot(gd.handle.origin, gd.handle.axis, gd.value.to_radians());
+                    return mat4_rotate_pivot(
+                        gd.handle.origin,
+                        gd.handle.axis,
+                        gd.value.to_radians(),
+                    );
                 }
                 GizmoKind::ScaleAxis => {
                     let s = gd.value.clamp(0.1, 10.0);
@@ -1928,8 +2121,7 @@ impl StudioApp {
                     let s = gd.value.clamp(0.1, 10.0);
                     return mat4_scale_pivot(gd.handle.origin, DVec3::splat(s));
                 }
-                GizmoKind::ExtrudeCurve
-                | GizmoKind::SectionPlane { .. } => {}
+                GizmoKind::ExtrudeCurve | GizmoKind::SectionPlane { .. } => {}
             }
         }
         if let Some(m) = &self.modal {
@@ -1937,7 +2129,12 @@ impl StudioApp {
                 ModalKind::Move { ids, vec, .. } if ids.contains(&id) => {
                     return mat4_translate(*vec);
                 }
-                ModalKind::Rotate { ids, pivot, axis, deg } if ids.contains(&id) => {
+                ModalKind::Rotate {
+                    ids,
+                    pivot,
+                    axis,
+                    deg,
+                } if ids.contains(&id) => {
                     let ax = match axis {
                         ModalAxis::X => DVec3::X,
                         ModalAxis::Y => DVec3::Y,
@@ -1945,12 +2142,29 @@ impl StudioApp {
                     };
                     return mat4_rotate_pivot(*pivot, ax, deg.to_radians());
                 }
-                ModalKind::Scale { ids, pivot, axis, factor } if ids.contains(&id) => {
+                ModalKind::Scale {
+                    ids,
+                    pivot,
+                    axis,
+                    factor,
+                } if ids.contains(&id) => {
                     let s = factor.clamp(0.05, 20.0);
                     let f = DVec3::new(
-                        if matches!(axis, ModalAxis::Xyz | ModalAxis::X) { s } else { 1.0 },
-                        if matches!(axis, ModalAxis::Xyz | ModalAxis::Y) { s } else { 1.0 },
-                        if matches!(axis, ModalAxis::Xyz | ModalAxis::Z) { s } else { 1.0 },
+                        if matches!(axis, ModalAxis::Xyz | ModalAxis::X) {
+                            s
+                        } else {
+                            1.0
+                        },
+                        if matches!(axis, ModalAxis::Xyz | ModalAxis::Y) {
+                            s
+                        } else {
+                            1.0
+                        },
+                        if matches!(axis, ModalAxis::Xyz | ModalAxis::Z) {
+                            s
+                        } else {
+                            1.0
+                        },
                     );
                     return mat4_scale_pivot(*pivot, f);
                 }
@@ -1978,8 +2192,9 @@ impl StudioApp {
         let xray = self.shader_mode == 5;
         let sel_curves = self.selected_curve_ids();
         // The simple previews below are only needed until the exact one is there.
-        let exact_preview =
-            self.live_tool().is_some_and(|t| self.live_preview.shown(self.doc_rev, t).is_some());
+        let exact_preview = self
+            .live_tool()
+            .is_some_and(|t| self.live_preview.shown(self.doc_rev, t).is_some());
 
         let mut bodies = Vec::with_capacity(self.doc.bodies.len());
         let mut dyn_lines = Vec::new();
@@ -2009,7 +2224,10 @@ impl StudioApp {
         }
 
         let locked = self.doc.followers();
-        let shows_curves = self.doc.editing.is_some_and(|e| self.doc.bodies.iter().any(|b| b.is_inside(e)));
+        let shows_curves = self
+            .doc
+            .editing
+            .is_some_and(|e| self.doc.bodies.iter().any(|b| b.is_inside(e)));
         for b in &self.doc.bodies {
             if !self.doc.shown(b) {
                 continue;
@@ -2076,22 +2294,38 @@ impl StudioApp {
                 theme.tan_edge_unselected
             };
             // Outside of the edited object everything fades.
-            let faded = |c: [f32; 4]| if in_edit { c } else { [c[0], c[1], c[2], c[3] * 0.22] };
+            let faded = |c: [f32; 4]| {
+                if in_edit {
+                    c
+                } else {
+                    [c[0], c[1], c[2], c[3] * 0.22]
+                }
+            };
             let (edge_color, tan_edge_color) = (faded(edge_color), faded(tan_edge_color));
-            let in_preview =
-                exact_preview && self.live_preview.shown(self.doc_rev, self.live_tool().unwrap_or("")).is_some_and(|(_, g)| g.changed.contains(&b.id));
+            let in_preview = exact_preview
+                && self
+                    .live_preview
+                    .shown(self.doc_rev, self.live_tool().unwrap_or(""))
+                    .is_some_and(|(_, g)| g.changed.contains(&b.id));
             if inside && !in_preview {
                 let points = b.cache.cv_points.windows(2).map(|p| [p[0], p[1]]).collect();
                 for (segments, color, width_px) in [
                     (points, [0.72, 0.55, 1.0, 0.75], 1.2),
                     (b.cache.edge_lines.clone(), edge_color, 2.4),
                 ] {
-                    dyn_lines.push(DynamicLineBatch { segments, model, color, width_px, depth_test: false });
+                    dyn_lines.push(DynamicLineBatch {
+                        segments,
+                        model,
+                        color,
+                        width_px,
+                        depth_test: false,
+                    });
                 }
             }
-            let draw_cvs = (self.select_mode == SelectMode::Cv && in_edit && !locked.contains(&b.id))
-                || inside
-                || (is_curve && sel_curves.contains(&b.id));
+            let draw_cvs =
+                (self.select_mode == SelectMode::Cv && in_edit && !locked.contains(&b.id))
+                    || inside
+                    || (is_curve && sel_curves.contains(&b.id));
 
             bodies.push(BodyDrawCmd {
                 id: b.id,
@@ -2113,7 +2347,11 @@ impl StudioApp {
                 draw_cage: self.show_cage && !shows_curves,
                 draw_combs: self.show_combs,
                 draw_cvs,
-                cv_size: if self.select_mode == SelectMode::Cv { 9.0 } else { 6.5 },
+                cv_size: if self.select_mode == SelectMode::Cv {
+                    9.0
+                } else {
+                    6.5
+                },
             });
 
             // Picked face boundary (primary + extra multi-selected faces)
@@ -2141,10 +2379,16 @@ impl StudioApp {
             // Live 3D Ghost Preview for the running extrude and pipe
             if let Some(m) = self.modal.as_ref().filter(|_| !exact_preview) {
                 match &m.kind {
-                    ModalKind::ExtrudeCurve { body_id, depth, draft_deg, .. } if *body_id == b.id => {
+                    ModalKind::ExtrudeCurve {
+                        body_id,
+                        depth,
+                        draft_deg,
+                        ..
+                    } if *body_id == b.id => {
                         let shift = DVec3::Z * *depth;
                         let cen = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
-                        let shrink = (1.0 - depth * draft_deg.to_radians().tan() * 0.25).clamp(0.25, 1.0);
+                        let shrink =
+                            (1.0 - depth * draft_deg.to_radians().tan() * 0.25).clamp(0.25, 1.0);
                         let cap_pt = |p: DVec3| {
                             DVec3::new(
                                 cen.x + (p.x - cen.x) * shrink,
@@ -2152,8 +2396,12 @@ impl StudioApp {
                                 p.z + shift.z,
                             )
                         };
-                        let mut cap_segs: Vec<[DVec3; 2]> =
-                            b.cache.edge_lines.iter().map(|&[p0, p1]| [cap_pt(p0), cap_pt(p1)]).collect();
+                        let mut cap_segs: Vec<[DVec3; 2]> = b
+                            .cache
+                            .edge_lines
+                            .iter()
+                            .map(|&[p0, p1]| [cap_pt(p0), cap_pt(p1)])
+                            .collect();
                         let stride = (b.cache.edge_lines.len() / 8).max(1);
                         for (k, &[p0, _]) in b.cache.edge_lines.iter().enumerate() {
                             if k % stride == 0 {
@@ -2170,12 +2418,18 @@ impl StudioApp {
                             });
                         }
                     }
-                    ModalKind::Pipe { body_id, radius, .. } if *body_id == b.id => {
+                    ModalKind::Pipe {
+                        body_id, radius, ..
+                    } if *body_id == b.id => {
                         if let BodyKind::Curve3D { curve, .. } = &b.kind {
                             let (u0, u1) = curve.domain();
                             let mut ring_segs = Vec::new();
                             let safe_norm = |v: DVec3| {
-                                if v.length_squared() > 1e-12 { v.normalize() } else { DVec3::ZERO }
+                                if v.length_squared() > 1e-12 {
+                                    v.normalize()
+                                } else {
+                                    DVec3::ZERO
+                                }
                             };
                             for st in 0..=4 {
                                 let u = u0 + (u1 - u0) * (st as f64) / 4.0;
@@ -2217,8 +2471,12 @@ impl StudioApp {
                 && gd.value > 0.05
             {
                 let shift = DVec3::Z * gd.value;
-                let mut segs: Vec<[DVec3; 2]> =
-                    b.cache.edge_lines.iter().map(|&[p0, p1]| [p0 + shift, p1 + shift]).collect();
+                let mut segs: Vec<[DVec3; 2]> = b
+                    .cache
+                    .edge_lines
+                    .iter()
+                    .map(|&[p0, p1]| [p0 + shift, p1 + shift])
+                    .collect();
                 let stride = (b.cache.edge_lines.len() / 8).max(1);
                 for (k, &[p0, _]) in b.cache.edge_lines.iter().enumerate() {
                     if k % stride == 0 {
@@ -2363,7 +2621,12 @@ impl StudioApp {
                     dyn_lines.push(DynamicLineBatch {
                         segments: vec![[p - ax * 12.0, p + ax * 12.0]],
                         model: MAT4_IDENTITY,
-                        color: [gd.handle.color[0], gd.handle.color[1], gd.handle.color[2], 0.55],
+                        color: [
+                            gd.handle.color[0],
+                            gd.handle.color[1],
+                            gd.handle.color[2],
+                            0.55,
+                        ],
                         width_px: 1.5,
                         depth_test: false,
                     });
@@ -2373,19 +2636,21 @@ impl StudioApp {
         }
 
         let mut dyn_color_tris = Vec::new();
-        self.eng.emit_3d_overlays(
-            &self.doc,
-            &mut dyn_lines,
-            &mut dyn_points,
-        );
+        self.eng
+            .emit_3d_overlays(&self.doc, &mut dyn_lines, &mut dyn_points);
 
         if self.create_tool == Some(CreateTool::Evaluate) {
-            self.eng.evaluate.emit_3d_overlays(self.doc_rev, &mut dyn_lines, &mut dyn_points);
+            self.eng
+                .evaluate
+                .emit_3d_overlays(self.doc_rev, &mut dyn_lines, &mut dyn_points);
         }
 
         // The live preview takes the place of the bodies its command changes.
         let mut preview = None;
-        if let Some((serial, ghost)) = self.live_tool().and_then(|t| self.live_preview.shown(self.doc_rev, t)) {
+        if let Some((serial, ghost)) = self
+            .live_tool()
+            .and_then(|t| self.live_preview.shown(self.doc_rev, t))
+        {
             preview = Some((serial, ghost.uploads.clone()));
             bodies.retain(|b| !ghost.removed.contains(&b.id));
             for b in bodies.iter_mut().filter(|b| ghost.changed.contains(&b.id)) {
@@ -2396,13 +2661,21 @@ impl StudioApp {
                 bodies.push(BodyDrawCmd {
                     id: id | PREVIEW_ID,
                     model: MAT4_IDENTITY,
-                    color: if is_curve { [0.16, 0.86, 0.90] } else { [0.20, 0.78, 0.68] },
+                    color: if is_curve {
+                        [0.16, 0.86, 0.90]
+                    } else {
+                        [0.20, 0.78, 0.68]
+                    },
                     alpha: 1.0,
                     pbr_params: crate::document::PbrMaterialPreset::Default.pbr_params(),
                     sel_state: 0,
                     is_curve,
                     is_polygon: false,
-                    edge_color: if is_curve { [0.14, 0.78, 0.86, 0.96] } else { theme.edge_unselected },
+                    edge_color: if is_curve {
+                        [0.14, 0.78, 0.86, 0.96]
+                    } else {
+                        theme.edge_unselected
+                    },
                     edge_width: if is_curve { 2.4 } else { 1.45 },
                     draw_edges: self.show_edges || is_curve,
                     tan_edge_color: theme.tan_edge_unselected,
@@ -2473,7 +2746,8 @@ impl StudioApp {
         }
 
         // Interactive 3D Measure / Caliper Tool beams, ΔX/ΔY/ΔZ legs & snap dots
-        self.measure.emit_3d_overlays(&mut dyn_lines, &mut dyn_points);
+        self.measure
+            .emit_3d_overlays(&mut dyn_lines, &mut dyn_points);
 
         // Live 3D Hover Pre-Selection Highlight (Edge / Face / Body)
         self.append_hover_preselect(&mut dyn_lines);
@@ -2488,8 +2762,16 @@ impl StudioApp {
         for b in &self.doc.bodies {
             if b.visible && (!b.cache.positions.is_empty() || !b.cache.edge_lines.is_empty()) {
                 s_any = true;
-                s_mn = DVec3::new(s_mn.x.min(b.cache.aabb_min.x), s_mn.y.min(b.cache.aabb_min.y), s_mn.z.min(b.cache.aabb_min.z));
-                s_mx = DVec3::new(s_mx.x.max(b.cache.aabb_max.x), s_mx.y.max(b.cache.aabb_max.y), s_mx.z.max(b.cache.aabb_max.z));
+                s_mn = DVec3::new(
+                    s_mn.x.min(b.cache.aabb_min.x),
+                    s_mn.y.min(b.cache.aabb_min.y),
+                    s_mn.z.min(b.cache.aabb_min.z),
+                );
+                s_mx = DVec3::new(
+                    s_mx.x.max(b.cache.aabb_max.x),
+                    s_mx.y.max(b.cache.aabb_max.y),
+                    s_mx.z.max(b.cache.aabb_max.z),
+                );
             }
         }
         let shadow_disk = if s_any {
@@ -2612,9 +2894,18 @@ impl StudioApp {
                 DVec3::new(mn.x, mx.y, mx.z),
             ];
             for (i, j) in [
-                (0, 1), (1, 2), (2, 3), (3, 0),
-                (4, 5), (5, 6), (6, 7), (7, 4),
-                (0, 4), (1, 5), (2, 6), (3, 7),
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (3, 0),
+                (4, 5),
+                (5, 6),
+                (6, 7),
+                (7, 4),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
             ] {
                 segs.push([c[i], c[j]]);
             }
@@ -2720,7 +3011,12 @@ impl StudioApp {
                 });
             }
             CreateTool::Array if !exact => {
-                for b in self.doc.bodies.iter().filter(|b| self.selected_ids.contains(&b.id)) {
+                for b in self
+                    .doc
+                    .bodies
+                    .iter()
+                    .filter(|b| self.selected_ids.contains(&b.id))
+                {
                     let count = self.params.array_count.clamp(2, 24);
                     let mut segs = Vec::new();
                     let mn = b.cache.aabb_min;
@@ -2731,7 +3027,8 @@ impl StudioApp {
                         let off = if self.params.array_radial {
                             let total = self.params.array_deg;
                             let parts = if total > 359.999 { count } else { count - 1 };
-                            let (sin, cos) = (total.to_radians() * (k as f64) / (parts as f64)).sin_cos();
+                            let (sin, cos) =
+                                (total.to_radians() * (k as f64) / (parts as f64)).sin_cos();
                             let turn = |a: f64, b: f64| (a * cos - b * sin, a * sin + b * cos);
                             let mut to = cen;
                             match self.params.array_axis.as_str() {
@@ -2741,7 +3038,11 @@ impl StudioApp {
                             }
                             to - cen
                         } else {
-                            DVec3::new(self.params.array_step, self.params.array_dy, self.params.array_dz) * (k as f64)
+                            DVec3::new(
+                                self.params.array_step,
+                                self.params.array_dy,
+                                self.params.array_dz,
+                            ) * (k as f64)
                         };
                         push_box_wire(&mut segs, cen + off - half, cen + off + half);
                     }
@@ -2777,7 +3078,9 @@ impl StudioApp {
             return;
         }
         let mods = ctx.input(|i| i.modifiers);
-        let ptr_pos = ctx.pointer_interact_pos().or_else(|| ctx.pointer_hover_pos());
+        let ptr_pos = ctx
+            .pointer_interact_pos()
+            .or_else(|| ctx.pointer_hover_pos());
 
         // Middle-Mouse Double-Click -> universal CAD Zoom-to-Fit
         if resp.double_clicked_by(egui::PointerButton::Middle) {
@@ -2821,7 +3124,8 @@ impl StudioApp {
                 && let Some(pos) = ptr_pos
             {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                self.measure.hover = snap_measure_point(&self.doc, &self.cam, &self.last_vp, rect, pos);
+                self.measure.hover =
+                    snap_measure_point(&self.doc, &self.cam, &self.last_vp, rect, pos);
                 if resp.clicked_by(egui::PointerButton::Primary)
                     && let Some(pt) = self.measure.hover
                 {
@@ -2840,7 +3144,10 @@ impl StudioApp {
                         );
                     } else {
                         self.set_toast(
-                            format!("Caliper Point A snapped ({}) — click Point B", pt.kind.label()),
+                            format!(
+                                "Caliper Point A snapped ({}) — click Point B",
+                                pt.kind.label()
+                            ),
                             false,
                         );
                     }
@@ -2877,15 +3184,15 @@ impl StudioApp {
             if let Some(gh) = pick_gizmo(&handles, &self.last_vp, rect, pos)
                 && let Some((p0, _)) = project_to_screen(gh.origin, &self.last_vp, rect)
             {
-                let screen_axis =
-                    if let Some((p1, _)) = project_to_screen(gh.origin + gh.axis, &self.last_vp, rect)
-                    {
-                        let v = p1 - p0;
-                        let l2 = v.length_sq().max(1.0);
-                        v / l2
-                    } else {
-                        Vec2::new(0.01, 0.0)
-                    };
+                let screen_axis = if let Some((p1, _)) =
+                    project_to_screen(gh.origin + gh.axis, &self.last_vp, rect)
+                {
+                    let v = p1 - p0;
+                    let l2 = v.length_sq().max(1.0);
+                    v / l2
+                } else {
+                    Vec2::new(0.01, 0.0)
+                };
                 let start_angle_rad = f64::from((pos.y - p0.y).atan2(pos.x - p0.x));
                 let init_val = match gh.kind {
                     GizmoKind::ScaleAxis | GizmoKind::ScaleUniform { .. } => 1.0,
@@ -2995,7 +3302,8 @@ impl StudioApp {
                                 gd.snap_hit = Some(sp);
                                 live_snap = Some(sp);
                             } else {
-                                let raw = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
+                                let raw =
+                                    f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
                                 gd.value = self.snap.quantize_linear(raw, mods.shift);
                                 gd.delta_vec = gd.handle.axis * gd.value;
                             }
@@ -3023,8 +3331,12 @@ impl StudioApp {
                                     let t0 = (gd.handle.origin - ro0).dot(n) / denom0;
                                     if t > 0.0 && t0 > 0.0 && t < 1e4 && t0 < 1e4 {
                                         let diff = (ro + rd * t) - (ro0 + rd0 * t0);
-                                        let du = self.snap.quantize_linear(diff.dot(*axis_u), mods.shift);
-                                        let dv = self.snap.quantize_linear(diff.dot(*axis_v), mods.shift);
+                                        let du = self
+                                            .snap
+                                            .quantize_linear(diff.dot(*axis_u), mods.shift);
+                                        let dv = self
+                                            .snap
+                                            .quantize_linear(diff.dot(*axis_v), mods.shift);
                                         gd.delta_vec = *axis_u * du + *axis_v * dv;
                                         gd.value = gd.delta_vec.length();
                                     }
@@ -3057,13 +3369,23 @@ impl StudioApp {
                             } else {
                                 f64::from(d.x) * 0.65
                             };
-                            gd.value = self.snap.quantize_angle(raw_deg, mods.shift).clamp(-360.0, 360.0);
-                            live_msg = Some(format!("Drag Rotate {}: {:+.1}°", gd.handle.axis_name, gd.value));
+                            gd.value = self
+                                .snap
+                                .quantize_angle(raw_deg, mods.shift)
+                                .clamp(-360.0, 360.0);
+                            live_msg = Some(format!(
+                                "Drag Rotate {}: {:+.1}°",
+                                gd.handle.axis_name, gd.value
+                            ));
                         }
                         GizmoKind::ScaleAxis => {
-                            let raw = 1.0 + f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y) * 0.45;
+                            let raw = 1.0
+                                + f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y) * 0.45;
                             gd.value = self.snap.quantize_scale(raw, mods.shift);
-                            live_msg = Some(format!("Drag Scale {}: {:.2}×", gd.handle.axis_name, gd.value));
+                            live_msg = Some(format!(
+                                "Drag Scale {}: {:.2}×",
+                                gd.handle.axis_name, gd.value
+                            ));
                         }
                         GizmoKind::ScaleUniform { .. } => {
                             let raw = 1.0 + f64::from(d.x - d.y) * 0.006;
@@ -3080,11 +3402,13 @@ impl StudioApp {
                             ));
                         }
                         GizmoKind::SectionPlane { axis, .. } => {
-                            let delta_along = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
+                            let delta_along =
+                                f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
                             let sign_f = if self.section_sign >= 0.0 { 1.0 } else { -1.0 };
                             let step = if mods.shift { 0.02 } else { 0.05 };
-                            let next_pos = (((gd.start_value + delta_along * sign_f) / step).round() * step)
-                                .clamp(-40.0, 40.0);
+                            let next_pos =
+                                (((gd.start_value + delta_along * sign_f) / step).round() * step)
+                                    .clamp(-40.0, 40.0);
                             gd.value = next_pos;
                             self.section_pos = next_pos as f32;
                             let ax = match axis {
@@ -3140,9 +3464,21 @@ impl StudioApp {
                     }
                     GizmoKind::ScaleAxis => {
                         if (gd.value - 1.0).abs() >= 0.005 {
-                            let sx = if gd.handle.axis.x.abs() > 0.5 { gd.value } else { 1.0 };
-                            let sy = if gd.handle.axis.y.abs() > 0.5 { gd.value } else { 1.0 };
-                            let sz = if gd.handle.axis.z.abs() > 0.5 { gd.value } else { 1.0 };
+                            let sx = if gd.handle.axis.x.abs() > 0.5 {
+                                gd.value
+                            } else {
+                                1.0
+                            };
+                            let sy = if gd.handle.axis.y.abs() > 0.5 {
+                                gd.value
+                            } else {
+                                1.0
+                            };
+                            let sz = if gd.handle.axis.z.abs() > 0.5 {
+                                gd.value
+                            } else {
+                                1.0
+                            };
                             self.exec_cmd(
                                 &format!(
                                     r#"{{"op":"scale","ids":[{}],"sx":{sx:.4},"sy":{sy:.4},"sz":{sz:.4}}}"#,
@@ -3192,7 +3528,8 @@ impl StudioApp {
             && let Some(pos) = ptr_pos
         {
             let handles = self.active_gizmo_handles();
-            self.hovered_gizmo_axis = pick_gizmo(&handles, &self.last_vp, rect, pos).map(|h| h.axis_name);
+            self.hovered_gizmo_axis =
+                pick_gizmo(&handles, &self.last_vp, rect, pos).map(|h| h.axis_name);
             if self.hovered_gizmo_axis.is_some() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 self.hover_body_id = None;
@@ -3269,7 +3606,11 @@ impl StudioApp {
                 return;
             }
             // While a command runs, Ctrl changes its selection as well.
-            self.handle_viewport_click(rect, pos, mods.shift || (mods.ctrl && self.live_tool().is_some()));
+            self.handle_viewport_click(
+                rect,
+                pos,
+                mods.shift || (mods.ctrl && self.live_tool().is_some()),
+            );
         }
     }
 
@@ -3370,7 +3711,8 @@ impl StudioApp {
         self.hover_edge = None;
         match self.select_mode {
             SelectMode::Edge => {
-                if let Some((bid, eidx)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos) {
+                if let Some((bid, eidx)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos)
+                {
                     self.hover_edge = Some((bid, eidx));
                     self.hover_body_id = Some(bid);
                 }
@@ -3384,7 +3726,8 @@ impl StudioApp {
                 }
             }
             SelectMode::All => {
-                if let Some((bid, eidx)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos) {
+                if let Some((bid, eidx)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos)
+                {
                     self.hover_edge = Some((bid, eidx));
                     self.hover_body_id = Some(bid);
                 } else if let Some((bid, fidx)) = pick_surface(&self.doc, &self.cam, rect, pos) {
@@ -3413,8 +3756,10 @@ impl StudioApp {
             Some(ModalKind::Move { ids, .. }) if ids.len() == 1 => Some(ids[0]),
             _ => None,
         };
-        let move_obj_snap = if matches!(self.modal.as_ref().map(|m| &m.kind), Some(ModalKind::Move { .. }))
-            && snap_cfg.enabled
+        let move_obj_snap = if matches!(
+            self.modal.as_ref().map(|m| &m.kind),
+            Some(ModalKind::Move { .. })
+        ) && snap_cfg.enabled
         {
             snap_3d_object_point(
                 &self.doc,
@@ -3444,17 +3789,44 @@ impl StudioApp {
         let dx = f64::from(pos.x - m.start_pos.x);
         let dy = f64::from(pos.y - m.start_pos.y);
         match &mut m.kind {
-            ModalKind::Move { pivot, axis, vec, value, .. } => {
+            ModalKind::Move {
+                pivot,
+                axis,
+                vec,
+                value,
+                ..
+            } => {
                 if let Some(sp) = move_obj_snap {
                     let rel = sp.pos - *pivot;
                     match *axis {
-                        ModalAxis::X => { *value = rel.x; *vec = DVec3::new(rel.x, 0.0, 0.0); }
-                        ModalAxis::Y => { *value = rel.y; *vec = DVec3::new(0.0, rel.y, 0.0); }
-                        ModalAxis::Z => { *value = rel.z; *vec = DVec3::new(0.0, 0.0, rel.z); }
-                        ModalAxis::Yz => { *vec = DVec3::new(0.0, rel.y, rel.z); *value = vec.length(); }
-                        ModalAxis::Xz => { *vec = DVec3::new(rel.x, 0.0, rel.z); *value = vec.length(); }
-                        ModalAxis::Xy => { *vec = DVec3::new(rel.x, rel.y, 0.0); *value = vec.length(); }
-                        _ => { *vec = rel; *value = vec.length(); }
+                        ModalAxis::X => {
+                            *value = rel.x;
+                            *vec = DVec3::new(rel.x, 0.0, 0.0);
+                        }
+                        ModalAxis::Y => {
+                            *value = rel.y;
+                            *vec = DVec3::new(0.0, rel.y, 0.0);
+                        }
+                        ModalAxis::Z => {
+                            *value = rel.z;
+                            *vec = DVec3::new(0.0, 0.0, rel.z);
+                        }
+                        ModalAxis::Yz => {
+                            *vec = DVec3::new(0.0, rel.y, rel.z);
+                            *value = vec.length();
+                        }
+                        ModalAxis::Xz => {
+                            *vec = DVec3::new(rel.x, 0.0, rel.z);
+                            *value = vec.length();
+                        }
+                        ModalAxis::Xy => {
+                            *vec = DVec3::new(rel.x, rel.y, 0.0);
+                            *value = vec.length();
+                        }
+                        _ => {
+                            *vec = rel;
+                            *value = vec.length();
+                        }
                     }
                     self.active_snap_pt = Some(sp);
                 } else {
@@ -3462,35 +3834,83 @@ impl StudioApp {
                     let w = (basis.right * dx - basis.up * dy) * scale;
                     let q = |v: f64| snap_cfg.quantize_linear(v, fine);
                     match *axis {
-                        ModalAxis::X => { *value = q(w.x); *vec = DVec3::new(*value, 0.0, 0.0); }
-                        ModalAxis::Y => { *value = q(w.y); *vec = DVec3::new(0.0, *value, 0.0); }
-                        ModalAxis::Z => { *value = q(w.z); *vec = DVec3::new(0.0, 0.0, *value); }
-                        ModalAxis::Yz => { *vec = DVec3::new(0.0, q(w.y), q(w.z)); *value = vec.length(); }
-                        ModalAxis::Xz => { *vec = DVec3::new(q(w.x), 0.0, q(w.z)); *value = vec.length(); }
-                        ModalAxis::Xy => { *vec = DVec3::new(q(w.x), q(w.y), 0.0); *value = vec.length(); }
-                        _ => { *vec = DVec3::new(q(w.x), q(w.y), q(w.z)); *value = vec.length(); }
+                        ModalAxis::X => {
+                            *value = q(w.x);
+                            *vec = DVec3::new(*value, 0.0, 0.0);
+                        }
+                        ModalAxis::Y => {
+                            *value = q(w.y);
+                            *vec = DVec3::new(0.0, *value, 0.0);
+                        }
+                        ModalAxis::Z => {
+                            *value = q(w.z);
+                            *vec = DVec3::new(0.0, 0.0, *value);
+                        }
+                        ModalAxis::Yz => {
+                            *vec = DVec3::new(0.0, q(w.y), q(w.z));
+                            *value = vec.length();
+                        }
+                        ModalAxis::Xz => {
+                            *vec = DVec3::new(q(w.x), 0.0, q(w.z));
+                            *value = vec.length();
+                        }
+                        ModalAxis::Xy => {
+                            *vec = DVec3::new(q(w.x), q(w.y), 0.0);
+                            *value = vec.length();
+                        }
+                        _ => {
+                            *vec = DVec3::new(q(w.x), q(w.y), q(w.z));
+                            *value = vec.length();
+                        }
                     }
                 }
             }
-            ModalKind::MoveCv { axis, vec, value, .. } => {
+            ModalKind::MoveCv {
+                axis, vec, value, ..
+            } => {
                 let scale = dist * 0.0022;
                 let w = (basis.right * dx - basis.up * dy) * scale;
                 let q = |v: f64| snap_cfg.quantize_linear(v, fine);
                 match *axis {
-                    ModalAxis::X => { *value = q(w.x); *vec = DVec3::new(*value, 0.0, 0.0); }
-                    ModalAxis::Y => { *value = q(w.y); *vec = DVec3::new(0.0, *value, 0.0); }
-                    ModalAxis::Z => { *value = q(w.z); *vec = DVec3::new(0.0, 0.0, *value); }
-                    ModalAxis::Yz => { *vec = DVec3::new(0.0, q(w.y), q(w.z)); *value = vec.length(); }
-                    ModalAxis::Xz => { *vec = DVec3::new(q(w.x), 0.0, q(w.z)); *value = vec.length(); }
-                    ModalAxis::Xy => { *vec = DVec3::new(q(w.x), q(w.y), 0.0); *value = vec.length(); }
-                    _ => { *vec = DVec3::new(q(w.x), q(w.y), q(w.z)); *value = vec.length(); }
+                    ModalAxis::X => {
+                        *value = q(w.x);
+                        *vec = DVec3::new(*value, 0.0, 0.0);
+                    }
+                    ModalAxis::Y => {
+                        *value = q(w.y);
+                        *vec = DVec3::new(0.0, *value, 0.0);
+                    }
+                    ModalAxis::Z => {
+                        *value = q(w.z);
+                        *vec = DVec3::new(0.0, 0.0, *value);
+                    }
+                    ModalAxis::Yz => {
+                        *vec = DVec3::new(0.0, q(w.y), q(w.z));
+                        *value = vec.length();
+                    }
+                    ModalAxis::Xz => {
+                        *vec = DVec3::new(q(w.x), 0.0, q(w.z));
+                        *value = vec.length();
+                    }
+                    ModalAxis::Xy => {
+                        *vec = DVec3::new(q(w.x), q(w.y), 0.0);
+                        *value = vec.length();
+                    }
+                    _ => {
+                        *vec = DVec3::new(q(w.x), q(w.y), q(w.z));
+                        *value = vec.length();
+                    }
                 }
             }
             ModalKind::Rotate { deg, .. } => {
-                *deg = snap_cfg.quantize_angle(dx * 0.65, fine).clamp(-360.0, 360.0);
+                *deg = snap_cfg
+                    .quantize_angle(dx * 0.65, fine)
+                    .clamp(-360.0, 360.0);
             }
             ModalKind::Scale { factor, .. } => {
-                *factor = snap_cfg.quantize_scale(1.0 + dx * 0.006, fine).clamp(0.1, 8.0);
+                *factor = snap_cfg
+                    .quantize_scale(1.0 + dx * 0.006, fine)
+                    .clamp(0.1, 8.0);
             }
             _ => {}
         }
@@ -3602,7 +4022,9 @@ impl StudioApp {
                         self.picked_edges = None;
                         self.picked_cv = Some(pcv);
                         self.set_toast(
-                            format!("{mode_name} selected {count} CV(s) on #{bid} — press G to drag"),
+                            format!(
+                                "{mode_name} selected {count} CV(s) on #{bid} — press G to drag"
+                            ),
                             false,
                         );
                     }
@@ -3635,7 +4057,10 @@ impl StudioApp {
 
     pub(crate) fn handle_viewport_click(&mut self, rect: Rect, pos: Pos2, shift: bool) {
         if self.select_mode == SelectMode::Cv || self.inner_cv_at(rect, pos).is_some() {
-            if let Some((bid, idx, pt)) = self.inner_cv_at(rect, pos).or_else(|| pick_cv(&self.doc, &self.last_vp, rect, pos)) {
+            if let Some((bid, idx, pt)) = self
+                .inner_cv_at(rect, pos)
+                .or_else(|| pick_cv(&self.doc, &self.last_vp, rect, pos))
+            {
                 if shift
                     && let Some(prev) = &mut self.picked_cv
                     && prev.body_id == bid
@@ -3666,14 +4091,19 @@ impl StudioApp {
             if let Some((bid, ei)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos) {
                 self.selected_ids = vec![bid];
                 match &mut self.picked_edges {
-                    Some(pe) if shift && pe.body_id == bid => match pe.edge_indices.iter().position(|e| *e == ei) {
-                        Some(k) => _ = pe.edge_indices.remove(k),
-                        None => pe.edge_indices.push(ei),
-                    },
+                    Some(pe) if shift && pe.body_id == bid => {
+                        match pe.edge_indices.iter().position(|e| *e == ei) {
+                            Some(k) => _ = pe.edge_indices.remove(k),
+                            None => pe.edge_indices.push(ei),
+                        }
+                    }
                     _ => {
                         self.picked_face = None;
                         self.picked_cv = None;
-                        self.picked_edges = Some(PickedEdges { body_id: bid, edge_indices: vec![ei] });
+                        self.picked_edges = Some(PickedEdges {
+                            body_id: bid,
+                            edge_indices: vec![ei],
+                        });
                     }
                 }
                 return;
@@ -3691,7 +4121,8 @@ impl StudioApp {
         }
 
         if let Some((bid, fidx)) = pick_surface(&self.doc, &self.cam, rect, pos) {
-            if (self.select_mode == SelectMode::Face || (self.select_mode == SelectMode::All && fidx >= 0))
+            if (self.select_mode == SelectMode::Face
+                || (self.select_mode == SelectMode::All && fidx >= 0))
                 && fidx >= 0
             {
                 let fi = fidx as usize;
@@ -3750,16 +4181,31 @@ impl StudioApp {
             }
 
             // Modifier combos
-            if mods.ctrl && key == egui::Key::Z { self.exec_cmd(r#"{"op":"undo"}"#, false); continue; }
-            if mods.ctrl && key == egui::Key::Y { self.exec_cmd(r#"{"op":"redo"}"#, false); continue; }
+            if mods.ctrl && key == egui::Key::Z {
+                self.exec_cmd(r#"{"op":"undo"}"#, false);
+                continue;
+            }
+            if mods.ctrl && key == egui::Key::Y {
+                self.exec_cmd(r#"{"op":"redo"}"#, false);
+                continue;
+            }
             if mods.ctrl && key == egui::Key::N {
                 self.preset_name = "empty".into();
                 self.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true);
                 continue;
             }
-            if mods.ctrl && mods.shift && key == egui::Key::S { self.save_project_dialog(); continue; }
-            if mods.ctrl && key == egui::Key::O { self.open_project_dialog(); continue; }
-            if mods.ctrl && key == egui::Key::S { self.save_project_quick(); continue; }
+            if mods.ctrl && mods.shift && key == egui::Key::S {
+                self.save_project_dialog();
+                continue;
+            }
+            if mods.ctrl && key == egui::Key::O {
+                self.open_project_dialog();
+                continue;
+            }
+            if mods.ctrl && key == egui::Key::S {
+                self.save_project_quick();
+                continue;
+            }
             if mods.ctrl && key == egui::Key::K {
                 self.pie_open = false;
                 self.open_popover = None;
@@ -3804,23 +4250,53 @@ impl StudioApp {
                 }
             }
             if mods.ctrl && key == egui::Key::G && !self.selected_ids.is_empty() {
-                self.exec_cmd(&format!(r#"{{"op":"group","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"group","ids":{}}}"#,
+                        Self::ids_json(&self.selected_ids)
+                    ),
+                    false,
+                );
                 continue;
             }
             if mods.alt && key == egui::Key::G && !self.selected_ids.is_empty() {
-                self.exec_cmd(&format!(r#"{{"op":"ungroup","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"ungroup","ids":{}}}"#,
+                        Self::ids_json(&self.selected_ids)
+                    ),
+                    false,
+                );
                 continue;
             }
-            if mods.alt && key == egui::Key::H { self.exec_cmd(r#"{"op":"show_all"}"#, false); continue; }
+            if mods.alt && key == egui::Key::H {
+                self.exec_cmd(r#"{"op":"show_all"}"#, false);
+                continue;
+            }
             if mods.alt && key == egui::Key::X {
-                if !self.selected_ids.is_empty() { self.open_tool(CreateTool::Mirror); }
-                else { self.set_toast("Select a body to mirror (Alt+X)", true); }
+                if !self.selected_ids.is_empty() {
+                    self.open_tool(CreateTool::Mirror);
+                } else {
+                    self.set_toast("Select a body to mirror (Alt+X)", true);
+                }
                 continue;
             }
-            if mods.ctrl && key == egui::Key::Num1 { self.convert_selection(SelectMode::Cv); continue; }
-            if mods.ctrl && key == egui::Key::Num2 { self.convert_selection(SelectMode::Edge); continue; }
-            if mods.ctrl && key == egui::Key::Num3 { self.convert_selection(SelectMode::Face); continue; }
-            if mods.ctrl && key == egui::Key::Num4 { self.convert_selection(SelectMode::Body); continue; }
+            if mods.ctrl && key == egui::Key::Num1 {
+                self.convert_selection(SelectMode::Cv);
+                continue;
+            }
+            if mods.ctrl && key == egui::Key::Num2 {
+                self.convert_selection(SelectMode::Edge);
+                continue;
+            }
+            if mods.ctrl && key == egui::Key::Num3 {
+                self.convert_selection(SelectMode::Face);
+                continue;
+            }
+            if mods.ctrl && key == egui::Key::Num4 {
+                self.convert_selection(SelectMode::Body);
+                continue;
+            }
             if mods.shift && key == egui::Key::Q {
                 self.pie_open = !self.pie_open;
                 self.pie_center = self.last_pointer;
@@ -3927,8 +4403,11 @@ impl StudioApp {
             }
             egui::Key::G => self.start_modal_move(),
             egui::Key::R => {
-                if !self.selected_ids.is_empty() { self.start_modal_rotate(); }
-                else { self.cam.frame_scene(&self.doc, &self.selected_ids); }
+                if !self.selected_ids.is_empty() {
+                    self.start_modal_rotate();
+                } else {
+                    self.cam.frame_scene(&self.doc, &self.selected_ids);
+                }
             }
             egui::Key::S if !self.selected_ids.is_empty() => self.start_modal_scale(),
             egui::Key::B => self.open_tool(CreateTool::SurfaceFillet),
@@ -3943,20 +4422,38 @@ impl StudioApp {
             }
             egui::Key::L => self.open_tool(CreateTool::Loft),
             egui::Key::H if !self.selected_ids.is_empty() => {
-                self.exec_cmd(&format!(r#"{{"op":"hide_selected","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"hide_selected","ids":{}}}"#,
+                        Self::ids_json(&self.selected_ids)
+                    ),
+                    false,
+                );
             }
             egui::Key::Period => {
                 if self.selected_ids.is_empty() {
                     self.exec_cmd(r#"{"op":"show_all"}"#, false);
                 } else {
-                    self.exec_cmd(&format!(r#"{{"op":"isolate","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                    self.exec_cmd(
+                        &format!(
+                            r#"{{"op":"isolate","ids":{}}}"#,
+                            Self::ids_json(&self.selected_ids)
+                        ),
+                        false,
+                    );
                 }
             }
             egui::Key::Slash => self.cam.frame_scene_animated(&self.doc, &self.selected_ids),
             egui::Key::T => self.shader_mode = if self.shader_mode == 6 { 0 } else { 6 },
             egui::Key::W => self.show_wire = !self.show_wire,
             egui::Key::X | egui::Key::Delete if !self.selected_ids.is_empty() => {
-                self.exec_cmd(&format!(r#"{{"op":"delete","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                self.exec_cmd(
+                    &format!(
+                        r#"{{"op":"delete","ids":{}}}"#,
+                        Self::ids_json(&self.selected_ids)
+                    ),
+                    false,
+                );
             }
             _ => {}
         }
@@ -4024,8 +4521,7 @@ impl StudioApp {
 impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        static FOCUS_ONCE: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(true);
+        static FOCUS_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
         if FOCUS_ONCE.swap(false, std::sync::atomic::Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -4093,8 +4589,7 @@ impl eframe::App for StudioApp {
         self.show_help_modals(&ctx);
 
         // Keep camera easing, pulsing failure highlight, and live modals smooth
-        let zebra_animating =
-            self.eng.class_a.zebra_animate && matches!(self.shader_mode, 1 | 12);
+        let zebra_animating = self.eng.class_a.zebra_animate && matches!(self.shader_mode, 1 | 12);
         if cam_animating
             || self.cam.is_animating()
             || zebra_animating
@@ -4117,7 +4612,7 @@ mod tests {
         let mut app = StudioApp::new_headless();
         assert!(!app.doc.bodies.is_empty());
 
-        // Select the starter object, convert selection to edges, 
+        // Select the starter object, convert selection to edges,
         let brep_id = app
             .doc
             .bodies
@@ -4128,7 +4623,11 @@ mod tests {
         app.select_body(brep_id, false);
         app.convert_selection(SelectMode::Edge);
         assert_eq!(app.select_mode, SelectMode::Edge);
-        assert!(app.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty()));
+        assert!(
+            app.picked_edges
+                .as_ref()
+                .is_some_and(|p| !p.edge_indices.is_empty())
+        );
 
         // Toggle construction plane & build full GPU viewport frame
         app.toggle_construction_plane();
@@ -4136,7 +4635,10 @@ mod tests {
         let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
         let frame = app.build_viewport_frame(vp_rect);
         assert!(!frame.bodies.is_empty());
-        assert!(!frame.dyn_lines.is_empty(), "CPlane + picked edges should emit overlay line batches");
+        assert!(
+            !frame.dyn_lines.is_empty(),
+            "CPlane + picked edges should emit overlay line batches"
+        );
 
         // Exercise modal Move commit via panic-safe exec_cmd
         app.convert_selection(SelectMode::Body);
@@ -4226,7 +4728,10 @@ mod tests {
                 app.show_viewport_nav_bar(&c);
                 app.show_history_timeline_bar(&c);
             });
-            assert!(!out.shapes.is_empty(), "egui must emit UI shapes in {mode:?}");
+            assert!(
+                !out.shapes.is_empty(),
+                "egui must emit UI shapes in {mode:?}"
+            );
             out.textures_delta.clear();
         }
 
@@ -4254,35 +4759,67 @@ mod tests {
 
         // 2. Exact files keep the surfaces and curves, mesh files the triangles
         for iges in [false, true] {
-            let text = if iges { app.doc.export_iges(None) } else { app.doc.export_step(None) }.expect("export").1;
+            let text = if iges {
+                app.doc.export_iges(None)
+            } else {
+                app.doc.export_step(None)
+            }
+            .expect("export")
+            .1;
             let mut doc = StudioDoc::new();
             doc.load_preset("empty").unwrap();
-            if iges { doc.import_iges_text("again", &text) } else { doc.import_step("again", &text) }.expect("import");
+            if iges {
+                doc.import_iges_text("again", &text)
+            } else {
+                doc.import_step("again", &text)
+            }
+            .expect("import");
             let count = |d: &StudioDoc| {
                 let faces: usize = d.bodies.iter().map(|b| b.kind.faces().len()).sum();
-                (faces, d.bodies.iter().filter(|b| matches!(b.kind, BodyKind::Curve3D { .. })).count())
+                (
+                    faces,
+                    d.bodies
+                        .iter()
+                        .filter(|b| matches!(b.kind, BodyKind::Curve3D { .. }))
+                        .count(),
+                )
             };
             assert_eq!(count(&doc), count(&app.doc), "iges: {iges}");
         }
         let (_, tm_bytes) = app.doc.export_3mf(Some(block.id)).expect("export 3MF");
         assert_eq!(&tm_bytes[0..4], b"PK\x03\x04");
-        assert_eq!(&app.doc.export_glb(None).expect("export GLB").1[0..4], b"glTF");
+        assert_eq!(
+            &app.doc.export_glb(None).expect("export GLB").1[0..4],
+            b"glTF"
+        );
         assert!(app.doc.export_stl(None).expect("export STL").1.len() > 84);
         let (_, obj) = app.doc.export_obj(Some(block.id)).expect("export OBJ");
         app.doc.import_obj_text("obj", &obj).expect("import OBJ");
         let (_, ply) = app.doc.export_ply(Some(vase.id), true).expect("export PLY");
         app.doc.import_ply_bytes("ply", &ply).expect("import PLY");
         let mesh = app.doc.bodies.last().unwrap().id;
-        assert!(app.doc.export_step(Some(mesh)).is_err(), "a mesh has no surfaces");
+        assert!(
+            app.doc.export_step(Some(mesh)).is_err(),
+            "a mesh has no surfaces"
+        );
 
         // 3. Mass, sections, distances and mesh tools
         app.set_workbench(ActiveWorkbench::Inspect);
         let _ = app.eng.inspect.compute_mass(&block);
         let _ = app.eng.inspect.compute_section(&block);
-        app.eng.inspect.measure_between(&block, &vase).expect("shortest distance");
+        app.eng
+            .inspect
+            .measure_between(&block, &vase)
+            .expect("shortest distance");
         assert!(!app.build_viewport_frame(vp_rect).dyn_lines.is_empty());
-        app.eng.inspect.run_qem_decimate(&mut app.doc, mesh).expect("decimate");
-        app.eng.inspect.run_isotropic_remesh(&mut app.doc, mesh).expect("remesh");
+        app.eng
+            .inspect
+            .run_qem_decimate(&mut app.doc, mesh)
+            .expect("decimate");
+        app.eng
+            .inspect
+            .run_isotropic_remesh(&mut app.doc, mesh)
+            .expect("remesh");
         app.sync_doc_changed();
         assert!(app.doc.bodies.iter().any(|b| b.id == curve.id));
 
@@ -4310,7 +4847,10 @@ mod tests {
                 app.show_engineering_windows(&c);
                 app.show_help_modals(&c);
             });
-            assert!(!out.shapes.is_empty(), "Headless egui frame empty for workbench {wb:?}");
+            assert!(
+                !out.shapes.is_empty(),
+                "Headless egui frame empty for workbench {wb:?}"
+            );
             out.textures_delta.clear();
         }
     }
@@ -4333,16 +4873,31 @@ mod tests {
         }
         // 2. Auto-hiding Right Inspector stays hidden when idle in Modeling, pops open on selection/tool/workbench
         let mut app = StudioApp::new_headless();
-        assert!(!app.inspector_visible(), "Inspector should auto-hide when idle in Modeling");
+        assert!(
+            !app.inspector_visible(),
+            "Inspector should auto-hide when idle in Modeling"
+        );
         app.select_body(1, false);
-        assert!(app.inspector_visible(), "Inspector should appear when a body is selected");
+        assert!(
+            app.inspector_visible(),
+            "Inspector should appear when a body is selected"
+        );
         app.clear_selection();
-        assert!(!app.inspector_visible(), "Inspector should auto-hide again after clearing selection");
+        assert!(
+            !app.inspector_visible(),
+            "Inspector should auto-hide again after clearing selection"
+        );
         app.open_tool(CreateTool::Box);
-        assert!(app.inspector_visible(), "Inspector should appear when a creation tool is opened");
+        assert!(
+            app.inspector_visible(),
+            "Inspector should appear when a creation tool is opened"
+        );
         app.create_tool = None;
         app.set_workbench(ActiveWorkbench::Inspect);
-        assert!(app.inspector_visible(), "Inspector should appear in Engineering workbenches");
+        assert!(
+            app.inspector_visible(),
+            "Inspector should appear in Engineering workbenches"
+        );
         app.set_workbench(ActiveWorkbench::Modeling);
         assert!(!app.inspector_visible());
 
@@ -4431,7 +4986,11 @@ mod tests {
             false
         ));
         let (past, future) = app.doc.history_timeline();
-        assert_eq!(past.len(), 3, "box + rename + set_color = 3 tracked history ops");
+        assert_eq!(
+            past.len(),
+            3,
+            "box + rename + set_color = 3 tracked history ops"
+        );
         assert!(future.is_empty());
         // Scrub all the way back to step 0, then roll forward to step 2 (renamed, before color)!
         assert_eq!(app.doc.jump_to_history(0), 3);
@@ -4463,7 +5022,10 @@ mod tests {
                 !frame.dyn_lines.is_empty(),
                 "CreateTool::{tool:?} must emit live 3D wireframe ghost preview lines"
             );
-            assert!(frame.shadow_disk[3] > 0.0, "Contact shadow disk should be active");
+            assert!(
+                frame.shadow_disk[3] > 0.0,
+                "Contact shadow disk should be active"
+            );
         }
         app.create_tool = None;
 
@@ -4519,7 +5081,10 @@ mod tests {
             kind: MeasureSnapKind::EdgeMidpoint,
         };
         assert!(app.measure.click_point(p_a).is_none());
-        let entry = app.measure.click_point(p_b).expect("2nd click pins caliper measurement");
+        let entry = app
+            .measure
+            .click_point(p_b)
+            .expect("2nd click pins caliper measurement");
         assert!((entry.distance() - 5.0).abs() < 1e-12);
         assert!(entry.elevation_angle_deg().abs() < 1e-12);
         app.measure.hover = Some(p_b);
@@ -4546,11 +5111,17 @@ mod tests {
             Pos2::new(920.0, 620.0),
             Pos2::new(560.0, 300.0),
         );
-        assert!(!center_cross.is_empty(), "R->L crossing marquee over scene center must select touched bodies");
+        assert!(
+            !center_cross.is_empty(),
+            "R->L crossing marquee over scene center must select touched bodies"
+        );
 
         // 3. Full Multi-Body .aetherproj round-trip (curves, surfaces, Class A, views and formulas)
         assert!(app.exec_cmd(r#"{"op":"create_curve","kind":"circle","r":1.5}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_class_a","crown_a":0.3,"crown_b":-0.5,"continuity":"G3","fair":true}"#, false));
+        assert!(app.exec_cmd(
+            r#"{"op":"create_class_a","crown_a":0.3,"crown_b":-0.5,"continuity":"G3","fair":true}"#,
+            false
+        ));
         app.save_named_view();
         app.cam.snap_view("top");
         app.save_named_view();
@@ -4563,7 +5134,10 @@ mod tests {
         // Verify IEEE CRC-32 catches corruption cleanly
         let mut corrupt = bytes.clone();
         corrupt[10] ^= 0xFF;
-        assert!(decode_project(&corrupt).is_err(), "Corrupt .aetherproj must be rejected");
+        assert!(
+            decode_project(&corrupt).is_err(),
+            "Corrupt .aetherproj must be rejected"
+        );
 
         // Reload into a brand-new StudioApp and verify lossless preservation
         let mut reloaded = StudioApp::new_headless();
@@ -4610,9 +5184,18 @@ mod tests {
             apply_studio_preset(&ctx, preset);
             let expected = StudioTheme::for_preset(preset);
             let resolved = StudioTheme::from_ctx(&ctx);
-            assert_eq!(resolved.accent, expected.accent, "from_ctx accent mismatch for {preset:?}");
-            assert_eq!(resolved.ribbon_bg, expected.ribbon_bg, "from_ctx ribbon_bg mismatch for {preset:?}");
-            assert_eq!(resolved.app_bar_bg, expected.app_bar_bg, "from_ctx app_bar_bg mismatch for {preset:?}");
+            assert_eq!(
+                resolved.accent, expected.accent,
+                "from_ctx accent mismatch for {preset:?}"
+            );
+            assert_eq!(
+                resolved.ribbon_bg, expected.ribbon_bg,
+                "from_ctx ribbon_bg mismatch for {preset:?}"
+            );
+            assert_eq!(
+                resolved.app_bar_bg, expected.app_bar_bg,
+                "from_ctx app_bar_bg mismatch for {preset:?}"
+            );
         }
 
         // 2. Auto-expiring toast lifecycle
@@ -4645,7 +5228,9 @@ mod tests {
 
         let narrow_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 720.0));
         app.last_viewport_rect = narrow_rect;
-        app.last_vp = app.cam.view_proj(narrow_rect.width() / narrow_rect.height());
+        app.last_vp = app
+            .cam
+            .view_proj(narrow_rect.width() / narrow_rect.height());
 
         let all_tools = [
             CreateTool::CurveSpline,
@@ -4692,18 +5277,24 @@ mod tests {
                 app.show_viewport_nav_bar(&c);
                 app.show_history_timeline_bar(&c);
             });
-            assert!(!out.shapes.is_empty(), "empty frame for narrow window / {tool:?}");
+            assert!(
+                !out.shapes.is_empty(),
+                "empty frame for narrow window / {tool:?}"
+            );
             out.textures_delta.clear();
         }
         app.create_tool = None;
-
     }
 
     #[test]
     fn fx_eval_select_all_dirty_tab_guard_modal_strip_and_pie_mesh() {
         // 2. FormulaSheetState::eval_expr algebraic evaluation against ParamSheet vars
         let mut app = StudioApp::new_headless();
-        let val = app.eng.formulas.eval_expr("=base_w / 10 + wall_t").expect("eval formula");
+        let val = app
+            .eng
+            .formulas
+            .eval_expr("=base_w / 10 + wall_t")
+            .expect("eval formula");
         assert!((val - 6.0).abs() < 1e-9, "40/10 + 2.0 = 6.0, got {val}");
         assert!(app.eng.formulas.eval_expr("unknown_var + 1").is_err());
 
@@ -4721,14 +5312,21 @@ mod tests {
         app.new_document_tab("empty");
         let clean_tab = app.active_tab_id;
         app.request_close_tab(clean_tab);
-        assert!(app.pending_close_tab.is_none(), "clean tab should close without prompting");
+        assert!(
+            app.pending_close_tab.is_none(),
+            "clean tab should close without prompting"
+        );
         assert_eq!(app.tab_summaries().len(), 1);
 
         app.new_document_tab("empty");
         let dirty_tab = app.active_tab_id;
         assert!(app.exec_cmd(r#"{"op":"create_box","w":4,"d":3,"h":2}"#, false));
         app.request_close_tab(dirty_tab);
-        assert_eq!(app.pending_close_tab, Some(dirty_tab), "dirty tab must trigger confirmation modal");
+        assert_eq!(
+            app.pending_close_tab,
+            Some(dirty_tab),
+            "dirty tab must trigger confirmation modal"
+        );
 
         // 5. Headless egui pass rendering: Dirty-Tab Confirm Modal, Interactive Live Modal Strip
         //    (Move) and the radial pie menu
@@ -4753,28 +5351,43 @@ mod tests {
             app.show_pie_menu(&c);
             app.show_engineering_windows(&c);
         });
-        assert!(!out.shapes.is_empty(), "P2 interactive overlays must emit shapes cleanly");
+        assert!(
+            !out.shapes.is_empty(),
+            "P2 interactive overlays must emit shapes cleanly"
+        );
         out.textures_delta.clear();
     }
 
     #[test]
     fn engineering_viz_gpu_draft_curvature_legend_and_live_section_area() {
         let section = |doc: &StudioDoc, axis, at| {
-            let s = crate::workbenches::compute_live_section_data(doc, &mut Default::default(), axis, at, 1.0);
+            let s = crate::workbenches::compute_live_section_data(
+                doc,
+                &mut Default::default(),
+                axis,
+                at,
+                1.0,
+            );
             (s.contour_segs, s.total_area)
         };
 
         let mut app = StudioApp::new_headless();
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
         // Create 3 x 3 x 2 box centered at (0, 0, 1) -> Z in [0, 2], X in [-1.5, 1.5], Y in [-1.5, 1.5]
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":3.0,"d":3.0,"h":2.0,"x":0,"y":0,"z":0}"#, false));
+        assert!(app.exec_cmd(
+            r#"{"op":"create_box","w":3.0,"d":3.0,"h":2.0,"x":0,"y":0,"z":0}"#,
+            false
+        ));
         let box_body = app.doc.bodies[0].clone();
         app.select_body(box_body.id, false);
         let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
 
         // 1. Live Section Cutaway Plane Contour & Exact Cross-Section Area
         let (z_segs, z_area) = section(&app.doc, 3, 1.0);
-        assert!(!z_segs.is_empty(), "Z=1.0 section cut must emit closed contour segments");
+        assert!(
+            !z_segs.is_empty(),
+            "Z=1.0 section cut must emit closed contour segments"
+        );
         assert!(
             (z_area - 9.0).abs() < 1e-4,
             "3x3 box sliced at Z=1.0 must have exact area 9.0, got {z_area}"
@@ -4795,12 +5408,18 @@ mod tests {
         // 2. Curvature & GPU Mold Draft Analysis (shader_mode = 3 & 11) + Floating Engineering Legends
         app.run_action("sh_3");
         assert_eq!(app.shader_mode, 3);
-        let curv_legend = app.eng.active_contour_legend(app.shader_mode).expect("curvature legend");
+        let curv_legend = app
+            .eng
+            .active_contour_legend(app.shader_mode)
+            .expect("curvature legend");
         assert!(!curv_legend.is_draft && curv_legend.max_val > 0.0);
 
         app.run_action("sh_11");
         assert_eq!(app.shader_mode, 11);
-        let draft_legend = app.eng.active_contour_legend(app.shader_mode).expect("draft legend");
+        let draft_legend = app
+            .eng
+            .active_contour_legend(app.shader_mode)
+            .expect("draft legend");
         assert!(draft_legend.is_draft);
 
         let ctx = egui::Context::default();
@@ -4821,7 +5440,8 @@ mod tests {
     }
 
     #[test]
-    fn class_a_surfacing_continuity_analyzer_cross_body_match_fairing_isophotes_and_xnurbs_upgrade() {
+    fn class_a_surfacing_continuity_analyzer_cross_body_match_fairing_isophotes_and_xnurbs_upgrade()
+    {
         use crate::document::BodyKind;
         use crate::project_io::encode_project;
         use crate::workbenches::{ActiveWorkbench, SeamCombMetric};
@@ -4838,10 +5458,16 @@ mod tests {
         let ca_id = app.doc.bodies.last().unwrap().id;
         app.selected_ids = vec![ca_id];
 
-        let raw_msg = app.eng.class_a.analyze_selection(&app.doc, &app.selected_ids).expect("RAW seam check");
+        let raw_msg = app
+            .eng
+            .class_a
+            .analyze_selection(&app.doc, &app.selected_ids)
+            .expect("RAW seam check");
         assert_eq!(app.eng.class_a.seam_reports.len(), 1);
         assert!(
-            !app.eng.class_a.seam_reports[0].report.meets_engineering_grade(Continuity::G2),
+            !app.eng.class_a.seam_reports[0]
+                .report
+                .meets_engineering_grade(Continuity::G2),
             "Unaligned RAW pair must fail G2 check: {raw_msg}"
         );
 
@@ -4850,22 +5476,49 @@ mod tests {
             &format!(r#"{{"op":"align_class_a","id":{ca_id},"continuity":"G3","mode":"asymmetric","fair":true}}"#),
             false
         ));
-        let g3_msg = app.eng.class_a.analyze_selection(&app.doc, &app.selected_ids).expect("G3 seam check");
-        assert!(g3_msg.contains("G3 PASS"), "Expected G3 PASS after alignment, got {g3_msg}");
-        assert!(app.eng.class_a.seam_reports[0].report.meets_engineering_grade(Continuity::G3));
+        let g3_msg = app
+            .eng
+            .class_a
+            .analyze_selection(&app.doc, &app.selected_ids)
+            .expect("G3 seam check");
+        assert!(
+            g3_msg.contains("G3 PASS"),
+            "Expected G3 PASS after alignment, got {g3_msg}"
+        );
+        assert!(
+            app.eng.class_a.seam_reports[0]
+                .report
+                .meets_engineering_grade(Continuity::G3)
+        );
 
         // Elevate to Deg 7x7, run Thin-Plate Variational Fairing locking G2 boundaries (3 rows)
-        assert!(app.exec_cmd(&format!(r#"{{"op":"elevate_class_a","id":{ca_id},"deg_u":7,"deg_v":7}}"#), false));
-        if let BodyKind::BezierGroup { patches, .. } = &app.doc.bodies.iter().find(|b| b.id == ca_id).unwrap().kind {
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"elevate_class_a","id":{ca_id},"deg_u":7,"deg_v":7}}"#),
+            false
+        ));
+        if let BodyKind::BezierGroup { patches, .. } =
+            &app.doc.bodies.iter().find(|b| b.id == ca_id).unwrap().kind
+        {
             assert_eq!((patches[0].deg_u(), patches[0].deg_v()), (7, 7));
         } else {
             panic!("Expected BezierGroup");
         }
-        assert!(app.exec_cmd(&format!(r#"{{"op":"fair_class_a","id":{ca_id},"lock_rows":3}}"#), false));
-        assert!(app.doc.last_message.contains("Faired Class-A") && app.doc.last_message.contains("free CVs"));
-        app.eng.class_a.analyze_selection(&app.doc, &app.selected_ids).expect("post-fair seam check");
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"fair_class_a","id":{ca_id},"lock_rows":3}}"#),
+            false
+        ));
         assert!(
-            app.eng.class_a.seam_reports[0].report.meets_engineering_grade(Continuity::G2),
+            app.doc.last_message.contains("Faired Class-A")
+                && app.doc.last_message.contains("free CVs")
+        );
+        app.eng
+            .class_a
+            .analyze_selection(&app.doc, &app.selected_ids)
+            .expect("post-fair seam check");
+        assert!(
+            app.eng.class_a.seam_reports[0]
+                .report
+                .meets_engineering_grade(Continuity::G2),
             "Locking 3 boundary rows during fairing must preserve G2 seam continuity"
         );
 
@@ -4876,7 +5529,10 @@ mod tests {
         let c2 = app.doc.bodies.last().unwrap().id;
         assert!(app.exec_cmd(&format!(r#"{{"op":"loft","ids":[{c1},{c2}]}}"#), false));
         let loft_a = app.doc.bodies.last().unwrap().id;
-        assert!(app.exec_cmd(&format!(r#"{{"op":"promote_to_class_a","id":{loft_a},"deg_u":5,"deg_v":5}}"#), false));
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"promote_to_class_a","id":{loft_a},"deg_u":5,"deg_v":5}}"#),
+            false
+        ));
         assert!(matches!(
             app.doc.bodies.iter().find(|b| b.id == loft_a).unwrap().kind,
             BodyKind::BezierGroup { .. }
@@ -4885,29 +5541,48 @@ mod tests {
         // Duplicate loft_a, translate it away in X to create a visible cross-body gap, then Match [B] -> [A] at G2!
         assert!(app.exec_cmd(&format!(r#"{{"op":"duplicate","ids":[{loft_a}]}}"#), false));
         let loft_b = app.doc.bodies.last().unwrap().id;
-        assert!(app.exec_cmd(&format!(r#"{{"op":"translate","ids":[{loft_b}],"dx":5.2,"dy":0.0,"dz":0.4}}"#), false));
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"translate","ids":[{loft_b}],"dx":5.2,"dy":0.0,"dz":0.4}}"#),
+            false
+        ));
         app.selected_ids = vec![loft_a, loft_b];
-        app.eng.class_a.analyze_selection(&app.doc, &app.selected_ids).expect("cross-body gap check");
+        app.eng
+            .class_a
+            .analyze_selection(&app.doc, &app.selected_ids)
+            .expect("cross-body gap check");
         assert!(
-            app.eng.class_a.seam_reports[0].report.summary.max_position_gap > 0.2,
+            app.eng.class_a.seam_reports[0]
+                .report
+                .summary
+                .max_position_gap
+                > 0.2,
             "Offset patch pair must initially have a measurable gap"
         );
         app.eng.class_a.match_continuity = Continuity::G2;
         app.run_action("class_a_match");
         assert!(
-            app.eng.class_a.seam_reports[0].report.meets_engineering_grade(Continuity::G2),
+            app.eng.class_a.seam_reports[0]
+                .report
+                .meets_engineering_grade(Continuity::G2),
             "Cross-body Match [B] -> [A] must achieve exact G2 continuity: {:?}",
             app.eng.class_a.seam_reports[0].report.summary
         );
 
         // 3. Live Multi-Sided xNURBS Continuity Upgrade (G0 -> G2), Ribbon Scaling & Biharmonic Center Optimization
-        assert!(app.exec_cmd(r#"{"op":"xnurbs_patch","sides":5,"continuity":"G0","bubble":0.5,"tension":0.55}"#, false));
+        assert!(app.exec_cmd(
+            r#"{"op":"xnurbs_patch","sides":5,"continuity":"G0","bubble":0.5,"tension":0.55}"#,
+            false
+        ));
         let xn_id = app.doc.bodies.last().unwrap().id;
         assert!(app.exec_cmd(
             &format!(r#"{{"op":"update_multisided","id":{xn_id},"bubble":0.7,"fullness":0.6,"continuity":"G2","tangent_scale":1.2,"optimize":true}}"#),
             false
         ));
-        assert!(app.doc.last_message.contains("G2=5/5"), "msg={}", app.doc.last_message);
+        assert!(
+            app.doc.last_message.contains("G2=5/5"),
+            "msg={}",
+            app.doc.last_message
+        );
 
         // 4. GPU Isophote Shader (mode 12), Custom Zebra Freq/Angle, Curvature Legend, Iso-Grid & v4 Persistence
         app.run_action("sh_12");
@@ -4927,22 +5602,35 @@ mod tests {
         assert!((frame.zebra_angle_deg - 45.0).abs() < 1e-5);
         assert!((frame.curv_gain - 2.5).abs() < 1e-5);
         assert!((frame.isophote_freq - 18.0).abs() < 1e-5);
-        assert!(frame.dyn_lines.len() >= 2, "Must emit 3D seam continuity overlay + U/V iso-grid lines");
-        assert!(!frame.dyn_points.is_empty(), "Must emit worst-deviation station pin");
+        assert!(
+            frame.dyn_lines.len() >= 2,
+            "Must emit 3D seam continuity overlay + U/V iso-grid lines"
+        );
+        assert!(
+            !frame.dyn_points.is_empty(),
+            "Must emit worst-deviation station pin"
+        );
 
         let k_leg = app.eng.active_contour_legend(3).expect("Gaussian K legend");
-        assert!(k_leg.title.contains("Gaussian") && k_leg.badge.as_ref().unwrap().0.contains("2.50"));
+        assert!(
+            k_leg.title.contains("Gaussian") && k_leg.badge.as_ref().unwrap().0.contains("2.50")
+        );
 
         // Verify Class-A diagnostics persist cleanly across .aetherproj v4 save/load
         let v4_bytes = encode_project(&app.doc, &app.cam, &app.named_views, &app.eng);
         let mut reloaded = StudioApp::new_headless();
-        reloaded.load_project_bytes("ClassAV4", &v4_bytes).expect("reload v4");
+        reloaded
+            .load_project_bytes("ClassAV4", &v4_bytes)
+            .expect("reload v4");
         assert!((reloaded.eng.class_a.zebra_freq - 24.0).abs() < 1e-5);
         assert!((reloaded.eng.class_a.zebra_angle_deg - 45.0).abs() < 1e-5);
         assert!((reloaded.eng.class_a.curv_gain - 2.5).abs() < 1e-5);
         assert!((reloaded.eng.class_a.isophote_freq - 18.0).abs() < 1e-5);
         assert!(reloaded.eng.class_a.show_iso_grid);
-        assert_eq!(reloaded.eng.class_a.comb_metric, SeamCombMetric::TangentAngle);
+        assert_eq!(
+            reloaded.eng.class_a.comb_metric,
+            SeamCombMetric::TangentAngle
+        );
 
         // 5. Headless egui pass across Surface Ribbon, Cross-Body Match, BezierGroup, MultiSided & Inspect Cockpit
         let ctx = egui::Context::default();
@@ -4960,7 +5648,10 @@ mod tests {
                 app.show_ribbon(&c);
                 app.show_inspector(&c);
             });
-            assert!(!out.shapes.is_empty(), "Class-A UI pass must emit shapes cleanly");
+            assert!(
+                !out.shapes.is_empty(),
+                "Class-A UI pass must emit shapes cleanly"
+            );
             out.textures_delta.clear();
         }
         app.set_workbench(ActiveWorkbench::Inspect);
@@ -4972,12 +5663,16 @@ mod tests {
             let c = ui.ctx().clone();
             app.show_inspector(&c);
         });
-        assert!(!out.shapes.is_empty(), "Inspect cockpit with Class-A diagnostics must emit shapes cleanly");
+        assert!(
+            !out.shapes.is_empty(),
+            "Inspect cockpit with Class-A diagnostics must emit shapes cleanly"
+        );
         out.textures_delta.clear();
     }
 
     #[test]
-    fn ui_polish_m12_contrast_responsive_ribbon_inspector_reopen_palette_scrim_empty_states_and_esc_cascade() {
+    fn ui_polish_m12_contrast_responsive_ribbon_inspector_reopen_palette_scrim_empty_states_and_esc_cascade()
+     {
         use crate::ribbon::RibbonTab;
         use crate::theme::{GOLD, GREEN, ORANGE, StudioTheme, TEAL, ThemePreset};
 
@@ -5075,7 +5770,10 @@ mod tests {
                 app.show_viewport_nav_bar(&c);
                 app.show_command_palette(&c);
             });
-            assert!(!out.shapes.is_empty(), "Preset {preset:?} narrow/wide pass must emit shapes");
+            assert!(
+                !out.shapes.is_empty(),
+                "Preset {preset:?} narrow/wide pass must emit shapes"
+            );
             out.textures_delta.clear();
 
             // Expanded Inspector utility header + zero-match Command Palette + F1/About modals
@@ -5112,7 +5810,10 @@ mod tests {
                 app.show_ribbon(&c);
                 app.show_outliner(&c);
             });
-            assert!(!out.shapes.is_empty(), "Narrow RibbonTab::{tab:?} + empty Outliner must emit shapes");
+            assert!(
+                !out.shapes.is_empty(),
+                "Narrow RibbonTab::{tab:?} + empty Outliner must emit shapes"
+            );
             out.textures_delta.clear();
         }
     }
@@ -5127,14 +5828,29 @@ mod tests {
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true));
 
         // 1. Build a parametric Box driven by fx Formula Sheet variables (base_w=40, base_d=25, wall_t=2.0)
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":6.0,"d":4.0,"h":3.0,"x":0,"y":0,"z":0}"#, false));
+        assert!(app.exec_cmd(
+            r#"{"op":"create_box","w":6.0,"d":4.0,"h":3.0,"x":0,"y":0,"z":0}"#,
+            false
+        ));
         let box_id = app.doc.bodies.last().unwrap().id;
-        app.doc.features[0].bindings.insert("w".into(), "base_w * 0.15".into());
-        app.doc.features[0].bindings.insert("d".into(), "base_d * 0.16".into());
-        app.doc.features[0].bindings.insert("h".into(), "wall_t * 1.5".into());
+        app.doc.features[0]
+            .bindings
+            .insert("w".into(), "base_w * 0.15".into());
+        app.doc.features[0]
+            .bindings
+            .insert("d".into(), "base_d * 0.16".into());
+        app.doc.features[0]
+            .bindings
+            .insert("h".into(), "wall_t * 1.5".into());
 
-        assert!(app.exec_cmd(&format!(r#"{{"op":"translate","ids":[{box_id}],"dx":10,"dy":0,"dz":0}}"#), false));
-        assert!(app.exec_cmd(&format!(r#"{{"op":"scale","ids":[{box_id}],"sx":1,"sy":1,"sz":0.5}}"#), false));
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"translate","ids":[{box_id}],"dx":10,"dy":0,"dz":0}}"#),
+            false
+        ));
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"scale","ids":[{box_id}],"sx":1,"sy":1,"sz":0.5}}"#),
+            false
+        ));
         let size = |a: &StudioApp| a.doc.bodies[0].cache.aabb_max - a.doc.bodies[0].cache.aabb_min;
         let near = |a: DVec3, x: f64, y: f64, z: f64| (a - DVec3::new(x, y, z)).length() < 1e-9;
         assert_eq!(app.rebuild_parametric_features(), (3, 0));
@@ -5142,7 +5858,13 @@ mod tests {
 
         // 2. A changed formula or number runs all later steps again
         let set = |a: &mut StudioApp, name: &str, expr: &str| {
-            a.eng.formulas.rows.iter_mut().find(|r| r.name == name).unwrap().expr = expr.into();
+            a.eng
+                .formulas
+                .rows
+                .iter_mut()
+                .find(|r| r.name == name)
+                .unwrap()
+                .expr = expr.into();
             a.eng.formulas.recompute();
         };
         set(&mut app, "base_w", "60");
@@ -5155,16 +5877,23 @@ mod tests {
 
         // Steps are switched off and on, rolled back, and do not take others down with them.
         let last = app.doc.features[2].id;
-        app.doc.toggle_suppress_feature(last, &app.eng.formulas).unwrap();
+        app.doc
+            .toggle_suppress_feature(last, &app.eng.formulas)
+            .unwrap();
         assert_eq!(app.doc.features[2].status, FeatureStatus::Suppressed);
         assert!(near(size(&app), 6.0, 4.0, 3.0));
         app.run_action("undo");
         assert!(!app.doc.features[2].suppressed && near(size(&app), 6.0, 4.0, 6.0));
-        assert_eq!(app.doc.set_rollback_limit(Some(1), &app.eng.formulas), (1, 0));
+        assert_eq!(
+            app.doc.set_rollback_limit(Some(1), &app.eng.formulas),
+            (1, 0)
+        );
         assert_eq!(app.doc.features[1].status, FeatureStatus::RolledBack);
         assert!(app.doc.bodies[0].cache.aabb_max.x < 4.0);
         assert_eq!(app.doc.set_rollback_limit(None, &app.eng.formulas), (3, 0));
-        let mut broken = ParametricFeature::new(FeatureRecipe::Command(r#"{"op":"offset_curve","id":999,"distance":1}"#.into()));
+        let mut broken = ParametricFeature::new(FeatureRecipe::Command(
+            r#"{"op":"offset_curve","id":999,"distance":1}"#.into(),
+        ));
         broken.id = 999;
         app.doc.features.push(broken);
         assert_eq!(app.rebuild_parametric_features(), (3, 1));
@@ -5181,9 +5910,30 @@ mod tests {
 
         // The last step is off in one of them
         let last_step = app.doc.features[2].id;
-        let compact_id = app.eng.configs.configs.iter().find(|c| c.name == "Compact").unwrap().id;
-        let default_id = app.eng.configs.configs.iter().find(|c| c.name == "Default").unwrap().id;
-        let heavy_id = app.eng.configs.configs.iter().find(|c| c.name == "Heavy-Duty").unwrap().id;
+        let compact_id = app
+            .eng
+            .configs
+            .configs
+            .iter()
+            .find(|c| c.name == "Compact")
+            .unwrap()
+            .id;
+        let default_id = app
+            .eng
+            .configs
+            .configs
+            .iter()
+            .find(|c| c.name == "Default")
+            .unwrap()
+            .id;
+        let heavy_id = app
+            .eng
+            .configs
+            .configs
+            .iter()
+            .find(|c| c.name == "Heavy-Duty")
+            .unwrap()
+            .id;
         app.eng
             .configs
             .configs
@@ -5194,9 +5944,27 @@ mod tests {
             .insert(last_step, true);
 
         app.evaluate_all_configurations();
-        let c_compact = app.eng.configs.configs.iter().find(|c| c.id == compact_id).unwrap();
-        let c_default = app.eng.configs.configs.iter().find(|c| c.id == default_id).unwrap();
-        let c_heavy = app.eng.configs.configs.iter().find(|c| c.id == heavy_id).unwrap();
+        let c_compact = app
+            .eng
+            .configs
+            .configs
+            .iter()
+            .find(|c| c.id == compact_id)
+            .unwrap();
+        let c_default = app
+            .eng
+            .configs
+            .configs
+            .iter()
+            .find(|c| c.id == default_id)
+            .unwrap();
+        let c_heavy = app
+            .eng
+            .configs
+            .configs
+            .iter()
+            .find(|c| c.id == heavy_id)
+            .unwrap();
         assert_eq!(c_compact.cached_errors, 0);
         assert_eq!(c_default.cached_errors, 0);
         assert_eq!(c_heavy.cached_errors, 0);
@@ -5210,16 +5978,28 @@ mod tests {
         // Switching to Heavy-Duty activates its part number and rebuilds cleanly
         app.activate_configuration(heavy_id);
         assert_eq!(app.eng.configs.active_id, heavy_id);
-        assert_eq!(app.eng.configs.active_config().unwrap().part_number, "AETH-100-HD");
+        assert_eq!(
+            app.eng.configs.active_config().unwrap().part_number,
+            "AETH-100-HD"
+        );
 
         // 4. Design Table CSV Export & Roundtrip Import
-        let csv = app.eng.configs.export_csv(&app.eng.formulas, &app.doc.features);
-        assert!(csv.contains("$base_w") && csv.contains("Heavy-Duty") && csv.contains("AETH-100-SM"));
+        let csv = app
+            .eng
+            .configs
+            .export_csv(&app.eng.formulas, &app.doc.features);
+        assert!(
+            csv.contains("$base_w") && csv.contains("Heavy-Duty") && csv.contains("AETH-100-SM")
+        );
         let mut fresh_cfg = ConfigurationTableState::default();
         fresh_cfg.capture_baseline_formulas(&app.eng.formulas);
         let imported = fresh_cfg.import_csv(&csv).expect("CSV import");
         assert_eq!(imported, 3);
-        let imp_compact = fresh_cfg.configs.iter().find(|c| c.name == "Compact").unwrap();
+        let imp_compact = fresh_cfg
+            .configs
+            .iter()
+            .find(|c| c.name == "Compact")
+            .unwrap();
         assert_eq!(imp_compact.suppressed_features.get(&last_step), Some(&true));
 
         // 5. Batch Export All Configurations (STEP AP242 & Binary STL)
@@ -5228,16 +6008,29 @@ mod tests {
         let (n_step, step_files) = app
             .eng
             .configs
-            .batch_export_to_dir(&batch_dir, BatchExportFormat::StepAp242, &mut app.doc, &mut app.eng.formulas)
+            .batch_export_to_dir(
+                &batch_dir,
+                BatchExportFormat::StepAp242,
+                &mut app.doc,
+                &mut app.eng.formulas,
+            )
             .expect("batch STEP export");
         assert_eq!(n_step, 3, "Expected 3 STEP files: {step_files:?}");
         let (n_stl, stl_files) = app
             .eng
             .configs
-            .batch_export_to_dir(&batch_dir, BatchExportFormat::BinaryStl, &mut app.doc, &mut app.eng.formulas)
+            .batch_export_to_dir(
+                &batch_dir,
+                BatchExportFormat::BinaryStl,
+                &mut app.doc,
+                &mut app.eng.formulas,
+            )
             .expect("batch STL export");
         assert_eq!(n_stl, 3, "Expected 3 STL files: {stl_files:?}");
-        assert_eq!(app.eng.configs.active_id, heavy_id, "Batch export must restore active config");
+        assert_eq!(
+            app.eng.configs.active_id, heavy_id,
+            "Batch export must restore active config"
+        );
         let _ = std::fs::remove_dir_all(&batch_dir);
 
         // 6. .aetherproj round trip keeps the steps and the Configurations Table
@@ -5248,7 +6041,10 @@ mod tests {
             .expect("decode with the configurations");
         assert_eq!(reloaded.eng.configs.configs.len(), 3);
         assert_eq!(reloaded.eng.configs.active_id, heavy_id);
-        assert_eq!(reloaded.doc.features[0].bindings, app.doc.features[0].bindings);
+        assert_eq!(
+            reloaded.doc.features[0].bindings,
+            app.doc.features[0].bindings
+        );
         set(&mut reloaded, "base_d", "50");
         assert_eq!(reloaded.rebuild_parametric_features(), (3, 0));
         assert!((size(&reloaded).y - 8.0).abs() < 1e-9);
@@ -5273,7 +6069,10 @@ mod tests {
                 app.show_inspector(&c);
                 app.show_engineering_windows(&c);
             });
-            assert!(!out.shapes.is_empty(), "Milestone 13 UI pass ({preset:?}) must emit shapes cleanly");
+            assert!(
+                !out.shapes.is_empty(),
+                "Milestone 13 UI pass ({preset:?}) must emit shapes cleanly"
+            );
             out.textures_delta.clear();
         }
     }
@@ -5298,9 +6097,19 @@ mod tests {
 
         app.gizmo_mode = GizmoMode::Universal;
         let univ = app.active_gizmo_handles();
-        assert_eq!(univ.len(), 9, "Universal gizmo must expose 3 arrows + 3 planes + 3 rotate arcs");
-        assert!(univ.iter().any(|h| matches!(h.kind, GizmoKind::TranslateAxis)));
-        assert!(univ.iter().any(|h| matches!(h.kind, GizmoKind::TranslatePlane { .. })));
+        assert_eq!(
+            univ.len(),
+            9,
+            "Universal gizmo must expose 3 arrows + 3 planes + 3 rotate arcs"
+        );
+        assert!(
+            univ.iter()
+                .any(|h| matches!(h.kind, GizmoKind::TranslateAxis))
+        );
+        assert!(
+            univ.iter()
+                .any(|h| matches!(h.kind, GizmoKind::TranslatePlane { .. }))
+        );
         assert!(univ.iter().any(|h| matches!(
             h.kind,
             GizmoKind::RotateRing { start_rad, end_rad, .. } if (end_rad - start_rad) < std::f64::consts::FRAC_PI_2
@@ -5325,7 +6134,11 @@ mod tests {
         app.cam.dist = prev_dist;
 
         app.gizmo_mode = GizmoMode::Translate;
-        assert_eq!(app.active_gizmo_handles().len(), 6, "Translate mode: 3 axes + 3 planes");
+        assert_eq!(
+            app.active_gizmo_handles().len(),
+            6,
+            "Translate mode: 3 axes + 3 planes"
+        );
 
         app.gizmo_mode = GizmoMode::Rotate;
         let rot_handles = app.active_gizmo_handles();
@@ -5337,17 +6150,31 @@ mod tests {
 
         app.gizmo_mode = GizmoMode::Scale;
         let scl_handles = app.active_gizmo_handles();
-        assert_eq!(scl_handles.len(), 4, "Scale mode: 3 axis cubes + 1 uniform diamond");
-        assert!(scl_handles.iter().any(|h| matches!(h.kind, GizmoKind::ScaleUniform { .. })));
+        assert_eq!(
+            scl_handles.len(),
+            4,
+            "Scale mode: 3 axis cubes + 1 uniform diamond"
+        );
+        assert!(
+            scl_handles
+                .iter()
+                .any(|h| matches!(h.kind, GizmoKind::ScaleUniform { .. }))
+        );
 
         // Uniform scale diamond must be pickable at projected origin
-        let uni_h = scl_handles.iter().find(|h| matches!(h.kind, GizmoKind::ScaleUniform { .. })).unwrap();
+        let uni_h = scl_handles
+            .iter()
+            .find(|h| matches!(h.kind, GizmoKind::ScaleUniform { .. }))
+            .unwrap();
         let (sp_center, _) = project_to_screen(uni_h.origin, &app.last_vp, rect).unwrap();
         let picked_uni = pick_gizmo(&scl_handles, &app.last_vp, rect, sp_center);
         assert_eq!(picked_uni.as_ref().map(|h| h.axis_name), Some("Scale XYZ"));
 
         app.gizmo_mode = GizmoMode::Off;
-        assert!(app.active_gizmo_handles().is_empty(), "Off mode hides body transform gizmos");
+        assert!(
+            app.active_gizmo_handles().is_empty(),
+            "Off mode hides body transform gizmos"
+        );
 
         // 2. Click-Gizmo-to-Type launches pre-locked Modal with numeric focus
         app.gizmo_mode = GizmoMode::Universal;
@@ -5358,7 +6185,13 @@ mod tests {
             .expect("XY planar handle");
         app.start_modal_from_gizmo_handle(&xy_handle);
         assert!(app.modal.as_ref().is_some_and(|m| m.focus_num
-            && matches!(m.kind, ModalKind::Move { axis: ModalAxis::Xy, .. })));
+            && matches!(
+                m.kind,
+                ModalKind::Move {
+                    axis: ModalAxis::Xy,
+                    ..
+                }
+            )));
         app.cancel_modal(true);
 
         let rotz_handle = app
@@ -5368,7 +6201,13 @@ mod tests {
             .expect("Rot Z ring handle");
         app.start_modal_from_gizmo_handle(&rotz_handle);
         assert!(app.modal.as_ref().is_some_and(|m| m.focus_num
-            && matches!(m.kind, ModalKind::Rotate { axis: ModalAxis::Z, .. })));
+            && matches!(
+                m.kind,
+                ModalKind::Rotate {
+                    axis: ModalAxis::Z,
+                    ..
+                }
+            )));
         app.cancel_modal(true);
 
         // 4. 3D Object Snap Settings quantization & vertex snapping excluding moving body
@@ -5420,7 +6259,11 @@ mod tests {
         // 5. Build ViewportFrame with live RotateRing drag sweep wedge & verify dynamic geometry
         app.gizmo_mode = GizmoMode::Universal;
         app.select_body(body_id, false);
-        let rot_h = app.active_gizmo_handles().into_iter().find(|h| h.axis_name == "Rot Z").unwrap();
+        let rot_h = app
+            .active_gizmo_handles()
+            .into_iter()
+            .find(|h| h.axis_name == "Rot Z")
+            .unwrap();
         app.gizmo_drag = Some(GizmoDrag {
             handle: rot_h,
             start_pos: Pos2::new(640.0, 400.0),
@@ -5432,7 +6275,10 @@ mod tests {
             snap_hit: Some(snapped),
         });
         let frame = app.build_viewport_frame(rect);
-        assert!(!frame.dyn_lines.is_empty(), "Universal gizmo + rotation arc wedge must emit 3D line batches");
+        assert!(
+            !frame.dyn_lines.is_empty(),
+            "Universal gizmo + rotation arc wedge must emit 3D line batches"
+        );
 
         // 6. Headless egui passes covering Contextual Action Bar, Command Assist Strip, Snap Popover & Hover HUD
         let ctx = egui::Context::default();
@@ -5475,7 +6321,10 @@ mod tests {
             app.selected_ids = vec![body_id, box2.id];
             assert!(app.has_contextual_action_bar());
             app.open_popover = Some(TopPopover::Snap);
-            assert!(!app.has_contextual_action_bar(), "Snap popover must auto-hide contextual bar");
+            assert!(
+                !app.has_contextual_action_bar(),
+                "Snap popover must auto-hide contextual bar"
+            );
             let mut out_c = ctx.run_ui(input.clone(), |ui| {
                 let c = ui.ctx().clone();
                 app.show_top_popovers(&c);
@@ -5505,7 +6354,11 @@ mod tests {
             app.ol_width = Some(300.0);
             app.insp_height = Some(540.0);
             app.insp_width = Some(320.0);
-            for tab in [OutlinerTab::Scene, OutlinerTab::Features, OutlinerTab::Assets] {
+            for tab in [
+                OutlinerTab::Scene,
+                OutlinerTab::Features,
+                OutlinerTab::Assets,
+            ] {
                 app.ol_tab = tab;
                 let mut out_e = ctx.run_ui(
                     egui::RawInput {
@@ -5519,7 +6372,10 @@ mod tests {
                         app.show_inspector(&c);
                     },
                 );
-                assert!(!out_e.shapes.is_empty(), "Resized side panels ({tab:?}, {preset:?}) must render cleanly");
+                assert!(
+                    !out_e.shapes.is_empty(),
+                    "Resized side panels ({tab:?}, {preset:?}) must render cleanly"
+                );
                 out_e.textures_delta.clear();
             }
             app.ol_height = None;
@@ -5552,7 +6408,10 @@ mod tests {
             out.textures_delta.clear();
         };
         // Warm up CentralPanel viewport rect so egui registers its hit-test area before pointer press
-        run_vp_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(200.0, 200.0))]);
+        run_vp_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(Pos2::new(200.0, 200.0))],
+        );
         run_vp_frame(
             &mut app,
             vec![egui::Event::PointerButton {
@@ -5562,8 +6421,14 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        run_vp_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(340.0, 320.0))]);
-        assert!(app.marquee_drag.is_some(), "LMB drag on canvas must start marquee box selection");
+        run_vp_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(Pos2::new(340.0, 320.0))],
+        );
+        assert!(
+            app.marquee_drag.is_some(),
+            "LMB drag on canvas must start marquee box selection"
+        );
         assert!(
             (app.cam.yaw - yaw_before).abs() < 1e-6 && (app.cam.pitch - pitch_before).abs() < 1e-6,
             "LMB drag must NOT orbit the camera"
@@ -5580,7 +6445,10 @@ mod tests {
         assert!(app.marquee_drag.is_none());
 
         // MMB drag must orbit the 3D camera directly
-        run_vp_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(500.0, 400.0))]);
+        run_vp_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(Pos2::new(500.0, 400.0))],
+        );
         run_vp_frame(
             &mut app,
             vec![egui::Event::PointerButton {
@@ -5590,7 +6458,10 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        run_vp_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(620.0, 430.0))]);
+        run_vp_frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(Pos2::new(620.0, 430.0))],
+        );
         assert!(
             (app.cam.yaw - yaw_before).abs() > 0.05,
             "MMB drag must orbit the 3D camera directly"
@@ -5601,7 +6472,10 @@ mod tests {
     fn milestone16_3d_subelement_marquee_edges_faces_and_cvs() {
         let mut app = StudioApp::new_headless();
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":2.0,"x":0,"y":0,"z":0}"#, true));
+        assert!(app.exec_cmd(
+            r#"{"op":"create_box","w":4.0,"d":4.0,"h":2.0,"x":0,"y":0,"z":0}"#,
+            true
+        ));
         let box_id = app.doc.bodies.last().unwrap().id;
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
         app.last_viewport_rect = rect;
@@ -5611,10 +6485,22 @@ mod tests {
 
         // 1. Edge Mode (2): Full Window Marquee selects all 12 edges
         app.select_mode = SelectMode::Edge;
-        app.apply_3d_marquee_selection(rect, Pos2::new(20.0, 20.0), Pos2::new(1260.0, 780.0), false);
-        let pe = app.picked_edges.clone().expect("Window marquee must select edges in Edge mode");
+        app.apply_3d_marquee_selection(
+            rect,
+            Pos2::new(20.0, 20.0),
+            Pos2::new(1260.0, 780.0),
+            false,
+        );
+        let pe = app
+            .picked_edges
+            .clone()
+            .expect("Window marquee must select edges in Edge mode");
         assert_eq!(pe.body_id, box_id);
-        assert_eq!(pe.edge_indices.len(), 12, "Full window marquee over box must pick all 12 edges");
+        assert_eq!(
+            pe.edge_indices.len(),
+            12,
+            "Full window marquee over box must pick all 12 edges"
+        );
 
         // Tight Crossing (R->L) marquee over one specific edge midpoint selects >= 1 edge
         let edge0 = app.doc.bodies[0].cache.edges_meta[0].clone();
@@ -5625,7 +6511,10 @@ mod tests {
             Pos2::new(mid_sp.x - 12.0, mid_sp.y + 12.0),
             false,
         );
-        let pe_cross = app.picked_edges.clone().expect("Crossing marquee over edge midpoint must match");
+        let pe_cross = app
+            .picked_edges
+            .clone()
+            .expect("Crossing marquee over edge midpoint must match");
         assert!(pe_cross.edge_indices.contains(&edge0.edge_index));
 
         // Shift additive marquee merges additional edge(s)
@@ -5647,30 +6536,60 @@ mod tests {
 
         // 2. Face Mode (3): Window marquee selects multiple faces into PickedFace
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":3.0,"x":0,"y":0,"z":0}"#, true));
+        assert!(app.exec_cmd(
+            r#"{"op":"create_box","w":4.0,"d":4.0,"h":3.0,"x":0,"y":0,"z":0}"#,
+            true
+        ));
         let box2_id = app.doc.bodies.last().unwrap().id;
         app.cam.frame_scene(&app.doc, &[box2_id]);
         app.cam.dist = 14.0;
         app.last_vp = app.cam.view_proj(rect.width() / rect.height());
         app.select_mode = SelectMode::Face;
-        app.apply_3d_marquee_selection(rect, Pos2::new(20.0, 20.0), Pos2::new(1260.0, 780.0), false);
-        let pf = app.picked_face.clone().expect("Window marquee must select faces in Face mode");
+        app.apply_3d_marquee_selection(
+            rect,
+            Pos2::new(20.0, 20.0),
+            Pos2::new(1260.0, 780.0),
+            false,
+        );
+        let pf = app
+            .picked_face
+            .clone()
+            .expect("Window marquee must select faces in Face mode");
         assert_eq!(pf.body_id, box2_id);
-        assert_eq!(pf.len(), 6, "Full window marquee over box must capture all 6 planar faces");
+        assert_eq!(
+            pf.len(),
+            6,
+            "Full window marquee over box must capture all 6 planar faces"
+        );
 
         // 3. CV Mode (1): Marquee selects multiple NURBS Curve CVs + moves all of them together!
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_curve","kind":"spline","len":5.0,"amp":1.0}"#, true));
+        assert!(app.exec_cmd(
+            r#"{"op":"create_curve","kind":"spline","len":5.0,"amp":1.0}"#,
+            true
+        ));
         let cv_body_id = app.doc.bodies.last().unwrap().id;
         let orig_cvs = app.doc.bodies.last().unwrap().cache.cv_points.clone();
         assert!(orig_cvs.len() >= 3);
         app.cam.frame_scene(&app.doc, &[cv_body_id]);
         app.last_vp = app.cam.view_proj(rect.width() / rect.height());
         app.select_mode = SelectMode::Cv;
-        app.apply_3d_marquee_selection(rect, Pos2::new(20.0, 20.0), Pos2::new(1260.0, 780.0), false);
-        let pcv = app.picked_cv.clone().expect("Window marquee must select CVs in CV mode");
+        app.apply_3d_marquee_selection(
+            rect,
+            Pos2::new(20.0, 20.0),
+            Pos2::new(1260.0, 780.0),
+            false,
+        );
+        let pcv = app
+            .picked_cv
+            .clone()
+            .expect("Window marquee must select CVs in CV mode");
         assert_eq!(pcv.body_id, cv_body_id);
-        assert_eq!(pcv.len(), orig_cvs.len(), "Window marquee must select all curve CVs");
+        assert_eq!(
+            pcv.len(),
+            orig_cvs.len(),
+            "Window marquee must select all curve CVs"
+        );
 
         app.start_modal_move();
         if let Some(m) = &mut app.modal
@@ -5698,9 +6617,15 @@ mod tests {
 
         let mut app = StudioApp::new_headless();
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":4.0,"x":0,"y":0,"z":0}"#, false));
+        assert!(app.exec_cmd(
+            r#"{"op":"create_box","w":4.0,"d":4.0,"h":4.0,"x":0,"y":0,"z":0}"#,
+            false
+        ));
         let box_id = app.doc.bodies.last().unwrap().id;
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":2.0,"d":2.0,"h":2.0,"x":6,"y":0,"z":0}"#, false));
+        assert!(app.exec_cmd(
+            r#"{"op":"create_box","w":2.0,"d":2.0,"h":2.0,"x":6,"y":0,"z":0}"#,
+            false
+        ));
         let glass_id = app.doc.bodies.last().unwrap().id;
 
         // 1. Per-Body PBR Material Library + Command Palette + Viewport Draw Params + .aetherproj v4 Round-Trip
@@ -5711,11 +6636,21 @@ mod tests {
         app.select_body(glass_id, false);
         app.run_action("mat_clear_glass");
         assert_eq!(
-            app.doc.bodies.iter().find(|b| b.id == box_id).unwrap().material,
+            app.doc
+                .bodies
+                .iter()
+                .find(|b| b.id == box_id)
+                .unwrap()
+                .material,
             PbrMaterialPreset::PolishedBrass
         );
         assert_eq!(
-            app.doc.bodies.iter().find(|b| b.id == glass_id).unwrap().material,
+            app.doc
+                .bodies
+                .iter()
+                .find(|b| b.id == glass_id)
+                .unwrap()
+                .material,
             PbrMaterialPreset::ClearGlass
         );
 
@@ -5723,8 +6658,14 @@ mod tests {
         let frame_pbr = app.build_viewport_frame(test_rect);
         let cmd_brass = frame_pbr.bodies.iter().find(|b| b.id == box_id).unwrap();
         let cmd_glass = frame_pbr.bodies.iter().find(|b| b.id == glass_id).unwrap();
-        assert!(cmd_brass.pbr_params[0] > 0.90, "Polished Brass must have metallic > 0.90");
-        assert!(cmd_glass.alpha < 0.50, "Optical Glass must route to translucent alpha blend pass");
+        assert!(
+            cmd_brass.pbr_params[0] > 0.90,
+            "Polished Brass must have metallic > 0.90"
+        );
+        assert!(
+            cmd_glass.alpha < 0.50,
+            "Optical Glass must route to translucent alpha blend pass"
+        );
 
         let proj_bytes = encode_project(&app.doc, &app.cam, &app.named_views, &app.eng);
         let mut reloaded = StudioApp::new_headless();
@@ -5732,34 +6673,67 @@ mod tests {
             .load_project_bytes("pbr_test", &proj_bytes)
             .expect("reload v4 project with PBR materials");
         assert_eq!(
-            reloaded.doc.bodies.iter().find(|b| b.id == box_id).unwrap().material,
+            reloaded
+                .doc
+                .bodies
+                .iter()
+                .find(|b| b.id == box_id)
+                .unwrap()
+                .material,
             PbrMaterialPreset::PolishedBrass
         );
         assert_eq!(
-            reloaded.doc.bodies.iter().find(|b| b.id == glass_id).unwrap().material,
+            reloaded
+                .doc
+                .bodies
+                .iter()
+                .find(|b| b.id == glass_id)
+                .unwrap()
+                .material,
             PbrMaterialPreset::ClearGlass
         );
 
         // 2. Cross-section caps, open where the object is hollow + Draggable Section Plane Handle
         assert!(app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false));
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":4.0,"d":4.0,"h":4.0,"x":0,"y":0,"z":0}"#, false));
+        assert!(app.exec_cmd(
+            r#"{"op":"create_box","w":4.0,"d":4.0,"h":4.0,"x":0,"y":0,"z":0}"#,
+            false
+        ));
         // A smaller box that is turned inside out makes it hollow.
-        assert!(app.exec_cmd(r#"{"op":"create_box","w":3.0,"d":3.0,"h":3.0,"x":0,"y":0,"z":0.5}"#, false));
+        assert!(app.exec_cmd(
+            r#"{"op":"create_box","w":3.0,"d":3.0,"h":3.0,"x":0,"y":0,"z":0.5}"#,
+            false
+        ));
         let inner = app.doc.bodies.pop().unwrap().kind;
-        let (BodyKind::Surfaces { faces }, BodyKind::Surfaces { faces: inner }) = (&mut app.doc.bodies[0].kind, inner) else {
+        let (BodyKind::Surfaces { faces }, BodyKind::Surfaces { faces: inner }) =
+            (&mut app.doc.bodies[0].kind, inner)
+        else {
             panic!("boxes are surfaces")
         };
         faces.extend(inner.iter().map(|f| f.reversed()));
         app.doc.bodies[0].cache = crate::body::build_display_cache(&app.doc.bodies[0].kind);
 
         let sec = compute_live_section_data(&app.doc, &mut Default::default(), 3, 2.0, 1.0);
-        assert!(!sec.contour_segs.is_empty(), "Section must produce contour segments");
-        assert!(!sec.cap_tris.is_empty(), "Section must triangulate solid cross-section caps");
-        assert!(!sec.hatch_segs.is_empty(), "Section must emit 45° ANSI hatch segments");
+        assert!(
+            !sec.contour_segs.is_empty(),
+            "Section must produce contour segments"
+        );
+        assert!(
+            !sec.cap_tris.is_empty(),
+            "Section must triangulate solid cross-section caps"
+        );
+        assert!(
+            !sec.hatch_segs.is_empty(),
+            "Section must emit 45° ANSI hatch segments"
+        );
         let cap_tri_area: f64 = sec
             .cap_tris
             .iter()
-            .map(|t| 0.5 * (t.positions[1] - t.positions[0]).cross(t.positions[2] - t.positions[0]).length())
+            .map(|t| {
+                0.5 * (t.positions[1] - t.positions[0])
+                    .cross(t.positions[2] - t.positions[0])
+                    .length()
+            })
             .sum();
         assert!(
             (cap_tri_area - 7.0).abs() < 0.25,
@@ -5779,7 +6753,10 @@ mod tests {
         app.start_modal_from_gizmo_handle(&sec_h);
         assert_eq!(app.section_sign, -1.0);
         let frame_sec = app.build_viewport_frame(test_rect);
-        assert!(!frame_sec.dyn_color_tris.is_empty(), "ViewportFrame must contain solid cross-section cap triangles");
+        assert!(
+            !frame_sec.dyn_color_tris.is_empty(),
+            "ViewportFrame must contain solid cross-section cap triangles"
+        );
 
         // 3. Real-World STEP AP242 Import in StudioDoc (Inch 2-Cap Curved Cylinder + Multi-Instance Assembly)
         let inch_cyl_step = r#"ISO-10303-21;
@@ -5831,7 +6808,10 @@ END-ISO-10303-21;"#;
             .doc
             .import_step("bushing.step", inch_cyl_step)
             .expect("StudioDoc imports inch curved STEP cleanly");
-        assert!(msg.contains("in→mm"), "Status message must note unit conversion: {msg}");
+        assert!(
+            msg.contains("in→mm"),
+            "Status message must note unit conversion: {msg}"
+        );
         let imported = app.doc.bodies.last().unwrap();
         assert!(
             matches!(&imported.kind, BodyKind::Surfaces { faces } if faces.len() == 3),
@@ -5843,5 +6823,4 @@ END-ISO-10303-21;"#;
             "Inch cylinder must import at 25.4 x 25.4 x 50.8 mm, got {dims:?}"
         );
     }
-
 }

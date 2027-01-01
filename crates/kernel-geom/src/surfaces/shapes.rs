@@ -4,7 +4,8 @@ use kernel_math::DVec3;
 
 use crate::curves::nurbs::NurbsCurve;
 use crate::curves::shapes::{UNIT_CIRCLE_9, UNIT_CIRCLE_KNOTS};
-use crate::frame::{Axis3, is_finite_frame, is_finite_vec3};
+use crate::frame::{Axis3, is_finite_frame};
+use crate::numeric::is_finite_vec3;
 use crate::surfaces::nurbs::NurbsSurface;
 use crate::traits::GeomError;
 

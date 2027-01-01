@@ -21,8 +21,13 @@ use crate::document::{
 };
 
 /// Commands handled by [`run`].
-pub const OPS: [&str; 5] =
-    ["surface_fillet", "freeform_blend", "tube_offset", "corner_blend", "fill_surface"];
+pub const OPS: [&str; 5] = [
+    "surface_fillet",
+    "freeform_blend",
+    "tube_offset",
+    "corner_blend",
+    "fill_surface",
+];
 
 const EDGES: [EdgeSide; 4] = [EdgeSide::U0, EdgeSide::U1, EdgeSide::V0, EdgeSide::V1];
 
@@ -30,15 +35,17 @@ const EDGES: [EdgeSide; 4] = [EdgeSide::U0, EdgeSide::U1, EdgeSide::V0, EdgeSide
 /// remaining part counts.
 fn edges(f: &TrimmedNurbsSurface) -> Vec<FaceEdge> {
     const N: u32 = 64;
-    let whole = |side| FaceEdge { side, from: 0.0, to: 1.0 };
+    let whole = |side| FaceEdge {
+        side,
+        from: 0.0,
+        to: 1.0,
+    };
     if f.is_whole() {
         return EDGES.map(whole).to_vec();
     }
     let face = EvalFace::from(f);
     let kept = |side: EdgeSide| {
-        let on = |x: f64| {
-            face.contains(edge_uv(&f.surface, side, x.clamp(1e-6, 1.0 - 1e-6), 1e-6))
-        };
+        let on = |x: f64| face.contains(edge_uv(&f.surface, side, x.clamp(1e-6, 1.0 - 1e-6), 1e-6));
         // Where the trim crosses the edge between a kept point and a removed one.
         let border = |mut inside: f64, mut outside: f64| {
             for _ in 0..40 {
@@ -59,8 +66,16 @@ fn edges(f: &TrimmedNurbsSurface) -> Vec<FaceEdge> {
             while k < N && on(at(k + 1)) {
                 k += 1;
             }
-            let from = if first == 0 { 0.0 } else { border(at(first), at(first - 1)) };
-            let to = if k == N { 1.0 } else { border(at(k), at(k + 1)) };
+            let from = if first == 0 {
+                0.0
+            } else {
+                border(at(first), at(first - 1))
+            };
+            let to = if k == N {
+                1.0
+            } else {
+                border(at(k), at(k + 1))
+            };
             if to - from > best.map_or(1e-3, |b| b.to - b.from) {
                 best = Some(FaceEdge { side, from, to });
             }
@@ -147,7 +162,11 @@ fn positive(json: &str, key: &str, default: f64) -> Result<f64, String> {
 
 /// Said after the message when a result misses its tolerances.
 fn verdict(converged: bool) -> &'static str {
-    if converged { "" } else { " · WARNING: outside tolerance, check with Evaluate" }
+    if converged {
+        ""
+    } else {
+        " · WARNING: outside tolerance, check with Evaluate"
+    }
 }
 
 /// What a selected body offers to the tools.
@@ -171,9 +190,17 @@ fn picked(doc: &StudioDoc, json: &str) -> Result<Vec<Picked>, String> {
             _ => None,
         };
         if faces.is_empty() && curve.is_none() {
-            return Err(format!("'{}' is neither a NURBS surface nor a curve", body.name));
+            return Err(format!(
+                "'{}' is neither a NURBS surface nor a curve",
+                body.name
+            ));
         }
-        out.push(Picked { id, name: body.name.clone(), faces, curve });
+        out.push(Picked {
+            id,
+            name: body.name.clone(),
+            faces,
+            curve,
+        });
     }
     Ok(out)
 }
@@ -245,18 +272,31 @@ fn run_surface_fillet(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Resu
     if faces.len() < 2 {
         return Err("Select the two surfaces to fillet (Shift+Click)".into());
     }
-    let (r0, r1) = (positive(json, "r_start", 0.5)?, positive(json, "r_end", json_f64(json, "r_start", 0.5))?);
+    let (r0, r1) = (
+        positive(json, "r_start", 0.5)?,
+        positive(json, "r_end", json_f64(json, "r_start", 0.5))?,
+    );
     let form_factor = json_f64(json, "form", 1.0);
     let section = match json_str(json, "section", "g2").as_str() {
         "linear" => FilletSection::Linear,
         "circular" => FilletSection::Circular,
         "chordal" => FilletSection::Chordal,
         "g1" => FilletSection::Conic { form_factor },
-        "g2" => FilletSection::Curvature { continuity: Continuity::G2, form_factor },
-        "g3" => FilletSection::Curvature { continuity: Continuity::G3, form_factor },
+        "g2" => FilletSection::Curvature {
+            continuity: Continuity::G2,
+            form_factor,
+        },
+        "g3" => FilletSection::Curvature {
+            continuity: Continuity::G3,
+            form_factor,
+        },
         other => return Err(format!("Unknown fillet section '{other}'")),
     };
-    let size = if r0 == r1 { SizeLaw::Constant(r0) } else { SizeLaw::Linear { start: r0, end: r1 } };
+    let size = if r0 == r1 {
+        SizeLaw::Constant(r0)
+    } else {
+        SizeLaw::Linear { start: r0, end: r1 }
+    };
     let mut options = SurfaceFilletOptions::new(section, size);
     const SIDES: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
     let sides = match json_usize(json, "side", 0) {
@@ -277,9 +317,15 @@ fn run_surface_fillet(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Resu
             (options.flip_a, options.flip_b) = (flip_a, flip_b);
             match surface_fillet(&faces[i].1.surface, &faces[j].1.surface, &options) {
                 Ok(r) => {
-                    let side = if sides.len() == 1 { json_usize(json, "side", 0) } else { k + 1 };
+                    let side = if sides.len() == 1 {
+                        json_usize(json, "side", 0)
+                    } else {
+                        k + 1
+                    };
                     // Of the fillets between two surfaces, one that reaches across both of them.
-                    let across = [(i, &r.rail_a), (j, &r.rail_b)].iter().all(|(f, rail)| rail.trim_face(faces[*f].1).is_ok());
+                    let across = [(i, &r.rail_a), (j, &r.rail_b)]
+                        .iter()
+                        .all(|(f, rail)| rail.trim_face(faces[*f].1).is_ok());
                     if across || found.is_none() {
                         found = Some((i, j, side, r));
                     }
@@ -295,14 +341,23 @@ fn run_surface_fillet(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Resu
         }
     }
     let Some((i, j, side, r)) = found else {
-        return Err(format!("Surface Fillet failed: {failure}. Try another size or side"));
+        return Err(format!(
+            "Surface Fillet failed: {failure}. Try another size or side"
+        ));
     };
     let (edits, notes) = if json_bool(json, "trim", true) {
-        trim_to_rails(&[(faces[i].0, faces[i].1, &r.rail_a), (faces[j].0, faces[j].1, &r.rail_b)])
+        trim_to_rails(&[
+            (faces[i].0, faces[i].1, &r.rail_a),
+            (faces[j].0, faces[j].1, &r.rail_b),
+        ])
     } else {
         Default::default()
     };
-    let size = if r0 == r1 { format!("{r0:.3}") } else { format!("{r0:.3} to {r1:.3}") };
+    let size = if r0 == r1 {
+        format!("{r0:.3}")
+    } else {
+        format!("{r0:.3} to {r1:.3}")
+    };
     doc.push_undo();
     replace_faces(doc, edits)?;
     let id = doc.add_body("Surface Fillet", BodyKind::surface(r.surface));
@@ -315,7 +370,11 @@ fn run_surface_fillet(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Resu
 /// Mean distance between two edges given by points at even fractions, in the better direction.
 fn edge_gap(a: &[DVec3], b: &[DVec3]) -> f64 {
     let along = |b: &mut dyn Iterator<Item = &DVec3>| -> f64 {
-        a.iter().zip(b).map(|(p, q)| (*p - *q).length()).sum::<f64>() / a.len() as f64
+        a.iter()
+            .zip(b)
+            .map(|(p, q)| (*p - *q).length())
+            .sum::<f64>()
+            / a.len() as f64
     };
     along(&mut b.iter()).min(along(&mut b.iter().rev()))
 }
@@ -339,7 +398,9 @@ fn run_freeform_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Resu
             return vec![Candidate {
                 body: 0,
                 boundary: FillBoundary::Curve(c.clone()),
-                points: (0..=8).map(|i| c.evaluate(t0 + (t1 - t0) * f64::from(i) / 8.0).point).collect(),
+                points: (0..=8)
+                    .map(|i| c.evaluate(t0 + (t1 - t0) * f64::from(i) / 8.0).point)
+                    .collect(),
                 label: "curve".into(),
             }];
         }
@@ -365,7 +426,9 @@ fn run_freeform_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Resu
         .flat_map(|a| cb.iter().map(move |b| (a, b)))
         // Within one body the sides belong to different faces.
         .filter(|(a, b)| two_bodies || a.body < b.body)
-        .min_by(|x, y| edge_gap(&x.0.points, &x.1.points).total_cmp(&edge_gap(&y.0.points, &y.1.points)))
+        .min_by(|x, y| {
+            edge_gap(&x.0.points, &x.1.points).total_cmp(&edge_gap(&y.0.points, &y.1.points))
+        })
         .ok_or("The chosen edges are trimmed away")?;
     let (shape, crown) = (positive(json, "shape", 1.0)?, json_f64(json, "crown", 0.0));
     let side = |c: &Candidate, key: &str| -> Result<BlendSide, String> {
@@ -382,10 +445,15 @@ fn run_freeform_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Resu
         flip_direction: json_bool(json, "flip", false),
         ..Default::default()
     };
-    let r = freeform_blend(&sa, &sb, &options).map_err(|e| format!("Freeform Blend failed: {e}"))?;
+    let r =
+        freeform_blend(&sa, &sb, &options).map_err(|e| format!("Freeform Blend failed: {e}"))?;
     let text = format!(
         "{} {:?} ↔ {} {:?}{}",
-        a.label, sa.continuity, b.label, sb.continuity, verdict(r.converged)
+        a.label,
+        sa.continuity,
+        b.label,
+        sb.continuity,
+        verdict(r.converged)
     );
     doc.push_undo();
     let id = doc.add_body("Freeform Blend", BodyKind::surface(r.surface));
@@ -397,7 +465,9 @@ fn run_tube_offset(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result<
     let hint = "Select one surface and a curve that lies on it (Shift+Click)";
     let curve = picks.iter().find_map(|p| p.curve.as_ref()).ok_or(hint)?;
     let faces = faces_of(picks);
-    let mid = curve.evaluate(0.5 * (curve.domain().0 + curve.domain().1)).point;
+    let mid = curve
+        .evaluate(0.5 * (curve.domain().0 + curve.domain().1))
+        .point;
     let (at, face) = faces
         .iter()
         .min_by(|a, b| {
@@ -429,7 +499,10 @@ fn run_tube_offset(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result<
             Some(x) => {
                 let curve = x.rail.curve.clone();
                 let closed = x.rail.is_closed;
-                doc.add_body(format!("Tube Rail {side}"), BodyKind::Curve3D { curve, closed });
+                doc.add_body(
+                    format!("Tube Rail {side}"),
+                    BodyKind::Curve3D { curve, closed },
+                );
             }
             None => note += &format!(" · no {side} rail, it runs off the surface"),
         }
@@ -437,7 +510,10 @@ fn run_tube_offset(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result<
     if json_bool(json, "keep_tube", false) {
         doc.add_body("Offset Tube", BodyKind::surface(r.tube));
     }
-    Ok(format!("Tubular Offset R={radius:.3}: {} rail(s){note}", rails.len()))
+    Ok(format!(
+        "Tubular Offset R={radius:.3}: {} rail(s){note}",
+        rails.len()
+    ))
 }
 
 fn run_corner_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result<String, String> {
@@ -456,7 +532,8 @@ fn run_corner_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result
     let ends: Vec<[[DVec3; 3]; 2]> = fillets
         .iter()
         .map(|(_, f)| {
-            [EdgeSide::V0, EdgeSide::V1].map(|e| [0.0, 0.5, 1.0].map(|t| edge_point(&f.surface, e, t)))
+            [EdgeSide::V0, EdgeSide::V1]
+                .map(|e| [0.0, 0.5, 1.0].map(|t| edge_point(&f.surface, e, t)))
         })
         .collect();
     let end_of = |i: usize| -> usize {
@@ -464,7 +541,9 @@ fn run_corner_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result
             (0..n)
                 .filter(|&j| j != i)
                 .map(|j| {
-                    (ends[i][e][1] - ends[j][0][1]).length().min((ends[i][e][1] - ends[j][1][1]).length())
+                    (ends[i][e][1] - ends[j][0][1])
+                        .length()
+                        .min((ends[i][e][1] - ends[j][1][1]).length())
                 })
                 .sum()
         };
@@ -497,13 +576,19 @@ fn run_corner_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result
         })
         .collect();
     let continuity = parse_continuity(json, "continuity")?;
-    let options = CornerBlendOptions { continuity, ..Default::default() };
-    let r = corner_blend(&specs, &ordered, &options).map_err(|e| format!("Corner Blend failed: {e}"))?;
+    let options = CornerBlendOptions {
+        continuity,
+        ..Default::default()
+    };
+    let r = corner_blend(&specs, &ordered, &options)
+        .map_err(|e| format!("Corner Blend failed: {e}"))?;
     let text = verdict(r.patch.converged);
     let patch = if r.patch.is_four_sided {
         BodyKind::surface(r.patch.surface.surface)
     } else {
-        BodyKind::Surfaces { faces: vec![r.patch.surface] }
+        BodyKind::Surfaces {
+            faces: vec![r.patch.surface],
+        }
     };
     let edits = fillets
         .iter()
@@ -513,7 +598,9 @@ fn run_corner_blend(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result
     doc.push_undo();
     replace_faces(doc, edits)?;
     let id = doc.add_body("Corner Blend", patch);
-    Ok(format!("Corner Blend #{id} ({n} fillets cut back, {continuity:?}){text}"))
+    Ok(format!(
+        "Corner Blend #{id} ({n} fillets cut back, {continuity:?}){text}"
+    ))
 }
 
 /// One way for a body to take part in a fill loop.
@@ -583,7 +670,15 @@ fn closed_loops(items: &[Vec<Segment>], tol: f64) -> Vec<Vec<(usize, usize)>> {
     let mut out = Vec::new();
     let mut budget = 200_000;
     for (k, s) in items.first().into_iter().flatten().enumerate() {
-        walk(items, tol, s.ends[0], s.ends[1], &mut vec![(0, k)], &mut out, &mut budget);
+        walk(
+            items,
+            tol,
+            s.ends[0],
+            s.ends[1],
+            &mut vec![(0, k)],
+            &mut out,
+            &mut budget,
+        );
     }
     let length = |l: &[(usize, usize)]| l.iter().map(|&(i, k)| items[i][k].length).sum::<f64>();
     out.sort_by(|a, b| length(a).total_cmp(&length(b)));
@@ -613,14 +708,22 @@ fn run_fill_surface(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result
         }
     }
     if items.len() < 3 {
-        return Err("Select at least three curves or surfaces around the opening (Shift+Click)".into());
+        return Err(
+            "Select at least three curves or surfaces around the opening (Shift+Click)".into(),
+        );
     }
     // An edge that two of the surfaces share is a seam between them, not a side of the opening.
     let shared: Vec<Vec<bool>> = items
         .iter()
         .enumerate()
         .map(|(i, segments)| {
-            let others = || items.iter().enumerate().filter(move |(j, _)| *j != i).flat_map(|(_, o)| o);
+            let others = || {
+                items
+                    .iter()
+                    .enumerate()
+                    .filter(move |(j, _)| *j != i)
+                    .flat_map(|(_, o)| o)
+            };
             segments
                 .iter()
                 .map(|s| segments.len() > 1 && others().any(|o| s.coincides(o, tol)))
@@ -658,15 +761,23 @@ fn run_fill_surface(doc: &mut StudioDoc, picks: &[Picked], json: &str) -> Result
     let kind = if r.is_four_sided {
         BodyKind::surface(r.surface.surface)
     } else if json_bool(json, "patches", false) {
-        let p = r.to_patches(1e-3).map_err(|e| format!("Fill Surface failed: {e}"))?;
+        let p = r
+            .to_patches(1e-3)
+            .map_err(|e| format!("Fill Surface failed: {e}"))?;
         BodyKind::surfaces(p.patches)
     } else {
-        BodyKind::Surfaces { faces: vec![r.surface] }
+        BodyKind::Surfaces {
+            faces: vec![r.surface],
+        }
     };
     let n = sides.len();
     doc.push_undo();
     let id = doc.add_body("Fill Surface", kind);
-    Ok(format!("Fill Surface #{id} ({n} sides, loop {} of {}){text}", which + 1, loops.len()))
+    Ok(format!(
+        "Fill Surface #{id} ({n} sides, loop {} of {}){text}",
+        which + 1,
+        loops.len()
+    ))
 }
 
 /// Sample scene with something to try each tool on: an inner corner, two panels with a gap and a
@@ -700,20 +811,39 @@ pub fn sample_scene() -> Vec<(String, BodyKind)> {
     add("Corner Wall 2", &sheet(o, z, x, v(0.0, 0.6, 0.0)));
     let panel = sheet(v(0.0, -2.0, 0.0), v(2.5, 0.0, 0.0), y, v(0.0, 0.0, 1.2));
     add("Panel A", &panel);
-    add("Panel B", &sheet(v(4.5, -2.0, 1.2), v(2.5, 0.0, 0.0), y, v(0.0, 0.0, 1.2)));
+    add(
+        "Panel B",
+        &sheet(v(4.5, -2.0, 1.2), v(2.5, 0.0, 0.0), y, v(0.0, 0.0, 1.2)),
+    );
     if let Some(curve) = panel.ok().and_then(|p| p.extract_iso_u(0.5).ok()) {
-        out.push(("Curve on Panel A".into(), BodyKind::Curve3D { curve, closed: false }));
+        out.push((
+            "Curve on Panel A".into(),
+            BodyKind::Curve3D {
+                curve,
+                closed: false,
+            },
+        ));
     }
     let corner = |k: u32| {
         let a = std::f64::consts::TAU * f64::from(k % 5) / 5.0;
-        v(3.5 + 1.8 * a.cos(), -5.0 + 1.8 * a.sin(), 0.5 + 0.4 * f64::from(k % 5 % 2))
+        v(
+            3.5 + 1.8 * a.cos(),
+            -5.0 + 1.8 * a.sin(),
+            0.5 + 0.4 * f64::from(k % 5 % 2),
+        )
     };
     for k in 0..5 {
         let (a, b) = (corner(k), corner(k + 1));
         let middle = (a + b) * 0.5 + v(0.0, 0.0, 0.5);
         let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         if let Ok(curve) = NurbsCurve::new(2, knots, &[a, middle, b], &[1.0; 3]) {
-            out.push((format!("Frame {}", k + 1), BodyKind::Curve3D { curve, closed: false }));
+            out.push((
+                format!("Frame {}", k + 1),
+                BodyKind::Curve3D {
+                    curve,
+                    closed: false,
+                },
+            ));
         }
     }
     out
@@ -733,7 +863,17 @@ mod tests {
     /// Flat rectangle from `o` spanned by `a` and `b`.
     fn flat(o: DVec3, a: DVec3, b: DVec3) -> NurbsSurface {
         let k = vec![0.0, 0.0, 1.0, 1.0];
-        NurbsSurface::new(1, 1, k.clone(), k, 2, 2, &[o, o + b, o + a, o + a + b], &[1.0; 4]).unwrap()
+        NurbsSurface::new(
+            1,
+            1,
+            k.clone(),
+            k,
+            2,
+            2,
+            &[o, o + b, o + a, o + a + b],
+            &[1.0; 4],
+        )
+        .unwrap()
     }
 
     fn polyline(a: DVec3, b: DVec3) -> NurbsCurve {
@@ -751,7 +891,13 @@ mod tests {
     }
 
     fn add_curve(doc: &mut StudioDoc, curve: NurbsCurve) -> u64 {
-        doc.add_body("Curve", BodyKind::Curve3D { curve, closed: false })
+        doc.add_body(
+            "Curve",
+            BodyKind::Curve3D {
+                curve,
+                closed: false,
+            },
+        )
     }
 
     fn command(doc: &mut StudioDoc, op: &str, ids: &[u64], rest: &str) -> Result<String, String> {
@@ -770,31 +916,59 @@ mod tests {
     /// Floor and wall meeting along the y axis.
     fn floor_and_wall(doc: &mut StudioDoc) -> [u64; 2] {
         let floor = add(doc, flat(DVec3::ZERO, v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0)));
-        [floor, add(doc, flat(DVec3::ZERO, v(0.0, 4.0, 0.0), v(0.0, 0.0, 4.0)))]
+        [
+            floor,
+            add(doc, flat(DVec3::ZERO, v(0.0, 4.0, 0.0), v(0.0, 0.0, 4.0))),
+        ]
     }
 
     fn graded(doc: &StudioDoc, ids: &[u64], target: Continuity) -> Vec<(String, bool)> {
-        let options = EvaluateOptions { target, ..Default::default() };
-        let e = evaluate(doc, ids, Measurement::Continuity, &options, LengthUnit::default()).unwrap();
+        let options = EvaluateOptions {
+            target,
+            ..Default::default()
+        };
+        let e = evaluate(
+            doc,
+            ids,
+            Measurement::Continuity,
+            &options,
+            LengthUnit::default(),
+        )
+        .unwrap();
         let good = crate::surface_evaluate::GOOD;
-        e.rows.into_iter().map(|r| (r.text, r.grade == Some(good))).collect()
+        e.rows
+            .into_iter()
+            .map(|r| (r.text, r.grade == Some(good)))
+            .collect()
     }
 
     #[test]
     fn surface_fillet_trims_both_sides_and_undoes() {
-        for (section, level) in [("linear", Continuity::G0), ("circular", Continuity::G1), ("g1", Continuity::G1), ("g2", Continuity::G2), ("g3", Continuity::G3)] {
+        for (section, level) in [
+            ("linear", Continuity::G0),
+            ("circular", Continuity::G1),
+            ("g1", Continuity::G1),
+            ("g2", Continuity::G2),
+            ("g3", Continuity::G3),
+        ] {
             let mut doc = empty();
             let ids = floor_and_wall(&mut doc);
             let rest = format!(r#","section":"{section}","r_start":0.5,"form":1.3"#);
             let msg = command(&mut doc, "surface_fillet", &ids, &rest).unwrap();
-            assert!(!msg.contains("WARNING") && !msg.contains("not trimmed"), "{msg}");
+            assert!(
+                !msg.contains("WARNING") && !msg.contains("not trimmed"),
+                "{msg}"
+            );
             for id in ids {
                 assert!(matches!(&faces(&doc, id)[..], [f] if !f.is_whole()));
             }
             let fillet = last(&doc);
             for id in ids {
                 let seams = graded(&doc, &[id, fillet], level);
-                assert!(!seams.is_empty() && seams.iter().all(|s| s.1), "{section}: {seams:?}");
+                assert!(
+                    !seams.is_empty() && seams.iter().all(|s| s.1),
+                    "{section}: {seams:?}"
+                );
             }
             doc.execute_command(r#"{"op":"undo"}"#).unwrap();
             assert_eq!(doc.bodies.len(), 2);
@@ -812,12 +986,19 @@ mod tests {
         let frame: Vec<u64> = (1..=5).map(|k| id(&format!("Frame {k}"))).collect();
         let mut ok = |op: &str, ids: &[u64], rest: &str| {
             let msg = command(&mut doc, op, ids, rest).unwrap();
-            assert!(!msg.contains("WARNING") && !msg.contains("not trimmed"), "{msg}");
+            assert!(
+                !msg.contains("WARNING") && !msg.contains("not trimmed"),
+                "{msg}"
+            );
             last(&doc)
         };
         let mut corner = Vec::new();
         for (i, j) in [(0, 1), (1, 2), (2, 0)] {
-            corner.push(ok("surface_fillet", &[walls[i], walls[j]], r#","r_start":0.5,"trim":false"#));
+            corner.push(ok(
+                "surface_fillet",
+                &[walls[i], walls[j]],
+                r#","r_start":0.5,"trim":false"#,
+            ));
         }
         corner.extend(walls);
         ok("corner_blend", &corner, r#","continuity":"G1""#);
@@ -851,17 +1032,35 @@ mod tests {
         );
         command(&mut doc, "surface_fillet", &[group], r#","r_start":0.5"#).unwrap();
         assert_eq!(doc.bodies.len(), 2);
-        let whole: Vec<bool> = faces(&doc, group).iter().map(TrimmedNurbsSurface::is_whole).collect();
+        let whole: Vec<bool> = faces(&doc, group)
+            .iter()
+            .map(TrimmedNurbsSurface::is_whole)
+            .collect();
         assert_eq!(whole, [false, false, true]);
     }
 
     #[test]
     fn freeform_blend_takes_the_facing_edges() {
         let mut doc = empty();
-        let a = add(&mut doc, flat(DVec3::ZERO, v(2.0, 0.0, 0.0), v(0.0, 3.0, 0.0)));
-        let b = add(&mut doc, flat(v(4.0, 0.0, 1.0), v(2.0, 0.0, 0.0), v(0.0, 3.0, 0.0)));
-        let msg = command(&mut doc, "freeform_blend", &[a, b], r#","cont_a":"G3","cont_b":"G1""#).unwrap();
-        assert!(msg.contains("U1") && msg.contains("U0") && !msg.contains("WARNING"), "{msg}");
+        let a = add(
+            &mut doc,
+            flat(DVec3::ZERO, v(2.0, 0.0, 0.0), v(0.0, 3.0, 0.0)),
+        );
+        let b = add(
+            &mut doc,
+            flat(v(4.0, 0.0, 1.0), v(2.0, 0.0, 0.0), v(0.0, 3.0, 0.0)),
+        );
+        let msg = command(
+            &mut doc,
+            "freeform_blend",
+            &[a, b],
+            r#","cont_a":"G3","cont_b":"G1""#,
+        )
+        .unwrap();
+        assert!(
+            msg.contains("U1") && msg.contains("U0") && !msg.contains("WARNING"),
+            "{msg}"
+        );
         let blend = last(&doc);
         assert!(graded(&doc, &[a, blend], Continuity::G3)[0].1);
         assert!(graded(&doc, &[b, blend], Continuity::G1)[0].1);
@@ -877,15 +1076,29 @@ mod tests {
     #[test]
     fn tube_offset_makes_rails_and_cuts_the_strip() {
         let mut doc = empty();
-        let s = add(&mut doc, flat(DVec3::ZERO, v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0)));
+        let s = add(
+            &mut doc,
+            flat(DVec3::ZERO, v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0)),
+        );
         let c = add_curve(&mut doc, polyline(v(2.0, 0.0, 0.0), v(2.0, 4.0, 0.0)));
-        let msg = command(&mut doc, "tube_offset", &[c, s], r#","radius":0.5,"trim":true,"keep_tube":true"#).unwrap();
-        assert!(msg.contains("2 rail(s)") && !msg.contains("WARNING"), "{msg}");
+        let msg = command(
+            &mut doc,
+            "tube_offset",
+            &[c, s],
+            r#","radius":0.5,"trim":true,"keep_tube":true"#,
+        )
+        .unwrap();
+        assert!(
+            msg.contains("2 rail(s)") && !msg.contains("WARNING"),
+            "{msg}"
+        );
         assert_eq!(doc.bodies.len(), 5);
         let pieces = faces(&doc, s);
         assert_eq!(pieces.len(), 2);
         let covers = |x: f64| {
-            pieces.iter().any(|f| EvalFace::from(f).contains(DVec2::new(x / 4.0, 0.5)))
+            pieces
+                .iter()
+                .any(|f| EvalFace::from(f).contains(DVec2::new(x / 4.0, 0.5)))
         };
         assert!(covers(1.0) && covers(3.0) && !covers(1.6) && !covers(2.4));
         // Without a curve there is nothing to follow.
@@ -896,8 +1109,12 @@ mod tests {
     fn corner_blend_sorts_the_surfaces_by_itself() {
         let mut doc = empty();
         let (x, y, z) = (v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0), v(0.0, 0.0, 4.0));
-        let walls = [flat(DVec3::ZERO, x, y), flat(DVec3::ZERO, y, z), flat(DVec3::ZERO, z, x)]
-            .map(|s| add(&mut doc, s));
+        let walls = [
+            flat(DVec3::ZERO, x, y),
+            flat(DVec3::ZERO, y, z),
+            flat(DVec3::ZERO, z, x),
+        ]
+        .map(|s| add(&mut doc, s));
         let mut fillets = Vec::new();
         for (i, j) in [(0, 1), (1, 2), (2, 0)] {
             let rest = r#","section":"circular","r_start":0.5,"trim":false"#;
@@ -905,7 +1122,14 @@ mod tests {
             fillets.push(last(&doc));
         }
         // Every order of the three surfaces gives the same corner.
-        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
             let mut ids = fillets.clone();
             ids.extend(order.map(|k| walls[k]));
             let msg = command(&mut doc, "corner_blend", &ids, r#","continuity":"G1""#).unwrap();
@@ -922,9 +1146,16 @@ mod tests {
     /// Four walls of a box without floor and lid.
     fn box_walls(doc: &mut StudioDoc) -> Vec<u64> {
         let z = v(0.0, 0.0, 2.0);
-        let c = [v(0.0, 0.0, 0.0), v(3.0, 0.0, 0.0), v(3.0, 3.0, 0.0), v(0.0, 3.0, 0.0)];
+        let c = [
+            v(0.0, 0.0, 0.0),
+            v(3.0, 0.0, 0.0),
+            v(3.0, 3.0, 0.0),
+            v(0.0, 3.0, 0.0),
+        ];
         // Out of order on purpose.
-        [0, 2, 1, 3].map(|i| add(doc, flat(c[i], c[(i + 1) % 4] - c[i], z))).to_vec()
+        [0, 2, 1, 3]
+            .map(|i| add(doc, flat(c[i], c[(i + 1) % 4] - c[i], z)))
+            .to_vec()
     }
 
     #[test]
@@ -935,14 +1166,20 @@ mod tests {
         for k in 0..2 {
             let rest = format!(r#","continuity":"G0","loop":{k}"#);
             let msg = command(&mut doc, "fill_surface", &walls, &rest).unwrap();
-            assert!(msg.contains("4 sides") && msg.contains("of 2)") && !msg.contains("WARNING"), "{msg}");
+            assert!(
+                msg.contains("4 sides") && msg.contains("of 2)") && !msg.contains("WARNING"),
+                "{msg}"
+            );
             let f = &faces(&doc, last(&doc))[0];
             let s = &f.surface;
             let (u, v) = (s.domain_u(), s.domain_v());
             heights.push(s.evaluate(0.5 * (u.0 + u.1), 0.5 * (v.0 + v.1)).point.z);
         }
         heights.sort_by(f64::total_cmp);
-        assert!(heights[0].abs() < 1e-6 && (heights[1] - 2.0).abs() < 1e-6, "{heights:?}");
+        assert!(
+            heights[0].abs() < 1e-6 && (heights[1] - 2.0).abs() < 1e-6,
+            "{heights:?}"
+        );
     }
 
     #[test]
@@ -954,8 +1191,9 @@ mod tests {
                 v(2.0 * a.cos(), 2.0 * a.sin(), 0.3 * f64::from(k % 2))
             })
             .collect();
-        let ids: Vec<u64> =
-            [3, 0, 2, 4, 1].map(|k| add_curve(&mut doc, polyline(p[k], p[(k + 1) % 5]))).to_vec();
+        let ids: Vec<u64> = [3, 0, 2, 4, 1]
+            .map(|k| add_curve(&mut doc, polyline(p[k], p[(k + 1) % 5])))
+            .to_vec();
         command(&mut doc, "fill_surface", &ids, "").unwrap();
         assert!(matches!(&faces(&doc, last(&doc))[..], [f] if !f.is_whole()));
         command(&mut doc, "fill_surface", &ids, r#","patches":true"#).unwrap();
@@ -968,37 +1206,73 @@ mod tests {
     fn only_the_kept_part_of_an_edge_is_used() {
         let mut doc = empty();
         let [floor, wall] = floor_and_wall(&mut doc);
-        command(&mut doc, "surface_fillet", &[floor, wall], r#","r_start":0.5"#).unwrap();
+        command(
+            &mut doc,
+            "surface_fillet",
+            &[floor, wall],
+            r#","r_start":0.5"#,
+        )
+        .unwrap();
         let fillet = last(&doc);
         let edges = edges(&faces(&doc, floor)[0]);
-        assert_eq!(edges.iter().map(|e| e.side).collect::<Vec<_>>(), [EdgeSide::U1, EdgeSide::V0, EdgeSide::V1]);
+        assert_eq!(
+            edges.iter().map(|e| e.side).collect::<Vec<_>>(),
+            [EdgeSide::U1, EdgeSide::V0, EdgeSide::V1]
+        );
         for e in &edges[1..] {
             assert!((e.from - 0.125).abs() < 1e-4 && e.to == 1.0, "{e:?}");
         }
         // Close the open end of the channel: floor, fillet, wall and two straight curves.
         let a = add_curve(&mut doc, polyline(v(4.0, 0.0, 0.0), v(4.0, 0.0, 4.0)));
         let b = add_curve(&mut doc, polyline(v(4.0, 0.0, 4.0), v(0.0, 0.0, 4.0)));
-        let msg =
-            command(&mut doc, "fill_surface", &[a, wall, floor, b, fillet], r#","continuity":"G0""#).unwrap();
+        let msg = command(
+            &mut doc,
+            "fill_surface",
+            &[a, wall, floor, b, fillet],
+            r#","continuity":"G0""#,
+        )
+        .unwrap();
         assert!(msg.contains("5 sides") && !msg.contains("WARNING"), "{msg}");
         let cap = &faces(&doc, last(&doc))[0];
-        assert!(EvalFace::from(cap).samples(4).iter().all(|p| EvalFace::from(cap).eval(*p).point.y.abs() < 1e-3));
+        assert!(
+            EvalFace::from(cap)
+                .samples(4)
+                .iter()
+                .all(|p| EvalFace::from(cap).eval(*p).point.y.abs() < 1e-3)
+        );
     }
 
     /// Number of lines and points drawn on top of the model.
     fn marks(app: &mut StudioApp) -> usize {
         let frame = app.build_viewport_frame(app.last_viewport_rect);
-        frame.dyn_lines.iter().map(|l| l.segments.len()).sum::<usize>()
-            + frame.dyn_points.iter().map(|p| p.points.len()).sum::<usize>()
+        frame
+            .dyn_lines
+            .iter()
+            .map(|l| l.segments.len())
+            .sum::<usize>()
+            + frame
+                .dyn_points
+                .iter()
+                .map(|p| p.points.len())
+                .sum::<usize>()
     }
 
     #[test]
     fn every_measurement_reports_and_draws() {
         let mut app = StudioApp::new_headless();
         app.doc = empty();
-        let floor = add(&mut app.doc, flat(DVec3::ZERO, v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0)));
-        let above = add(&mut app.doc, flat(v(0.0, 0.0, 0.25), v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0)));
-        let wall = add(&mut app.doc, flat(v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0), v(0.0, 0.0, 2.0)));
+        let floor = add(
+            &mut app.doc,
+            flat(DVec3::ZERO, v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0)),
+        );
+        let above = add(
+            &mut app.doc,
+            flat(v(0.0, 0.0, 0.25), v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0)),
+        );
+        let wall = add(
+            &mut app.doc,
+            flat(v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0), v(0.0, 0.0, 2.0)),
+        );
         let arch = NurbsCurve::new(
             2,
             vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
@@ -1020,8 +1294,16 @@ mod tests {
             app.eng.evaluate.result = None;
             let plain = marks(&mut app);
             app.run_evaluation(m);
-            let e = app.eng.evaluate.current(app.doc_rev).unwrap_or_else(|| panic!("{m:?}: {}", app.toast));
-            assert!(e.rows.iter().any(|r| r.text.contains(says)), "{m:?}: {:?}", e.rows);
+            let e = app
+                .eng
+                .evaluate
+                .current(app.doc_rev)
+                .unwrap_or_else(|| panic!("{m:?}: {}", app.toast));
+            assert!(
+                e.rows.iter().any(|r| r.text.contains(says)),
+                "{m:?}: {:?}",
+                e.rows
+            );
             assert!(marks(&mut app) > plain, "{m:?} draws nothing");
         }
         // Old marks go when the model changes.
@@ -1032,19 +1314,37 @@ mod tests {
     #[test]
     fn a_cylinder_gets_a_round_edge_and_stays_closed() {
         let mut doc = empty();
-        doc.execute_command(r#"{"op":"create_cylinder","r":2,"h":3}"#).unwrap();
+        doc.execute_command(r#"{"op":"create_cylinder","r":2,"h":3}"#)
+            .unwrap();
         let id = last(&doc);
-        let msg = command(&mut doc, "surface_fillet", &[id], r#","section":"circular","r_start":0.5"#).unwrap();
-        assert!(!msg.contains("WARNING") && !msg.contains("not trimmed"), "{msg}");
+        let msg = command(
+            &mut doc,
+            "surface_fillet",
+            &[id],
+            r#","section":"circular","r_start":0.5"#,
+        )
+        .unwrap();
+        assert!(
+            !msg.contains("WARNING") && !msg.contains("not trimmed"),
+            "{msg}"
+        );
         let fillet = last(&doc);
         command(&mut doc, "join_bodies", &[id, fillet], "").unwrap();
         assert_eq!(faces(&doc, id).len(), 4);
         // Both ends are trimmed by circles, one of them by that of the fillet.
-        let radii: Vec<f64> = faces(&doc, id).iter().filter(|f| !f.is_whole()).map(|f| {
-            let p = f.outer_loop.points_uv[0];
-            let p = f.surface.evaluate(p.x, p.y).point;
-            p.x.hypot(p.y)
-        }).collect();
-        assert!(radii.iter().any(|r| (r - 1.5).abs() < 1e-3) && radii.iter().any(|r| (r - 2.0).abs() < 1e-3), "{radii:?}");
+        let radii: Vec<f64> = faces(&doc, id)
+            .iter()
+            .filter(|f| !f.is_whole())
+            .map(|f| {
+                let p = f.outer_loop.points_uv[0];
+                let p = f.surface.evaluate(p.x, p.y).point;
+                p.x.hypot(p.y)
+            })
+            .collect();
+        assert!(
+            radii.iter().any(|r| (r - 1.5).abs() < 1e-3)
+                && radii.iter().any(|r| (r - 2.0).abs() < 1e-3),
+            "{radii:?}"
+        );
     }
 }

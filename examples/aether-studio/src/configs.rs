@@ -324,10 +324,7 @@ impl ConfigurationTableState {
 
     /// Generates a classic 3-variant parametric family (`Compact 0.75x`, `Default`, `Heavy-Duty 1.35x`)
     /// scaling numeric baseline `fx` parameters cleanly.
-    pub fn generate_three_size_family(
-        &mut self,
-        formulas: &FormulaSheetState,
-    ) -> String {
+    pub fn generate_three_size_family(&mut self, formulas: &FormulaSheetState) -> String {
         self.sync_next_id();
         self.capture_baseline_formulas(formulas);
 
@@ -452,10 +449,7 @@ impl ConfigurationTableState {
 
     /// Imports / updates Part Family configurations from a spreadsheet CSV file.
     pub fn import_csv(&mut self, csv_text: &str) -> Result<usize, String> {
-        let mut lines = csv_text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty());
+        let mut lines = csv_text.lines().map(str::trim).filter(|l| !l.is_empty());
         let Some(header_line) = lines.next() else {
             return Err("CSV file is empty".into());
         };
@@ -590,7 +584,9 @@ impl ConfigurationTableState {
             let path = out_dir.join(&fname);
 
             let file = match format {
-                BatchExportFormat::StepAp242 => doc.export_step(None).map(|(_, text)| text.into_bytes()),
+                BatchExportFormat::StepAp242 => {
+                    doc.export_step(None).map(|(_, text)| text.into_bytes())
+                }
                 BatchExportFormat::BinaryStl => doc.export_stl(None).map(|(_, bytes)| bytes),
             };
             // A variant without such geometry has no file.
@@ -619,7 +615,9 @@ pub fn compute_scene_total_volume(doc: &StudioDoc) -> f64 {
             continue;
         }
         let v = if b.cache.closed {
-            compute_mass_properties(&b.cache.positions, &b.cache.triangles, 1.0).volume.abs()
+            compute_mass_properties(&b.cache.positions, &b.cache.triangles, 1.0)
+                .volume
+                .abs()
         } else {
             0.0
         };

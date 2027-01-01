@@ -1,8 +1,7 @@
-
 use kernel_geom::ParametricSurface;
 use kernel_math::DVec3;
 
-use crate::differential::{ZebraConfig, analyze_surface_eval};
+use crate::differential::surfaces::{ZebraConfig, analyze_surface_eval};
 
 /// Vertex with exact analytical surface normal and Class-A curvature/Zebra diagnostics.
 #[derive(Debug, Clone, Copy)]
@@ -24,8 +23,7 @@ pub struct DiagnosticMesh {
     pub triangles: Vec<[u32; 3]>,
 }
 
-impl DiagnosticMesh {
-}
+impl DiagnosticMesh {}
 
 /// Parallel (`std::thread::scope`) structured tessellation of any `ParametricSurface`
 /// with exact analytical normals, curvatures, and Zebra diagnostics.

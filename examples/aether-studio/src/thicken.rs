@@ -1,7 +1,8 @@
 //! Gives surfaces a thickness: the two offset sides, and walls along the edges that are free.
 
 use kernel_geom::{
-    GeomError, NurbsSurface, ParametricSurface, TrimmedNurbsSurface, interpolate_surface_grid, offset_surface_nurbs,
+    GeomError, NurbsSurface, ParametricSurface, TrimmedNurbsSurface, interpolate_surface_grid,
+    offset_surface_nurbs,
 };
 use kernel_math::{DVec2, DVec3};
 
@@ -35,22 +36,33 @@ fn wall(edge: &FaceEdge, sides: [&NurbsSurface; 2]) -> Result<NurbsSurface, Geom
 }
 
 /// Puts half of the thickness on both sides of the faces of an object.
-pub fn thicken(faces: &[TrimmedNurbsSurface], thickness: f64) -> Result<Vec<TrimmedNurbsSurface>, GeomError> {
+pub fn thicken(
+    faces: &[TrimmedNurbsSurface],
+    thickness: f64,
+) -> Result<Vec<TrimmedNurbsSurface>, GeomError> {
     let tolerance = 1e-3 * thickness.abs();
     let edges: Vec<Vec<FaceEdge>> = faces.iter().map(|f| face_edges(f, tolerance)).collect();
     let mut out = Vec::new();
     for (i, f) in faces.iter().enumerate() {
         let side = |d: f64| -> Result<TrimmedNurbsSurface, GeomError> {
-            Ok(TrimmedNurbsSurface { surface: offset_surface_nurbs(&f.surface, d, tolerance, None)?.surface, ..f.clone() })
+            Ok(TrimmedNurbsSurface {
+                surface: offset_surface_nurbs(&f.surface, d, tolerance, None)?.surface,
+                ..f.clone()
+            })
         };
         let (over, under) = (side(0.5 * thickness)?, side(-0.5 * thickness)?);
         for (k, edge) in edges[i].iter().enumerate() {
-            let free = edges
-                .iter()
-                .enumerate()
-                .all(|(j, others)| others.iter().enumerate().all(|(l, o)| (i, k) == (j, l) || !edge.meets(o, tolerance)));
+            let free = edges.iter().enumerate().all(|(j, others)| {
+                others
+                    .iter()
+                    .enumerate()
+                    .all(|(l, o)| (i, k) == (j, l) || !edge.meets(o, tolerance))
+            });
             if free {
-                out.push(TrimmedNurbsSurface::untrimmed(wall(edge, [&over.surface, &under.surface])?));
+                out.push(TrimmedNurbsSurface::untrimmed(wall(
+                    edge,
+                    [&over.surface, &under.surface],
+                )?));
             }
         }
         out.push(over);

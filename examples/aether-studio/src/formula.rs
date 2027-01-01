@@ -130,9 +130,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, FormulaError> {
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
                 tokens.push(Token::Ident(input[start..i].to_string()));
@@ -407,14 +405,18 @@ fn eval_ast(expr: &Expr, vars: &HashMap<String, f64>) -> Result<f64, FormulaErro
                 "asin" => {
                     check_arity(1)?;
                     if !(-1.0..=1.0).contains(&vals[0]) {
-                        return Err(FormulaError::DomainError("asin argument out of [-1, 1]".into()));
+                        return Err(FormulaError::DomainError(
+                            "asin argument out of [-1, 1]".into(),
+                        ));
                     }
                     vals[0].asin()
                 }
                 "acos" => {
                     check_arity(1)?;
                     if !(-1.0..=1.0).contains(&vals[0]) {
-                        return Err(FormulaError::DomainError("acos argument out of [-1, 1]".into()));
+                        return Err(FormulaError::DomainError(
+                            "acos argument out of [-1, 1]".into(),
+                        ));
                     }
                     vals[0].acos()
                 }
@@ -467,7 +469,9 @@ fn eval_ast(expr: &Expr, vars: &HashMap<String, f64>) -> Result<f64, FormulaErro
                 "log10" => {
                     check_arity(1)?;
                     if vals[0] <= 0.0 {
-                        return Err(FormulaError::DomainError("log10 argument must be > 0".into()));
+                        return Err(FormulaError::DomainError(
+                            "log10 argument must be > 0".into(),
+                        ));
                     }
                     vals[0].log10()
                 }
@@ -506,7 +510,9 @@ fn eval_ast(expr: &Expr, vars: &HashMap<String, f64>) -> Result<f64, FormulaErro
         }
     };
     if !val.is_finite() {
-        return Err(FormulaError::DomainError("non-finite formula result".into()));
+        return Err(FormulaError::DomainError(
+            "non-finite formula result".into(),
+        ));
     }
     Ok(val)
 }
@@ -626,7 +632,6 @@ impl ParamSheet {
 
         Ok(resolved)
     }
-
 }
 
 #[cfg(test)]
@@ -664,7 +669,10 @@ mod tests {
         assert!((vals["total_h"] - (expected_flange + expected_rib)).abs() < 1e-11);
 
         // Cycle detection
-        sheet.set_formula("a", "b + 1").set_formula("b", "c * 2").set_formula("c", "a - 3");
+        sheet
+            .set_formula("a", "b + 1")
+            .set_formula("b", "c * 2")
+            .set_formula("c", "a - 3");
         let err = sheet.evaluate_all().unwrap_err();
         assert!(matches!(err, FormulaError::CyclicDependency(_)));
     }

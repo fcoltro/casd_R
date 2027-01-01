@@ -19,7 +19,12 @@ fn v(x: f64, y: f64, z: f64) -> DVec3 {
 }
 
 fn frame(origin: DVec3) -> Axis3 {
-    Axis3 { origin, x_axis: DVec3::X, y_axis: DVec3::Y, z_axis: DVec3::Z }
+    Axis3 {
+        origin,
+        x_axis: DVec3::X,
+        y_axis: DVec3::Y,
+        z_axis: DVec3::Z,
+    }
 }
 
 fn circle_uv(c: (f64, f64), r: (f64, f64), n: usize) -> Vec<DVec2> {
@@ -48,11 +53,14 @@ fn wavy() -> NurbsSurface {
 
 fn trimmed_wavy() -> TrimmedNurbsSurface {
     let outer = circle_uv((0.5, 1.5), (1.4, 1.45), 180);
-    let holes = [circle_uv((0.0, 1.4), (0.3, 0.3), 72), vec![
-        DVec2::new(1.0, 1.0),
-        DVec2::new(1.3, 1.0),
-        DVec2::new(1.3, 1.7),
-    ]];
+    let holes = [
+        circle_uv((0.0, 1.4), (0.3, 0.3), 72),
+        vec![
+            DVec2::new(1.0, 1.0),
+            DVec2::new(1.3, 1.0),
+            DVec2::new(1.3, 1.7),
+        ],
+    ];
     let outer = TrimLoop2D::new(outer, true).unwrap();
     let holes = holes.map(|h| TrimLoop2D::new(h, false).unwrap()).to_vec();
     TrimmedNurbsSurface::with_trim_loops(wavy(), outer, holes).unwrap()
@@ -71,7 +79,10 @@ fn apart(a: &[DVec4], b: &[DVec4]) -> f64 {
 
 #[track_caller]
 fn same_surface(a: &NurbsSurface, b: &NurbsSurface) {
-    assert_eq!((a.deg_u(), a.deg_v(), a.nu(), a.nv()), (b.deg_u(), b.deg_v(), b.nu(), b.nv()));
+    assert_eq!(
+        (a.deg_u(), a.deg_v(), a.nu(), a.nv()),
+        (b.deg_u(), b.deg_v(), b.nu(), b.nv())
+    );
     assert_eq!((a.knots_u(), a.knots_v()), (b.knots_u(), b.knots_v()));
     // Points are stored divided by their weight, which rounds the last digit.
     assert!(apart(a.control_points_hom(), b.control_points_hom()) < 1e-14);
@@ -109,12 +120,23 @@ fn same_trim(a: &TrimmedNurbsSurface, b: &TrimmedNurbsSurface, tol: f64) {
 #[test]
 fn iges_round_trip_is_exact() {
     let (s, t, c) = (wavy(), trimmed_wavy(), arc());
-    let model = NurbsModelRef { surfaces: &[&s], trimmed: &[&t], curves: &[&c] };
+    let model = NurbsModelRef {
+        surfaces: &[&s],
+        trimmed: &[&t],
+        curves: &[&c],
+    };
     let text = export_nurbs_model_iges("Kotflügel, links; 1", &model);
     assert!(text.lines().all(|l| l.len() == 80 && l.is_ascii()));
     let r = import_iges_file(&text).unwrap();
-    assert!(r.warnings.is_empty() && r.skipped.is_empty(), "{:?}", r.warnings);
-    assert_eq!((r.surfaces.len(), r.trimmed.len(), r.curves.len()), (1, 1, 1));
+    assert!(
+        r.warnings.is_empty() && r.skipped.is_empty(),
+        "{:?}",
+        r.warnings
+    );
+    assert_eq!(
+        (r.surfaces.len(), r.trimmed.len(), r.curves.len()),
+        (1, 1, 1)
+    );
     same_surface(&r.surfaces[0], &s);
     same_surface(&r.trimmed[0].surface, &t.surface);
     same_curve(&r.curves[0], &c);
@@ -125,18 +147,32 @@ fn iges_round_trip_is_exact() {
 /// the parameters of every entity by directory pointer.
 fn read_strictly(text: &str) -> HashMap<usize, (usize, String, Vec<f64>)> {
     let section = |c: char| -> Vec<&str> {
-        let lines: Vec<&str> = text.lines().filter(|l| l.as_bytes()[72] as char == c).collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.as_bytes()[72] as char == c)
+            .collect();
         for (i, l) in lines.iter().enumerate() {
             assert_eq!(l[73..80].trim().parse(), Ok(i + 1));
         }
         lines
     };
     let order: String = text.lines().map(|l| l.as_bytes()[72] as char).collect();
-    assert_eq!(order.trim_start_matches('S').trim_start_matches('G').trim_start_matches('D').trim_start_matches('P'), "T");
+    assert_eq!(
+        order
+            .trim_start_matches('S')
+            .trim_start_matches('G')
+            .trim_start_matches('D')
+            .trim_start_matches('P'),
+        "T"
+    );
     let (d, p) = (section('D'), section('P'));
     let term = section('T')[0];
     let counts = [section('S').len(), section('G').len(), d.len(), p.len()];
-    let expect: String = "SGDP".chars().zip(counts).map(|(c, n)| format!("{c}{n:>7}")).collect();
+    let expect: String = "SGDP"
+        .chars()
+        .zip(counts)
+        .map(|(c, n)| format!("{c}{n:>7}"))
+        .collect();
     assert_eq!(term[..32], expect);
     let mut out = HashMap::new();
     let mut next = 1;
@@ -145,7 +181,11 @@ fn read_strictly(text: &str) -> HashMap<usize, (usize, String, Vec<f64>)> {
         assert_eq!((f(0, 0), f(0, 1)), (f(1, 0), next));
         let cards = &p[next - 1..next - 1 + f(1, 3)];
         next += f(1, 3);
-        assert!(cards.iter().all(|c| c[65..72].trim().parse() == Ok(2 * i + 1)));
+        assert!(
+            cards
+                .iter()
+                .all(|c| c[65..72].trim().parse() == Ok(2 * i + 1))
+        );
         let data: String = cards.iter().map(|c| c[..64].trim_end()).collect();
         let data = data.strip_suffix(';').unwrap();
         let data: Vec<f64> = data.split(',').map(|t| t.parse().unwrap()).collect();
@@ -159,16 +199,29 @@ fn read_strictly(text: &str) -> HashMap<usize, (usize, String, Vec<f64>)> {
 #[test]
 fn iges_trim_curves_lie_on_the_surface() {
     let t = trimmed_wavy();
-    let model = NurbsModelRef { trimmed: &[&t], ..NurbsModelRef::default() };
+    let model = NurbsModelRef {
+        trimmed: &[&t],
+        ..NurbsModelRef::default()
+    };
     let e = read_strictly(&export_nurbs_model_iges("part", &model));
     let face = e.values().find(|e| e.0 == 144).unwrap();
-    assert_eq!((face.1.as_str(), face.2[2], face.2[3]), ("00000000", 1.0, 2.0));
+    assert_eq!(
+        (face.1.as_str(), face.2[2], face.2[3]),
+        ("00000000", 1.0, 2.0)
+    );
     let curve = |id: f64| {
         let d = &e[&(id as usize)].2;
         let (n, deg) = (d[1] as usize + 1, d[2] as usize);
         let (k, w) = (7 + n + deg + 1, 7 + n + deg + 1 + n);
-        assert_eq!(d.len(), w + 3 * n + 5, "parameter count of a type 126 entity");
-        let pts: Vec<DVec3> = d[w..w + 3 * n].chunks(3).map(|c| v(c[0], c[1], c[2])).collect();
+        assert_eq!(
+            d.len(),
+            w + 3 * n + 5,
+            "parameter count of a type 126 entity"
+        );
+        let pts: Vec<DVec3> = d[w..w + 3 * n]
+            .chunks(3)
+            .map(|c| v(c[0], c[1], c[2]))
+            .collect();
         NurbsCurve::new(deg, d[7..k].to_vec(), &pts, &d[k..w]).unwrap()
     };
     for &l in &face.2[4..] {
@@ -189,12 +242,22 @@ fn iges_trim_curves_lie_on_the_surface() {
 
 /// Checks that every reference resolves and returns the records by id.
 fn step_records(text: &str) -> HashMap<usize, String> {
-    let data = text.split("DATA;").nth(1).unwrap().split("ENDSEC;").next().unwrap();
+    let data = text
+        .split("DATA;")
+        .nth(1)
+        .unwrap()
+        .split("ENDSEC;")
+        .next()
+        .unwrap();
     let record = |l: &str| {
         let (id, body) = l.trim().trim_end_matches(';').split_once('=').unwrap();
         (id.trim()[1..].parse().unwrap(), body.trim().to_string())
     };
-    let all: HashMap<usize, String> = data.lines().filter(|l| !l.trim().is_empty()).map(record).collect();
+    let all: HashMap<usize, String> = data
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(record)
+        .collect();
     for body in all.values() {
         assert_eq!(body.matches('(').count(), body.matches(')').count());
         for r in body.split('#').skip(1) {
@@ -208,16 +271,42 @@ fn step_records(text: &str) -> HashMap<usize, String> {
 #[test]
 fn step_round_trip_is_exact() {
     let (s, t, c) = (wavy(), trimmed_wavy(), arc());
-    let model = NurbsModelRef { surfaces: &[&s], trimmed: &[&t], curves: &[&c] };
+    let model = NurbsModelRef {
+        surfaces: &[&s],
+        trimmed: &[&t],
+        curves: &[&c],
+    };
     let text = export_nurbs_model_step("it's a \\ part", &model);
     let records = step_records(&text);
-    let count = |n: &str| records.values().filter(|r| r.starts_with(&format!("{n}("))).count();
-    assert_eq!((count("ADVANCED_FACE"), count("FACE_OUTER_BOUND"), count("FACE_BOUND")), (1, 1, 2));
+    let count = |n: &str| {
+        records
+            .values()
+            .filter(|r| r.starts_with(&format!("{n}(")))
+            .count()
+    };
+    assert_eq!(
+        (
+            count("ADVANCED_FACE"),
+            count("FACE_OUTER_BOUND"),
+            count("FACE_BOUND")
+        ),
+        (1, 1, 2)
+    );
     // The ring and the round hole are one edge each, the triangle is three.
-    assert_eq!((count("EDGE_CURVE"), count("PCURVE"), count("VERTEX_POINT")), (5, 5, 5));
+    assert_eq!(
+        (count("EDGE_CURVE"), count("PCURVE"), count("VERTEX_POINT")),
+        (5, 5, 5)
+    );
     let r = import_step_nurbs(&text).unwrap();
-    assert!(r.warnings.is_empty() && r.skipped_faces.is_empty(), "{:?}", r.warnings);
-    assert_eq!((r.surfaces.len(), r.bodies.len(), r.curves.len()), (1, 1, 1));
+    assert!(
+        r.warnings.is_empty() && r.skipped_faces.is_empty(),
+        "{:?}",
+        r.warnings
+    );
+    assert_eq!(
+        (r.surfaces.len(), r.bodies.len(), r.curves.len()),
+        (1, 1, 1)
+    );
     assert_eq!((r.unit_name.as_str(), r.length_scale_to_mm), ("mm", 1.0));
     same_surface(&r.surfaces[0], &s);
     same_surface(&r.bodies[0][0].surface, &t.surface);
@@ -234,17 +323,26 @@ fn closed_surfaces_with_natural_edges_round_trip() {
     ];
     for s in shapes {
         let t = TrimmedNurbsSurface::untrimmed(s);
-        let model = NurbsModelRef { trimmed: &[&t], ..NurbsModelRef::default() };
+        let model = NurbsModelRef {
+            trimmed: &[&t],
+            ..NurbsModelRef::default()
+        };
         let iges = import_iges_file(&export_nurbs_model_iges("closed", &model)).unwrap();
         let text = export_nurbs_model_step("closed", &model);
         let step = import_step_nurbs(&text).unwrap();
-        assert!(iges.warnings.is_empty() && step.warnings.is_empty(), "{:?}", step.warnings);
+        assert!(
+            iges.warnings.is_empty() && step.warnings.is_empty(),
+            "{:?}",
+            step.warnings
+        );
         for back in [&iges.trimmed[0], &step.bodies[0][0]] {
             same_surface(&back.surface, &t.surface);
             same_trim(&t, back, 1e-12);
         }
         // The same file without its curves on the surface: the trim must follow from 3D alone.
-        let blind = text.replace("SURFACE_CURVE('', #", "SURFACE_CURVE('blind', #").replace("PCURVE('', #", "PCURVE('', $, #");
+        let blind = text
+            .replace("SURFACE_CURVE('', #", "SURFACE_CURVE('blind', #")
+            .replace("PCURVE('', #", "PCURVE('', $, #");
         let step = import_step_nurbs(&blind).unwrap();
         assert!(step.warnings.is_empty(), "{:?}", step.warnings);
         same_trim(&t, &step.bodies[0][0], 1e-6);
@@ -254,7 +352,10 @@ fn closed_surfaces_with_natural_edges_round_trip() {
 #[test]
 fn trims_without_surface_curves_are_projected() {
     let t = trimmed_wavy();
-    let model = NurbsModelRef { trimmed: &[&t], ..NurbsModelRef::default() };
+    let model = NurbsModelRef {
+        trimmed: &[&t],
+        ..NurbsModelRef::default()
+    };
     let step = export_nurbs_model_step("p", &model).replace("PCURVE('', #", "PCURVE('', $, #");
     let r = import_step_nurbs(&step).unwrap();
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
@@ -271,15 +372,40 @@ fn iges_file(global: &str, entities: &[(usize, usize, usize, &str, &str)]) -> St
         let (start, pointer) = (np + 1, nd + 1);
         for c in &cards {
             np += 1;
-            p += &format!("{:<64}{pointer:>8}P{np:>7}\n", std::str::from_utf8(c).unwrap());
+            p += &format!(
+                "{:<64}{pointer:>8}P{np:>7}\n",
+                std::str::from_utf8(c).unwrap()
+            );
         }
-        d += &format!("{kind:>8}{start:>8}{:>8}{:>8}{:>8}{:>8}{tf:>8}{:>8}{status:>8}D{:>7}\n", 0, 0, 0, 0, 0, nd + 1);
-        d += &format!("{kind:>8}{:>8}{:>8}{:>8}{form:>8}{:>32}D{:>7}\n", 0, 0, cards.len(), "", nd + 2);
+        d += &format!(
+            "{kind:>8}{start:>8}{:>8}{:>8}{:>8}{:>8}{tf:>8}{:>8}{status:>8}D{:>7}\n",
+            0,
+            0,
+            0,
+            0,
+            0,
+            nd + 1
+        );
+        d += &format!(
+            "{kind:>8}{:>8}{:>8}{:>8}{form:>8}{:>32}D{:>7}\n",
+            0,
+            0,
+            cards.len(),
+            "",
+            nd + 2
+        );
         nd += 2;
     }
-    let g: String = global.as_bytes().chunks(72).enumerate()
-        .map(|(i, c)| format!("{:<72}G{:>7}\n", std::str::from_utf8(c).unwrap(), i + 1)).collect();
-    format!("{:<72}S{:>7}\n{g}{d}{p}{:<72}T{:>7}\n", "made by hand", 1, "", 1)
+    let g: String = global
+        .as_bytes()
+        .chunks(72)
+        .enumerate()
+        .map(|(i, c)| format!("{:<72}G{:>7}\n", std::str::from_utf8(c).unwrap(), i + 1))
+        .collect();
+    format!(
+        "{:<72}S{:>7}\n{g}{d}{p}{:<72}T{:>7}\n",
+        "made by hand", 1, "", 1
+    )
 }
 
 const MM: &str = ",,4Hpart,8Hpart.igs,3Hsys,3Hpre,32,38,6,308,15,4Hpart,1.,2,2HMM,1,.1,,,,,,11,0;";
@@ -314,18 +440,26 @@ fn iges_from_other_systems_is_read() {
     entities[6].4 = "102/4/11/5/7/9#";
     let r = import_iges_file(&iges_file(global, &entities)).unwrap();
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-    assert_eq!((r.trimmed.len(), r.surfaces.len(), r.curves.len()), (1, 0, 1));
+    assert_eq!(
+        (r.trimmed.len(), r.surfaces.len(), r.curves.len()),
+        (1, 0, 1)
+    );
     assert_eq!(r.skipped.get(&116), Some(&1));
     let t = &r.trimmed[0];
     let p = t.surface.evaluate(4.0, 2.0).point;
     assert!((p - v(14.0, 2.0, 5.0) * 25.4).length() < 1e-9, "{p:?}");
     let area = 1.5 + PI * 0.125;
-    assert!((t.outer_loop.signed_area() - area).abs() < 1e-5, "{}", t.outer_loop.signed_area());
+    assert!(
+        (t.outer_loop.signed_area() - area).abs() < 1e-5,
+        "{}",
+        t.outer_loop.signed_area()
+    );
     assert!(t.contains_uv(2.4, 1.0) && !t.contains_uv(2.6, 1.0) && !t.contains_uv(0.4, 1.0));
     assert!((r.curves[0].evaluate(1.0).point - v(25.4, 0.0, 0.0)).length() < 1e-12);
 }
 
-const SQUARE: &str = "128,1,1,1,1,0,0,1,0,0,0,0,4,4,0,0,2,2,1,1,1,1,0,0,0,4,0,0,0,2,0,4,2,0,0,4,0,2;";
+const SQUARE: &str =
+    "128,1,1,1,1,0,0,1,0,0,0,0,4,4,0,0,2,2,1,1,1,1,0,0,0,4,0,0,0,2,0,4,2,0,0,4,0,2;";
 
 #[test]
 fn iges_keeps_going_past_bad_entities() {
@@ -351,10 +485,24 @@ fn iges_keeps_going_past_bad_entities() {
         (142, 0, 0, "00010000", "142,0,1,3,0,1;"),
         (144, 0, 0, "00000000", "144,1,1,0,5;"),
         (126, 0, 0, "00000000", "126,999999999,3,0,0,0,0,1.;"),
-        (126, 0, 0, "00000000", "126,1,1,0,0,1,0,0,0,1,1,1,1,0,0,0,8,0,0,.25,.5,0,0,1;"),
+        (
+            126,
+            0,
+            0,
+            "00000000",
+            "126,1,1,0,0,1,0,0,0,1,1,1,1,0,0,0,8,0,0,.25,.5,0,0,1;",
+        ),
     ])
     .unwrap();
-    assert_eq!((r.trimmed.len(), r.surfaces.len(), r.curves.len(), r.warnings.len()), (0, 1, 1, 2));
+    assert_eq!(
+        (
+            r.trimmed.len(),
+            r.surfaces.len(),
+            r.curves.len(),
+            r.warnings.len()
+        ),
+        (0, 1, 1, 2)
+    );
     // The last curve uses only a part of its knots.
     let c = &r.curves[0];
     assert!((c.domain().0 - 0.25).abs() < 1e-15 && (c.evaluate(0.5).point.x - 4.0).abs() < 1e-12);
@@ -411,7 +559,10 @@ fn step_faces_from_other_systems_are_read() {
         );
         let r = import_step_nurbs(&step_file(METRE, &format!("{QUARTER}{more}"))).unwrap();
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-        assert_eq!((r.bodies.len(), r.surfaces.len(), r.curves.len()), (1, 0, 0));
+        assert_eq!(
+            (r.bodies.len(), r.surfaces.len(), r.curves.len()),
+            (1, 0, 0)
+        );
         r.bodies[0][0].clone()
     };
     // The face starts at a third of the height of its surface. Metres become millimetres.
@@ -456,7 +607,12 @@ fn step_planes_circles_and_assemblies_are_read() {
     let r = import_step_nurbs(&step_file(MILLI, data)).unwrap();
     assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
     assert_eq!(r.bodies.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
-    for (t, far) in r.bodies.iter().flatten().zip([v(110.0, 6.0, 0.0), v(110.0, 0.0, -6.0)]) {
+    for (t, far) in r
+        .bodies
+        .iter()
+        .flatten()
+        .zip([v(110.0, 6.0, 0.0), v(110.0, 0.0, -6.0)])
+    {
         assert!((t.outer_loop.signed_area() - 60.0).abs() < 1e-9);
         assert_eq!(t.inner_loops.len(), 1);
         assert!((t.inner_loops[0].signed_area() + 4.0 * PI).abs() < 2e-2);
@@ -470,9 +626,16 @@ fn step_free_geometry_is_separated_from_trim_curves() {
     let (s, c) = (wavy(), arc());
     let t = trimmed_wavy();
     let (pair, curves) = ([&s, &s], [&c, &c, &c]);
-    let model = NurbsModelRef { surfaces: &pair, trimmed: &[&t], curves: &curves };
+    let model = NurbsModelRef {
+        surfaces: &pair,
+        trimmed: &[&t],
+        curves: &curves,
+    };
     let r = import_step_nurbs(&export_nurbs_model_step("m", &model)).unwrap();
-    assert_eq!((r.surfaces.len(), r.bodies.len(), r.curves.len()), (2, 1, 3));
+    assert_eq!(
+        (r.surfaces.len(), r.bodies.len(), r.curves.len()),
+        (2, 1, 3)
+    );
     // Plain forms, and a curve whose only user is a layer.
     let data = "
 #1=CARTESIAN_POINT('',(0.,0.,0.)); #2=CARTESIAN_POINT('',(1.,0.,0.)); #3=CARTESIAN_POINT('',(1.,1.,0.));

@@ -1,11 +1,13 @@
 //! The panels of the workbenches, and the windows for formulas and design variants.
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+};
 
 use crate::app::StudioApp;
 use crate::theme::{
-    ACCENT, GREEN, ORANGE, RED, StudioTheme, TEAL, accent_button,
-    card_header_band, hairline, section_header, soft_button, toggle_button,
+    ACCENT, GREEN, ORANGE, RED, StudioTheme, TEAL, accent_button, card_header_band, hairline,
+    section_header, soft_button, toggle_button,
 };
 use crate::workbenches::{ActiveWorkbench, FormulaRow, turbo_rgba};
 
@@ -35,11 +37,23 @@ impl StudioApp {
 
         section_header(ui, "Physical Mass, Distance & Section", None);
         ui.horizontal(|ui| {
-            ui.add(egui::DragValue::new(&mut self.eng.inspect.density).range(0.1..=25.0).speed(0.05).prefix("ρ: "));
+            ui.add(
+                egui::DragValue::new(&mut self.eng.inspect.density)
+                    .range(0.1..=25.0)
+                    .speed(0.05)
+                    .prefix("ρ: "),
+            );
             ui.checkbox(&mut self.eng.inspect.show_principal_axes, "3D Axes");
         });
         ui.columns(2, |c| {
-            if accent_button(&mut c[0], "Mass & Inertia", GREEN, StudioTheme::contrast_ink(GREEN)).clicked() {
+            if accent_button(
+                &mut c[0],
+                "Mass & Inertia",
+                GREEN,
+                StudioTheme::contrast_ink(GREEN),
+            )
+            .clicked()
+            {
                 if let Some(id) = target_id
                     && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
                 {
@@ -52,8 +66,16 @@ impl StudioApp {
             if soft_button(&mut c[1], "Measure 2 Bodies", TEAL).clicked() {
                 if self.selected_ids.len() >= 2
                     && let (Some(a), Some(b)) = (
-                        self.doc.bodies.iter().find(|x| x.id == self.selected_ids[0]).cloned(),
-                        self.doc.bodies.iter().find(|x| x.id == self.selected_ids[1]).cloned(),
+                        self.doc
+                            .bodies
+                            .iter()
+                            .find(|x| x.id == self.selected_ids[0])
+                            .cloned(),
+                        self.doc
+                            .bodies
+                            .iter()
+                            .find(|x| x.id == self.selected_ids[1])
+                            .cloned(),
                     )
                 {
                     match self.eng.inspect.measure_between(&a, &b) {
@@ -66,7 +88,11 @@ impl StudioApp {
             }
         });
         ui.horizontal(|ui| {
-            ui.add(egui::DragValue::new(&mut self.eng.inspect.section_z).speed(0.1).prefix("Section Z: "));
+            ui.add(
+                egui::DragValue::new(&mut self.eng.inspect.section_z)
+                    .speed(0.1)
+                    .prefix("Section Z: "),
+            );
             if ui.button("Slice Area").clicked()
                 && let Some(id) = target_id
                 && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
@@ -78,9 +104,31 @@ impl StudioApp {
 
         if let Some(mp) = &self.eng.inspect.mass_props {
             theme.metric_frame().show(ui, |ui| {
-                ui.label(RichText::new(format!("Vol: {:.4} · Mass: {:.3} · Area: {:.3}", mp.volume, mp.mass, mp.surface_area)).monospace().size(9.5));
-                ui.label(RichText::new(format!("CoM: ({:.3}, {:.3}, {:.3})", mp.centroid.x, mp.centroid.y, mp.centroid.z)).monospace().size(9.5));
-                ui.label(RichText::new(format!("I_p: [{:.2}, {:.2}, {:.2}]", mp.principal_moments[0], mp.principal_moments[1], mp.principal_moments[2])).monospace().size(9.5).color(theme.readable_accent(TEAL)));
+                ui.label(
+                    RichText::new(format!(
+                        "Vol: {:.4} · Mass: {:.3} · Area: {:.3}",
+                        mp.volume, mp.mass, mp.surface_area
+                    ))
+                    .monospace()
+                    .size(9.5),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "CoM: ({:.3}, {:.3}, {:.3})",
+                        mp.centroid.x, mp.centroid.y, mp.centroid.z
+                    ))
+                    .monospace()
+                    .size(9.5),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "I_p: [{:.2}, {:.2}, {:.2}]",
+                        mp.principal_moments[0], mp.principal_moments[1], mp.principal_moments[2]
+                    ))
+                    .monospace()
+                    .size(9.5)
+                    .color(theme.readable_accent(TEAL)),
+                );
             });
         }
 
@@ -102,8 +150,18 @@ impl StudioApp {
         hairline(ui, theme);
         section_header(ui, "Mesh QEM Decimation, Remesh & Repair", None);
         ui.columns(2, |c| {
-            c[0].add(egui::DragValue::new(&mut self.eng.inspect.qem_keep_ratio).range(0.10..=0.90).speed(0.05).prefix("QEM: "));
-            c[1].add(egui::DragValue::new(&mut self.eng.inspect.remesh_target_edge).range(0.2..=3.0).speed(0.05).prefix("Edge: "));
+            c[0].add(
+                egui::DragValue::new(&mut self.eng.inspect.qem_keep_ratio)
+                    .range(0.10..=0.90)
+                    .speed(0.05)
+                    .prefix("QEM: "),
+            );
+            c[1].add(
+                egui::DragValue::new(&mut self.eng.inspect.remesh_target_edge)
+                    .range(0.2..=3.0)
+                    .speed(0.05)
+                    .prefix("Edge: "),
+            );
         });
         ui.columns(3, |c| {
             if c[0].button("Inspect").clicked()
@@ -152,7 +210,11 @@ impl StudioApp {
         self.show_class_a_seam_diagnostics_card(ui, theme);
 
         theme.metric_frame().show(ui, |ui| {
-            ui.label(RichText::new(&self.eng.inspect.last_summary).size(10.0).color(theme.muted));
+            ui.label(
+                RichText::new(&self.eng.inspect.last_summary)
+                    .size(10.0)
+                    .color(theme.muted),
+            );
         });
     }
 
@@ -444,7 +506,14 @@ impl StudioApp {
             let new_id = self.eng.configs.add_configuration(name, pn, true);
             self.activate_configuration(new_id);
         } else if let Some(did) = duplicate_id {
-            if let Some(src) = self.eng.configs.configs.iter().find(|c| c.id == did).cloned() {
+            if let Some(src) = self
+                .eng
+                .configs
+                .configs
+                .iter()
+                .find(|c| c.id == did)
+                .cloned()
+            {
                 let nid = self.eng.configs.add_configuration(
                     format!("{} Copy", src.name),
                     format!("{}-2", src.part_number),
@@ -509,19 +578,32 @@ impl StudioApp {
                     if info.is_draft {
                         let d = info.draft_min_deg;
                         for (col, lbl) in [
-                            (Color32::from_rgb(46, 209, 117), format!("≥ +{d:.1}°  Positive Draft")),
-                            (Color32::from_rgb(245, 189, 41), format!("±{d:.1}°    Vertical / Risk")),
-                            (Color32::from_rgb(235, 61, 66), format!("≤ −{d:.1}°  Undercut")),
+                            (
+                                Color32::from_rgb(46, 209, 117),
+                                format!("≥ +{d:.1}°  Positive Draft"),
+                            ),
+                            (
+                                Color32::from_rgb(245, 189, 41),
+                                format!("±{d:.1}°    Vertical / Risk"),
+                            ),
+                            (
+                                Color32::from_rgb(235, 61, 66),
+                                format!("≤ −{d:.1}°  Undercut"),
+                            ),
                         ] {
                             ui.horizontal(|ui| {
-                                let (sw, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                let (sw, _) =
+                                    ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                                 ui.painter().rect_filled(sw, CornerRadius::same(2), col);
-                                ui.label(RichText::new(lbl).monospace().size(9.6).color(theme.text));
+                                ui.label(
+                                    RichText::new(lbl).monospace().size(9.6).color(theme.text),
+                                );
                             });
                         }
                     } else {
                         // Smooth 24-band scientific Turbo color gradient bar
-                        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(192.0, 14.0), Sense::hover());
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(192.0, 14.0), Sense::hover());
                         let p = ui.painter();
                         let bands = 24usize;
                         let bw = bar_rect.width() / bands as f32;
@@ -535,11 +617,19 @@ impl StudioApp {
                             );
                             let seg = Rect::from_min_max(
                                 Pos2::new(bar_rect.left() + i as f32 * bw, bar_rect.top()),
-                                Pos2::new(bar_rect.left() + (i + 1) as f32 * bw + 0.5, bar_rect.bottom()),
+                                Pos2::new(
+                                    bar_rect.left() + (i + 1) as f32 * bw + 0.5,
+                                    bar_rect.bottom(),
+                                ),
                             );
                             p.rect_filled(seg, CornerRadius::ZERO, col);
                         }
-                        p.rect_stroke(bar_rect, CornerRadius::same(3), Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
+                        p.rect_stroke(
+                            bar_rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.0, theme.border),
+                            egui::StrokeKind::Inside,
+                        );
 
                         let mid = 0.5 * (info.min_val + info.max_val);
                         let fmt_v = |v: f64| {
@@ -550,18 +640,35 @@ impl StudioApp {
                             }
                         };
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(fmt_v(info.min_val)).monospace().size(9.2).color(theme.muted));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!("{} {}", fmt_v(info.max_val), info.unit_label))
+                            ui.label(
+                                RichText::new(fmt_v(info.min_val))
+                                    .monospace()
+                                    .size(9.2)
+                                    .color(theme.muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} {}",
+                                            fmt_v(info.max_val),
+                                            info.unit_label
+                                        ))
                                         .monospace()
                                         .strong()
                                         .size(9.2)
                                         .color(theme.text),
-                                );
-                                ui.add_space(16.0);
-                                ui.label(RichText::new(fmt_v(mid)).monospace().size(9.2).color(theme.muted));
-                            });
+                                    );
+                                    ui.add_space(16.0);
+                                    ui.label(
+                                        RichText::new(fmt_v(mid))
+                                            .monospace()
+                                            .size(9.2)
+                                            .color(theme.muted),
+                                    );
+                                },
+                            );
                         });
                     }
                 });
@@ -672,6 +779,4 @@ impl StudioApp {
             self.rebuild_parametric_features();
         }
     }
-
 }
-

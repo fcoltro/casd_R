@@ -4,14 +4,22 @@
 use eframe::egui::{Pos2, Rect};
 use kernel_math::DVec3;
 
-use crate::document::SceneBody;
 use crate::app::{PickedCv, StudioApp};
 use crate::camera::{pick_curve_body, pick_cv_where, pick_surface};
+use crate::document::SceneBody;
 
 impl StudioApp {
     /// Opens an object, or reports that it is open already.
     pub fn enter_object(&mut self, id: u64) {
-        let Some(name) = self.doc.bodies.iter().find(|b| b.id == id).map(|b| b.name.clone()) else { return };
+        let Some(name) = self
+            .doc
+            .bodies
+            .iter()
+            .find(|b| b.id == id)
+            .map(|b| b.name.clone())
+        else {
+            return;
+        };
         self.select_body(id, false);
         self.doc.editing = Some(id);
         let curves = self.doc.bodies.iter().filter(|b| b.is_inside(id)).count();
@@ -27,7 +35,9 @@ impl StudioApp {
 
     /// Goes back to the scene, with the object selected.
     pub fn leave_object(&mut self) {
-        let Some(id) = self.doc.editing.take() else { return };
+        let Some(id) = self.doc.editing.take() else {
+            return;
+        };
         self.cancel_modal(true);
         self.create_tool = None;
         if self.doc.bodies.iter().any(|b| b.id == id) {
@@ -39,7 +49,10 @@ impl StudioApp {
     /// The way from the scene to what is edited.
     pub fn edit_path(&self) -> Option<String> {
         let id = self.doc.editing?;
-        Some(format!("Scene › {}", self.doc.bodies.iter().find(|b| b.id == id)?.name))
+        Some(format!(
+            "Scene › {}",
+            self.doc.bodies.iter().find(|b| b.id == id)?.name
+        ))
     }
 
     /// Closes an object that is gone, and selects the object instead of a curve that went into it.
@@ -51,7 +64,12 @@ impl StudioApp {
         }
         let hidden = |id: &u64| {
             let b = self.doc.bodies.iter().find(|b| b.id == *id)?;
-            b.inside.as_ref().filter(|_| !self.doc.shown(b))?.owners.last().copied()
+            b.inside
+                .as_ref()
+                .filter(|_| !self.doc.shown(b))?
+                .owners
+                .last()
+                .copied()
         };
         let mut ids = Vec::new();
         for id in &self.selected_ids {
@@ -65,7 +83,12 @@ impl StudioApp {
 
     /// Whether these are all curves inside of the edited object.
     pub(crate) fn changes_inside(&self, ids: &[u64]) -> bool {
-        let inside = |id: &u64| self.doc.bodies.iter().any(|b| b.id == *id && b.inside.is_some());
+        let inside = |id: &u64| {
+            self.doc
+                .bodies
+                .iter()
+                .any(|b| b.id == *id && b.inside.is_some())
+        };
         self.doc.editing.is_some() && !ids.is_empty() && ids.iter().all(inside)
     }
 
@@ -81,8 +104,15 @@ impl StudioApp {
     /// Copies the selection. The copy of a curve inside an object is in the scene, where it was.
     pub(crate) fn duplicate_selected(&mut self) {
         let out = self.changes_inside(&self.selected_ids);
-        let (ids, dx) = (Self::ids_json(&self.selected_ids), if out { 0.0 } else { 1.2 });
-        if self.exec_cmd(&format!(r#"{{"op":"duplicate","ids":{ids},"dx":{dx:.1}}}"#), false) && out {
+        let (ids, dx) = (
+            Self::ids_json(&self.selected_ids),
+            if out { 0.0 } else { 1.2 },
+        );
+        if self.exec_cmd(
+            &format!(r#"{{"op":"duplicate","ids":{ids},"dx":{dx:.1}}}"#),
+            false,
+        ) && out
+        {
             self.set_toast("A copy of the curve is in the scene now", false);
         }
     }
@@ -116,9 +146,12 @@ impl StudioApp {
         if self.live_tool().is_some() {
             return false;
         }
-        let Some((body, index, at)) = self.inner_cv_at(rect, pos) else { return false };
+        let Some((body, index, at)) = self.inner_cv_at(rect, pos) else {
+            return false;
+        };
         let picked = self.picked_cv.as_ref().is_some_and(|c| {
-            c.body_id == body && (c.cv_index == index || c.extra_cvs.iter().any(|(i, _)| *i == index))
+            c.body_id == body
+                && (c.cv_index == index || c.extra_cvs.iter().any(|(i, _)| *i == index))
         });
         if !picked {
             self.picked_cv = Some(PickedCv::single(body, index, at));
@@ -146,7 +179,10 @@ mod tests {
         assert!(app.exec_cmd(curve, false), "{}", app.toast);
         let curve = app.doc.bodies[0].id;
         app.select_body(curve, false);
-        assert!(app.exec_cmd(&format!(r#"{{"op":"extrude_curve","id":{curve},"depth":2}}"#), true));
+        assert!(app.exec_cmd(
+            &format!(r#"{{"op":"extrude_curve","id":{curve},"depth":2}}"#),
+            true
+        ));
         let sheet = app.doc.bodies[1].id;
         app.exec_cmd(r#"{"op":"create_box","x":20}"#, false);
         (app, curve, sheet)
@@ -155,26 +191,67 @@ mod tests {
     #[test]
     fn a_double_click_opens_and_closes_objects() {
         let (mut app, curve, sheet) = opened();
-        assert_eq!(app.selected_ids, [sheet], "the object takes the place of its curve");
+        assert_eq!(
+            app.selected_ids,
+            [sheet],
+            "the object takes the place of its curve"
+        );
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         app.cam.frame_scene(&app.doc, &[sheet]);
         app.build_viewport_frame(rect);
-        let mid = app.doc.bodies.iter().find(|b| b.id == sheet).unwrap().cache.positions[0];
-        let centre = app.doc.bodies.iter().find(|b| b.id == sheet).unwrap().cache.positions.iter();
+        let mid = app
+            .doc
+            .bodies
+            .iter()
+            .find(|b| b.id == sheet)
+            .unwrap()
+            .cache
+            .positions[0];
+        let centre = app
+            .doc
+            .bodies
+            .iter()
+            .find(|b| b.id == sheet)
+            .unwrap()
+            .cache
+            .positions
+            .iter();
         let n = centre.len() as f64;
         let centre = centre.fold(DVec3::ZERO, |a, p| a + *p) / n;
-        let near = app.doc.bodies.iter().find(|b| b.id == sheet).unwrap().cache.positions.iter();
-        let inner = near.fold(mid, |a, p| if (*p - centre).length() < (a - centre).length() { *p } else { a });
+        let near = app
+            .doc
+            .bodies
+            .iter()
+            .find(|b| b.id == sheet)
+            .unwrap()
+            .cache
+            .positions
+            .iter();
+        let inner = near.fold(mid, |a, p| {
+            if (*p - centre).length() < (a - centre).length() {
+                *p
+            } else {
+                a
+            }
+        });
         let at = project_to_screen(inner, &app.last_vp, rect).unwrap().0;
         assert!(app.double_click_edits(rect, at));
-        assert_eq!(app.edit_path().unwrap(), format!("Scene › {}", app.doc.bodies[1].name));
+        assert_eq!(
+            app.edit_path().unwrap(),
+            format!("Scene › {}", app.doc.bodies[1].name)
+        );
         let drawn = app.build_viewport_frame(rect).bodies;
         let alpha = |id| drawn.iter().find(|b| b.id == id).unwrap().alpha;
         assert!(alpha(app.doc.bodies[2].id) < 0.2 && alpha(sheet) > 0.9);
         assert!(drawn.iter().any(|b| b.id == curve && b.draw_cvs));
         assert!(app.double_click_edits(rect, egui::pos2(2.0, 2.0)));
         assert!(app.doc.editing.is_none());
-        assert!(app.build_viewport_frame(rect).bodies.iter().all(|b| b.id != curve));
+        assert!(
+            app.build_viewport_frame(rect)
+                .bodies
+                .iter()
+                .all(|b| b.id != curve)
+        );
         app.enter_object(sheet);
         app.handle_escape_cascade();
         assert!(app.doc.editing.is_none());
@@ -187,8 +264,18 @@ mod tests {
         app.cam.frame_scene(&app.doc, &[sheet]);
         app.enter_object(sheet);
         app.build_viewport_frame(rect);
-        let point = |app: &StudioApp| app.doc.bodies.iter().find(|b| b.id == curve).unwrap().cache.cv_points[0];
-        let at = project_to_screen(point(&app), &app.last_vp, rect).unwrap().0;
+        let point = |app: &StudioApp| {
+            app.doc
+                .bodies
+                .iter()
+                .find(|b| b.id == curve)
+                .unwrap()
+                .cache
+                .cv_points[0]
+        };
+        let at = project_to_screen(point(&app), &app.last_vp, rect)
+            .unwrap()
+            .0;
         assert!(app.drag_inner_cv(rect, at));
         assert_eq!(app.live_tool(), Some("move_cv"));
         app.drive_modal_with_pointer(at + egui::vec2(60.0, 0.0), false);

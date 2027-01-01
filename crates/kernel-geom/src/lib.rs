@@ -9,6 +9,7 @@ pub mod curves;
 pub mod fitting;
 pub mod frame;
 pub mod mesh;
+pub mod numeric;
 pub mod surfaces;
 pub mod traits;
 

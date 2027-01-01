@@ -119,7 +119,11 @@ fn trimmed_three_and_six_sided_fills_match_curves_on_surface() {
             let s = &s;
             scope.spawn(move || {
                 let r = fill_surface(&cos_loop(s, n, 2.2, level), &FillOptions::default()).unwrap();
-                assert!(r.converged && !r.is_four_sided, "{n} {level:?}: {:?}", r.sides);
+                assert!(
+                    r.converged && !r.is_four_sided,
+                    "{n} {level:?}: {:?}",
+                    r.sides
+                );
                 assert_eq!(r.sides.len(), n);
                 for side in &r.sides {
                     assert_seam("trimmed", &side.seam, level);
@@ -174,7 +178,10 @@ fn tube_end_cap_is_smooth_and_bulges_outward() {
     }
     let low = center(&tube_cap(Continuity::G1, Some(0.6))).z;
     let high = center(&tube_cap(Continuity::G1, Some(1.4))).z;
-    assert!(high > low + 0.3, "fullness must raise the cap: {low} -> {high}");
+    assert!(
+        high > low + 0.3,
+        "fullness must raise the cap: {low} -> {high}"
+    );
 }
 
 #[test]
@@ -199,7 +206,10 @@ fn guides_bubble_and_tension_shape_the_interior_only() {
             .filter_map(|(u, v)| r.surface.evaluate_if_inside(u, v))
             .map(|e| e.point.z * height.signum())
             .fold(0.0, f64::max);
-        assert!((peak - height.abs()).abs() < 0.03, "bubble {height} gave {peak}");
+        assert!(
+            (peak - height.abs()).abs() < 0.03,
+            "bubble {height} gave {peak}"
+        );
     }
 
     let options = FillOptions {
@@ -228,7 +238,10 @@ fn guides_bubble_and_tension_shape_the_interior_only() {
         let (du, dv) = (s.domain_u().1 / 80.0, s.domain_v().1 / 80.0);
         let off = |p: DVec3| (p.x - 1.2).hypot(p.y);
         (0..=6560)
-            .map(|k| s.evaluate(f64::from(k / 81) * du, f64::from(k % 81) * dv).point)
+            .map(|k| {
+                s.evaluate(f64::from(k / 81) * du, f64::from(k % 81) * dv)
+                    .point
+            })
             .min_by(|a, b| off(*a).total_cmp(&off(*b)))
             .map_or(f64::NAN, |p| p.z)
     });
@@ -252,7 +265,12 @@ fn four_sided_fill_honours_guide_points() {
         ..Default::default()
     };
     let r = fill_surface(&polygon_sides(&p), &options).unwrap();
-    assert!(r.is_four_sided && r.converged, "{} {:?}", r.max_guide_gap, r.sides);
+    assert!(
+        r.is_four_sided && r.converged,
+        "{} {:?}",
+        r.max_guide_gap,
+        r.sides
+    );
     assert!(r.surface.surface.closest_point(guide).3 < 1e-4);
 }
 
@@ -281,7 +299,10 @@ fn pentagon_fill_splits_into_watertight_smooth_patches() {
         let (a, b) = (&net.patches[i], &net.patches[(i + 1) % 5]);
         for k in 0..a.nv() {
             let gap = a.cp_hom(a.nu() - 1, k).truncate() - b.cp_hom(k, b.nv() - 1).truncate();
-            assert!(gap.length() < 1e-12, "patches {i} and next are not watertight");
+            assert!(
+                gap.length() < 1e-12,
+                "patches {i} and next are not watertight"
+            );
         }
         let seam = measure_parametric_seam(a, EdgeSide::U1, b, EdgeSide::V1, false, 33).summary;
         assert!(seam.max_normal_angle_deg < 0.1, "patch seam {i}: {seam:?}");
@@ -336,7 +357,10 @@ fn side_directions_are_detected_and_bad_input_is_rejected() {
     assert!(invalid(&tri, &with(|o| o.domain = FillDomain::FourSided)));
     assert!(invalid(&tri, &with(|o| o.degree = 7)));
     assert!(invalid(&tri, &with(|o| o.tol_position = 0.0)));
-    assert!(invalid(&tri, &with(|o| o.guide_points = vec![DVec3::new(9.0, 0.0, 0.0)])));
+    assert!(invalid(
+        &tri,
+        &with(|o| o.guide_points = vec![DVec3::new(9.0, 0.0, 0.0)])
+    ));
     let g3 = cos_loop(&wavy(), 3, 2.0, Continuity::G3);
     assert!(invalid(&g3, &with(|o| o.degree = 3)));
 }
@@ -387,7 +411,13 @@ fn curved_free_sides_are_interpolated() {
         .map(|i| {
             let (a, b) = (p[i], p[(i + 1) % 3]);
             let m = (a + b) * 0.7 + DVec3::Z;
-            NurbsCurve::new(2, vec![0., 0., 0., 1., 1., 1.], &[a, m, b], &[1.0, 1.4, 1.0]).unwrap()
+            NurbsCurve::new(
+                2,
+                vec![0., 0., 0., 1., 1., 1.],
+                &[a, m, b],
+                &[1.0, 1.4, 1.0],
+            )
+            .unwrap()
         })
         .collect();
     let specs: Vec<FillSide> = sides.iter().cloned().map(FillSide::curve).collect();

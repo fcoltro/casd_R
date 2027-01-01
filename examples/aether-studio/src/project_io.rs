@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use kernel_class_a::Continuity;
-use kernel_geom::{BezierCurve, BezierSurface, NurbsCurve, NurbsSurface, TrimLoop2D, TrimmedNurbsSurface};
+use kernel_geom::{
+    BezierCurve, BezierSurface, NurbsCurve, NurbsSurface, TrimLoop2D, TrimmedNurbsSurface,
+};
 use kernel_math::{DVec2, DVec3, DVec4};
 use kernel_variational::{BoundaryRibbon, MultiSidedPatch};
 
@@ -161,7 +163,10 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let (bytes, left) = self.left.split_at_checked(n).ok_or("The project file ends too early")?;
+        let (bytes, left) = self
+            .left
+            .split_at_checked(n)
+            .ok_or("The project file ends too early")?;
         self.left = left;
         Ok(bytes)
     }
@@ -293,19 +298,42 @@ structs! {
 
 impl Stored for ClassADiagState {
     fn put(&self, out: &mut Vec<u8>) {
-        for v in [self.zebra_freq, self.zebra_angle_deg, self.isophote_freq, self.curv_gain, self.comb_scale] {
+        for v in [
+            self.zebra_freq,
+            self.zebra_angle_deg,
+            self.isophote_freq,
+            self.curv_gain,
+            self.comb_scale,
+        ] {
             v.put(out);
         }
         (self.target_level, self.comb_metric, self.match_continuity).put(out);
-        [self.show_seam_overlay, self.show_iso_grid, self.match_fair_interior, self.match_lock_opposite].put(out);
+        [
+            self.show_seam_overlay,
+            self.show_iso_grid,
+            self.match_fair_interior,
+            self.match_lock_opposite,
+        ]
+        .put(out);
         [self.iso_divisions, self.fair_lock_rows].put(out);
         [self.match_beta1, self.match_beta2, self.match_beta3].put(out);
     }
 
     fn take(r: &mut Reader) -> Result<Self, String> {
-        let [zebra_freq, zebra_angle_deg, isophote_freq, curv_gain, comb_scale] = Stored::take(r)?;
+        let [
+            zebra_freq,
+            zebra_angle_deg,
+            isophote_freq,
+            curv_gain,
+            comb_scale,
+        ] = Stored::take(r)?;
         let (target_level, comb_metric, match_continuity) = Stored::take(r)?;
-        let [show_seam_overlay, show_iso_grid, match_fair_interior, match_lock_opposite] = Stored::take(r)?;
+        let [
+            show_seam_overlay,
+            show_iso_grid,
+            match_fair_interior,
+            match_lock_opposite,
+        ] = Stored::take(r)?;
         let [iso_divisions, fair_lock_rows] = Stored::take(r)?;
         let [match_beta1, match_beta2, match_beta3] = Stored::take(r)?;
         Ok(Self {
@@ -338,7 +366,8 @@ impl<T: Stored, const N: usize> Stored for [T; N] {
 
     fn take(r: &mut Reader) -> Result<Self, String> {
         let all: Vec<T> = (0..N).map(|_| T::take(r)).collect::<Result<_, _>>()?;
-        all.try_into().map_err(|_| unreachable!("as many as asked for"))
+        all.try_into()
+            .map_err(|_| unreachable!("as many as asked for"))
     }
 }
 
@@ -442,7 +471,10 @@ impl Stored for BodyKind {
                 1_u8.put(out);
                 faces.put(out);
             }
-            Self::BezierGroup { patches, continuity } => {
+            Self::BezierGroup {
+                patches,
+                continuity,
+            } => {
                 2_u8.put(out);
                 patches.put(out);
                 continuity.put(out);
@@ -454,7 +486,12 @@ impl Stored for BodyKind {
                 patch.center_point.put(out);
                 continuity.put(out);
             }
-            Self::PolygonMesh { positions, normals, triangles, source } => {
+            Self::PolygonMesh {
+                positions,
+                normals,
+                triangles,
+                source,
+            } => {
                 4_u8.put(out);
                 positions.put(out);
                 normals.put(out);
@@ -466,14 +503,25 @@ impl Stored for BodyKind {
 
     fn take(r: &mut Reader) -> Result<Self, String> {
         Ok(match u8::take(r)? {
-            0 => Self::Curve3D { curve: Stored::take(r)?, closed: Stored::take(r)? },
-            1 => Self::Surfaces { faces: Stored::take(r)? },
-            2 => Self::BezierGroup { patches: Stored::take(r)?, continuity: Stored::take(r)? },
+            0 => Self::Curve3D {
+                curve: Stored::take(r)?,
+                closed: Stored::take(r)?,
+            },
+            1 => Self::Surfaces {
+                faces: Stored::take(r)?,
+            },
+            2 => Self::BezierGroup {
+                patches: Stored::take(r)?,
+                continuity: Stored::take(r)?,
+            },
             3 => {
                 let mut patch = MultiSidedPatch::new(Stored::take(r)?, 1e-2).map_err(invalid)?;
                 [patch.fullness, patch.interior_strength] = Stored::take(r)?;
                 patch.center_point = Stored::take(r)?;
-                Self::MultiSided { patch, continuity: Stored::take(r)? }
+                Self::MultiSided {
+                    patch,
+                    continuity: Stored::take(r)?,
+                }
             }
             4 => Self::PolygonMesh {
                 positions: Stored::take(r)?,
@@ -504,7 +552,18 @@ impl Stored for SceneBody {
         let (group, color, material) = Stored::take(r)?;
         let (inside, kind) = Stored::take(r)?;
         let cache = build_display_cache(&kind);
-        Ok(Self { id, name, visible, locked, group, color, material, kind, cache, inside })
+        Ok(Self {
+            id,
+            name,
+            visible,
+            locked,
+            group,
+            color,
+            material,
+            kind,
+            cache,
+            inside,
+        })
     }
 }
 
@@ -519,7 +578,11 @@ impl Stored for FeatureRecipe {
                 1_u8.put(out);
                 bodies.put(out);
             }
-            Self::ReplaceBodySnapshot { body_id, kind, label } => {
+            Self::ReplaceBodySnapshot {
+                body_id,
+                kind,
+                label,
+            } => {
                 2_u8.put(out);
                 body_id.put(out);
                 kind.put(out);
@@ -531,7 +594,9 @@ impl Stored for FeatureRecipe {
     fn take(r: &mut Reader) -> Result<Self, String> {
         Ok(match u8::take(r)? {
             0 => Self::Command(Stored::take(r)?),
-            1 => Self::SnapshotBodies { bodies: Stored::take(r)? },
+            1 => Self::SnapshotBodies {
+                bodies: Stored::take(r)?,
+            },
             2 => Self::ReplaceBodySnapshot {
                 body_id: Stored::take(r)?,
                 kind: Box::new(Stored::take(r)?),
@@ -568,7 +633,9 @@ mod tests {
         let mut app = StudioApp::new_headless();
         for preset in ["surfacing", "surface_tools"] {
             app.doc.load_preset(preset).unwrap();
-            app.doc.execute_command(r#"{"op":"create_cylinder","r":1,"h":2}"#).unwrap();
+            app.doc
+                .execute_command(r#"{"op":"create_cylinder","r":1,"h":2}"#)
+                .unwrap();
             app.doc.bodies[0].material = PbrMaterialPreset::from_id(2);
             app.named_views = vec![NamedCameraView::from_camera("Top", &app.cam)];
             app.eng.class_a.iso_divisions = 9;
@@ -577,7 +644,14 @@ mod tests {
             let mut again = StudioApp::new_headless();
             again.load_project_bytes("again", &first).unwrap();
             assert!(bytes(&again) == first, "{preset}");
-            assert!(again.doc.bodies.iter().zip(&app.doc.bodies).all(|(a, b)| a.cache.positions == b.cache.positions));
+            assert!(
+                again
+                    .doc
+                    .bodies
+                    .iter()
+                    .zip(&app.doc.bodies)
+                    .all(|(a, b)| a.cache.positions == b.cache.positions)
+            );
         }
     }
 
@@ -588,7 +662,12 @@ mod tests {
         damaged[40] ^= 1;
         let mut old = good.clone();
         old[8] = 4;
-        for (file, says) in [(&damaged[..], "damaged"), (&old, "NURBS only"), (b"PK", "not an Aether"), (&good[..14], "damaged")] {
+        for (file, says) in [
+            (&damaged[..], "damaged"),
+            (&old, "NURBS only"),
+            (b"PK", "not an Aether"),
+            (&good[..14], "damaged"),
+        ] {
             let e = decode_project(file).unwrap_err();
             assert!(e.contains(says), "{e}");
         }

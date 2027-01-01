@@ -11,8 +11,7 @@ use kernel_diag::{
     surface_surface_deviation,
 };
 use kernel_geom::{
-    Axis3, CurveEnd, NurbsCurve, NurbsSurface, ParametricSurface, TrimLoop2D,
-    TrimmedNurbsSurface,
+    Axis3, CurveEnd, NurbsCurve, NurbsSurface, ParametricSurface, TrimLoop2D, TrimmedNurbsSurface,
 };
 use kernel_math::{DVec2, DVec3};
 
@@ -21,7 +20,12 @@ fn v(x: f64, y: f64, z: f64) -> DVec3 {
 }
 
 fn frame(origin: DVec3) -> Axis3 {
-    Axis3 { origin, x_axis: DVec3::X, y_axis: DVec3::Y, z_axis: DVec3::Z }
+    Axis3 {
+        origin,
+        x_axis: DVec3::X,
+        y_axis: DVec3::Y,
+        z_axis: DVec3::Z,
+    }
 }
 
 fn bezier(points: &[DVec3]) -> NurbsCurve {
@@ -39,10 +43,23 @@ fn sheet(x: (f64, f64), y: (f64, f64), height: f64) -> NurbsSurface {
 fn extrude(c: &NurbsCurve, width: f64) -> NurbsSurface {
     let hom = c.control_points_hom();
     let pts: Vec<DVec3> = hom.iter().map(|h| h.truncate() / h.w).collect();
-    let pts: Vec<DVec3> = pts.iter().flat_map(|&p| [p, p + DVec3::Y * width]).collect();
+    let pts: Vec<DVec3> = pts
+        .iter()
+        .flat_map(|&p| [p, p + DVec3::Y * width])
+        .collect();
     let w: Vec<f64> = hom.iter().flat_map(|h| [h.w, h.w]).collect();
     let kv = vec![0.0, 0.0, 1.0, 1.0];
-    NurbsSurface::new(c.degree(), 1, c.knots().to_vec(), kv, hom.len(), 2, &pts, &w).unwrap()
+    NurbsSurface::new(
+        c.degree(),
+        1,
+        c.knots().to_vec(),
+        kv,
+        hom.len(),
+        2,
+        &pts,
+        &w,
+    )
+    .unwrap()
 }
 
 /// Arc in the plane `y = 0` from the origin, leaving along `+x` and bending up (`r > 0`) or down.
@@ -59,7 +76,11 @@ fn arc_xz(r: f64, angle: f64) -> NurbsCurve {
 
 #[track_caller]
 fn close(a: f64, b: f64, tol: f64) {
-    assert!((a - b).abs() <= tol, "{a} differs from {b} by {}", (a - b).abs());
+    assert!(
+        (a - b).abs() <= tol,
+        "{a} differs from {b} by {}",
+        (a - b).abs()
+    );
 }
 
 #[test]
@@ -70,7 +91,11 @@ fn curve_locator_reads_each_level_exactly() {
     let back = |c: &NurbsCurve| {
         // Mirrored in x, so that it arrives at the origin.
         let hom = c.control_points_hom();
-        let p: Vec<DVec3> = hom.iter().map(|h| h.truncate() / h.w).map(|p| v(-p.x, p.y, p.z)).collect();
+        let p: Vec<DVec3> = hom
+            .iter()
+            .map(|h| h.truncate() / h.w)
+            .map(|p| v(-p.x, p.y, p.z))
+            .collect();
         let w: Vec<f64> = hom.iter().map(|h| h.w).collect();
         NurbsCurve::new(c.degree(), c.knots().to_vec(), &p, &w).unwrap()
     };
@@ -107,7 +132,12 @@ fn curve_locator_reads_each_level_exactly() {
     assert!(locate_curve_continuity(&[&line, &far], &o).is_empty());
 
     // y = x^3 and y = x^3 on one side only: equal curvature (zero), different rate.
-    let cubic = bezier(&[DVec3::ZERO, v(1.0, 0.0, 0.0), v(2.0, 0.0, 0.0), v(3.0, 0.27, 0.0)]);
+    let cubic = bezier(&[
+        DVec3::ZERO,
+        v(1.0, 0.0, 0.0),
+        v(2.0, 0.0, 0.0),
+        v(3.0, 0.27, 0.0),
+    ]);
     let j = locate_curve_continuity(&[&line, &cubic], &o);
     assert_eq!(j[0].level, Some(Continuity::G2));
     close(j[0].readout.rate.value, 0.06, 1e-12);
@@ -122,19 +152,26 @@ fn surface_locator_finds_seams_and_reads_each_level() {
     let o = ContinuityOptions::default();
     let flat = sheet((-10.0, 0.0), (0.0, 30.0), 0.0);
     let bent = extrude(&arc_xz(20.0, 0.6), 30.0);
-    let run = |a: &NurbsSurface, b: &NurbsSurface| {
-        locate_surface_continuity(&[a.into(), b.into()], &o)
-    };
+    let run =
+        |a: &NurbsSurface, b: &NurbsSurface| locate_surface_continuity(&[a.into(), b.into()], &o);
 
     let s = run(&flat, &bent);
     assert_eq!((s.len(), s[0].level), (1, Some(Continuity::G1)));
     close(s[0].readout.curvature_percent.value, 100.0, 1e-7);
     close(s[0].readout.curvature.value, 0.05, 1e-10);
     assert!(s[0].readout.angle_deg.value < 1e-7 && s[0].readout.gap.value < 1e-10);
-    assert!(s[0].points.iter().all(|p| p.x.abs() < 1e-9 && p.z.abs() < 1e-9));
+    assert!(
+        s[0].points
+            .iter()
+            .all(|p| p.x.abs() < 1e-9 && p.z.abs() < 1e-9)
+    );
 
     // Reversed parameters on either side change nothing.
-    for b in [bent.reverse_u(), bent.reverse_v(), bent.reverse_u().reverse_v()] {
+    for b in [
+        bent.reverse_u(),
+        bent.reverse_v(),
+        bent.reverse_u().reverse_v(),
+    ] {
         let r = run(&flat, &b);
         assert_eq!((r.len(), r[0].level), (1, Some(Continuity::G1)));
         close(r[0].readout.curvature.value, 0.05, 1e-10);
@@ -147,19 +184,45 @@ fn surface_locator_finds_seams_and_reads_each_level() {
     assert_eq!((s.len(), s[0].level), (1, Some(Continuity::G3)));
     let part = right.sub_patch(0.37, 1.0, 0.2, 0.6);
     let s = run(&left, &part);
-    assert_eq!((s.len(), s[0].level), (1, Some(Continuity::G3)), "{:?}", s[0].readout);
+    assert_eq!(
+        (s.len(), s[0].level),
+        (1, Some(Continuity::G3)),
+        "{:?}",
+        s[0].readout
+    );
 
     // A kink, and the same sheet folded back onto itself.
     let (sn, cs) = 2f64.to_radians().sin_cos();
-    let kink = NurbsSurface::plane(DVec3::ZERO, v(cs, 0.0, sn), DVec3::Y, (0.0, 9.0), (0.0, 30.0)).unwrap();
+    let kink = NurbsSurface::plane(
+        DVec3::ZERO,
+        v(cs, 0.0, sn),
+        DVec3::Y,
+        (0.0, 9.0),
+        (0.0, 30.0),
+    )
+    .unwrap();
     let s = run(&flat, &kink);
     assert_eq!(s[0].level, Some(Continuity::G0));
     close(s[0].readout.angle_deg.value, 2.0, 1e-9);
-    let fold = NurbsSurface::plane(DVec3::ZERO, v(-cs, 0.0, sn), DVec3::Y, (0.0, 9.0), (0.0, 30.0)).unwrap();
+    let fold = NurbsSurface::plane(
+        DVec3::ZERO,
+        v(-cs, 0.0, sn),
+        DVec3::Y,
+        (0.0, 9.0),
+        (0.0, 30.0),
+    )
+    .unwrap();
     close(run(&flat, &fold)[0].readout.angle_deg.value, 178.0, 1e-9);
 
     // A wedge-shaped gap reports its wide end.
-    let skew = NurbsSurface::plane(DVec3::ZERO, DVec3::X, v(0.002, 1.0, 0.0), (0.0, 9.0), (0.0, 30.0)).unwrap();
+    let skew = NurbsSurface::plane(
+        DVec3::ZERO,
+        DVec3::X,
+        v(0.002, 1.0, 0.0),
+        (0.0, 9.0),
+        (0.0, 30.0),
+    )
+    .unwrap();
     let s = run(&flat, &skew);
     assert_eq!(s[0].level, None);
     close(s[0].readout.gap.value, 0.06, 1e-4);
@@ -177,14 +240,22 @@ fn surface_locator_finds_seams_and_reads_each_level() {
         sheet((5.0, 10.0), (5.0, 10.0), 0.0),
     ];
     let faces: Vec<EvalFace<'_>> = four.iter().map(Into::into).collect();
-    let pairs: Vec<_> = locate_surface_continuity(&faces, &o).iter().map(|s| (s.a, s.b)).collect();
+    let pairs: Vec<_> = locate_surface_continuity(&faces, &o)
+        .iter()
+        .map(|s| (s.a, s.b))
+        .collect();
     assert_eq!(pairs, [(0, 1), (0, 2), (1, 3), (2, 3)]);
 }
 
 #[test]
 fn surface_locator_sees_curvature_rate() {
     // Sections y = x^3 / 100 against a flat sheet: curvature matches, its rate does not.
-    let c = bezier(&[DVec3::ZERO, v(2.0, 0.0, 0.0), v(4.0, 0.0, 0.0), v(6.0, 0.0, 2.16)]);
+    let c = bezier(&[
+        DVec3::ZERO,
+        v(2.0, 0.0, 0.0),
+        v(4.0, 0.0, 0.0),
+        v(6.0, 0.0, 2.16),
+    ]);
     let (flat, s) = (sheet((-5.0, 0.0), (0.0, 8.0), 0.0), extrude(&c, 8.0));
     let o = ContinuityOptions::default();
     let r = locate_surface_continuity(&[(&flat).into(), (&s).into()], &o);
@@ -194,7 +265,10 @@ fn surface_locator_sees_curvature_rate() {
 
     let tube = NurbsSurface::torus(frame(DVec3::ZERO), 10.0, 3.0).unwrap();
     for in_u in [true, false] {
-        assert_eq!(closure_continuity(&tube, in_u, &o).level(&o), Some(Continuity::G3));
+        assert_eq!(
+            closure_continuity(&tube, in_u, &o).level(&o),
+            Some(Continuity::G3)
+        );
     }
 }
 
@@ -243,7 +317,10 @@ fn deviation_between_curves_and_surfaces_is_exact() {
     let r = curve_curve_deviation(&long, &short, &o).unwrap();
     close(r.max.distance, 2.0, 1e-7);
     assert!(r.overrun > 0);
-    let all = DeviationOptions { include_overrun: true, ..o };
+    let all = DeviationOptions {
+        include_overrun: true,
+        ..o
+    };
     let r = curve_curve_deviation(&long, &short, &all).unwrap();
     close(r.max.distance, 104f64.sqrt(), 1e-6);
 
@@ -255,17 +332,33 @@ fn deviation_between_curves_and_surfaces_is_exact() {
     close(r.min.distance, 0.0, 1e-9);
     let ball = |r: f64, z: f64| NurbsSurface::sphere(frame(v(0.0, 0.0, z)), r).unwrap();
     let (a, b) = (ball(5.0, 0.2), ball(6.0, 0.0));
-    let r = surface_surface_deviation((&a).into(), (&b).into(), &DeviationOptions { stations: 5, ..o }).unwrap();
+    let r = surface_surface_deviation(
+        (&a).into(),
+        (&b).into(),
+        &DeviationOptions { stations: 5, ..o },
+    )
+    .unwrap();
     close(r.max.distance, 1.2, 1e-6);
     close(r.min.distance, 0.8, 1e-6);
-    assert!((r.min.point - v(0.0, 0.0, 5.2)).length() < 1e-2, "{:?}", r.min);
+    assert!(
+        (r.min.point - v(0.0, 0.0, 5.2)).length() < 1e-2,
+        "{:?}",
+        r.min
+    );
 }
 
 #[test]
 fn deviation_respects_trims() {
     let o = DeviationOptions::default();
     // The sheet slopes up; only its trimmed part near the origin is measured.
-    let slope = NurbsSurface::plane(DVec3::ZERO, v(1.0, 0.0, 0.1), DVec3::Y, (0.0, 10.0), (-5.0, 5.0)).unwrap();
+    let slope = NurbsSurface::plane(
+        DVec3::ZERO,
+        v(1.0, 0.0, 0.1),
+        DVec3::Y,
+        (0.0, 10.0),
+        (-5.0, 5.0),
+    )
+    .unwrap();
     let ground = sheet((-20.0, 20.0), (-20.0, 20.0), 0.0);
     let lp = disc_trim(DVec2::new(3.0, 0.0), 2.0, true, 200);
     let part = TrimmedNurbsSurface::with_trim_loops(slope, lp, vec![]).unwrap();
@@ -282,11 +375,22 @@ fn deviation_respects_trims() {
 #[test]
 fn combs_find_inflections_and_the_tightest_bend() {
     // y = x^3 turns at the origin; y = x^4 is flat there but does not turn.
-    let cubic = bezier(&[v(-1.0, -1.0, 0.0), v(-1.0 / 3.0, 1.0, 0.0), v(1.0 / 3.0, -1.0, 0.0), v(1.0, 1.0, 0.0)]);
+    let cubic = bezier(&[
+        v(-1.0, -1.0, 0.0),
+        v(-1.0 / 3.0, 1.0, 0.0),
+        v(1.0 / 3.0, -1.0, 0.0),
+        v(1.0, 1.0, 0.0),
+    ]);
     let i = curve_inflections(&cubic);
     assert_eq!(i.len(), 1);
     assert!(i[0].point.length() < 1e-6 && !i[0].jump, "{i:?}");
-    let quartic = bezier(&[v(-1.0, 1.0, 0.0), v(-0.5, -1.0, 0.0), v(0.0, 1.0, 0.0), v(0.5, -1.0, 0.0), v(1.0, 1.0, 0.0)]);
+    let quartic = bezier(&[
+        v(-1.0, 1.0, 0.0),
+        v(-0.5, -1.0, 0.0),
+        v(0.0, 1.0, 0.0),
+        v(0.5, -1.0, 0.0),
+        v(1.0, 1.0, 0.0),
+    ]);
     assert!(curve_inflections(&quartic).is_empty());
     assert!(curve_inflections(&NurbsCurve::line(DVec3::ZERO, DVec3::X).unwrap()).is_empty());
     assert!(curve_inflections(&NurbsCurve::circle(frame(DVec3::ZERO), 2.0).unwrap()).is_empty());
@@ -296,7 +400,13 @@ fn combs_find_inflections_and_the_tightest_bend() {
     let s = NurbsCurve::new(
         2,
         vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
-        &[v(-2.0, 2.0, 0.0), v(0.0, 2.0, 0.0), DVec3::ZERO, v(0.0, -2.0, 0.0), v(2.0, -2.0, 0.0)],
+        &[
+            v(-2.0, 2.0, 0.0),
+            v(0.0, 2.0, 0.0),
+            DVec3::ZERO,
+            v(0.0, -2.0, 0.0),
+            v(2.0, -2.0, 0.0),
+        ],
         &[1.0, h, 1.0, h, 1.0],
     )
     .unwrap();
@@ -304,11 +414,20 @@ fn combs_find_inflections_and_the_tightest_bend() {
     assert_eq!(r.inflections.len(), 1);
     assert!(r.inflections[0].jump && r.inflections[0].point.length() < 1e-6);
     close(r.min_radius.unwrap().radius, 2.0, 1e-9);
-    assert!(r.samples.iter().all(|t| ((t.comb_tip - t.point).length() - 1.0).abs() < 1e-9));
+    assert!(
+        r.samples
+            .iter()
+            .all(|t| ((t.comb_tip - t.point).length() - 1.0).abs() < 1e-9)
+    );
     assert_eq!(r.samples.len(), 18);
 
     // A twisted cubic always bends and twists, and has no inflection.
-    let twisted = bezier(&[DVec3::ZERO, v(1.0, 0.0, 0.0), v(2.0, 1.0, 0.0), v(3.0, 3.0, 3.0)]);
+    let twisted = bezier(&[
+        DVec3::ZERO,
+        v(1.0, 0.0, 0.0),
+        v(2.0, 1.0, 0.0),
+        v(3.0, 3.0, 3.0),
+    ]);
     assert!(curve_inflections(&twisted).is_empty());
 
     // Parabola y = x^2 has radius 1/2 at its tip; it does not lie at a sample.
@@ -328,7 +447,11 @@ fn minimum_radius_reads_both_sides_and_stays_on_the_face() {
     close(other[0].max(other[1]), 7.0, 1e-6);
     let flipped = t.reverse_u();
     let f = min_surface_radius((&flipped).into(), 7);
-    close(f.towards_normal.unwrap().radius, r.away_from_normal.unwrap().radius, 1e-6);
+    close(
+        f.towards_normal.unwrap().radius,
+        r.away_from_normal.unwrap().radius,
+        1e-6,
+    );
 
     let flat = sheet((0.0, 1.0), (0.0, 1.0), 0.0);
     assert!(min_surface_radius((&flat).into(), 5).min.is_none());
@@ -338,8 +461,16 @@ fn minimum_radius_reads_both_sides_and_stays_on_the_face() {
     let s = extrude(&c, 3.0);
     let keep = TrimLoop2D::rectangle((0.75, 1.0), (0.0, 1.0), true).unwrap();
     let cut = TrimmedNurbsSurface::with_trim_loops(s.clone(), keep, vec![]).unwrap();
-    close(min_surface_radius((&s).into(), 6).min.unwrap().radius, 0.5, 1e-9);
-    close(min_surface_radius((&cut).into(), 6).min.unwrap().radius, 5f64.powf(1.5) / 2.0, 1e-7);
+    close(
+        min_surface_radius((&s).into(), 6).min.unwrap().radius,
+        0.5,
+        1e-9,
+    );
+    close(
+        min_surface_radius((&cut).into(), 6).min.unwrap().radius,
+        5f64.powf(1.5) / 2.0,
+        1e-7,
+    );
 }
 
 #[test]
@@ -356,9 +487,23 @@ fn draft_angles_and_undercuts_are_classified() {
             .zip(b.control_points_hom())
             .flat_map(|(p, q)| [p.truncate() / p.w, q.truncate() / q.w])
             .collect();
-        let w: Vec<f64> = a.control_points_hom().iter().flat_map(|p| [p.w, p.w]).collect();
+        let w: Vec<f64> = a
+            .control_points_hom()
+            .iter()
+            .flat_map(|p| [p.w, p.w])
+            .collect();
         let n = a.control_points_hom().len();
-        NurbsSurface::new(2, 1, a.knots().to_vec(), vec![0.0, 0.0, 1.0, 1.0], n, 2, &pts, &w).unwrap()
+        NurbsSurface::new(
+            2,
+            1,
+            a.knots().to_vec(),
+            vec![0.0, 0.0, 1.0, 1.0],
+            n,
+            2,
+            &pts,
+            &w,
+        )
+        .unwrap()
     };
     let cone = wall(8.0 - h * d.tan());
     let r = draft_angle_report((&cone).into(), DVec3::Z, 3.0, false, 5).unwrap();
@@ -400,14 +545,28 @@ fn shading_shows_breaks_at_the_right_level() {
             line: DVec3::Y,
             spacing: 4.0,
         },
-        ShadingMode::Isophote { light: v(0.3, 0.1, 1.0), step_deg: 2.0 },
+        ShadingMode::Isophote {
+            light: v(0.3, 0.1, 1.0),
+            step_deg: 2.0,
+        },
     ];
     let flat = sheet((-10.0, 0.0), (0.0, 8.0), 0.0);
     let bent = extrude(&arc_xz(20.0, 0.6), 8.0);
     let (sn, cs) = 2f64.to_radians().sin_cos();
-    let kink = NurbsSurface::plane(DVec3::ZERO, v(cs, 0.0, sn), DVec3::Y, (0.0, 9.0), (0.0, 8.0)).unwrap();
+    let kink = NurbsSurface::plane(
+        DVec3::ZERO,
+        v(cs, 0.0, sn),
+        DVec3::Y,
+        (0.0, 9.0),
+        (0.0, 8.0),
+    )
+    .unwrap();
     for m in &modes {
-        let at = |s: &NurbsSurface, u: f64| shade_point(&s.evaluate(u, 0.5 * (s.domain_v().0 + s.domain_v().1)), m).unwrap().stripe;
+        let at = |s: &NurbsSurface, u: f64| {
+            shade_point(&s.evaluate(u, 0.5 * (s.domain_v().0 + s.domain_v().1)), m)
+                .unwrap()
+                .stripe
+        };
         // Across a tangent join the stripes meet, and at a kink they break.
         close(at(&flat, 0.0), at(&bent, 0.0), 1e-9);
         assert!((at(&flat, 0.0) - at(&kink, 0.0)).abs() > 0.05, "{m:?}");
@@ -416,7 +575,10 @@ fn shading_shows_breaks_at_the_right_level() {
             let p = |u: f64| s.evaluate(u, 0.0).point;
             (at(s, b) - at(s, a)) / (p(b) - p(a)).length()
         };
-        assert!((slope(&flat, -1e-4, 0.0) - slope(&bent, 0.0, 1e-5)).abs() > 0.05, "{m:?}");
+        assert!(
+            (slope(&flat, -1e-4, 0.0) - slope(&bent, 0.0, 1e-5)).abs() > 0.05,
+            "{m:?}"
+        );
     }
     // Highlight lines from above on a flat sheet are 4 apart and lie under the light lines.
     let s = shade_point(&flat.evaluate(-8.0, 1.0), &modes[1]).unwrap();
@@ -424,12 +586,20 @@ fn shading_shows_breaks_at_the_right_level() {
     close(s.intensity, 1.0, 1e-9);
     // On a sphere, isophotes are circles at equal steps of latitude.
     let ball = NurbsSurface::sphere(frame(DVec3::ZERO), 4.0).unwrap();
-    let iso = ShadingMode::Isophote { light: DVec3::Z, step_deg: 10.0 };
+    let iso = ShadingMode::Isophote {
+        light: DVec3::Z,
+        step_deg: 10.0,
+    };
     for (u, w) in [(0.1, 0.55), (0.7, 0.55), (0.4, 0.8)] {
         let e = ball.evaluate(u, w);
         let from_top = (e.point.z / 4.0).acos().to_degrees();
         let angle = 10.0 * shade_point(&e, &iso).unwrap().stripe;
-        assert!((angle - from_top).abs().min((180.0 - angle - from_top).abs()) < 1e-6);
+        assert!(
+            (angle - from_top)
+                .abs()
+                .min((180.0 - angle - from_top).abs())
+                < 1e-6
+        );
     }
 
     // On a trimmed face, only the part inside is shaded.

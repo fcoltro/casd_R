@@ -27,7 +27,13 @@ pub enum CadIcon {
 }
 
 /// Paints a crisp geometric vector `CadIcon` fitted cleanly inside `rect`.
-pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Color32, stroke_w: f32) {
+pub fn paint_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    icon: CadIcon,
+    color: Color32,
+    stroke_w: f32,
+) {
     let side = rect.width().min(rect.height());
     let c = rect.center();
     let r = Rect::from_center_size(c, Vec2::splat(side));
@@ -89,8 +95,14 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Col
         }
         CadIcon::Check => {
             let at = |x: f32, y: f32| r.left_top() + Vec2::new(x, y) * side;
-            painter.line_segment([at(0.22, 0.54), at(0.42, 0.74)], Stroke::new(stroke_w, color));
-            painter.line_segment([at(0.42, 0.74), at(0.78, 0.28)], Stroke::new(stroke_w, color));
+            painter.line_segment(
+                [at(0.22, 0.54), at(0.42, 0.74)],
+                Stroke::new(stroke_w, color),
+            );
+            painter.line_segment(
+                [at(0.42, 0.74), at(0.78, 0.28)],
+                Stroke::new(stroke_w, color),
+            );
         }
         CadIcon::Close => {
             painter.line_segment([pt(0.24, 0.24), pt(0.76, 0.76)], st);
@@ -102,7 +114,12 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Col
                 st,
             ));
             painter.add(egui::Shape::line(
-                vec![pt(0.24, 0.46), pt(0.24, 0.82), pt(0.76, 0.82), pt(0.76, 0.46)],
+                vec![
+                    pt(0.24, 0.46),
+                    pt(0.24, 0.82),
+                    pt(0.76, 0.82),
+                    pt(0.76, 0.46),
+                ],
                 st,
             ));
             painter.line_segment([pt(0.43, 0.82), pt(0.43, 0.58)], st);
@@ -133,10 +150,21 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Col
             ));
         }
         CadIcon::Cube => {
-            let top = [pt(0.50, 0.14), pt(0.84, 0.32), pt(0.50, 0.50), pt(0.16, 0.32)];
+            let top = [
+                pt(0.50, 0.14),
+                pt(0.84, 0.32),
+                pt(0.50, 0.50),
+                pt(0.16, 0.32),
+            ];
             painter.add(egui::Shape::closed_line(top.to_vec(), st));
             painter.add(egui::Shape::line(
-                vec![pt(0.16, 0.32), pt(0.16, 0.68), pt(0.50, 0.86), pt(0.84, 0.68), pt(0.84, 0.32)],
+                vec![
+                    pt(0.16, 0.32),
+                    pt(0.16, 0.68),
+                    pt(0.50, 0.86),
+                    pt(0.84, 0.68),
+                    pt(0.84, 0.32),
+                ],
                 st,
             ));
             painter.line_segment([pt(0.50, 0.50), pt(0.50, 0.86)], st);
@@ -169,7 +197,12 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Col
         }
         CadIcon::Layers => {
             painter.add(egui::Shape::closed_line(
-                vec![pt(0.50, 0.18), pt(0.84, 0.36), pt(0.50, 0.54), pt(0.16, 0.36)],
+                vec![
+                    pt(0.50, 0.18),
+                    pt(0.84, 0.36),
+                    pt(0.50, 0.54),
+                    pt(0.16, 0.36),
+                ],
                 st,
             ));
             painter.add(egui::Shape::line(
@@ -191,7 +224,12 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: CadIcon, color: Col
                 pt(0.14, 0.80),
             ];
             painter.add(egui::Shape::convex_polygon(
-                vec![pt(0.14, 0.36), pt(0.86, 0.36), pt(0.86, 0.80), pt(0.14, 0.80)],
+                vec![
+                    pt(0.14, 0.36),
+                    pt(0.86, 0.36),
+                    pt(0.86, 0.80),
+                    pt(0.14, 0.80),
+                ],
                 color.gamma_multiply(0.18),
                 Stroke::NONE,
             ));
@@ -239,8 +277,13 @@ pub fn icon_button(
         } else {
             Stroke::NONE
         };
-        ui.painter()
-            .rect(rect, CornerRadius::same(5), bg, border, egui::StrokeKind::Inside);
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(5),
+            bg,
+            border,
+            egui::StrokeKind::Inside,
+        );
         let fg = if active {
             theme.accent_ink
         } else if let Some(t) = tint {
@@ -278,7 +321,11 @@ pub fn round_icon_chip(
         };
         let stroke = Stroke::new(
             1.0,
-            if active || hovered { theme.border_hi } else { theme.border },
+            if active || hovered {
+                theme.border_hi
+            } else {
+                theme.border
+            },
         );
         ui.painter()
             .circle(rect.center(), diameter * 0.5 - 0.5, fill, stroke);
@@ -304,11 +351,7 @@ pub fn icon_label_button(
     active: bool,
     accent: Option<Color32>,
 ) -> Response {
-    let text_color = if active {
-        theme.accent_ink
-    } else {
-        theme.text
-    };
+    let text_color = if active { theme.accent_ink } else { theme.text };
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         egui::FontId::proportional(11.2),
@@ -340,8 +383,13 @@ pub fn icon_label_button(
                 theme.control_border
             },
         );
-        ui.painter()
-            .rect(rect, CornerRadius::same(6), fill, stroke, egui::StrokeKind::Inside);
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(6),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
         let icon_rect = Rect::from_center_size(
             Pos2::new(rect.left() + pad_x + icon_sz * 0.5, rect.center().y),
             Vec2::splat(icon_sz),

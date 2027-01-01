@@ -2,6 +2,7 @@
 
 use kernel_math::{DVec3, Interval, IntervalBox3};
 
+use crate::numeric::is_finite_vec3;
 use crate::traits::GeomError;
 
 #[inline]
@@ -74,11 +75,6 @@ impl Axis3 {
     pub fn to_world_point(&self, local: DVec3) -> DVec3 {
         self.origin + self.to_world_vec(local)
     }
-}
-
-#[inline]
-pub(crate) fn is_finite_vec3(v: DVec3) -> bool {
-    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
 #[inline]

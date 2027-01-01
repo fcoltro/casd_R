@@ -34,8 +34,14 @@ pub enum Measurement {
 }
 
 impl Measurement {
-    pub const ALL: [Self; 6] =
-        [Self::Continuity, Self::Deviation, Self::Comb, Self::Radius, Self::Draft, Self::Highlight];
+    pub const ALL: [Self; 6] = [
+        Self::Continuity,
+        Self::Deviation,
+        Self::Comb,
+        Self::Radius,
+        Self::Draft,
+        Self::Highlight,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -50,7 +56,9 @@ impl Measurement {
 
     pub fn help(self) -> &'static str {
         match self {
-            Self::Continuity => "Finds where the selected curves and surfaces meet and how smoothly (G0–G3)",
+            Self::Continuity => {
+                "Finds where the selected curves and surfaces meet and how smoothly (G0–G3)"
+            }
             Self::Deviation => "Distance of the first selected body from the second",
             Self::Comb => "Curvature comb, inflections and tightest bend of the selected curves",
             Self::Radius => "Tightest bend of the selected curves and surfaces",
@@ -110,14 +118,25 @@ pub struct Evaluation {
 
 impl Evaluation {
     fn new(kind: Measurement) -> Self {
-        Self { kind, rows: Vec::new(), lines: Vec::new(), points: Vec::new() }
+        Self {
+            kind,
+            rows: Vec::new(),
+            lines: Vec::new(),
+            points: Vec::new(),
+        }
     }
 
     fn row(&mut self, text: String, grade: Option<[f32; 4]>) {
         self.rows.push(Row { text, grade });
     }
 
-    fn line(&mut self, segments: Vec<[DVec3; 2]>, color: [f32; 4], width_px: f32, depth_test: bool) {
+    fn line(
+        &mut self,
+        segments: Vec<[DVec3; 2]>,
+        color: [f32; 4],
+        width_px: f32,
+        depth_test: bool,
+    ) {
         if !segments.is_empty() {
             self.lines.push(DynamicLineBatch {
                 segments,
@@ -131,7 +150,11 @@ impl Evaluation {
 
     fn mark(&mut self, points: Vec<DVec3>, color: [f32; 4], size_px: f32) {
         if !points.is_empty() {
-            self.points.push(DynamicPointBatch { points, color, size_px });
+            self.points.push(DynamicPointBatch {
+                points,
+                color,
+                size_px,
+            });
         }
     }
 }
@@ -146,7 +169,10 @@ pub struct EvaluateState {
 impl EvaluateState {
     /// The result, unless the model has changed since.
     pub fn current(&self, doc_rev: u64) -> Option<&Evaluation> {
-        self.result.as_ref().filter(|r| r.0 == doc_rev).map(|r| &r.1)
+        self.result
+            .as_ref()
+            .filter(|r| r.0 == doc_rev)
+            .map(|r| &r.1)
     }
 
     pub fn emit_3d_overlays(
@@ -174,7 +200,10 @@ fn targets(doc: &StudioDoc, selected: &[u64]) -> Result<Vec<Target>, String> {
     let bodies: Vec<_> = if selected.is_empty() {
         doc.bodies.iter().filter(|b| b.in_scene()).collect()
     } else {
-        selected.iter().filter_map(|id| doc.bodies.iter().find(|b| b.id == *id)).collect()
+        selected
+            .iter()
+            .filter_map(|id| doc.bodies.iter().find(|b| b.id == *id))
+            .collect()
     };
     let mut out = Vec::new();
     for b in bodies {
@@ -224,7 +253,11 @@ fn labelled_faces(targets: &[Target]) -> Vec<(String, EvalFace<'_>)> {
         .flat_map(|t| {
             t.faces.iter().enumerate().map(|(i, f)| {
                 let many = t.faces.len() > 1;
-                let name = if many { format!("{}·{}", t.name, i + 1) } else { t.name.clone() };
+                let name = if many {
+                    format!("{}·{}", t.name, i + 1)
+                } else {
+                    t.name.clone()
+                };
                 (name, EvalFace::from(f))
             })
         })
@@ -237,7 +270,10 @@ fn continuity(
     length: &impl Fn(f64) -> String,
     out: &mut Evaluation,
 ) -> Result<(), String> {
-    let o = ContinuityOptions { search_distance: options.search_distance, ..Default::default() };
+    let o = ContinuityOptions {
+        search_distance: options.search_distance,
+        ..Default::default()
+    };
     let grade = |level: Option<Continuity>| match level {
         Some(l) if l >= options.target => GOOD,
         Some(l) if l >= Continuity::G1 => WARN,
@@ -271,7 +307,12 @@ fn continuity(
     for seam in locate_surface_continuity(&only, &o) {
         let color = grade(seam.level);
         out.row(
-            format!("{} ↔ {}: {}", faces[seam.a].0, faces[seam.b].0, text(&seam.readout, seam.level)),
+            format!(
+                "{} ↔ {}: {}",
+                faces[seam.a].0,
+                faces[seam.b].0,
+                text(&seam.readout, seam.level)
+            ),
             Some(color),
         );
         out.mark(seam.points, color, 6.0);
@@ -279,8 +320,10 @@ fn continuity(
             out.mark(vec![worst(&seam.readout)], BAD, 13.0);
         }
     }
-    let curves: Vec<(&str, &NurbsCurve)> =
-        targets.iter().filter_map(|t| Some((t.name.as_str(), t.curve.as_ref()?))).collect();
+    let curves: Vec<(&str, &NurbsCurve)> = targets
+        .iter()
+        .filter_map(|t| Some((t.name.as_str(), t.curve.as_ref()?)))
+        .collect();
     let only: Vec<&NurbsCurve> = curves.iter().map(|c| c.1).collect();
     for joint in locate_curve_continuity(&only, &o) {
         let color = grade(joint.level);
@@ -296,7 +339,10 @@ fn continuity(
         out.mark(vec![joint.readout.gap.point], color, 12.0);
     }
     if out.rows.is_empty() {
-        return Err(format!("No edges or curve ends meet within {}", length(options.search_distance)));
+        return Err(format!(
+            "No edges or curve ends meet within {}",
+            length(options.search_distance)
+        ));
     }
     Ok(())
 }
@@ -307,9 +353,14 @@ fn deviation(
     out: &mut Evaluation,
 ) -> Result<(), String> {
     let [a, b] = targets else {
-        return Err("Select two bodies: the one to measure, then the reference (Shift+Click)".into());
+        return Err(
+            "Select two bodies: the one to measure, then the reference (Shift+Click)".into(),
+        );
     };
-    let o = DeviationOptions { stations: 5, ..Default::default() };
+    let o = DeviationOptions {
+        stations: 5,
+        ..Default::default()
+    };
     // A body of several faces is as far away as its nearest one, so single faces are compared.
     let single = |t: &Target| t.faces.len() <= 1;
     if !(single(a) && single(b)) {
@@ -318,8 +369,14 @@ fn deviation(
     let report = match (&a.curve, a.faces.first(), &b.curve, b.faces.first()) {
         (Some(c), _, Some(r), _) => curve_curve_deviation(c, r, &o),
         (Some(c), _, _, Some(r)) => curve_surface_deviation(c, EvalFace::from(r), &o),
-        (_, Some(s), _, Some(r)) => surface_surface_deviation(EvalFace::from(s), EvalFace::from(r), &o),
-        _ => return Err("A surface cannot be measured against a curve: select the curve first".into()),
+        (_, Some(s), _, Some(r)) => {
+            surface_surface_deviation(EvalFace::from(s), EvalFace::from(r), &o)
+        }
+        _ => {
+            return Err(
+                "A surface cannot be measured against a curve: select the curve first".into(),
+            );
+        }
     }
     .ok_or("The two bodies do not lie over each other")?;
     out.row(format!("{} from {}", a.name, b.name), None);
@@ -348,22 +405,48 @@ fn combs(
     for t in targets {
         let Some(c) = &t.curve else { continue };
         let r = curvature_comb_report(c, 32, 1.0);
-        let arc: f64 = r.samples.windows(2).map(|w| (w[1].point - w[0].point).length()).sum();
-        let peak = r.samples.iter().map(|s| (s.comb_tip - s.point).length()).fold(0.0, f64::max);
+        let arc: f64 = r
+            .samples
+            .windows(2)
+            .map(|w| (w[1].point - w[0].point).length())
+            .sum();
+        let peak = r
+            .samples
+            .iter()
+            .map(|s| (s.comb_tip - s.point).length())
+            .fold(0.0, f64::max);
         if peak > 0.0 && peak.is_finite() {
             let scale = options.comb_scale * arc / peak;
-            let tips: Vec<DVec3> =
-                r.samples.iter().map(|s| s.point + (s.comb_tip - s.point) * scale).collect();
+            let tips: Vec<DVec3> = r
+                .samples
+                .iter()
+                .map(|s| s.point + (s.comb_tip - s.point) * scale)
+                .collect();
             out.line(
-                r.samples.iter().zip(&tips).map(|(s, tip)| [s.point, *tip]).collect(),
+                r.samples
+                    .iter()
+                    .zip(&tips)
+                    .map(|(s, tip)| [s.point, *tip])
+                    .collect(),
                 TEETH,
                 1.1,
                 false,
             );
-            out.line(tips.windows(2).map(|w| [w[0], w[1]]).collect(), TEETH, 2.0, false);
+            out.line(
+                tips.windows(2).map(|w| [w[0], w[1]]).collect(),
+                TEETH,
+                2.0,
+                false,
+            );
         }
-        let bend = r.min_radius.as_ref().map_or("straight".into(), |m| format!("R min {}", length(m.radius)));
-        out.row(format!("{}: {bend} · {} inflection(s)", t.name, r.inflections.len()), None);
+        let bend = r
+            .min_radius
+            .as_ref()
+            .map_or("straight".into(), |m| format!("R min {}", length(m.radius)));
+        out.row(
+            format!("{}: {bend} · {} inflection(s)", t.name, r.inflections.len()),
+            None,
+        );
         out.mark(r.inflections.iter().map(|i| i.point).collect(), WARN, 11.0);
         out.mark(r.min_radius.iter().map(|m| m.point).collect(), BAD, 11.0);
     }
@@ -378,11 +461,17 @@ fn radii(targets: &[Target], length: &impl Fn(f64) -> String, out: &mut Evaluati
         .iter()
         .filter_map(|t| {
             let c = t.curve.as_ref()?;
-            Some((t.name.clone(), min_curve_radius(c).map(|m| (m.radius, m.point))))
+            Some((
+                t.name.clone(),
+                min_curve_radius(c).map(|m| (m.radius, m.point)),
+            ))
         })
         .collect();
     found.extend(labelled_faces(targets).into_iter().map(|(name, f)| {
-        (name, min_surface_radius(f, 9).min.map(|m| (m.radius, m.point)))
+        (
+            name,
+            min_surface_radius(f, 9).min.map(|m| (m.radius, m.point)),
+        )
     }));
     for (name, r) in found {
         match r {
@@ -395,12 +484,17 @@ fn radii(targets: &[Target], length: &impl Fn(f64) -> String, out: &mut Evaluati
     }
 }
 
-fn draft(targets: &[Target], options: &EvaluateOptions, out: &mut Evaluation) -> Result<(), String> {
+fn draft(
+    targets: &[Target],
+    options: &EvaluateOptions,
+    out: &mut Evaluation,
+) -> Result<(), String> {
     let axis = [DVec3::X, DVec3::Y, DVec3::Z][options.pull_axis.min(2)];
     let pull = if options.pull_negative { -axis } else { axis };
     let mut marks: [Vec<DVec3>; 3] = Default::default();
     for (name, f) in labelled_faces(targets) {
-        let Some(r) = draft_angle_report(f, pull, options.draft_deg, options.flip_normals, 9) else {
+        let Some(r) = draft_angle_report(f, pull, options.draft_deg, options.flip_normals, 9)
+        else {
             continue;
         };
         for s in &r.samples {
@@ -444,7 +538,11 @@ fn crossings(a: (f64, DVec3), b: (f64, DVec3), level: f64) -> Option<DVec3> {
     ((a.0 < level) != (b.0 < level)).then(|| a.1 + (b.1 - a.1) * ((level - a.0) / (b.0 - a.0)))
 }
 
-fn highlights(targets: &[Target], options: &EvaluateOptions, out: &mut Evaluation) -> Result<(), String> {
+fn highlights(
+    targets: &[Target],
+    options: &EvaluateOptions,
+    out: &mut Evaluation,
+) -> Result<(), String> {
     const N: usize = 96;
     let faces = labelled_faces(targets);
     if faces.is_empty() {
@@ -473,15 +571,21 @@ fn highlights(targets: &[Target], options: &EvaluateOptions, out: &mut Evaluatio
             .iter()
             .enumerate()
             .map(|(k, value)| {
-                Some((value.as_ref()?.stripe, f.eval(DVec2::new(at(u, k / N), at(v, k % N))).point))
+                Some((
+                    value.as_ref()?.stripe,
+                    f.eval(DVec2::new(at(u, k / N), at(v, k % N))).point,
+                ))
             })
             .collect();
         let corner = |i: usize, j: usize| grid[i * N + j];
         for i in 0..N - 1 {
             for j in 0..N - 1 {
-                let (Some(a), Some(b), Some(c), Some(d)) =
-                    (corner(i, j), corner(i + 1, j), corner(i + 1, j + 1), corner(i, j + 1))
-                else {
+                let (Some(a), Some(b), Some(c), Some(d)) = (
+                    corner(i, j),
+                    corner(i + 1, j),
+                    corner(i + 1, j + 1),
+                    corner(i, j + 1),
+                ) else {
                     continue;
                 };
                 for t in [[a, b, c], [a, c, d]] {
@@ -504,10 +608,22 @@ fn highlights(targets: &[Target], options: &EvaluateOptions, out: &mut Evaluatio
         }
     }
     if segments.is_empty() {
-        return Err("No highlight line falls on these surfaces: use more lines or turn them".into());
+        return Err(
+            "No highlight line falls on these surfaces: use more lines or turn them".into(),
+        );
     }
-    out.row(format!("{} surface(s), lines at {:.0}°", faces.len(), options.highlight_deg), None);
-    out.row("Smooth joins: unbroken lines (G1), without kinks (G2)".into(), None);
+    out.row(
+        format!(
+            "{} surface(s), lines at {:.0}°",
+            faces.len(),
+            options.highlight_deg
+        ),
+        None,
+    );
+    out.row(
+        "Smooth joins: unbroken lines (G1), without kinks (G2)".into(),
+        None,
+    );
     out.line(segments, LIGHT, 2.0, true);
     Ok(())
 }
@@ -521,8 +637,18 @@ mod tests {
         let mut doc = StudioDoc::new();
         doc.load_preset("surface_tools").unwrap();
         let panel = doc.bodies.iter().find(|b| b.name == "Panel A").unwrap();
-        let o = EvaluateOptions { highlight_lines: 40, ..Default::default() };
-        let e = evaluate(&doc, &[panel.id], Measurement::Highlight, &o, LengthUnit::default()).unwrap();
+        let o = EvaluateOptions {
+            highlight_lines: 40,
+            ..Default::default()
+        };
+        let e = evaluate(
+            &doc,
+            &[panel.id],
+            Measurement::Highlight,
+            &o,
+            LengthUnit::default(),
+        )
+        .unwrap();
         let s = &panel.kind.faces()[0].surface;
         let b = s.bounding_box();
         let (centre, size) = ((b.min() + b.max()) * 0.5, (b.max() - b.min()).length());

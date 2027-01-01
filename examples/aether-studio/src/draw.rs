@@ -88,7 +88,11 @@ impl StudioApp {
         }
         let mut all = self.drawn.all();
         all.dedup_by(|a, b| (*a - *b).length() < 1e-9);
-        let numbers: Vec<_> = all.iter().flat_map(|p| [p.x, p.y, p.z]).map(|v| format!("{v:?}")).collect();
+        let numbers: Vec<_> = all
+            .iter()
+            .flat_map(|p| [p.x, p.y, p.z])
+            .map(|v| format!("{v:?}"))
+            .collect();
         (all.len() > 1).then(|| format!("[{}]", numbers.join(",")))
     }
 
@@ -100,8 +104,12 @@ impl StudioApp {
             ("line", _) => "Click the end, or type the length. Shift keeps to 45° steps.",
             ("polyline" | "spline", 0) => "Click point after point. Esc ends the tool.",
             ("polyline" | "spline", 1) => "Click the next point. Shift keeps to 45° steps.",
-            ("polyline" | "spline", _) => "Enter or right-click ends it, a click on the first point closes it. Backspace takes one back.",
-            ("circle" | "polygon" | "ellipse" | "helix", 0) => "Click the middle. Esc ends the tool.",
+            ("polyline" | "spline", _) => {
+                "Enter or right-click ends it, a click on the first point closes it. Backspace takes one back."
+            }
+            ("circle" | "polygon" | "ellipse" | "helix", 0) => {
+                "Click the middle. Esc ends the tool."
+            }
             ("circle", _) => "Click for the radius, or type it.",
             ("polygon", _) => "Click for the radius, or type it. N sets the number of sides.",
             ("ellipse" | "helix", 1) => "Click for the radius.",
@@ -140,7 +148,13 @@ impl StudioApp {
         let (from, dir) = self.cam.ray(rect, pos);
         let mut snap = self.snap.clone();
         snap.enabled ^= self.snap_switched;
-        let round = |x: f64| if snap.enabled && snap.snap_grid { snap.quantize_linear(x, false) } else { x };
+        let round = |x: f64| {
+            if snap.enabled && snap.snap_grid {
+                snap.quantize_linear(x, false)
+            } else {
+                x
+            }
+        };
         let last = self.drawn.points.last().copied();
 
         if let (Some("helix"), [middle, _]) = (self.curve_kind(), &self.drawn.points[..]) {
@@ -148,22 +162,46 @@ impl StudioApp {
             let d = *middle - from;
             let (b, c) = (n.dot(dir), 1.0 - n.dot(dir).powi(2));
             let h = (c > 1e-6).then(|| (b * dir.dot(d) - n.dot(d)) / c)?;
-            return Some(MeasurePoint { pos: *middle + n * round(h), kind: MeasureSnapKind::Grid });
+            return Some(MeasurePoint {
+                pos: *middle + n * round(h),
+                kind: MeasureSnapKind::Grid,
+            });
         }
         if !straight {
-            let first = self.drawn.points.first().filter(|_| self.closes_at(rect, pos));
+            let first = self
+                .drawn
+                .points
+                .first()
+                .filter(|_| self.closes_at(rect, pos));
             if let Some(p) = first {
-                return Some(MeasurePoint { pos: *p, kind: MeasureSnapKind::Vertex });
+                return Some(MeasurePoint {
+                    pos: *p,
+                    kind: MeasureSnapKind::Vertex,
+                });
             }
-            let on_bodies = SnapSettings { snap_grid: false, ..snap.clone() };
-            if let Some(pt) = snap_3d_object_point(&self.doc, &self.cam, &self.last_vp, rect, pos, &on_bodies, None) {
+            let on_bodies = SnapSettings {
+                snap_grid: false,
+                ..snap.clone()
+            };
+            if let Some(pt) = snap_3d_object_point(
+                &self.doc,
+                &self.cam,
+                &self.last_vp,
+                rect,
+                pos,
+                &on_bodies,
+                None,
+            ) {
                 return Some(pt);
             }
             // Later points stay on the plane of the first one.
             if last.is_none()
                 && let Some(p) = pick_surface_point(&self.doc, &self.cam, rect, pos)
             {
-                return Some(MeasurePoint { pos: p, kind: MeasureSnapKind::Surface });
+                return Some(MeasurePoint {
+                    pos: p,
+                    kind: MeasureSnapKind::Surface,
+                });
             }
         }
         let o = last.map_or(o, |p| o + n * (p - o).dot(n));
@@ -180,26 +218,36 @@ impl StudioApp {
             let along = u * c + v * s;
             p = last + along * round(d.dot(along));
         }
-        Some(MeasurePoint { pos: p, kind: MeasureSnapKind::Grid })
+        Some(MeasurePoint {
+            pos: p,
+            kind: MeasureSnapKind::Grid,
+        })
     }
 
     /// Whether a click here closes the curve.
     fn closes_at(&self, rect: Rect, pos: Pos2) -> bool {
         matches!(self.curve_kind(), Some("polyline" | "spline"))
             && self.drawn.points.len() > 2
-            && project_to_screen(self.drawn.points[0], &self.last_vp, rect).is_some_and(|p| p.0.distance(pos) < 12.0)
+            && project_to_screen(self.drawn.points[0], &self.last_vp, rect)
+                .is_some_and(|p| p.0.distance(pos) < 12.0)
     }
 
     /// Sets the options of the curve from its points.
     fn measure_drawn(&mut self) {
         self.drawn.axes = self.drawn.on;
         let all = self.drawn.all();
-        let (Some([u, v, n]), Some(&a)) = (self.drawn.axes, all.first()) else { return };
+        let (Some([u, v, n]), Some(&a)) = (self.drawn.axes, all.first()) else {
+            return;
+        };
         let kind = self.curve_kind().unwrap_or("").to_owned();
         // Turns the plane so that its first direction goes along `d`.
         let turned = |d: DVec3| {
             let d = d - n * d.dot(n);
-            if d.length() < 1e-9 { [u, v, n] } else { [d.normalize(), n.cross(d.normalize()), n] }
+            if d.length() < 1e-9 {
+                [u, v, n]
+            } else {
+                [d.normalize(), n.cross(d.normalize()), n]
+            }
         };
         let in_plane = |d: DVec3| (d - n * d.dot(n)).length();
         let p = &mut self.params;
@@ -211,7 +259,11 @@ impl StudioApp {
             "polygon" => {
                 p.curve_r = in_plane(b - a);
                 let axes = turned(b - a);
-                let turn = if p.curve_measure == "sides" { std::f64::consts::PI / p.curve_sides as f64 } else { 0.0 };
+                let turn = if p.curve_measure == "sides" {
+                    std::f64::consts::PI / p.curve_sides as f64
+                } else {
+                    0.0
+                };
                 // The cursor is at a corner, or at the middle of a side.
                 self.drawn.axes = Some(turned(axes[0] * turn.cos() - axes[1] * turn.sin()));
             }
@@ -235,12 +287,16 @@ impl StudioApp {
                         p.curve_pitch = h.abs().max(1e-3) / p.curve_turns;
                     }
                 } else {
-                    p.curve_r2 = all.get(2).map_or(0.5 * p.curve_r, |c| (*c - a).dot(axes[1]).abs().max(1e-3));
+                    p.curve_r2 = all
+                        .get(2)
+                        .map_or(0.5 * p.curve_r, |c| (*c - a).dot(axes[1]).abs().max(1e-3));
                 }
             }
             "slot" => {
                 let axes = turned(b - a);
-                let half = all.get(2).map_or(0.15 * in_plane(b - a), |c| (*c - a).dot(axes[1]).abs().max(1e-3));
+                let half = all.get(2).map_or(0.15 * in_plane(b - a), |c| {
+                    (*c - a).dot(axes[1]).abs().max(1e-3)
+                });
                 (p.curve_len, p.curve_w) = (in_plane(b - a) + 2.0 * half, 2.0 * half);
                 self.drawn.axes = Some(axes);
                 middle = (a + b) * 0.5;
@@ -253,14 +309,20 @@ impl StudioApp {
                 if size < 1e-12 * ab.length_squared() * ac.length_squared() {
                     return;
                 }
-                middle = a + (ac * ab.length_squared() - ab * ac.length_squared()).cross(cross) * (0.5 / size);
+                middle = a
+                    + (ac * ab.length_squared() - ab * ac.length_squared()).cross(cross)
+                        * (0.5 / size);
                 // Seen from this side it runs from `a` over `c` to `b` against the clock.
                 let n = -cross.normalize();
                 let x = (a - middle).normalize();
                 let y = n.cross(x);
                 p.curve_r = (a - middle).length();
                 let end = b - middle;
-                p.curve_sweep = end.dot(y).atan2(end.dot(x)).rem_euclid(std::f64::consts::TAU).to_degrees();
+                p.curve_sweep = end
+                    .dot(y)
+                    .atan2(end.dot(x))
+                    .rem_euclid(std::f64::consts::TAU)
+                    .to_degrees();
                 self.drawn.axes = Some([x, y, n]);
             }
             _ => {}
@@ -269,19 +331,29 @@ impl StudioApp {
     }
 
     /// One frame of drawing with the cursor at `pos`.
-    pub fn draw_with_pointer(&mut self, ctx: &egui::Context, rect: Rect, resp: &egui::Response, pos: Pos2, mods: Modifiers) {
+    pub fn draw_with_pointer(
+        &mut self,
+        ctx: &egui::Context,
+        rect: Rect,
+        resp: &egui::Response,
+        pos: Pos2,
+        mods: Modifiers,
+    ) {
         if !resp.hovered() {
             return;
         }
         ctx.set_cursor_icon(CursorIcon::Crosshair);
         self.active_snap_pt = self.draw_point(rect, pos, mods.shift);
-        let Some(pt) = self.active_snap_pt else { return };
+        let Some(pt) = self.active_snap_pt else {
+            return;
+        };
         self.drawn.to = (!self.drawn.points.is_empty()).then_some(pt.pos);
         self.measure_drawn();
         if !resp.clicked_by(egui::PointerButton::Primary) {
             return;
         }
-        let again = resp.double_clicked() && self.drawn.click.is_some_and(|c| c.distance(pos) < 6.0);
+        let again =
+            resp.double_clicked() && self.drawn.click.is_some_and(|c| c.distance(pos) < 6.0);
         if again {
             // The second click of a double-click is no new point.
             if clicks(self.curve_kind().unwrap_or("")).is_none() {
@@ -301,7 +373,12 @@ impl StudioApp {
 
     /// Takes a clicked point, and ends the curve if it was the last one.
     fn add_drawn(&mut self, p: DVec3, plane: [DVec3; 3]) {
-        if self.drawn.points.last().is_some_and(|l| (*l - p).length() < 1e-6) {
+        if self
+            .drawn
+            .points
+            .last()
+            .is_some_and(|l| (*l - p).length() < 1e-6)
+        {
             return;
         }
         if self.drawn.points.is_empty() {
@@ -359,12 +436,17 @@ impl StudioApp {
                 && (to - last).length() > 1e-9
                 && v > 1e-6
             {
-                self.add_drawn(last + (to - last).normalize() * v, [DVec3::X, DVec3::Y, DVec3::Z]);
+                self.add_drawn(
+                    last + (to - last).normalize() * v,
+                    [DVec3::X, DVec3::Y, DVec3::Z],
+                );
             }
             return;
         }
         self.set_command_value(id, v);
-        if !matches!(id, "r" | "r2" | "len" | "w" | "h" | "pitch" | "sweep_deg") || self.drawn.points.is_empty() {
+        if !matches!(id, "r" | "r2" | "len" | "w" | "h" | "pitch" | "sweep_deg")
+            || self.drawn.points.is_empty()
+        {
             return;
         }
         if clicks(self.curve_kind().unwrap_or("")) == Some(2) && id == "r" {
@@ -386,25 +468,42 @@ impl StudioApp {
             painter.circle_filled(p, 5.0, egui::Color32::from_rgb(8, 12, 20));
             painter.circle_filled(p, 3.4, GOLD);
         }
-        let (Some(to), true) = (self.drawn.to.and_then(screen), self.is_drawn()) else { return };
+        let (Some(to), true) = (self.drawn.to.and_then(screen), self.is_drawn()) else {
+            return;
+        };
         let p = &self.params;
         let len = |v: f64| length_text(v, self.eng.unit);
         let text = match self.curve_kind().unwrap_or("") {
             "rect" => format!("{} × {}", len(p.rect_w), len(p.rect_h)),
             "arc" => format!("R {}  {:.1}°", len(p.curve_r), p.curve_sweep),
-            "ellipse" if self.drawn.points.len() > 1 => format!("{} × {}", len(p.curve_r), len(p.curve_r2)),
-            "helix" if self.drawn.points.len() > 1 => format!("H {}", len(p.curve_pitch * p.curve_turns)),
+            "ellipse" if self.drawn.points.len() > 1 => {
+                format!("{} × {}", len(p.curve_r), len(p.curve_r2))
+            }
+            "helix" if self.drawn.points.len() > 1 => {
+                format!("H {}", len(p.curve_pitch * p.curve_turns))
+            }
             "slot" if self.drawn.points.len() > 1 => format!("W {}", len(p.curve_w)),
             "circle" | "polygon" | "ellipse" | "helix" => format!("R {}", len(p.curve_r)),
             _ => {
                 let from = self.drawn.points[self.drawn.points.len() - 1];
-                self.drawn.to.map_or_else(String::new, |t| len((t - from).length()))
+                self.drawn
+                    .to
+                    .map_or_else(String::new, |t| len((t - from).length()))
             }
         };
         let galley = painter.layout_no_wrap(text, egui::FontId::monospace(11.0), theme.text);
-        let chip = Rect::from_min_size(to + Vec2::new(16.0, 12.0), galley.size() + Vec2::new(14.0, 8.0));
+        let chip = Rect::from_min_size(
+            to + Vec2::new(16.0, 12.0),
+            galley.size() + Vec2::new(14.0, 8.0),
+        );
         let edge = egui::Stroke::new(1.2, theme.divider);
-        painter.rect(chip, egui::CornerRadius::same(6), theme.panel_bg, edge, egui::StrokeKind::Inside);
+        painter.rect(
+            chip,
+            egui::CornerRadius::same(6),
+            theme.panel_bg,
+            edge,
+            egui::StrokeKind::Inside,
+        );
         painter.galley(chip.min + Vec2::new(7.0, 4.0), galley, theme.text);
     }
 }
@@ -416,7 +515,10 @@ mod tests {
     use eframe::egui::{Event, Key, PointerButton};
     use kernel_geom::{NurbsCurve, ParametricCurve};
 
-    const VIEW: Rect = Rect { min: Pos2::ZERO, max: Pos2::new(1000.0, 800.0) };
+    const VIEW: Rect = Rect {
+        min: Pos2::ZERO,
+        max: Pos2::new(1000.0, 800.0),
+    };
 
     struct Trial {
         app: StudioApp,
@@ -427,14 +529,21 @@ mod tests {
         fn new() -> Self {
             let mut app = StudioApp::new_headless();
             app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false);
-            let mut trial = Self { app, ctx: egui::Context::default() };
+            let mut trial = Self {
+                app,
+                ctx: egui::Context::default(),
+            };
             trial.frame(vec![], Modifiers::NONE);
             trial
         }
 
         fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) {
             let events = [vec![Event::ModifiersChanged(modifiers)], events].concat();
-            let input = egui::RawInput { screen_rect: Some(VIEW), events, ..Default::default() };
+            let input = egui::RawInput {
+                screen_rect: Some(VIEW),
+                events,
+                ..Default::default()
+            };
             let app = &mut self.app;
             let mut out = self.ctx.run_ui(input, |ui| {
                 let resp = ui.allocate_rect(VIEW, egui::Sense::click_and_drag());
@@ -465,29 +574,65 @@ mod tests {
             let pos = self.at(DVec3::new(p[0], p[1], p[2]));
             for pressed in [true, false] {
                 let button = PointerButton::Primary;
-                self.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }], Modifiers::NONE);
+                self.frame(
+                    vec![Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    Modifiers::NONE,
+                );
             }
         }
 
         fn keys(&mut self, text: &str, key: Key) {
-            let press = Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            let press = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
             self.frame(vec![Event::Text(text.into()), press], Modifiers::NONE);
         }
 
         fn curves(&self) -> Vec<(&NurbsCurve, bool)> {
             fn curve(k: &BodyKind) -> Option<(&NurbsCurve, bool)> {
-                if let BodyKind::Curve3D { curve, closed } = k { Some((curve, *closed)) } else { None }
+                if let BodyKind::Curve3D { curve, closed } = k {
+                    Some((curve, *closed))
+                } else {
+                    None
+                }
             }
-            self.app.doc.bodies.iter().filter_map(|b| curve(&b.kind)).collect()
+            self.app
+                .doc
+                .bodies
+                .iter()
+                .filter_map(|b| curve(&b.kind))
+                .collect()
         }
 
         /// The last curve, and how far these points are from it at most.
         fn last(&self, through: &[[f64; 3]]) -> (NurbsCurve, bool, f64) {
-            let (curve, closed) = *self.curves().last().unwrap_or_else(|| panic!("{}", self.app.toast));
+            let (curve, closed) = *self
+                .curves()
+                .last()
+                .unwrap_or_else(|| panic!("{}", self.app.toast));
             let (a, b) = curve.domain();
-            let on: Vec<_> = (0..=20_000).map(|i| curve.evaluate(a + (b - a) * f64::from(i) / 2e4).point).collect();
-            let away = |p: &[f64; 3]| on.iter().map(|q| (*q - DVec3::new(p[0], p[1], p[2])).length()).fold(f64::MAX, f64::min);
-            (curve.clone(), closed, through.iter().map(away).fold(0.0, f64::max))
+            let on: Vec<_> = (0..=20_000)
+                .map(|i| curve.evaluate(a + (b - a) * f64::from(i) / 2e4).point)
+                .collect();
+            let away = |p: &[f64; 3]| {
+                on.iter()
+                    .map(|q| (*q - DVec3::new(p[0], p[1], p[2])).length())
+                    .fold(f64::MAX, f64::min)
+            };
+            (
+                curve.clone(),
+                closed,
+                through.iter().map(away).fold(0.0, f64::max),
+            )
         }
     }
 
@@ -497,14 +642,44 @@ mod tests {
         // The clicks, points that the curve must run through, and whether it is closed.
         type Case<'a> = (&'a str, &'a [[f64; 3]], &'a [[f64; 3]], bool);
         let cases: [Case<'_>; 8] = [
-            ("line", &[o, [2.0, 1.0, 0.0]], &[o, [1.0, 0.5, 0.0], [2.0, 1.0, 0.0]], false),
+            (
+                "line",
+                &[o, [2.0, 1.0, 0.0]],
+                &[o, [1.0, 0.5, 0.0], [2.0, 1.0, 0.0]],
+                false,
+            ),
             ("circle", &[o, x], &[x, y, [-2.0, 0.0, 0.0]], true),
-            ("rect", &[[-1.0, -1.0, 0.0], [2.0, 1.0, 0.0]], &[[-1.0, 1.0, 0.0], [2.0, -1.0, 0.0], [0.0, 1.0, 0.0]], true),
+            (
+                "rect",
+                &[[-1.0, -1.0, 0.0], [2.0, 1.0, 0.0]],
+                &[[-1.0, 1.0, 0.0], [2.0, -1.0, 0.0], [0.0, 1.0, 0.0]],
+                true,
+            ),
             ("polygon", &[o, y], &[y, [0.0, -2.0, 0.0]], true),
-            ("arc", &[x, [-2.0, 0.0, 0.0], y], &[x, y, [-2.0, 0.0, 0.0]], false),
-            ("ellipse", &[o, x, [0.0, 1.0, 0.0]], &[x, [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]], true),
-            ("slot", &[o, x, [1.0, 0.5, 0.0]], &[[-0.5, 0.0, 0.0], [2.5, 0.0, 0.0], [1.0, -0.5, 0.0]], true),
-            ("helix", &[o, x, [0.0, 0.0, 3.0]], &[x, [2.0, 0.0, 3.0], [-2.0, 0.0, 0.75]], false),
+            (
+                "arc",
+                &[x, [-2.0, 0.0, 0.0], y],
+                &[x, y, [-2.0, 0.0, 0.0]],
+                false,
+            ),
+            (
+                "ellipse",
+                &[o, x, [0.0, 1.0, 0.0]],
+                &[x, [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]],
+                true,
+            ),
+            (
+                "slot",
+                &[o, x, [1.0, 0.5, 0.0]],
+                &[[-0.5, 0.0, 0.0], [2.5, 0.0, 0.0], [1.0, -0.5, 0.0]],
+                true,
+            ),
+            (
+                "helix",
+                &[o, x, [0.0, 0.0, 3.0]],
+                &[x, [2.0, 0.0, 3.0], [-2.0, 0.0, 0.75]],
+                false,
+            ),
         ];
         let mut t = Trial::new();
         for (i, (kind, clicks, through, closes)) in cases.into_iter().enumerate() {
@@ -527,7 +702,12 @@ mod tests {
 
     #[test]
     fn polylines_and_splines_go_on_until_they_are_ended_or_closed() {
-        let points = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 3.0, 0.0]];
+        let points = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, 3.0, 0.0],
+        ];
         let mut t = Trial::new();
         for (n, kind) in ["polyline", "spline"].into_iter().enumerate() {
             for close in [false, true] {
@@ -537,8 +717,17 @@ mod tests {
                 t.click([-2.0, 1.0, 0.0]);
                 t.keys("", Key::Backspace);
                 let before = t.curves().len();
-                if close { t.click(points[0]) } else { t.keys("", Key::Enter) }
-                assert_eq!(t.curves().len(), before + 1, "{kind} {close} {}", t.app.toast);
+                if close {
+                    t.click(points[0])
+                } else {
+                    t.keys("", Key::Enter)
+                }
+                assert_eq!(
+                    t.curves().len(),
+                    before + 1,
+                    "{kind} {close} {}",
+                    t.app.toast
+                );
                 let (curve, closed, away) = t.last(&points);
                 assert!(away < 2e-3 && closed == close, "{kind} {close} {away}");
                 let (a, b) = curve.domain();
@@ -566,7 +755,11 @@ mod tests {
         t.click([1.0, 0.0, 0.0]);
         t.hover([2.0, 0.0, 0.0]);
         t.keys("2.75", Key::Enter);
-        assert!(t.last(&[[3.75, 0.0, 0.0], [1.0, -2.75, 0.0]]).2 < 2e-3, "{}", t.app.toast);
+        assert!(
+            t.last(&[[3.75, 0.0, 0.0], [1.0, -2.75, 0.0]]).2 < 2e-3,
+            "{}",
+            t.app.toast
+        );
         t.app.doc.bodies[0].visible = false;
         t.open("line");
         t.click([0.0, 0.0, 0.0]);
@@ -594,17 +787,51 @@ mod tests {
         t.keys("", Key::Enter);
         t.app.handle_escape_cascade();
         let curve = t.app.doc.bodies[0].id;
-        assert!(t.app.exec_cmd(&format!(r#"{{"op":"extrude_curve","id":{curve},"depth":2}}"#), false));
+        assert!(t.app.exec_cmd(
+            &format!(r#"{{"op":"extrude_curve","id":{curve},"depth":2}}"#),
+            false
+        ));
         let sheet = t.app.doc.bodies.iter().find(|b| b.id != curve).unwrap().id;
-        let inside = |t: &Trial| t.app.doc.bodies.iter().find(|b| b.id == curve).unwrap().is_inside(sheet);
+        let inside = |t: &Trial| {
+            t.app
+                .doc
+                .bodies
+                .iter()
+                .find(|b| b.id == curve)
+                .unwrap()
+                .is_inside(sheet)
+        };
         assert!(inside(&t), "the curve is part of the surface");
-        let shown = |t: &Trial| t.app.doc.shown(t.app.doc.bodies.iter().find(|b| b.id == curve).unwrap());
+        let shown = |t: &Trial| {
+            t.app
+                .doc
+                .shown(t.app.doc.bodies.iter().find(|b| b.id == curve).unwrap())
+        };
         assert!(!shown(&t));
         t.app.enter_object(sheet);
         assert!(shown(&t));
-        let high = |t: &Trial| t.app.doc.bodies.iter().find(|b| b.id == sheet).unwrap().cache.aabb_max;
+        let high = |t: &Trial| {
+            t.app
+                .doc
+                .bodies
+                .iter()
+                .find(|b| b.id == sheet)
+                .unwrap()
+                .cache
+                .aabb_max
+        };
         let before = high(&t);
-        assert!(t.app.exec_cmd(&format!(r#"{{"op":"move_cv","id":{curve},"cv_index":1,"dx":0,"dy":3,"dz":0}}"#), false), "{}", t.app.toast);
-        assert!((high(&t) - before).length() > 0.5, "the surface follows its curve");
+        assert!(
+            t.app.exec_cmd(
+                &format!(r#"{{"op":"move_cv","id":{curve},"cv_index":1,"dx":0,"dy":3,"dz":0}}"#),
+                false
+            ),
+            "{}",
+            t.app.toast
+        );
+        assert!(
+            (high(&t) - before).length() > 0.5,
+            "the surface follows its curve"
+        );
     }
 }

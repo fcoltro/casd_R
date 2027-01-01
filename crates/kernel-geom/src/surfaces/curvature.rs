@@ -4,16 +4,6 @@ use kernel_math::DVec3;
 
 use crate::traits::{GeomError, ParametricSurface, SurfaceEval};
 
-#[inline]
-pub(super) fn angle_deg(a: DVec3, b: DVec3) -> f64 {
-    a.cross(b).length().atan2(a.dot(b)).to_degrees()
-}
-
-#[inline]
-pub(super) fn unoriented_angle_deg(a: DVec3, b: DVec3) -> f64 {
-    a.cross(b).length().atan2(a.dot(b).abs()).to_degrees()
-}
-
 /// Principal curvatures `(κ₁, κ₂)`, `κ₁ >= κ₂`, signed w.r.t. the unit normal `du × dv`, computed from
 /// the First & Second Fundamental Forms through the symmetric shape operator expressed in the
 /// orthonormal tangent frame `(e₁ = du/|du|, e₂)` (no `H² − K` cancellation: umbilics are exact).
@@ -130,7 +120,7 @@ pub fn min_principal_radius<S: ParametricSurface + ?Sized>(
 }
 
 /// Unit normal with exact first-order limits on degenerate (pole/collapsed) edges.
-pub(super) fn robust_normal<S: ParametricSurface + ?Sized>(s: &S, u: f64, v: f64) -> Option<DVec3> {
+pub fn robust_normal<S: ParametricSurface + ?Sized>(s: &S, u: f64, v: f64) -> Option<DVec3> {
     let e = s.evaluate(u, v);
     let n = e.du.cross(e.dv);
     let du_len = e.du.length();

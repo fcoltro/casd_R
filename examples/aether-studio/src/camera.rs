@@ -222,8 +222,7 @@ impl Camera {
             (origin - b.eye).dot(b.fwd).max(0.45)
         };
         let half_h_world = depth * (0.75_f64 * 0.5).tan();
-        let px_per_unit =
-            (f64::from(viewport_height_px.max(120.0)) * 0.5) / half_h_world.max(1e-6);
+        let px_per_unit = (f64::from(viewport_height_px.max(120.0)) * 0.5) / half_h_world.max(1e-6);
         (target_px / px_per_unit.max(1e-4)).clamp(0.05, 16.0)
     }
 
@@ -282,7 +281,11 @@ impl Camera {
         self.orbit(dx, dy);
         let free = (self.yaw, self.pitch);
         let dir = |(yaw, pitch): (f64, f64)| {
-            DVec3::new(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin())
+            DVec3::new(
+                yaw.cos() * pitch.cos(),
+                yaw.sin() * pitch.cos(),
+                pitch.sin(),
+            )
         };
         let view = ["top", "bot", "front", "back", "left", "right"]
             .iter()
@@ -331,17 +334,13 @@ impl Camera {
             )
         }
     }
-
 }
 
 pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
     let mut o = [[0.0; 4]; 4];
     for c in 0..4 {
         for r in 0..4 {
-            o[c][r] = a[0][r] * b[c][0]
-                + a[1][r] * b[c][1]
-                + a[2][r] * b[c][2]
-                + a[3][r] * b[c][3];
+            o[c][r] = a[0][r] * b[c][0] + a[1][r] * b[c][1] + a[2][r] * b[c][2] + a[3][r] * b[c][3];
         }
     }
     o
@@ -505,7 +504,12 @@ pub enum GizmoKind {
     /// Single-axis translation arrow along `handle.axis`.
     TranslateAxis,
     /// Planar 2D translation square spanning `axis_u` and `axis_v` (plane normal = `handle.axis`).
-    TranslatePlane { axis_u: DVec3, axis_v: DVec3, offset: f64, size: f64 },
+    TranslatePlane {
+        axis_u: DVec3,
+        axis_v: DVec3,
+        offset: f64,
+        size: f64,
+    },
     /// 3D circular rotation arc/ring around `handle.axis` in plane `(axis_u, axis_v)`.
     /// Universal mode uses a sleek 90° quarter-arc (`start_rad..end_rad`); dedicated Rotate mode uses `0..TAU`.
     RotateRing {
@@ -555,7 +559,12 @@ fn dist_point_to_seg_2d(pos: Pos2, pa: Pos2, pb: Pos2, t_min: f32, t_max: f32) -
     (pos - (pa + v * t)).length()
 }
 
-pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> Option<GizmoHandle> {
+pub fn pick_gizmo(
+    handles: &[GizmoHandle],
+    vp: &Mat4,
+    rect: Rect,
+    pos: Pos2,
+) -> Option<GizmoHandle> {
     let mut best: Option<(f32, GizmoHandle)> = None;
     for h in handles {
         let hit_score: Option<f32> = match &h.kind {
@@ -566,7 +575,12 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
                     (d <= 13.0).then_some(d - 3.5)
                 })
             }
-            GizmoKind::TranslatePlane { axis_u, axis_v, offset, size } => {
+            GizmoKind::TranslatePlane {
+                axis_u,
+                axis_v,
+                offset,
+                size,
+            } => {
                 let p0 = h.origin + *axis_u * *offset + *axis_v * *offset;
                 let p1 = p0 + *axis_u * *size;
                 let p2 = p1 + *axis_v * *size;
@@ -580,7 +594,8 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
                     project_to_screen(pc, vp, rect),
                 ) {
                     // Skip severely foreshortened / edge-on planar tiles
-                    let area2 = ((s1.x - s0.x) * (s3.y - s0.y) - (s1.y - s0.y) * (s3.x - s0.x)).abs();
+                    let area2 =
+                        ((s1.x - s0.x) * (s3.y - s0.y) - (s1.y - s0.y) * (s3.x - s0.x)).abs();
                     if area2 < 24.0 {
                         None
                     } else {
@@ -593,7 +608,8 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
                         let max_x = s0.x.max(s1.x).max(s2.x).max(s3.x) + 2.5;
                         let min_y = s0.y.min(s1.y).min(s2.y).min(s3.y) - 2.5;
                         let max_y = s0.y.max(s1.y).max(s2.y).max(s3.y) + 2.5;
-                        let in_box = pos.x >= min_x && pos.x <= max_x && pos.y >= min_y && pos.y <= max_y;
+                        let in_box =
+                            pos.x >= min_x && pos.x <= max_x && pos.y >= min_y && pos.y <= max_y;
                         let d = center_d.min(edge_d);
                         if (in_box && center_d <= 14.0) || edge_d <= 7.0 {
                             Some(d - 2.5)
@@ -605,7 +621,13 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
                     None
                 }
             }
-            GizmoKind::RotateRing { axis_u, axis_v, radius, start_rad, end_rad } => {
+            GizmoKind::RotateRing {
+                axis_u,
+                axis_v,
+                radius,
+                start_rad,
+                end_rad,
+            } => {
                 let span = (*end_rad - *start_rad).abs();
                 let segs = ((span / std::f64::consts::TAU * 40.0).ceil() as usize).clamp(12, 40);
                 let mut min_d = f32::INFINITY;
@@ -756,10 +778,21 @@ fn is_point_occluded_by_scene(doc: &StudioDoc, cam: &Camera, pt: DVec3) -> bool 
 /// depth, and where it is.
 fn near_line(points: &[DVec3], vp: &Mat4, rect: Rect, pos: Pos2) -> Option<(f32, f32, DVec3)> {
     let near = points.windows(2).filter_map(|w| {
-        let ((pa, da), (pb, db)) = (project_to_screen(w[0], vp, rect)?, project_to_screen(w[1], vp, rect)?);
+        let ((pa, da), (pb, db)) = (
+            project_to_screen(w[0], vp, rect)?,
+            project_to_screen(w[1], vp, rect)?,
+        );
         let v = pb - pa;
-        let t = if v.length_sq() > 1e-6 { ((pos - pa).dot(v) / v.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
-        Some((pos.distance(pa + v * t), da + t * (db - da), w[0] + (w[1] - w[0]) * f64::from(t)))
+        let t = if v.length_sq() > 1e-6 {
+            ((pos - pa).dot(v) / v.length_sq()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some((
+            pos.distance(pa + v * t),
+            da + t * (db - da),
+            w[0] + (w[1] - w[0]) * f64::from(t),
+        ))
     });
     near.min_by(|a, b| a.0.total_cmp(&b.0))
 }
@@ -777,9 +810,15 @@ pub fn pick_edge(
             continue;
         }
         for em in &b.cache.edges_meta {
-            let Some((d, depth, p)) = near_line(&em.points, vp, rect, pos) else { continue };
+            let Some((d, depth, p)) = near_line(&em.points, vp, rect, pos) else {
+                continue;
+            };
             if d <= 13.0 {
-                let hidden = if is_point_occluded_by_scene(doc, cam, p) { 60.0 } else { 0.0 };
+                let hidden = if is_point_occluded_by_scene(doc, cam, p) {
+                    60.0
+                } else {
+                    0.0
+                };
                 let score = d + depth * 6.0 + hidden;
                 if best.as_ref().is_none_or(|(bs, _, _)| score < *bs) {
                     best = Some((score, b.id, em.edge_index));
@@ -832,7 +871,12 @@ pub fn pick_surface_point(doc: &StudioDoc, cam: &Camera, rect: Rect, pos: Pos2) 
     pick_surface_hit(doc, cam, rect, pos).map(|(p, _, _)| p)
 }
 
-fn pick_surface_hit(doc: &StudioDoc, cam: &Camera, rect: Rect, pos: Pos2) -> Option<(DVec3, u64, i32)> {
+fn pick_surface_hit(
+    doc: &StudioDoc,
+    cam: &Camera,
+    rect: Rect,
+    pos: Pos2,
+) -> Option<(DVec3, u64, i32)> {
     let ndc_x = f64::from(((pos.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0);
     let ndc_y = f64::from(1.0 - ((pos.y - rect.top()) / rect.height().max(1.0)) * 2.0);
     let aspect = f64::from(rect.width() / rect.height().max(1.0));
@@ -964,9 +1008,12 @@ mod tests {
 
         // 2. Occluded back edge behind a box must NOT beat a front visible edge!
         let mut doc = StudioDoc::new();
-        doc.execute_command(r#"{"op":"preset","preset":"empty"}"#).unwrap();
-        doc.execute_command(r#"{"op":"create_box","w":4.0,"d":4.0,"h":4.0,"x":0.0,"y":0.0,"z":0.0}"#)
+        doc.execute_command(r#"{"op":"preset","preset":"empty"}"#)
             .unwrap();
+        doc.execute_command(
+            r#"{"op":"create_box","w":4.0,"d":4.0,"h":4.0,"x":0.0,"y":0.0,"z":0.0}"#,
+        )
+        .unwrap();
         let cam2 = Camera {
             yaw: 0.72,
             pitch: 0.45,
@@ -982,19 +1029,33 @@ mod tests {
             .cache
             .edges_meta
             .iter()
-            .find(|e| (e.start().x - 2.0).abs() < 0.1 && (e.start().y - 2.0).abs() < 0.1 && (e.end().x - 2.0).abs() < 0.1)
+            .find(|e| {
+                (e.start().x - 2.0).abs() < 0.1
+                    && (e.start().y - 2.0).abs() < 0.1
+                    && (e.end().x - 2.0).abs() < 0.1
+            })
             .expect("front vertical edge");
         let back_edge = bx
             .cache
             .edges_meta
             .iter()
-            .find(|e| (e.start().x + 2.0).abs() < 0.1 && (e.start().y + 2.0).abs() < 0.1 && (e.end().x + 2.0).abs() < 0.1)
+            .find(|e| {
+                (e.start().x + 2.0).abs() < 0.1
+                    && (e.start().y + 2.0).abs() < 0.1
+                    && (e.end().x + 2.0).abs() < 0.1
+            })
             .expect("back occluded vertical edge");
 
         let f_mid = (front_edge.start() + front_edge.end()) * 0.5;
         let b_mid = back_edge.middle();
-        assert!(!is_point_occluded_by_scene(&doc, &cam2, f_mid), "front edge must not be occluded");
-        assert!(is_point_occluded_by_scene(&doc, &cam2, b_mid), "back edge behind box must be occluded");
+        assert!(
+            !is_point_occluded_by_scene(&doc, &cam2, f_mid),
+            "front edge must not be occluded"
+        );
+        assert!(
+            is_point_occluded_by_scene(&doc, &cam2, b_mid),
+            "back edge behind box must be occluded"
+        );
 
         let (fp, _) = project_to_screen(f_mid, &vp, rect).unwrap();
         let hit = pick_edge(&doc, &cam2, &vp, rect, fp);

@@ -279,7 +279,9 @@ struct GpuBodyBuffers {
 impl GpuBodyBuffers {
     /// The part of the triangles that is drawn.
     fn triangles(&self) -> std::ops::Range<u32> {
-        self.exact.as_ref().map_or(0..self.tri_count, |e| e.rest.clone())
+        self.exact
+            .as_ref()
+            .map_or(0..self.tri_count, |e| e.rest.clone())
     }
 }
 
@@ -312,7 +314,13 @@ struct ExactPipelines {
 }
 
 impl ExactPipelines {
-    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, draw: &ExactDraw, body: &GpuExact, uniforms: &wgpu::BindGroup) {
+    fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        draw: &ExactDraw,
+        body: &GpuExact,
+        uniforms: &wgpu::BindGroup,
+    ) {
         let (grid, count) = &self.grids[draw.level as usize];
         pass.set_bind_group(0, uniforms, &[draw.slot * UNIFORM_STRIDE as u32]);
         pass.set_bind_group(1, &body.group, &[]);
@@ -594,7 +602,11 @@ impl CadGpuRenderer {
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: wgpu::StencilState::default(),
                 // Behind what lies on it. Surfaces have a bias of their own, which is smaller.
-                bias: wgpu::DepthBiasState { constant: 16, slope_scale: 4.0, clamp: 0.0 },
+                bias: wgpu::DepthBiasState {
+                    constant: 16,
+                    slope_scale: 4.0,
+                    clamp: 0.0,
+                },
             }),
             multisample: msaa,
             fragment: Some(wgpu::FragmentState {
@@ -690,7 +702,14 @@ impl CadGpuRenderer {
             })
         };
         let triangles = |label: &str, blend: bool| {
-            make_surf_pipe(label, blend, &surf_pl, &shader_surf, ("vs_main", "fs_main"), &surf_vb_layout)
+            make_surf_pipe(
+                label,
+                blend,
+                &surf_pl,
+                &shader_surf,
+                ("vs_main", "fs_main"),
+                &surf_vb_layout,
+            )
         };
         let surf_opaque_pipeline = triangles("surf_opaque_pipe", false);
         let surf_blend_pipeline = triangles("surf_blend_pipe", true);
@@ -700,7 +719,9 @@ impl CadGpuRenderer {
             let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("aether_exact_wgsl"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned([WGSL_SURFACE, exact_surface::WGSL].concat())),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(
+                    [WGSL_SURFACE, exact_surface::WGSL].concat(),
+                )),
             });
             let entry = |binding: u32| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -732,24 +753,51 @@ impl CadGpuRenderer {
                 attributes: &attributes,
             };
             let pipe = |label: &str, blend: bool| {
-                make_surf_pipe(label, blend, &pipeline_layout, &shader, ("vs_exact", "fs_exact"), &buffer)
+                make_surf_pipe(
+                    label,
+                    blend,
+                    &pipeline_layout,
+                    &shader,
+                    ("vs_exact", "fs_exact"),
+                    &buffer,
+                )
             };
-            let (opaque, blend) = (pipe("exact_opaque_pipe", false), pipe("exact_blend_pipe", true));
+            let (opaque, blend) = (
+                pipe("exact_opaque_pipe", false),
+                pipe("exact_blend_pipe", true),
+            );
             let grids = (0..=MAX_LEVEL)
                 .map(|level| {
                     let indices = exact_surface::grid_indices(level);
                     let bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
                     let usage = wgpu::BufferUsages::INDEX;
-                    (create_buffer_with_data(device, queue, "exact_grid", usage, &bytes), indices.len() as u32)
+                    (
+                        create_buffer_with_data(device, queue, "exact_grid", usage, &bytes),
+                        indices.len() as u32,
+                    )
                 })
                 .collect();
-            let instances = create_buffer_with_data(device, queue, "exact_cells", wgpu::BufferUsages::VERTEX, &[0; 12]);
+            let instances = create_buffer_with_data(
+                device,
+                queue,
+                "exact_cells",
+                wgpu::BufferUsages::VERTEX,
+                &[0; 12],
+            );
             // A driver that cannot do it gets the triangles. The answer is there at once on desktops.
             let mut error = std::pin::pin!(guard.pop());
-            match error.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
-                std::task::Poll::Ready(None) => {
-                    Some(ExactPipelines { opaque, blend, layout, grids, instances, cap_bytes: 12 })
-                }
+            match error
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(None) => Some(ExactPipelines {
+                    opaque,
+                    blend,
+                    layout,
+                    grids,
+                    instances,
+                    cap_bytes: 12,
+                }),
                 error => {
                     eprintln!("Surfaces are drawn with triangles: {error:?}");
                     None
@@ -1179,7 +1227,13 @@ impl CadGpuRenderer {
     }
 
     /// Creates the buffers of bodies, under their ids combined with `flag`.
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, uploads: &[BodyUpload], flag: u64) {
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        uploads: &[BodyUpload],
+        flag: u64,
+    ) {
         for u in uploads {
             let opt_buf = |label: &str, usage: wgpu::BufferUsages, bytes: &[u8]| {
                 if bytes.is_empty() {
@@ -1188,31 +1242,50 @@ impl CadGpuRenderer {
                     Some(create_buffer_with_data(device, queue, label, usage, bytes))
                 }
             };
-            let exact = self.exact.as_ref().zip(u.exact.as_ref()).and_then(|(pipes, surfaces)| {
-                let (points, trims) = (floats(&surfaces.points), floats(&surfaces.trims));
-                let cells: Vec<u8> = surfaces.cells.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
-                let most = device.limits().max_storage_buffer_binding_size;
-                if [&points, &trims, &cells].iter().any(|b| b.len() as u64 > most) {
-                    return None;
-                }
-                // A buffer cannot be empty, and has to hold one value at least.
-                let trims = if trims.is_empty() { vec![0; 16] } else { trims };
-                let buffers = [points, trims, cells]
-                    .map(|b| create_buffer_with_data(device, queue, "b_exact", wgpu::BufferUsages::STORAGE, &b));
-                let entries: [_; 3] = std::array::from_fn(|k| wgpu::BindGroupEntry {
-                    binding: k as u32,
-                    resource: buffers[k].as_entire_binding(),
+            let exact = self
+                .exact
+                .as_ref()
+                .zip(u.exact.as_ref())
+                .and_then(|(pipes, surfaces)| {
+                    let (points, trims) = (floats(&surfaces.points), floats(&surfaces.trims));
+                    let cells: Vec<u8> = surfaces
+                        .cells
+                        .iter()
+                        .flatten()
+                        .flat_map(|w| w.to_le_bytes())
+                        .collect();
+                    let most = device.limits().max_storage_buffer_binding_size;
+                    if [&points, &trims, &cells]
+                        .iter()
+                        .any(|b| b.len() as u64 > most)
+                    {
+                        return None;
+                    }
+                    // A buffer cannot be empty, and has to hold one value at least.
+                    let trims = if trims.is_empty() { vec![0; 16] } else { trims };
+                    let buffers = [points, trims, cells].map(|b| {
+                        create_buffer_with_data(
+                            device,
+                            queue,
+                            "b_exact",
+                            wgpu::BufferUsages::STORAGE,
+                            &b,
+                        )
+                    });
+                    let entries: [_; 3] = std::array::from_fn(|k| wgpu::BindGroupEntry {
+                        binding: k as u32,
+                        resource: buffers[k].as_entire_binding(),
+                    });
+                    Some(GpuExact {
+                        surfaces: surfaces.clone(),
+                        group: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("b_exact_bg"),
+                            layout: &pipes.layout,
+                            entries: &entries,
+                        }),
+                        rest: u.tri_count - 3 * surfaces.rest as u32..u.tri_count,
+                    })
                 });
-                Some(GpuExact {
-                    surfaces: surfaces.clone(),
-                    group: device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("b_exact_bg"),
-                        layout: &pipes.layout,
-                        entries: &entries,
-                    }),
-                    rest: u.tri_count - 3 * surfaces.rest as u32..u.tri_count,
-                })
-            });
             let wires = exact.as_ref().map(|e| {
                 let mesh = &u.wire_segs[u.wire_segs.len() - e.surfaces.rest * 72..];
                 [pack_segments(&e.surfaces.wires).as_slice(), mesh].concat()
@@ -1314,7 +1387,13 @@ impl CadGpuRenderer {
                     let first = (instances.len() / 12) as u32;
                     instances.extend(cells.iter().flatten().flat_map(|w| w.to_le_bytes()));
                     let cells = first..first + cells.len() as u32;
-                    exact_draws.push(ExactDraw { body: b.id, slot, is_blend, level: level as u32, cells });
+                    exact_draws.push(ExactDraw {
+                        body: b.id,
+                        slot,
+                        is_blend,
+                        level: level as u32,
+                        cells,
+                    });
                 }
             }
         }
@@ -1351,7 +1430,14 @@ impl CadGpuRenderer {
 
         let mut push_line_u = |model: &Mat4, color: [f32; 4], width_px: f32| -> u32 {
             let slot = (line_u_bytes.len() / UNIFORM_STRIDE) as u32;
-            pack_line_uniform(&mut line_u_bytes, &frame.vp, model, color, vp_size, width_px);
+            pack_line_uniform(
+                &mut line_u_bytes,
+                &frame.vp,
+                model,
+                color,
+                vp_size,
+                width_px,
+            );
             slot
         };
 
@@ -1516,7 +1602,13 @@ impl CadGpuRenderer {
         let pt_slots = (pt_u_bytes.len() / UNIFORM_STRIDE).max(1);
         if pt_slots > self.point_cap_slots {
             self.point_cap_slots = pt_slots.next_power_of_two();
-            let (b, bg) = make_dyn_ub(device, &self.point_bgl, "point_ub", self.point_cap_slots, 160);
+            let (b, bg) = make_dyn_ub(
+                device,
+                &self.point_bgl,
+                "point_ub",
+                self.point_cap_slots,
+                160,
+            );
             self.point_ub = b;
             self.point_bg = bg;
         }
@@ -1813,7 +1905,11 @@ fn create_buffer_with_data(
 }
 
 fn floats(values: &[[f32; 4]]) -> Vec<u8> {
-    values.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
+    values
+        .iter()
+        .flatten()
+        .flat_map(|v| v.to_le_bytes())
+        .collect()
 }
 
 fn make_dyn_ub(
@@ -2581,7 +2677,11 @@ mod tests {
         doc.execute_command(r#"{"op":"preset","preset":"surfacing"}"#)
             .expect("load surfacing preset");
         let surf_uploads = build_doc_uploads(&doc, &[]);
-        assert!(surf_uploads.iter().any(|u| u.cage_count > 0 && u.cv_count > 0));
+        assert!(
+            surf_uploads
+                .iter()
+                .any(|u| u.cage_count > 0 && u.cv_count > 0)
+        );
 
         // Exact WGSL uniform stride verification (SurfUniform 224B -> 256B, LineUniform 160B -> 256B)
         let mut su = Vec::new();
@@ -2639,7 +2739,10 @@ mod tests {
             return;
         };
         let info = adapter.get_info();
-        println!("wgpu headless test adapter: {} ({:?})", info.name, info.backend);
+        println!(
+            "wgpu headless test adapter: {} ({:?})",
+            info.name, info.backend
+        );
         let Ok((device, queue)) =
             block_on_ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
         else {
@@ -2647,11 +2750,16 @@ mod tests {
         };
 
         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut renderer = CadGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let mut renderer =
+            CadGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
         // Not a reason to fail for users, but for us.
-        assert_eq!(renderer.exact.is_some(), device.limits().max_storage_buffers_per_shader_stage >= 3);
+        assert_eq!(
+            renderer.exact.is_some(),
+            device.limits().max_storage_buffers_per_shader_stage >= 3
+        );
         // Also verify non-sRGB blit path shader/pipeline creation
-        let _linear_renderer = CadGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm);
+        let _linear_renderer =
+            CadGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm);
 
         let mut doc = StudioDoc::new();
         doc.execute_command(r#"{"op":"create_curve","kind":"circle","radius":2.0,"z":0.0}"#)
@@ -2669,7 +2777,11 @@ mod tests {
                 id: b.id,
                 model: MAT4_IDENTITY,
                 color: b.color,
-                alpha: if matches!(b.kind, BodyKind::Curve3D { .. }) { 0.25 } else { b.material.alpha() },
+                alpha: if matches!(b.kind, BodyKind::Curve3D { .. }) {
+                    0.25
+                } else {
+                    b.material.alpha()
+                },
                 pbr_params: b.material.pbr_params(),
                 sel_state: 1,
                 is_curve: matches!(b.kind, BodyKind::Curve3D { .. }),
@@ -2757,20 +2869,34 @@ mod tests {
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
         let err = block_on_ready(guard.pop());
-        assert!(err.is_none(), "wgpu validation error during CAD rendering: {err:?}");
+        assert!(
+            err.is_none(),
+            "wgpu validation error during CAD rendering: {err:?}"
+        );
     }
 
     /// Draws the surfaces of a document without anything else, and gives the pixels back.
-    fn draw(doc: &StudioDoc, cam: &Camera, mode: i32, exact: bool, (w, h): (u32, u32)) -> Option<Vec<[u8; 4]>> {
+    fn draw(
+        doc: &StudioDoc,
+        cam: &Camera,
+        mode: i32,
+        exact: bool,
+        (w, h): (u32, u32),
+    ) -> Option<Vec<[u8; 4]>> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-        let (device, queue) = block_on_ready(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let adapter =
+            block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        let (device, queue) =
+            block_on_ready(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut renderer = CadGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm);
         renderer.exact.as_ref()?;
         let mut uploads = build_doc_uploads(doc, &[]);
         if !exact {
-            Arc::make_mut(&mut uploads).iter_mut().for_each(|u| u.exact = None);
+            Arc::make_mut(&mut uploads)
+                .iter_mut()
+                .for_each(|u| u.exact = None);
         }
         let eye = cam.basis().eye;
         let command = |b: &SceneBody| BodyDrawCmd {
@@ -2816,7 +2942,12 @@ mod tests {
             backdrop_edge: [0.0; 3],
             grid_color: [0.0; 4],
             shadow_disk: [0.0; 4],
-            bodies: doc.bodies.iter().filter(|b| b.visible).map(command).collect(),
+            bodies: doc
+                .bodies
+                .iter()
+                .filter(|b| b.visible)
+                .map(command)
+                .collect(),
             dyn_color_tris: Vec::new(),
             dyn_lines: Vec::new(),
             dyn_points: Vec::new(),
@@ -2833,19 +2964,37 @@ mod tests {
             renderer.targets.as_ref()?.resolved.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &pixels,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: None,
+                },
             },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
         );
         queue.submit(Some(encoder.finish()));
-        pixels.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        pixels
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let err = block_on_ready(guard.pop());
         assert!(err.is_none(), "{err:?}");
-        let out: Vec<[u8; 4]> =
-            pixels.slice(..).get_mapped_range().unwrap().as_chunks::<4>().0.to_vec();
+        let out: Vec<[u8; 4]> = pixels
+            .slice(..)
+            .get_mapped_range()
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .to_vec();
         if let Ok(dir) = std::env::var("AETHER_SHOTS") {
-            let name = std::thread::current().name().unwrap_or("x").replace("::", "_");
+            let name = std::thread::current()
+                .name()
+                .unwrap_or("x")
+                .replace("::", "_");
             let serial = std::fs::read_dir(&dir).unwrap().count();
             let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
             ppm.extend(out.iter().flat_map(|p| [p[0], p[1], p[2]]));
@@ -2857,7 +3006,12 @@ mod tests {
     /// Pixels of `mode` 4 that are off from the normals of a sphere at the origin: those inside of
     /// it that differ by more than a rounding error, and those at the outline that are wrongly
     /// covered.
-    fn wrong_on_sphere(cam: &Camera, radius: f64, pixels: &[[u8; 4]], (w, h): (u32, u32)) -> (usize, usize) {
+    fn wrong_on_sphere(
+        cam: &Camera,
+        radius: f64,
+        pixels: &[[u8; 4]],
+        (w, h): (u32, u32),
+    ) -> (usize, usize) {
         let b = cam.basis();
         let (right, up) = (b.right, b.up);
         let forward = (cam.target - b.eye).normalize();
@@ -2866,7 +3020,8 @@ mod tests {
         for (k, got) in pixels.iter().enumerate() {
             let (x, y) = ((k as u32 % w) as f64 + 0.5, (k as u32 / w) as f64 + 0.5);
             let (x, y) = (x / f64::from(w) * 2.0 - 1.0, 1.0 - y / f64::from(h) * 2.0);
-            let ray = (forward + right * (x * tan * f64::from(w) / f64::from(h)) + up * (y * tan)).normalize();
+            let ray = (forward + right * (x * tan * f64::from(w) / f64::from(h)) + up * (y * tan))
+                .normalize();
             let along = -b.eye.dot(ray);
             // How far inside of the outline, in pixels.
             let miss = (b.eye + ray * along).length();
@@ -2875,7 +3030,8 @@ mod tests {
             // The lines of the axes are always there.
             let close = |axis: DVec3| {
                 let across = ray.cross(axis);
-                let nearest = b.eye.dot(across.normalize()).abs() / (b.eye.length() * tan * 2.0 / f64::from(h));
+                let nearest = b.eye.dot(across.normalize()).abs()
+                    / (b.eye.length() * tan * 2.0 / f64::from(h));
                 nearest < 4.0
             };
             if depth.abs() < 1.0 || [DVec3::X, DVec3::Y, DVec3::Z].into_iter().any(close) {
@@ -2886,7 +3042,11 @@ mod tests {
             } else if covered && depth > 3.0 {
                 let n = (b.eye + ray * (along - (radius * radius - miss * miss).sqrt())) / radius;
                 let want = [n.x, n.y, n.z].map(|c| (c * 0.5 + 0.5) * 255.0);
-                inner += usize::from(want.iter().zip(got).any(|(a, b)| (a - f64::from(*b)).abs() > 1.6));
+                inner += usize::from(
+                    want.iter()
+                        .zip(got)
+                        .any(|(a, b)| (a - f64::from(*b)).abs() > 1.6),
+                );
             }
         }
         (inner, outline)
@@ -2897,7 +3057,8 @@ mod tests {
         let size = (256, 192);
         let mut doc = StudioDoc::new();
         doc.bodies.clear();
-        doc.execute_command(r#"{"op":"create_sphere","r":1.0,"x":0.0,"y":0.0,"z":0.0}"#).unwrap();
+        doc.execute_command(r#"{"op":"create_sphere","r":1.0,"x":0.0,"y":0.0,"z":0.0}"#)
+            .unwrap();
         let mut cam = Camera::default();
         cam.target = DVec3::ZERO;
         for (dist, target) in [(4.0, DVec3::ZERO), (1.3, DVec3::new(0.0, 0.0, 0.9))] {
@@ -2907,15 +3068,23 @@ mod tests {
                 return; // No graphics card, not even one in software.
             };
             assert!(pixels.iter().any(|p| p[0] > 0));
-            assert_eq!(wrong_on_sphere(&cam, 1.0, &pixels, size), (0, 0), "at {dist}");
+            assert_eq!(
+                wrong_on_sphere(&cam, 1.0, &pixels, size),
+                (0, 0),
+                "at {dist}"
+            );
         }
         // The triangles, which are still there for other cards, are not that good.
         let size = (1024, 768);
         cam.dist = 2.6;
         cam.target = DVec3::ZERO;
-        let [exact, triangles] = [true, false].map(|e| wrong_on_sphere(&cam, 1.0, &draw(&doc, &cam, 4, e, size).unwrap(), size));
+        let [exact, triangles] = [true, false]
+            .map(|e| wrong_on_sphere(&cam, 1.0, &draw(&doc, &cam, 4, e, size).unwrap(), size));
         // Only the normals tell them apart. Some pixels of the axes count as outline in both.
-        assert!(exact.0 == 0 && triangles.0 > 1000, "{exact:?} {triangles:?}");
+        assert!(
+            exact.0 == 0 && triangles.0 > 1000,
+            "{exact:?} {triangles:?}"
+        );
     }
 
     #[test]
@@ -2923,8 +3092,10 @@ mod tests {
         let size = (256, 192);
         let mut doc = StudioDoc::new();
         doc.bodies.clear();
-        doc.execute_command(r#"{"op":"create_sphere","r":1.0,"x":0.0,"y":0.0,"z":0.0}"#).unwrap();
-        let sphere = kernel_geom::NurbsSurface::sphere(kernel_geom::Axis3::world(DVec3::ZERO), 1.0).unwrap();
+        doc.execute_command(r#"{"op":"create_sphere","r":1.0,"x":0.0,"y":0.0,"z":0.0}"#)
+            .unwrap();
+        let sphere =
+            kernel_geom::NurbsSurface::sphere(kernel_geom::Axis3::world(DVec3::ZERO), 1.0).unwrap();
         doc.bodies[0].kind = BodyKind::surface(sphere);
         let mut cam = Camera::default();
         (cam.target, cam.dist) = (DVec3::ZERO, 4.0);
@@ -2942,13 +3113,23 @@ mod tests {
     fn surfaces_are_made_again_only_for_changed_bodies() {
         let mut doc = StudioDoc::new();
         doc.bodies.clear();
-        doc.execute_command(r#"{"op":"create_sphere","r":1.0,"x":0.0,"y":0.0,"z":0.0}"#).unwrap();
-        doc.execute_command(r#"{"op":"create_sphere","r":1.0,"x":5.0,"y":0.0,"z":0.0}"#).unwrap();
+        doc.execute_command(r#"{"op":"create_sphere","r":1.0,"x":0.0,"y":0.0,"z":0.0}"#)
+            .unwrap();
+        doc.execute_command(r#"{"op":"create_sphere","r":1.0,"x":5.0,"y":0.0,"z":0.0}"#)
+            .unwrap();
         let first = build_doc_uploads(&doc, &[]);
         let moved = doc.bodies[1].id;
-        doc.execute_command(&format!(r#"{{"op":"translate","id":{moved},"dx":1.0,"dy":0.0,"dz":0.0}}"#)).unwrap();
+        doc.execute_command(&format!(
+            r#"{{"op":"translate","id":{moved},"dx":1.0,"dy":0.0,"dz":0.0}}"#
+        ))
+        .unwrap();
         let second = build_doc_uploads(&doc, &first);
-        let same = |k: usize| Arc::ptr_eq(first[k].exact.as_ref().unwrap(), second[k].exact.as_ref().unwrap());
+        let same = |k: usize| {
+            Arc::ptr_eq(
+                first[k].exact.as_ref().unwrap(),
+                second[k].exact.as_ref().unwrap(),
+            )
+        };
         assert!(same(0));
         assert!(!same(1));
     }

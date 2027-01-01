@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::document::{
-    BodyKind, SceneBody, json_bool, json_f64, json_fields, json_find_val, json_str, target_ids_from_json,
+    BodyKind, SceneBody, json_bool, json_f64, json_fields, json_find_val, json_str,
+    target_ids_from_json,
 };
 use crate::workbenches::FormulaSheetState;
 
@@ -45,7 +46,11 @@ pub enum FeatureRecipe {
     /// Puts these objects into the scene.
     SnapshotBodies { bodies: Vec<SceneBody> },
     /// Gives an object another shape.
-    ReplaceBodySnapshot { body_id: u64, kind: Box<BodyKind>, label: String },
+    ReplaceBodySnapshot {
+        body_id: u64,
+        kind: Box<BodyKind>,
+        label: String,
+    },
 }
 
 /// A step of the history.
@@ -85,7 +90,9 @@ impl ParametricFeature {
     /// Puts the values of the formulas into the command.
     pub fn apply_formula_bindings(&mut self, formulas: &FormulaSheetState) -> Result<(), String> {
         for (param, expr) in &self.bindings {
-            let val = formulas.eval_expr(expr).map_err(|e| format!("fx binding '{param} = {expr}': {e}"))?;
+            let val = formulas
+                .eval_expr(expr)
+                .map_err(|e| format!("fx binding '{param} = {expr}': {e}"))?;
             self.recipe.set_number(param, val);
         }
         Ok(())
@@ -95,13 +102,20 @@ impl ParametricFeature {
     pub fn summary_text(&self) -> String {
         let json = match &self.recipe {
             FeatureRecipe::Command(json) => json,
-            FeatureRecipe::SnapshotBodies { bodies } => return format!("{} object(s)", bodies.len()),
-            FeatureRecipe::ReplaceBodySnapshot { body_id, label, .. } => return format!("#{body_id} · {label}"),
+            FeatureRecipe::SnapshotBodies { bodies } => {
+                return format!("{} object(s)", bodies.len());
+            }
+            FeatureRecipe::ReplaceBodySnapshot { body_id, label, .. } => {
+                return format!("#{body_id} · {label}");
+            }
         };
         let n = |key: &str| json_f64(json, key, 0.0);
         let of = || {
             let ids = crate::inside::bodies_in(json);
-            ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(" + ")
+            ids.iter()
+                .map(|id| format!("#{id}"))
+                .collect::<Vec<_>>()
+                .join(" + ")
         };
         match self.op.as_str() {
             "create_box" => format!("{:.2} × {:.2} × {:.2}", n("w"), n("d"), n("h")),
@@ -109,23 +123,45 @@ impl ParametricFeature {
             "create_sphere" => format!("R={:.2}", n("r")),
             "create_curve" => json_str(json, "kind", "curve"),
             "translate" => format!("Δ({:+.2}, {:+.2}, {:+.2})", n("dx"), n("dy"), n("dz")),
-            "rotate" => format!("{:+.1}° around {}", json_f64(json, "deg", 90.0), json_str(json, "axis", "z").to_uppercase()),
+            "rotate" => format!(
+                "{:+.1}° around {}",
+                json_f64(json, "deg", 90.0),
+                json_str(json, "axis", "z").to_uppercase()
+            ),
             "scale" => {
                 let [x, y, z] = ["sx", "sy", "sz"].map(|k| json_f64(json, k, 1.0));
                 format!("×({x:.2}, {y:.2}, {z:.2})")
             }
-            "mirror" => format!("{} object(s) · {}", target_ids_from_json(json).len(), json_str(json, "plane", "yz").to_uppercase()),
-            "array_linear" => format!("×{} · ({:.1}, {:.1}, {:.1})", n("count"), n("dx"), n("dy"), n("dz")),
+            "mirror" => format!(
+                "{} object(s) · {}",
+                target_ids_from_json(json).len(),
+                json_str(json, "plane", "yz").to_uppercase()
+            ),
+            "array_linear" => format!(
+                "×{} · ({:.1}, {:.1}, {:.1})",
+                n("count"),
+                n("dx"),
+                n("dy"),
+                n("dz")
+            ),
             "array_radial" => {
                 let axis = json_str(json, "axis", "z").to_uppercase();
-                format!("×{} · {:.0}° ({axis})", n("count"), json_f64(json, "total_deg", 360.0))
+                format!(
+                    "×{} · {:.0}° ({axis})",
+                    n("count"),
+                    json_f64(json, "total_deg", 360.0)
+                )
             }
             "thicken" => format!("{} · t={:.2}", of(), n("thickness")),
             "pipe" => format!("{} · R={:.2}", of(), n("radius")),
             "extrude_curve" => format!("{} · d={:.2}", of(), n("depth")),
             "revolve_curve" => format!("{} · {:.0}°", of(), json_f64(json, "angle_deg", 360.0)),
             _ => {
-                let live = if json_bool(json, "live", false) { " · live" } else { "" };
+                let live = if json_bool(json, "live", false) {
+                    " · live"
+                } else {
+                    ""
+                };
                 format!("{}{live}", of())
             }
         }
@@ -160,10 +196,23 @@ impl FeatureRecipe {
     /// The numbers of the command that can be changed or have a formula, without those of objects.
     pub fn numbers(&self) -> Vec<(String, f64)> {
         let names = |name: &str| {
-            !matches!(name, "id" | "target_id" | "slave_id" | "tool_id" | "curve_id" | "path_id" | "profile_id" | "until")
+            !matches!(
+                name,
+                "id" | "target_id"
+                    | "slave_id"
+                    | "tool_id"
+                    | "curve_id"
+                    | "path_id"
+                    | "profile_id"
+                    | "until"
+            )
         };
         let fields = self.command().map(json_fields).unwrap_or_default();
-        fields.into_iter().filter(|(name, _)| names(name)).filter_map(|(name, v)| Some((name.into(), v.parse().ok()?))).collect()
+        fields
+            .into_iter()
+            .filter(|(name, _)| names(name))
+            .filter_map(|(name, v)| Some((name.into(), v.parse().ok()?)))
+            .collect()
     }
 
     /// Changes a number of the command, or adds it.
@@ -230,10 +279,15 @@ mod tests {
 
     #[test]
     fn numbers_of_a_command_can_be_changed_and_added() {
-        let mut step = FeatureRecipe::Command(r#"{"op":"x","id":3,"text":"r, r:2","r" : 1.5,"p":[1,2]}"#.into());
+        let mut step = FeatureRecipe::Command(
+            r#"{"op":"x","id":3,"text":"r, r:2","r" : 1.5,"p":[1,2]}"#.into(),
+        );
         assert_eq!(step.numbers(), [("r".to_string(), 1.5)]);
         step.set_number("r", 2.0);
         step.set_number("h", -1.0);
-        assert_eq!(step.command().unwrap(), r#"{"op":"x","id":3,"text":"r, r:2","r" : 2.0,"p":[1,2],"h":-1.0}"#);
+        assert_eq!(
+            step.command().unwrap(),
+            r#"{"op":"x","id":3,"text":"r, r:2","r" : 2.0,"p":[1,2],"h":-1.0}"#
+        );
     }
 }

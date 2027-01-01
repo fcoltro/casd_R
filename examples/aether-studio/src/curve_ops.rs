@@ -1,8 +1,9 @@
 //! Shapes the curve commands work with: splines, offsets, trims, extensions and rounded corners.
 
 use kernel_geom::{
-    Axis3, BlendCurveConfig, CurveContinuity, CurveEnd, CurveFilletMode, NurbsCurve, ParametricCurve,
-    Parameterization, blend_curves, fillet_curves, interpolate_ep_curve, join_exact, offset_curve_nurbs,
+    Axis3, BlendCurveConfig, CurveContinuity, CurveEnd, CurveFilletMode, NurbsCurve,
+    Parameterization, ParametricCurve, blend_curves, fillet_curves, interpolate_ep_curve,
+    join_exact, offset_curve_nurbs,
 };
 use kernel_math::{DVec3, DVec4};
 use kernel_ssi::intersect_curves_3d;
@@ -22,7 +23,12 @@ pub fn through(points: &[DVec3], degree: usize) -> Result<NurbsCurve, String> {
     if degree <= 1 || points.len() == 2 {
         return NurbsCurve::polyline(points).map_err(failed);
     }
-    interpolate_ep_curve(points, degree.min(points.len() - 1), Parameterization::ChordLength).map_err(failed)
+    interpolate_ep_curve(
+        points,
+        degree.min(points.len() - 1),
+        Parameterization::ChordLength,
+    )
+    .map_err(failed)
 }
 
 /// A wave along the x axis of a frame.
@@ -36,7 +42,13 @@ pub fn wave(frame: Axis3, span: f64, height: f64) -> Result<NurbsCurve, String> 
         at(0.5 * h, -height, 0.35 * height),
         at(h, 0.0, 0.0),
     ];
-    NurbsCurve::new(3, vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], &points, &[1.0; 5]).map_err(failed)
+    NurbsCurve::new(
+        3,
+        vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+        &points,
+        &[1.0; 5],
+    )
+    .map_err(failed)
 }
 
 pub fn ends(curve: &NurbsCurve) -> [DVec3; 2] {
@@ -65,10 +77,14 @@ pub fn plane_normal(points: &[DVec3]) -> DVec3 {
         return DVec3::Z;
     }
     let middle = points.iter().copied().fold(DVec3::ZERO, |a, b| a + b) / points.len() as f64;
-    let size = points.iter().map(|p| (*p - middle).length()).fold(0.0, f64::max);
+    let size = points
+        .iter()
+        .map(|p| (*p - middle).length())
+        .fold(0.0, f64::max);
     let least = 1e-6 * size * size;
-    let turn = (0..points.len())
-        .fold(DVec3::ZERO, |n, i| n + (points[i] - middle).cross(points[(i + 1) % points.len()] - middle));
+    let turn = (0..points.len()).fold(DVec3::ZERO, |n, i| {
+        n + (points[i] - middle).cross(points[(i + 1) % points.len()] - middle)
+    });
     if turn.length() > least {
         return turn.normalize();
     }
@@ -82,8 +98,16 @@ pub fn plane_normal(points: &[DVec3]) -> DVec3 {
         return bend.normalize();
     }
     let along = points[points.len() - 1] - points[0];
-    let along = if along.length_squared() > 0.0 { along.normalize() } else { DVec3::X };
-    let up = if along.z.abs() < 0.92 { DVec3::Z } else { DVec3::Y };
+    let along = if along.length_squared() > 0.0 {
+        along.normalize()
+    } else {
+        DVec3::X
+    };
+    let up = if along.z.abs() < 0.92 {
+        DVec3::Z
+    } else {
+        DVec3::Y
+    };
     (up - along * up.dot(along)).normalize()
 }
 
@@ -108,10 +132,13 @@ fn circle_of(curve: &NurbsCurve) -> Option<(DVec3, f64)> {
     if n.length() < 1e-9 * ab.length() * ac.length() {
         return None;
     }
-    let to = (n.cross(ab) * ac.length_squared() + ac.cross(n) * ab.length_squared()) / (2.0 * n.length_squared());
+    let to = (n.cross(ab) * ac.length_squared() + ac.cross(n) * ab.length_squared())
+        / (2.0 * n.length_squared());
     let (middle, r) = (a + to, to.length());
     let n = n.normalize();
-    let fits = |p: DVec3| ((p - middle).length() - r).abs() < 1e-9 * r && (p - middle).dot(n).abs() < 1e-9 * r;
+    let fits = |p: DVec3| {
+        ((p - middle).length() - r).abs() < 1e-9 * r && (p - middle).dot(n).abs() < 1e-9 * r
+    };
     (0..=32).all(|k| fits(at(k))).then_some((middle, r))
 }
 
@@ -126,7 +153,11 @@ fn plain_pieces(curve: &NurbsCurve) -> Vec<NurbsCurve> {
     for mut rest in curve.smooth_pieces() {
         let degree = rest.degree();
         let inner = rest.knots()[degree + 1..rest.control_points_hom().len()].to_vec();
-        let mut cuts: Vec<f64> = inner.windows(degree).filter(|w| w[degree - 1] - w[0] < 1e-9).map(|w| w[0]).collect();
+        let mut cuts: Vec<f64> = inner
+            .windows(degree)
+            .filter(|w| w[degree - 1] - w[0] < 1e-9)
+            .map(|w| w[0])
+            .collect();
         cuts.dedup();
         for t in cuts {
             let (before, after) = (bend(t - 1e-6 * size), bend(t + 1e-6 * size));
@@ -175,7 +206,9 @@ impl OffsetSteps {
                 mapped(c, |p| middle + (p - middle) * (grown / r))
             } else {
                 let tolerance = 1e-4 * distance.abs().max(0.01);
-                offset_curve_nurbs(c, normal, -distance, tolerance, None).map(|r| r.curve).map_err(failed)?
+                offset_curve_nurbs(c, normal, -distance, tolerance, None)
+                    .map(|r| r.curve)
+                    .map_err(failed)?
             });
         }
         let n = parts.len();
@@ -193,7 +226,11 @@ impl OffsetSteps {
             // Inside a corner they cross each other, outside they have to become longer.
             let cross = intersect_curves_3d(&a, &b, 1e-7)
                 .into_iter()
-                .min_by(|x, y| (x.point - from).length().total_cmp(&(y.point - from).length()));
+                .min_by(|x, y| {
+                    (x.point - from)
+                        .length()
+                        .total_cmp(&(y.point - from).length())
+                });
             if let Some(hit) = cross {
                 let ((a0, a1), (b0, b1)) = (a.domain(), b.domain());
                 if hit.ta - a0 < 1e-9 * (a1 - a0) || b1 - hit.tb < 1e-9 * (b1 - b0) {
@@ -203,9 +240,13 @@ impl OffsetSteps {
                 parts[next] = b.sub_curve(hit.tb, b1);
                 continue;
             }
-            let (da, db) = (a.evaluate(a.domain().1).d1.normalize(), b.evaluate(b.domain().0).d1.normalize());
+            let (da, db) = (
+                a.evaluate(a.domain().1).d1.normalize(),
+                b.evaluate(b.domain().0).d1.normalize(),
+            );
             let turn = da.cross(db);
-            let tip = from + da * ((to - from).cross(db).dot(turn) / turn.length_squared().max(1e-12));
+            let tip =
+                from + da * ((to - from).cross(db).dot(turn) / turn.length_squared().max(1e-12));
             if (tip - from).dot(da) < 0.0 {
                 return too_far();
             }
@@ -225,12 +266,21 @@ impl OffsetSteps {
                 corners[i].push(NurbsCurve::line(tip, to).map_err(failed)?);
             }
         }
-        Ok(Self { from, parts, corners })
+        Ok(Self {
+            from,
+            parts,
+            corners,
+        })
     }
 
     pub fn joined(&self) -> Result<NurbsCurve, String> {
         let chain = self.parts.iter().zip(&self.corners);
-        joined(chain.flat_map(|(part, corner)| std::iter::once(part).chain(corner)).cloned().collect())
+        joined(
+            chain
+                .flat_map(|(part, corner)| std::iter::once(part).chain(corner))
+                .cloned()
+                .collect(),
+        )
     }
 }
 
@@ -246,7 +296,12 @@ fn joined(chain: Vec<NurbsCurve>) -> Result<NurbsCurve, String> {
         let mut points: Vec<DVec3> = Vec::new();
         for c in &chain {
             let skip = usize::from(!points.is_empty());
-            points.extend(c.control_points_hom().iter().skip(skip).map(|h| h.truncate() / h.w));
+            points.extend(
+                c.control_points_hom()
+                    .iter()
+                    .skip(skip)
+                    .map(|h| h.truncate() / h.w),
+            );
         }
         let mut k = 1;
         while k + 1 < points.len() {
@@ -266,13 +321,28 @@ fn joined(chain: Vec<NurbsCurve>) -> Result<NurbsCurve, String> {
 }
 
 /// A smooth curve between the ends of two curves that are closest to each other.
-pub fn bridge(a: &NurbsCurve, b: &NurbsCurve, level: CurveContinuity, strength: f64) -> Result<NurbsCurve, String> {
+pub fn bridge(
+    a: &NurbsCurve,
+    b: &NurbsCurve,
+    level: CurveContinuity,
+    strength: f64,
+) -> Result<NurbsCurve, String> {
     let (ea, eb) = (ends(a), ends(b));
     let (i, j) = [(1, 0), (1, 1), (0, 0), (0, 1)]
         .into_iter()
-        .min_by(|x, y| (ea[x.0] - eb[x.1]).length().total_cmp(&(ea[y.0] - eb[y.1]).length()))
+        .min_by(|x, y| {
+            (ea[x.0] - eb[x.1])
+                .length()
+                .total_cmp(&(ea[y.0] - eb[y.1]).length())
+        })
         .unwrap_or((1, 0));
-    let end = |k: usize| if k == 0 { CurveEnd::Start } else { CurveEnd::End };
+    let end = |k: usize| {
+        if k == 0 {
+            CurveEnd::Start
+        } else {
+            CurveEnd::End
+        }
+    };
     let config = BlendCurveConfig {
         end_a: end(i),
         end_b: end(j),
@@ -291,8 +361,12 @@ pub fn trim(curve: &NurbsCurve, others: &[NurbsCurve], at: f64) -> Result<Vec<Nu
     let (t0, t1) = curve.domain();
     let (size, least) = (t1 - t0, 1e-6 * (t1 - t0));
     let at = t0 + size * at;
-    let mut cuts: Vec<f64> =
-        others.iter().flat_map(|o| intersect_curves_3d(curve, o, 1e-6)).filter(|h| h.distance < 1e-4).map(|h| h.ta).collect();
+    let mut cuts: Vec<f64> = others
+        .iter()
+        .flat_map(|o| intersect_curves_3d(curve, o, 1e-6))
+        .filter(|h| h.distance < 1e-4)
+        .map(|h| h.ta)
+        .collect();
     cuts.retain(|t| *t > t0 + least && *t < t1 - least);
     cuts.sort_by(f64::total_cmp);
     if cuts.is_empty() {
@@ -306,22 +380,35 @@ pub fn trim(curve: &NurbsCurve, others: &[NurbsCurve], at: f64) -> Result<Vec<Nu
         }
         let (first, last) = (cuts[0], cuts[cuts.len() - 1]);
         return match (low, high) {
-            (Some(a), Some(b)) => joined(vec![curve.sub_curve(b, t1), curve.sub_curve(t0, a)]).map(|c| vec![c]),
+            (Some(a), Some(b)) => {
+                joined(vec![curve.sub_curve(b, t1), curve.sub_curve(t0, a)]).map(|c| vec![c])
+            }
             // The part goes over the start of the curve.
             _ => Ok(vec![curve.sub_curve(first, last)]),
         };
     }
-    Ok(low.map(|t| curve.sub_curve(t0, t)).into_iter().chain(high.map(|t| curve.sub_curve(t, t1))).collect())
+    Ok(low
+        .map(|t| curve.sub_curve(t0, t))
+        .into_iter()
+        .chain(high.map(|t| curve.sub_curve(t, t1)))
+        .collect())
 }
 
 /// Two curves that meet in a corner, cut back, and the round between them.
-pub fn round_between(a: &NurbsCurve, b: &NurbsCurve, mode: CurveFilletMode) -> Result<[NurbsCurve; 3], String> {
+pub fn round_between(
+    a: &NurbsCurve,
+    b: &NurbsCurve,
+    mode: CurveFilletMode,
+) -> Result<[NurbsCurve; 3], String> {
     let r = fillet_curves(a, b, mode).map_err(failed)?;
     Ok([r.trimmed_a, r.fillet, r.trimmed_b])
 }
 
 /// Rounds all corners of a curve, and says how many there are.
-pub fn round_corners(curve: &NurbsCurve, mode: CurveFilletMode) -> Result<(NurbsCurve, usize), String> {
+pub fn round_corners(
+    curve: &NurbsCurve,
+    mode: CurveFilletMode,
+) -> Result<(NurbsCurve, usize), String> {
     let mut parts = curve.smooth_pieces();
     let n = parts.len();
     let corners = if is_closed(curve) && n > 1 { n } else { n - 1 };
@@ -338,10 +425,18 @@ pub fn round_corners(curve: &NurbsCurve, mode: CurveFilletMode) -> Result<(Nurbs
         if !whole || (ends(&r.trimmed_a)[0] - ends(&parts[i])[0]).length() > 1e-9 {
             return Err("The radius is too large for the curve".into());
         }
-        let round = if (ends(&r.fillet)[0] - ends(&r.trimmed_a)[1]).length() < 1e-6 { r.fillet } else { r.fillet.reverse() };
+        let round = if (ends(&r.fillet)[0] - ends(&r.trimmed_a)[1]).length() < 1e-6 {
+            r.fillet
+        } else {
+            r.fillet.reverse()
+        };
         (parts[i], parts[next], rounds[i]) = (r.trimmed_a, r.trimmed_b, Some(round));
     }
-    let chain = parts.into_iter().zip(rounds).flat_map(|(p, r)| std::iter::once(p).chain(r)).collect();
+    let chain = parts
+        .into_iter()
+        .zip(rounds)
+        .flat_map(|(p, r)| std::iter::once(p).chain(r))
+        .collect();
     Ok((joined(chain)?, corners))
 }
 
@@ -360,7 +455,9 @@ mod tests {
 
     fn size(c: &NurbsCurve) -> DVec3 {
         let p = c.outline();
-        let (lo, hi) = p.iter().fold((p[0], p[0]), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        let (lo, hi) = p
+            .iter()
+            .fold((p[0], p[0]), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
         hi - lo
     }
 
@@ -369,7 +466,11 @@ mod tests {
         for (d, x, y) in [(0.5, 5.0, 3.0), (-0.5, 3.0, 1.0)] {
             let c = offset(&square(), d).unwrap();
             assert!((size(&c) - v(x, y)).length() < 1e-6, "{d}: {:?}", size(&c));
-            assert_eq!((is_closed(&c), c.degree(), c.smooth_pieces().len()), (true, 1, 4), "{c:?}");
+            assert_eq!(
+                (is_closed(&c), c.degree(), c.smooth_pieces().len()),
+                (true, 1, 4),
+                "{c:?}"
+            );
         }
         assert!(offset(&square(), -1.5).is_err(), "nothing is left");
         let circle = NurbsCurve::circle(Axis3::world(DVec3::ZERO), 1.0).unwrap();
@@ -378,10 +479,15 @@ mod tests {
         assert!(offset(&circle, -1.0).is_err(), "nothing is left");
         // A half circle closed by a line has both: a crossing inside and a longer line outside.
         let half = NurbsCurve::arc(Axis3::world(DVec3::ZERO), 2.0, 0.0, TAU / 2.0).unwrap();
-        let closed = join_exact(&[half, NurbsCurve::line(v(-2.0, 0.0), v(2.0, 0.0)).unwrap()]).unwrap();
+        let closed =
+            join_exact(&[half, NurbsCurve::line(v(-2.0, 0.0), v(2.0, 0.0)).unwrap()]).unwrap();
         for (d, high) in [(0.5, 3.0), (-0.5, 1.0)] {
             let c = offset(&closed, d).unwrap();
-            assert!(is_closed(&c) && (size(&c).y - high).abs() < 1e-3, "{d}: {:?}", size(&c));
+            assert!(
+                is_closed(&c) && (size(&c).y - high).abs() < 1e-3,
+                "{d}: {:?}",
+                size(&c)
+            );
         }
     }
 
@@ -391,20 +497,34 @@ mod tests {
         let across = |x: f64| NurbsCurve::line(v(x, -1.0), v(x, 1.0)).unwrap();
         let others = [across(3.0), across(7.0)];
         let left = trim(&line, &others, 0.5).unwrap();
-        assert_eq!(left.iter().map(|c| ends(c).map(|p| p.x.round())).collect::<Vec<_>>(), [[0.0, 3.0], [7.0, 10.0]]);
+        assert_eq!(
+            left.iter()
+                .map(|c| ends(c).map(|p| p.x.round()))
+                .collect::<Vec<_>>(),
+            [[0.0, 3.0], [7.0, 10.0]]
+        );
         assert_eq!(trim(&line, &others, 0.1).unwrap().len(), 1);
         assert!(trim(&line, &[], 0.5).is_err());
         let circle = NurbsCurve::circle(Axis3::world(DVec3::ZERO), 2.0).unwrap();
         let cut = [NurbsCurve::line(v(0.0, -3.0), v(0.0, 3.0)).unwrap()];
         for (at, side) in [(0.01, -1.0), (0.5, 1.0)] {
             let left = trim(&circle, &cut, at).unwrap();
-            assert!(left.len() == 1 && left[0].outline().iter().all(|p| p.x * side > -1e-5), "{at}");
+            assert!(
+                left.len() == 1 && left[0].outline().iter().all(|p| p.x * side > -1e-5),
+                "{at}"
+            );
         }
     }
 
     #[test]
     fn corners_become_round() {
-        for mode in [CurveFilletMode::CircularG1 { radius: 0.5 }, CurveFilletMode::CurvatureG2 { radius: 0.4, form_factor: 1.0 }] {
+        for mode in [
+            CurveFilletMode::CircularG1 { radius: 0.5 },
+            CurveFilletMode::CurvatureG2 {
+                radius: 0.4,
+                form_factor: 1.0,
+            },
+        ] {
             let (c, n) = round_corners(&square(), mode).unwrap();
             assert!(n == 4 && is_closed(&c) && c.smooth_pieces().len() == 1);
             assert!((size(&c) - v(4.0, 2.0)).length() < 1e-9);
