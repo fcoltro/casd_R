@@ -96,6 +96,12 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Outliner", name: "Hide Selected Bodies", kbd: "H", action: "hide" },
     PaletteCmd { cat: "Outliner", name: "Unhide All Bodies", kbd: "Alt+H", action: "show_all" },
     PaletteCmd { cat: "Outliner", name: "Isolate Selected Bodies", kbd: ".", action: "isolate" },
+    PaletteCmd { cat: "Surface", name: "Surface Fillet (Circular / Chordal / G2 / G3)", kbd: "", action: "tool_surf_fillet" },
+    PaletteCmd { cat: "Surface", name: "Freeform Blend Between Two Edges (G0–G3)", kbd: "", action: "tool_blend" },
+    PaletteCmd { cat: "Surface", name: "Tubular Offset Rails Along a Curve", kbd: "", action: "tool_tube" },
+    PaletteCmd { cat: "Surface", name: "Corner Blend Between Three or More Fillets", kbd: "", action: "tool_corner" },
+    PaletteCmd { cat: "Surface", name: "Fill Surface (Close an Opening)", kbd: "", action: "tool_fill" },
+    PaletteCmd { cat: "Analysis", name: "Evaluate: Continuity, Deviation, Comb, Radius, Draft, Highlights", kbd: "", action: "tool_evaluate" },
     PaletteCmd { cat: "Analysis", name: "Class-A Seam Continuity Analysis (G0–G3)", kbd: "", action: "class_a_analyze" },
     PaletteCmd { cat: "Analysis", name: "Class-A Surface Match (Selected Pair)", kbd: "", action: "class_a_match" },
     PaletteCmd { cat: "Analysis", name: "Class-A Thin-Plate Variational Fairing", kbd: "", action: "class_a_fair" },
@@ -317,6 +323,12 @@ impl StudioApp {
             "tool_cut" => self.open_tool(CreateTool::PlaneCut),
             "tool_thicken" => self.open_tool(CreateTool::Thicken),
             "tool_hole" => self.open_tool(CreateTool::HoleWizard),
+            "tool_surf_fillet" => self.open_tool(CreateTool::SurfaceFillet),
+            "tool_blend" => self.open_tool(CreateTool::FreeformBlend),
+            "tool_tube" => self.open_tool(CreateTool::TubeOffset),
+            "tool_corner" => self.open_tool(CreateTool::CornerBlend),
+            "tool_fill" => self.open_tool(CreateTool::FillSurface),
+            "tool_evaluate" => self.open_tool(CreateTool::Evaluate),
             "save_asset" => self.save_selected_asset(),
             "mode_cv" => self.set_select_mode(SelectMode::Cv),
             "mode_edge" => self.set_select_mode(SelectMode::Edge),
@@ -1278,7 +1290,7 @@ impl StudioApp {
                     }
                     if let Some((bid, add)) = pending_select {
                         self.cancel_modal(true);
-                        self.create_tool = None;
+                        self.create_tool = self.create_tool.filter(|t| t.picks_bodies());
                         self.editing_feature_id = None;
                         self.select_body(bid, add);
                     }
@@ -3511,6 +3523,9 @@ impl StudioApp {
     }
 
     fn show_create_tool_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, tool: CreateTool) {
+        if self.show_surface_tool_panel(ui, theme, tool) {
+            return;
+        }
         if let Some(cp) = &self.cplane {
             ui.label(RichText::new(format!("Active CPlane: {} (Space resets)", cp.label)).size(10.0).color(TEAL));
         }
@@ -4017,6 +4032,9 @@ impl StudioApp {
                     ));
                 }
             }
+            // Shown by `show_surface_tool_panel`.
+            CreateTool::SurfaceFillet | CreateTool::FreeformBlend | CreateTool::TubeOffset
+            | CreateTool::CornerBlend | CreateTool::FillSurface | CreateTool::Evaluate => return,
         }
 
         if cancel_tool {

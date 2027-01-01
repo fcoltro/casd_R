@@ -117,6 +117,7 @@ fn scene_tab_title(preset: &str) -> &'static str {
         "surfacing" => "Studio Surfacing & xNURBS",
         "archimedes" => "Archimedes Sphere \\ Cyl",
         "class_a" => "Class-A G3 Fender",
+        "surface_tools" => "Surface Tools",
         "subd_sculpture" => "SubD Valence-5 Sculpture",
         "empty" => "Untitled Part",
         _ => "Starter Mechanical",
@@ -151,6 +152,11 @@ pub(crate) fn icon_for_history_op(op: &str) -> StudioIcon {
         "square_patch" => StudioIcon::CoonsSquare,
         "xnurbs_patch" | "update_multisided" => StudioIcon::Xnurbs,
         "create_g2_fillet" | "create_setback_blend" => StudioIcon::G2Fillet,
+        "surface_fillet" => StudioIcon::SurfFillet,
+        "freeform_blend" => StudioIcon::FreeBlend,
+        "tube_offset" => StudioIcon::TubeOffset,
+        "corner_blend" => StudioIcon::CornerBlend,
+        "fill_surface" => StudioIcon::FillSurface,
         "create_class_a" => StudioIcon::ClassA,
         "align_class_a" | "match_surface" => StudioIcon::SurfaceMatch,
         "fair_surface" => StudioIcon::SurfaceFair,
@@ -511,6 +517,7 @@ impl StudioApp {
                                         ("surfacing", "Studio Surfacing & xNURBS"),
                                         ("archimedes", "Archimedes Sphere \\ Cyl"),
                                         ("class_a", "Class-A G3 Fender"),
+                                        ("surface_tools", "Surface Tools: Blend & Fill"),
                                         ("subd_sculpture", "SubD Valence-5 Sculpture"),
                                         ("empty", "Empty Canvas"),
                                     ] {
@@ -1251,6 +1258,24 @@ impl StudioApp {
                                                     }
                                                 });
                                                 ribbon_group_divider(ui, &theme);
+                                                ribbon_group(ui, &theme, Some("Blend"), "Blend & Fill", &mut open_group, &mut open_x, |ui| {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfFillet, Some(IconAccent::Orange), "Fillet", self.create_tool == Some(CreateTool::SurfaceFillet), "Fillet two surfaces and trim them back (G1–G3)").clicked() {
+                                                        pending_tool = Some(CreateTool::SurfaceFillet);
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FreeBlend, Some(IconAccent::Teal), "Blend", self.create_tool == Some(CreateTool::FreeformBlend), "Blend between two surface edges or curves (G0–G3)").clicked() {
+                                                        pending_tool = Some(CreateTool::FreeformBlend);
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::TubeOffset, Some(IconAccent::Blue), "Tube Off.", self.create_tool == Some(CreateTool::TubeOffset), "Rails at a fixed distance on both sides of a curve on a surface").clicked() {
+                                                        pending_tool = Some(CreateTool::TubeOffset);
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CornerBlend, Some(IconAccent::Orange), "Corner", self.create_tool == Some(CreateTool::CornerBlend), "Close the corner where three or more fillets meet").clicked() {
+                                                        pending_tool = Some(CreateTool::CornerBlend);
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FillSurface, Some(IconAccent::Green), "Fill", self.create_tool == Some(CreateTool::FillSurface), "Close an opening bounded by surfaces or curves").clicked() {
+                                                        pending_tool = Some(CreateTool::FillSurface);
+                                                    }
+                                                });
+                                                ribbon_group_divider(ui, &theme);
                                                 ribbon_group(ui, &theme, Some("ClassA"), "Class-A & SubD", &mut open_group, &mut open_x, |ui| {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::G2Fillet, Some(IconAccent::Orange), "G2 Fillet", self.create_tool == Some(CreateTool::G2Fillet), "Single-Span Degree-5 Class-A G2 Fillet").clicked() {
                                                         pending_tool = Some(CreateTool::G2Fillet);
@@ -1276,6 +1301,9 @@ impl StudioApp {
                                                 });
                                                 ribbon_group_divider(ui, &theme);
                                                 ribbon_group(ui, &theme, Some("Analyze"), "Analyze", &mut open_group, &mut open_x, |ui| {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Evaluate, Some(IconAccent::Green), "Evaluate", self.create_tool == Some(CreateTool::Evaluate), "Measure continuity, deviation, curvature combs, radius, draft and highlight lines").clicked() {
+                                                        pending_tool = Some(CreateTool::Evaluate);
+                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::ContinuityCheck, Some(IconAccent::Green), "Continuity", !self.eng.class_a.seam_reports.is_empty(), "Analyze Live G0/G1/G2/G3 Boundary Seam Continuity").clicked() {
                                                         pending_action = Some("class_a_analyze");
                                                     }
@@ -1347,6 +1375,9 @@ impl StudioApp {
                                             }
                                             RibbonTab::Inspect => {
                                                 ribbon_group(ui, &theme, None, "Inspection, Mold & Remesh", &mut open_group, &mut open_x, |ui| {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Evaluate, Some(IconAccent::Green), "Evaluate", self.create_tool == Some(CreateTool::Evaluate), "Measure continuity, deviation, curvature combs, radius, draft and highlight lines").clicked() {
+                                                        pending_tool = Some(CreateTool::Evaluate);
+                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::MassProps, Some(IconAccent::Green), "Mass Props", false, "Compute Exact Volume, Area, Centroid & Inertia").clicked() {
                                                         pending_wb_op = Some("insp_mass");
                                                     }
@@ -1589,6 +1620,23 @@ impl StudioApp {
                                 *pending_action = Some("bridge_curves");
                             }
                         }
+                        "Blend" => {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::SurfFillet, "Surface Fillet (G1–G3)", "") {
+                                *pending_tool = Some(CreateTool::SurfaceFillet);
+                            }
+                            if dropdown_cmd_row(ui, theme, StudioIcon::FreeBlend, "Freeform Blend (G0–G3)", "") {
+                                *pending_tool = Some(CreateTool::FreeformBlend);
+                            }
+                            if dropdown_cmd_row(ui, theme, StudioIcon::TubeOffset, "Tubular Offset Rails", "") {
+                                *pending_tool = Some(CreateTool::TubeOffset);
+                            }
+                            if dropdown_cmd_row(ui, theme, StudioIcon::CornerBlend, "Corner Blend", "") {
+                                *pending_tool = Some(CreateTool::CornerBlend);
+                            }
+                            if dropdown_cmd_row(ui, theme, StudioIcon::FillSurface, "Fill Surface", "") {
+                                *pending_tool = Some(CreateTool::FillSurface);
+                            }
+                        }
                         "ClassA" => {
                             if dropdown_cmd_row(ui, theme, StudioIcon::G2Fillet, "Single-Span Deg-5 G2 Fillet", "") {
                                 *pending_tool = Some(CreateTool::G2Fillet);
@@ -1607,6 +1655,9 @@ impl StudioApp {
                             }
                         }
                         "Analyze" => {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Evaluate, "Evaluate Curves & Surfaces…", "") {
+                                *pending_tool = Some(CreateTool::Evaluate);
+                            }
                             if dropdown_cmd_row(ui, theme, StudioIcon::ContinuityCheck, "Class-A Seam Continuity Check (G0–G3)", "") {
                                 *pending_action = Some("class_a_analyze");
                             }
@@ -2107,6 +2158,12 @@ impl StudioApp {
                                 CreateTool::PlaneCut => "PLANE CUT / SPLIT",
                                 CreateTool::Array => "LINEAR / RADIAL PATTERN",
                                 CreateTool::HoleWizard => "HOLE WIZARD",
+                                CreateTool::SurfaceFillet => "SURFACE FILLET",
+                                CreateTool::FreeformBlend => "FREEFORM BLEND",
+                                CreateTool::TubeOffset => "TUBULAR OFFSET",
+                                CreateTool::CornerBlend => "CORNER BLEND",
+                                CreateTool::FillSurface => "FILL SURFACE",
+                                CreateTool::Evaluate => "EVALUATE",
                                 _ => "ACTIVE TOOL",
                             };
                             ui.label(
@@ -3747,7 +3804,7 @@ impl StudioApp {
         }
         if let Some(bid) = clicked_body {
             self.cancel_modal(true);
-            self.create_tool = None;
+            self.create_tool = self.create_tool.filter(|t| t.picks_bodies());
             self.editing_feature_id = None;
             self.select_body(bid, shift);
         }
