@@ -1,6 +1,8 @@
 //! Regression tests for STEP constructs written by mainstream CAD exporters.
 //! Each test checks an analytically known volume, area, or extent.
 
+#![cfg(feature = "brep")]
+
 use std::f64::consts::PI;
 
 use kernel_brep::{

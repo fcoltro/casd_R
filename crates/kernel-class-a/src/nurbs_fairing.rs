@@ -370,7 +370,8 @@ fn bspline_gram_1d(deg: usize, knots: &[f64], n: usize) -> (Vec<f64>, Vec<f64>, 
 }
 
 /// Solves a symmetric positive-definite `nf × nf` system for 3D displacements (`Δx, Δy, Δz`) using
-/// exact Cholesky when `nf <= DENSE_SOLVE_THRESHOLD` and sparse `IC(0)`-PCG for larger grids.
+/// exact Cholesky when `nf <= DENSE_SOLVE_THRESHOLD`, and sparse `IC(0)`-PCG with an exact skyline
+/// Cholesky fallback for larger grids.
 fn solve_fairing_spd_3d(
     nf: usize,
     triplets: &[(usize, usize, f64)],
@@ -407,25 +408,19 @@ fn solve_fairing_spd_3d(
     let ry: Vec<f64> = rhs.iter().map(|b| b.y).collect();
     let rz: Vec<f64> = rhs.iter().map(|b| b.z).collect();
 
-    let sx = csr
-        .solve_pcg_ic0(&rx, 1e-12, 2000)
-        .map_err(ClassAError::SolverFailed)?;
-    let sy = csr
-        .solve_pcg_ic0(&ry, 1e-12, 2000)
-        .map_err(ClassAError::SolverFailed)?;
-    let sz = csr
-        .solve_pcg_ic0(&rz, 1e-12, 2000)
-        .map_err(ClassAError::SolverFailed)?;
-
-    if !sx.converged || !sy.converged || !sz.converged {
-        return Err(ClassAError::SolverFailed(
-            "sparse IC(0)-PCG fairing solver did not converge",
-        ));
-    }
+    // Thin-plate systems have condition number O(h⁻⁴), so PCG can stall on fine grids. Fall back to
+    // the exact skyline factorization whenever it does not reach the tolerance.
+    let solve = |b: &[f64]| -> Result<Vec<f64>, ClassAError> {
+        match csr.solve_pcg_ic0(b, 1e-12, 2000) {
+            Ok(r) if r.converged => Ok(r.solution),
+            _ => csr.solve_skyline_cholesky(b).map_err(ClassAError::SolverFailed),
+        }
+    };
+    let (sx, sy, sz) = (solve(&rx)?, solve(&ry)?, solve(&rz)?);
 
     let mut out = Vec::with_capacity(nf);
     for i in 0..nf {
-        out.push(DVec3::new(sx.solution[i], sy.solution[i], sz.solution[i]));
+        out.push(DVec3::new(sx[i], sy[i], sz[i]));
     }
     Ok(out)
 }
