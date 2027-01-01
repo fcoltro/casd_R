@@ -42,7 +42,7 @@ pub fn pie(key: Key) -> Option<(&'static str, &'static [PieItem])> {
         item("Slot", "tool_slot"),
         item("Bridge", "bridge_curves"),
         item("Offset", "offset_curve"),
-        item("2D Sketch", "sketch"),
+        item("Rectangle", "tool_rect"),
         item("From Edge", "extract_edge_curve"),
     ];
     const SURFACES: &[PieItem] = &[

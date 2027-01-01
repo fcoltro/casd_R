@@ -1184,6 +1184,7 @@ pub fn paint_live_viewport_hud(
     }
 
     // 2. Handle and value of the running command
+    app.paint_drawn(painter, rect, theme);
     app.paint_live_command(painter, rect, theme);
 
     // 3. Active Marquee Box Selection overlay (Blue Window = L->R, Green Crossing = R->L)

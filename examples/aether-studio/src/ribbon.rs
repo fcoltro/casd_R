@@ -450,6 +450,20 @@ fn dark_bar_menu_button<R>(
     });
 }
 
+/// Icon, name, action and help of the tools that draw a curve.
+const CURVE_TOOLS: &[(StudioIcon, &str, &str, &str)] = &[
+    (StudioIcon::LinePoly, "Line", "tool_line", "Click the two ends"),
+    (StudioIcon::LinePoly, "Polyline", "tool_polyline", "Click point after point, Enter ends it"),
+    (StudioIcon::Spline, "Spline", "tool_spline", "Click points on the curve, or its control points"),
+    (StudioIcon::SketchArc, "Arc", "tool_arc", "Click the two ends and a point in between"),
+    (StudioIcon::Circle, "Circle", "tool_circle", "Click the middle and the radius"),
+    (StudioIcon::SketchRect, "Rectangle", "tool_rect", "Click two opposite corners"),
+    (StudioIcon::SketchPolygon, "Polygon", "tool_polygon", "Click the middle and a corner. N sets the number of sides"),
+    (StudioIcon::Circle, "Ellipse", "tool_ellipse", "Click the middle and both radii"),
+    (StudioIcon::Slot, "Slot", "tool_slot", "Click the middles of both ends and the width"),
+    (StudioIcon::CircularPattern, "Helix", "tool_helix", "Click the middle, the radius and the height"),
+];
+
 impl StudioApp {
     /// Renders Tier 1: SolidCraft-style `34px` Top App Bar (Brand, File menu, Save/Undo/Redo,
     /// Document Tab strip, `fx Params`, Units, 4-Theme Preset switcher, Inspector pin & `F1` Help).
@@ -1153,16 +1167,13 @@ impl StudioApp {
                                         ui.spacing_mut().item_spacing.x = 2.0;
                                         match self.ribbon_tab {
                                             RibbonTab::Model => {
-                                                // Group 1: Sketch & 2D Curves
-                                                ribbon_group(ui, &theme, Some("Sketch"), "Sketch", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::NewSketch, Some(IconAccent::Green), "Sketch", self.sketch.open, "Create 2D Parametric Sketch / On Face (K)").clicked() {
-                                                        pending_action = Some("sketch");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Spline, None, "Spline", self.create_tool == Some(CreateTool::CurveSpline), "Create Editable 3D PolySpline Curve").clicked() {
-                                                        pending_tool = Some(CreateTool::CurveSpline);
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Circle, None, "Circle", self.create_tool == Some(CreateTool::CurveCircle), "Create Rational NURBS Circle Region").clicked() {
-                                                        pending_tool = Some(CreateTool::CurveCircle);
+                                                // Group 1: Curves, each drawn in the view
+                                                ribbon_group(ui, &theme, Some("Curves"), "Curves", &mut open_group, &mut open_x, |ui| {
+                                                    for (icon, label, action, tip) in CURVE_TOOLS.iter().take(7) {
+                                                        let on = self.curve_kind() == action.strip_prefix("tool_");
+                                                        if ribbon_tool_btn(ui, &theme, *icon, Some(IconAccent::Green), label, on, tip).clicked() {
+                                                            pending_action = Some(action);
+                                                        }
                                                     }
                                                 });
                                                 ribbon_group_divider(ui, &theme);
@@ -1505,29 +1516,9 @@ impl StudioApp {
                                 }
                             }
                         }
-                        "Sketch" => {
-                            if dropdown_cmd_row(ui, theme, StudioIcon::NewSketch, "2D Parametric Sketch / On Face", "K") {
-                                *pending_action = Some("sketch");
-                            }
-                            hairline(ui, theme);
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Spline, "3D PolySpline Curve", "") {
-                                *pending_tool = Some(CreateTool::CurveSpline);
-                            }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Circle, "Rational NURBS Circle", "") {
-                                *pending_tool = Some(CreateTool::CurveCircle);
-                            }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::Slot, "Rounded Slot Region", "") {
-                                *pending_tool = Some(CreateTool::CurveSlot);
-                            }
-                            for (icon, label, action) in [
-                                (StudioIcon::LinePoly, "Line", "tool_line"),
-                                (StudioIcon::SketchRect, "Rectangle", "tool_rect"),
-                                (StudioIcon::SketchPolygon, "Polygon", "tool_polygon"),
-                                (StudioIcon::SketchArc, "Arc", "tool_arc"),
-                                (StudioIcon::Circle, "Ellipse", "tool_ellipse"),
-                                (StudioIcon::CircularPattern, "Helix", "tool_helix"),
-                            ] {
-                                if dropdown_cmd_row(ui, theme, icon, label, "") {
+                        "Curves" => {
+                            for (icon, label, action, _) in CURVE_TOOLS {
+                                if dropdown_cmd_row(ui, theme, *icon, label, "") {
                                     *pending_action = Some(action);
                                 }
                             }
@@ -2710,7 +2701,9 @@ impl StudioApp {
                     } else {
                         ui.label(RichText::new("VIEWPORT ACTIONS").size(9.2).strong().color(theme.readable_accent(theme.accent)));
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::NewSketch, "Create 2D Sketch", "K") { act = Some("sketch"); }
+                        for (icon, label, action, _) in CURVE_TOOLS.iter().take(7) {
+                            if dropdown_cmd_row(ui, &theme, *icon, label, "") { act = Some(action); }
+                        }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Create B-Rep Box", "") { act = Some("tool_box"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Cylinder, "Create Analytic Cylinder", "") { act = Some("tool_cyl"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Sphere, "Create Analytic Sphere", "") { act = Some("tool_sph"); }

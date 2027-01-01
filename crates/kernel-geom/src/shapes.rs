@@ -5,6 +5,7 @@ use std::f64::consts::TAU;
 use kernel_math::{DVec2, DVec3, DVec4};
 
 use crate::analytic::Axis3;
+use crate::construct::solve_dense_multi_rhs;
 use crate::features::HelixSpec;
 use crate::nurbs::NurbsCurve;
 use crate::traits::{GeomError, ParametricCurve};
@@ -47,6 +48,62 @@ impl NurbsCurve {
         knots.extend((0..n).map(|i| i as f64 / (n - 1) as f64));
         knots.push(1.0);
         Self::new(1, knots, points, &vec![1.0; n])
+    }
+
+    /// Smooth closed curve of degree 3 through the points, with the same curvature at the seam.
+    pub fn closed_through(points: &[DVec3]) -> Result<Self, GeomError> {
+        let n = points.len();
+        if n < 3 {
+            return Err(GeomError::InvalidParameter("a closed curve needs at least 3 points"));
+        }
+        let mut at = vec![0.0];
+        for i in 0..n {
+            at.push(at[i] + (points[(i + 1) % n] - points[i]).length().sqrt());
+        }
+        let total = at[n];
+        if (0..n).any(|i| at[i + 1] - at[i] <= 1e-9 * total) {
+            return Err(GeomError::InvalidParameter("two points in a row are the same"));
+        }
+        // The knots go round and round.
+        let t = |i: isize| {
+            let n = n as isize;
+            at[i.rem_euclid(n) as usize] / total + i.div_euclid(n) as f64
+        };
+        let (mut a, mut b) = (vec![0.0; n * n], Vec::with_capacity(3 * n));
+        for (k, p) in points.iter().enumerate() {
+            let i = k as isize;
+            let before = (t(i + 1) - t(i)).powi(2) / ((t(i + 1) - t(i - 1)) * (t(i + 1) - t(i - 2)));
+            let after = (t(i) - t(i - 1)).powi(2) / ((t(i + 1) - t(i - 1)) * (t(i + 2) - t(i - 1)));
+            a[k * n + (k + n - 1) % n] += before;
+            a[k * n + k] += 1.0 - before - after;
+            a[k * n + (k + 1) % n] += after;
+            b.extend([p.x, p.y, p.z]);
+        }
+        let x = solve_dense_multi_rhs(n, 3, &a, &b)?;
+        let control: Vec<DVec3> = (0..n + 3)
+            .map(|k| (k + n - 1) % n)
+            .map(|k| DVec3::new(x[3 * k], x[3 * k + 1], x[3 * k + 2]))
+            .collect();
+        let knots = (-3..n as isize + 4).map(t).collect();
+        Self::new(3, knots, &control, &vec![1.0; n + 3])?.clamped()
+    }
+
+    /// Smooth curve with these control points, as smooth at the seam as elsewhere if it is closed.
+    pub fn controlled_by(points: &[DVec3], degree: usize, closed: bool) -> Result<Self, GeomError> {
+        let n = points.len();
+        if n < 2 + usize::from(closed) {
+            return Err(GeomError::InvalidParameter("a curve needs more control points"));
+        }
+        let p = degree.clamp(1, n - 1);
+        if closed {
+            let control: Vec<DVec3> = (0..n + p).map(|k| points[k % n]).collect();
+            let knots = (0..n + 2 * p + 1).map(|k| (k as f64 - p as f64) / n as f64).collect();
+            return Self::new(p, knots, &control, &vec![1.0; n + p])?.clamped();
+        }
+        let mut knots = vec![0.0; p];
+        knots.extend((0..=n - p).map(|k| k as f64 / (n - p) as f64));
+        knots.extend(vec![1.0; p]);
+        Self::new(p, knots, points, &vec![1.0; n])
     }
 
     /// Regular polygon in the XY plane of `frame`, with its first corner on the X axis.
@@ -223,6 +280,27 @@ mod tests {
         for p in samples(&c, 101).into_iter().map(flat) {
             assert!(((p.x / 3.0).powi(2) + (p.y / 1.25).powi(2) - 1.0).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn closed_splines_are_smooth_at_the_seam() {
+        let points = [(0.0, 0.0), (3.0, 0.5), (4.0, 3.0), (1.0, 4.0), (-1.0, 2.0)]
+            .map(|(x, y)| frame().to_world_point(DVec3::new(x, y, 0.2 * x * y)));
+        let through = NurbsCurve::closed_through(&points).unwrap();
+        for p in points {
+            let near = samples(&through, 4000).iter().map(|q| (*q - p).length()).fold(f64::MAX, f64::min);
+            assert!(near < 4e-3, "{near}");
+        }
+        assert!((through.evaluate(0.0).point - points[0]).length() < 1e-12);
+        for (curve, exact) in [(through, true), (NurbsCurve::controlled_by(&points, 3, true).unwrap(), false)] {
+            let (a, b) = curve.domain();
+            let (a, b) = (curve.evaluate(a), curve.evaluate(b));
+            assert!((a.point - b.point).length() < 1e-12, "{exact}");
+            assert!((a.d1 - b.d1).length() < 1e-9 && (a.d2 - b.d2).length() < 1e-8, "{exact}");
+        }
+        let open = NurbsCurve::controlled_by(&points, 3, false).unwrap();
+        assert_eq!(open.control_points_hom().len(), 5);
+        assert!((open.evaluate(1.0).point - points[4]).length() < 1e-12);
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod camera;
 mod configs;
 mod create_tools;
 mod document;
+mod draw;
 mod features;
 mod icons;
 mod links;

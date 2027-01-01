@@ -16,9 +16,12 @@ use crate::theme::{GOLD, StudioTheme, TEAL};
 const XYZ: &[&str] = &["x", "y", "z"];
 const PLANES: &[&str] = &["yz", "xz", "xy"];
 const KEEP: &[&str] = &["both", "neg", "pos"];
-const CURVES: &[&str] = &["line", "rect", "polygon", "arc", "ellipse", "helix"];
+const CURVES: &[&str] = &["line", "rect", "polygon", "arc", "ellipse", "helix", "polyline"];
 const BLENDS: &[&str] = &["g2", "setback", "boss"];
 const HOLES: &[&str] = &["simple", "counterbore", "countersink"];
+/// Limits of the measures of a curve.
+const TINY: f64 = 1e-3;
+const HUGE: f64 = 1e4;
 const LEVELS: &[&str] = &["RAW", "G0", "G1", "G2", "G3"];
 /// Name, bore, counterbore width and depth, countersink width.
 const SCREWS: [(&str, [f64; 4]); 4] = [
@@ -175,6 +178,9 @@ impl ToolParams {
             (T::CurveLine, "left") => Switch(&mut self.curve_left),
             (T::CurveLine, "sides") => Count(&mut self.curve_sides),
             (T::CurveLine, "measure") => Word(&mut self.curve_measure, &["corners", "sides"]),
+            (T::CurveLine | T::CurveSpline, "closed") => Switch(&mut self.curve_closed),
+            (T::CurveSpline, "by") => Word(&mut self.curve_by, &["through", "control"]),
+            (T::CurveSpline, "degree") => Count(&mut self.curve_degree),
             (T::CurveLine, "r2") => Number(&mut self.curve_r2),
             (T::CurveLine, "corner") => Number(&mut self.rect_corner),
             (T::Box, "w") => Number(&mut self.box_w),
@@ -261,6 +267,8 @@ impl StudioApp {
             self.place_from = self.cplane.as_ref().map_or(DVec3::ZERO, |cp| cp.origin);
             self.set_pos(Some(tool), self.place_from);
         }
+        self.drawn = Default::default();
+        self.params.curve_closed = false;
         self.params.cut_pos = None;
     }
 
@@ -309,14 +317,25 @@ impl StudioApp {
         let len = |id, label, key, min, max| p(id, label, key, Length).range(min, max);
         let now = &self.params;
         let curve_hint = if self.cplane.is_some() { "Drawn on the construction plane." } else { "Drawn flat on the floor." };
+        let by_points = self.is_by_points();
         let (name, title, hint, apply, mut params) = match tool {
+            T::CurveSpline if by_points => {
+                let mut params = vec![
+                    p("by", "Points", Key::B, Choice(&["On the curve", "Control"])),
+                    p("closed", "Closed", Key::C, Toggle),
+                ];
+                if now.curve_by == "control" {
+                    params.push(p("degree", "Degree", Key::D, Count).range(1.0, 9.0).quick(&[2.0, 3.0, 5.0]));
+                }
+                ("spline", "Spline", curve_hint, "Create Spline", params)
+            }
             T::CurveSpline => (
                 "spline",
                 "Spline",
                 curve_hint,
                 "Create Spline",
                 vec![
-                    len("len", "Length", Key::L, 0.8, 24.0).quick(&[2.0, 4.0, 6.0, 10.0]),
+                    len("len", "Length", Key::L, TINY, HUGE).quick(&[2.0, 4.0, 6.0, 10.0]),
                     len("amp", "Wave", Key::A, 0.0, 6.0).quick(&[0.0, 0.5, 1.0, 2.0]),
                 ],
             ),
@@ -325,7 +344,7 @@ impl StudioApp {
                 "Circle",
                 curve_hint,
                 "Create Circle",
-                vec![len("r", "Radius", Key::R, 0.15, 20.0).quick(&[0.5, 1.0, 2.0, 5.0])],
+                vec![len("r", "Radius", Key::R, TINY, HUGE).quick(&[0.5, 1.0, 2.0, 5.0])],
             ),
             T::CurveSlot => (
                 "slot",
@@ -333,39 +352,49 @@ impl StudioApp {
                 curve_hint,
                 "Create Slot",
                 vec![
-                    len("len", "Length", Key::L, 0.6, 30.0).quick(&[2.0, 4.0, 6.0, 10.0]),
-                    len("w", "Width", Key::W, 0.2, (now.curve_len * 0.9).max(0.2)),
+                    len("len", "Length", Key::L, TINY, HUGE).quick(&[2.0, 4.0, 6.0, 10.0]),
+                    len("w", "Width", Key::W, TINY, (now.curve_len * 0.999).max(TINY)),
                 ],
             ),
             T::CurveLine => {
-                let kind = p("kind", "Shape", Key::T, Choice(&["Line", "Rectangle", "Polygon", "Arc", "Ellipse", "Helix"]));
+                let kind = p("kind", "Shape", Key::T, Choice(&["Line", "Rectangle", "Polygon", "Arc", "Ellipse", "Helix", "Polyline"]));
                 let mut params = match now.curve_subkind.as_str() {
                     "arc" => vec![
-                        len("r", "Radius", Key::R, 0.2, 20.0).quick(&[0.5, 1.0, 2.0, 5.0]),
-                        p("sweep_deg", "Angle", Key::A, Angle).range(15.0, 355.0).quick(&[45.0, 90.0, 180.0, 270.0]),
+                        len("r", "Radius", Key::R, TINY, HUGE).quick(&[0.5, 1.0, 2.0, 5.0]),
+                        p("sweep_deg", "Angle", Key::A, Angle).range(0.1, 359.9).quick(&[45.0, 90.0, 180.0, 270.0]),
                     ],
                     "helix" => vec![
-                        len("r", "Radius", Key::R, 0.2, 12.0).quick(&[0.5, 1.0, 2.0, 5.0]),
-                        len("pitch", "Rise", Key::I, 0.2, 10.0).quick(&[0.5, 1.0, 2.0]).help("Height of one turn"),
-                        p("turns", "Turns", Key::N, Number).range(0.5, 20.0).quick(&[1.0, 2.0, 4.0, 10.0]),
-                        len("widen", "Widen", Key::W, 0.05 - now.curve_r, 20.0)
+                        len("r", "Radius", Key::R, TINY, HUGE).quick(&[0.5, 1.0, 2.0, 5.0]),
+                        len("pitch", "Rise", Key::I, TINY, HUGE).quick(&[0.5, 1.0, 2.0]).help("Height of one turn"),
+                        p("turns", "Turns", Key::N, Number).range(0.05, 200.0).quick(&[1.0, 2.0, 4.0, 10.0]),
+                        len("widen", "Widen", Key::W, TINY - now.curve_r, HUGE)
                             .quick(&[0.0])
                             .help("How much the radius grows from start to end"),
                         p("left", "Left-handed", Key::L, Toggle),
                     ],
                     "polygon" => vec![
                         p("sides", "Sides", Key::N, Count).range(3.0, 64.0).quick(&[3.0, 5.0, 6.0, 8.0]),
-                        len("r", "Radius", Key::R, 0.1, 50.0).quick(&[0.5, 1.0, 2.0, 5.0]),
+                        len("r", "Radius", Key::R, TINY, HUGE).quick(&[0.5, 1.0, 2.0, 5.0]),
                         p("measure", "Radius to", Key::M, Choice(&["Corners", "Sides"])),
                     ],
                     "ellipse" => vec![
-                        len("r", "Radius", Key::R, 0.1, 50.0).quick(&[0.5, 1.0, 2.0, 5.0]),
-                        len("r2", "Other radius", Key::O, 0.1, 50.0).quick(&[0.5, 1.0, 2.0, 5.0]),
+                        len("r", "Radius", Key::R, TINY, HUGE).quick(&[0.5, 1.0, 2.0, 5.0]),
+                        len("r2", "Other radius", Key::O, TINY, HUGE).quick(&[0.5, 1.0, 2.0, 5.0]),
                     ],
-                    "line" => vec![len("len", "Length", Key::L, 0.2, 30.0).quick(&[1.0, 2.0, 5.0, 10.0])],
+                    "line" | "polyline" if by_points => {
+                        let mut params = Vec::new();
+                        if self.changed_json().is_none() {
+                            params.push(len("len", "Length", Key::L, TINY, HUGE).quick(&[1.0, 2.0, 5.0, 10.0]));
+                        }
+                        if now.curve_subkind == "polyline" {
+                            params.push(p("closed", "Closed", Key::C, Toggle));
+                        }
+                        params
+                    }
+                    "line" => vec![len("len", "Length", Key::L, TINY, HUGE).quick(&[1.0, 2.0, 5.0, 10.0])],
                     _ => vec![
-                        len("w", "Width", Key::W, 0.2, 30.0).quick(&[1.0, 2.0, 4.0, 10.0]),
-                        len("h", "Height", Key::H, 0.2, 30.0).quick(&[1.0, 2.0, 4.0, 10.0]),
+                        len("w", "Width", Key::W, TINY, HUGE).quick(&[1.0, 2.0, 4.0, 10.0]),
+                        len("h", "Height", Key::H, TINY, HUGE).quick(&[1.0, 2.0, 4.0, 10.0]),
                         len("corner", "Round corners", Key::C, 0.0, 0.5 * now.rect_w.min(now.rect_h)).quick(&[0.0]),
                     ],
                 };
@@ -589,7 +618,20 @@ impl StudioApp {
             }
             _ => return None,
         };
-        if tool.is_placed() {
+        if tool.is_curve() {
+            let started = !self.drawn.points.is_empty();
+            if !started && now.curve_subkind != "polyline" && self.tool_feature.is_none() {
+                params.push(
+                    Param::toggle("place", "Draw", Key::P, self.place_on_canvas)
+                        .of_place()
+                        .help("Click it in the view. Off to type all of its measures instead"),
+                );
+            }
+            if !by_points && !self.is_drawing() {
+                let at = |id, label, key| p(id, label, key, Length).of_place();
+                params.extend([at("x", "Position X", Key::X), at("y", "Position Y", Key::Y), at("z", "Position Z", Key::Z)]);
+            }
+        } else if tool.is_placed() {
             let at = |id, label, key| p(id, label, key, Length).of_place();
             params.extend([
                 Param::toggle("place", "Place", Key::P, self.place_on_canvas)
@@ -600,7 +642,9 @@ impl StudioApp {
                 at("z", "Position Z", Key::Z),
             ]);
         }
-        let hint = if self.place_on_canvas && tool.is_placed() {
+        let hint = if self.is_drawing() {
+            self.draw_hint()
+        } else if self.place_on_canvas && tool.is_placed() {
             "Click to place it, then change its size. Shift+click places several."
         } else {
             hint
@@ -614,6 +658,7 @@ impl StudioApp {
         match id {
             "place" => {
                 self.place_on_canvas = v > 0.5;
+                self.drawn = Default::default();
                 self.place_from = self.pos();
                 if tool == CreateTool::Sphere {
                     self.place_from.z -= self.params.sph_r;
@@ -637,6 +682,9 @@ impl StudioApp {
                 }
                 if let Some(mut slot) = p.slot(tool, id) {
                     slot.set(v);
+                }
+                if id == "kind" {
+                    self.drawn = Default::default();
                 }
                 if matches!(id, "x" | "y" | "z") {
                     self.place_on_canvas = false;
@@ -702,13 +750,22 @@ impl StudioApp {
         let mut words = p.clone();
         for o in self.create_spec(tool)?.params {
             let value = match (o.kind, words.slot(tool, o.id)) {
+                _ if o.id == "len" && self.is_by_points() => continue,
                 _ if DIALOG_ONLY.contains(&o.id) || (o.id == "pos" && p.cut_pos.is_none()) => continue,
                 (_, Some(Slot::Word(word, _))) => format!("{word:?}"),
                 (Kind::Toggle, _) => (o.value > 0.5).to_string(),
                 (Kind::Count, _) => format!("{:.0}", o.value),
+                _ if tool.is_curve() => format!("{:?}", o.value),
                 _ => format!("{:.6}", o.value),
             };
             add(o.id, value);
+        }
+        if let Some(points) = self.drawn_points_json() {
+            add("points3", points);
+        } else if self.is_drawing() && !self.is_by_points() {
+            for (name, v) in ["x", "y", "z"].into_iter().zip([p.pos_x, p.pos_y, p.pos_z]) {
+                add(name, format!("{v:?}"));
+            }
         }
         if let Some(old) = self.changed_json() {
             // What the dialog does not show stays as it was: bodies, faces, planes.
@@ -733,13 +790,14 @@ impl StudioApp {
                 _ if tool.needs_body() || tool.uses_curves() => add("ids", Self::ids_json(&ids)),
                 _ => {}
             }
-            if let Some(cp) = self.cplane.as_ref().filter(|_| tool.is_curve() || tool.uses_curves()) {
-                for (name, v) in [("u", cp.u), ("v", cp.v), ("n", cp.n)] {
+            let axes = self.drawn.axes.or(self.cplane.as_ref().map(|cp| [cp.u, cp.v, cp.n]));
+            if let Some(axes) = axes.filter(|_| (tool.is_curve() && !self.is_by_points()) || tool.uses_curves()) {
+                for (name, v) in ["u", "v", "n"].into_iter().zip(axes) {
                     for (axis, v) in [("x", v.x), ("y", v.y), ("z", v.z)] {
-                        add(&format!("{name}{axis}"), format!("{v:.6}"));
+                        add(&format!("{name}{axis}"), format!("{v:?}"));
                     }
                 }
-                if tool.uses_curves() {
+                if let Some(cp) = self.cplane.as_ref().filter(|_| tool.uses_curves()) {
                     for (name, v) in [("ox", cp.origin.x), ("oy", cp.origin.y), ("oz", cp.origin.z)] {
                         add(name, format!("{v:.6}"));
                     }
@@ -825,6 +883,7 @@ impl StudioApp {
                 let at = |axis: &str, or: f64| json_f64(&json, &format!("{a}{axis}"), or);
                 DVec3::new(at("x", rest.x), at("y", rest.y), at("z", rest.z))
             }),
+            _ if self.drawn.axes.is_some() => self.drawn.axes.map_or([DVec3::X, DVec3::Y], |[u, v, _]| [u, v]),
             (None, Some(cp)) => [cp.u, cp.v],
             _ => [DVec3::X, DVec3::Y],
         }
@@ -832,7 +891,7 @@ impl StudioApp {
 
     /// The handles of a creation tool that has measures to drag.
     pub fn create_handles(&self, tool: CreateTool) -> Vec<Handle> {
-        if self.place_on_canvas {
+        if self.place_on_canvas || (tool.is_curve() && self.is_by_points()) {
             return Vec::new();
         }
         let (p, at) = (&self.params, self.pos());
@@ -967,7 +1026,9 @@ impl StudioApp {
     pub fn unplace(&mut self) {
         if self.place_on_canvas {
             self.active_snap_pt = None;
-            self.set_pos(self.create_tool, self.place_from);
+            if !self.is_drawing() {
+                self.set_pos(self.create_tool, self.place_from);
+            }
         }
     }
 }
@@ -1048,6 +1109,7 @@ mod tests {
             for variant in variants(tool) {
                 let mut app = with_box();
                 app.open_tool(tool);
+                app.set_command_value("place", 0.0);
                 for (id, v) in &variant {
                     app.set_command_value(id, *v);
                 }
@@ -1100,6 +1162,7 @@ mod tests {
             for variant in variants(tool) {
                 let mut app = with_box();
                 app.open_tool(tool);
+                app.set_command_value("place", 0.0);
                 for (id, v) in variant {
                     app.set_command_value(id, v);
                 }

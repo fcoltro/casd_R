@@ -3426,21 +3426,23 @@ impl StudioDoc {
                 let kind = json_str(json, "kind", "spline");
                 let frame = cplane_frame_from_json(json);
                 let failed = |e| format!("Create Curve failed: {e:?}");
+                let size = |key: &str, default: f64| json_f64(json, key, default).clamp(1e-3, 1e4);
+                let points = json_points(json, "points3");
                 let (curve, closed, label) = match kind.as_str() {
                     "circle" => {
-                        let r = json_f64(json, "r", 1.6).clamp(0.15, 20.0);
+                        let r = size("r", 1.6);
                         (make_exact_circle_curve(frame, r), true, format!("Circle R{r:.2}"))
                     }
                     "rect" | "rectangle" => {
-                        let w = json_f64(json, "w", 3.6).clamp(0.2, 30.0);
-                        let h = json_f64(json, "h", 2.4).clamp(0.2, 30.0);
+                        let w = size("w", 3.6);
+                        let h = size("h", 2.4);
                         let corner = json_f64(json, "corner", 0.0).clamp(0.0, 0.5 * w.min(h));
                         let c = NurbsCurve::rectangle(frame, w, h, corner).map_err(failed)?;
                         (c, true, format!("Rect {w:.1}×{h:.1}"))
                     }
                     "polygon" => {
                         let sides = json_u64(json, "sides", 6).clamp(3, 64) as usize;
-                        let mut r = json_f64(json, "r", 1.8).clamp(0.1, 50.0);
+                        let mut r = size("r", 1.8);
                         if json_str(json, "measure", "corners") == "sides" {
                             r /= (TAU / 2.0 / sides as f64).cos();
                         }
@@ -3448,15 +3450,37 @@ impl StudioDoc {
                         (c, true, format!("Polygon, {sides} sides"))
                     }
                     "ellipse" => {
-                        let r = json_f64(json, "r", 1.8).clamp(0.1, 50.0);
-                        let r2 = json_f64(json, "r2", 1.1).clamp(0.1, 50.0);
+                        let r = size("r", 1.8);
+                        let r2 = size("r2", 1.1);
                         let c = NurbsCurve::ellipse(frame, r, r2).map_err(failed)?;
                         (c, true, format!("Ellipse {:.1}×{:.1}", 2.0 * r, 2.0 * r2))
                     }
                     "slot" => {
-                        let len = json_f64(json, "len", 4.2).clamp(0.6, 30.0);
-                        let w = json_f64(json, "w", 1.4).clamp(0.2, len * 0.9);
+                        let len = size("len", 4.2);
+                        let w = size("w", 1.4).min(len * 0.999);
                         (make_slot_curve(frame, len, w), true, format!("Slot {len:.1}×{w:.1}"))
+                    }
+                    "line" | "polyline" if points.len() > 1 => {
+                        let closed = json_bool(json, "closed", false) && points.len() > 2;
+                        let mut points = points;
+                        if closed {
+                            points.push(points[0]);
+                        }
+                        let name = if points.len() > 2 { "Polyline" } else { "Line" };
+                        (make_polyline_curve(&points)?, closed, format!("{name} #{}", self.next_id))
+                    }
+                    "polyline" => return Err("A polyline needs at least two points".into()),
+                    "spline" if points.len() > 1 => {
+                        let closed = json_bool(json, "closed", false) && points.len() > 2;
+                        let curve = if json_str(json, "by", "through") == "control" {
+                            let degree = json_u64(json, "degree", 3).clamp(1, 9) as usize;
+                            NurbsCurve::controlled_by(&points, degree, closed).map_err(failed)?
+                        } else if closed {
+                            NurbsCurve::closed_through(&points).map_err(failed)?
+                        } else {
+                            interpolate_nurbs_curve(&points, 3.min(points.len() - 1))?
+                        };
+                        (curve, closed, format!("Spline #{}", self.next_id))
                     }
                     "line" => {
                         let pts2 = json_vec2_array(json, "points");
@@ -3467,7 +3491,7 @@ impl StudioDoc {
                                 .collect();
                             make_polyline_curve(&pts3)?
                         } else {
-                            let len = json_f64(json, "len", 4.0).clamp(0.2, 30.0);
+                            let len = size("len", 4.0);
                             make_polyline_curve(&[
                                 frame.origin - frame.x_axis * (0.5 * len),
                                 frame.origin + frame.x_axis * (0.5 * len),
@@ -3476,19 +3500,19 @@ impl StudioDoc {
                         (c, false, format!("Line #{}", self.next_id))
                     }
                     "arc" => {
-                        let r = json_f64(json, "r", 2.0).clamp(0.2, 20.0);
-                        let deg = json_f64(json, "sweep_deg", 120.0).clamp(15.0, 355.0);
+                        let r = size("r", 2.0);
+                        let deg = json_f64(json, "sweep_deg", 120.0).clamp(0.1, 359.9);
                         let c = NurbsCurve::arc(frame, r, 0.0, deg.to_radians()).map_err(failed)?;
                         (c, false, format!("Arc {deg:.0}°"))
                     }
                     "helix" => {
-                        let r = json_f64(json, "r", 1.2).clamp(0.2, 12.0);
-                        let pitch = json_f64(json, "pitch", 1.2).clamp(0.2, 10.0);
-                        let turns = json_f64(json, "turns", 2.0).clamp(0.5, 20.0);
+                        let r = size("r", 1.2);
+                        let pitch = size("pitch", 1.2);
+                        let turns = json_f64(json, "turns", 2.0).clamp(0.05, 200.0);
                         let spec = HelixSpec {
                             axis: frame,
                             radius_start: r,
-                            radius_end: (r + json_f64(json, "widen", 0.0)).max(0.05),
+                            radius_end: (r + json_f64(json, "widen", 0.0)).max(1e-3),
                             pitch,
                             turns,
                             right_handed: !json_bool(json, "left", false),
@@ -3504,7 +3528,7 @@ impl StudioDoc {
                                 .collect();
                             interpolate_nurbs_curve(&pts3, 3.min(pts3.len() - 1))?
                         } else {
-                            let span = json_f64(json, "len", 4.6).clamp(0.8, 24.0);
+                            let span = size("len", 4.6);
                             let amp = json_f64(json, "amp", 0.9).clamp(0.0, 6.0);
                             make_spline_curve(frame, span, amp)
                         };
@@ -10382,6 +10406,13 @@ fn json_vec2_array(json: &str, key: &str) -> Vec<DVec2> {
         .iter()
         .map(|c| DVec2::new(c[0], c[1]))
         .collect()
+}
+
+/// The points of a list of coordinates, `"points3":[x,y,z,x,y,z]`.
+fn json_points(json: &str, key: &str) -> Vec<DVec3> {
+    let list = json_find_val(json, key).and_then(|v| v.strip_prefix('[')?.split(']').next());
+    let numbers: Vec<f64> = list.into_iter().flat_map(|l| l.split(',')).filter_map(|v| v.trim().parse().ok()).collect();
+    numbers.as_chunks::<3>().0.iter().map(|c| DVec3::new(c[0], c[1], c[2])).collect()
 }
 
 /// Parses `"edges":[0,1,2]` numeric array into `Vec<usize>`.

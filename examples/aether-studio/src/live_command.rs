@@ -107,7 +107,7 @@ impl Param {
 
     fn text(&self, unit: LengthUnit) -> String {
         match self.kind {
-            Kind::Length => format!("{:.3} {}", self.value * unit.factor(), unit.suffix()),
+            Kind::Length => length_text(self.value, unit),
             Kind::Angle => format!("{:.1}°", self.value),
             Kind::Number => format!("{:.3}", self.value),
             Kind::Count => format!("{:.0}", self.value),
@@ -115,6 +115,10 @@ impl Param {
             Kind::Choice(names) => names.get(self.value as usize).copied().unwrap_or("").into(),
         }
     }
+}
+
+pub fn length_text(v: f64, unit: LengthUnit) -> String {
+    format!("{:.3} {}", v * unit.factor(), unit.suffix())
 }
 
 /// A running command as the dialog shows it. The first number is the main one.
@@ -888,7 +892,12 @@ impl StudioApp {
         match self.eng.formulas.eval_expr(&t.text) {
             Ok(v) => {
                 let scale = if length == Some(true) { self.eng.unit.factor() } else { 1.0 };
-                self.set_command_value(t.id, v / scale);
+                let v = v / scale;
+                if self.is_drawing() {
+                    self.typed_while_drawing(t.id, v);
+                } else {
+                    self.set_command_value(t.id, v);
+                }
                 // The cursor must not change what was typed.
                 self.live.armed = None;
                 true
@@ -937,6 +946,19 @@ impl StudioApp {
         }
         if mods.ctrl || mods.command || mods.alt {
             return false;
+        }
+        if self.is_drawing() {
+            match key {
+                Key::Backspace => {
+                    self.undo_drawn();
+                    return true;
+                }
+                Key::Escape if self.undo_drawn() => {
+                    self.drawn = Default::default();
+                    return true;
+                }
+                _ => {}
+            }
         }
         match key {
             Key::Enter => {
@@ -1011,7 +1033,10 @@ impl StudioApp {
 
     /// Hands a number to the cursor, or steps a switch.
     fn use_param(&mut self, p: &Param, back: bool) {
-        if p.kind.is_number() {
+        if p.kind.is_number() && self.is_drawing() {
+            // The cursor is busy with the curve.
+            self.live.typing = Some(Typing { id: p.id, text: String::new(), error: false });
+        } else if p.kind.is_number() {
             // It stays where it is now, so that the cursor can change something else.
             self.place_on_canvas = false;
             let again = self.live.armed.as_ref().is_some_and(|a| a.id == p.id && !a.first);
@@ -1030,6 +1055,9 @@ impl StudioApp {
             return Some((m.kind.bodies(), self.command_json(&m.kind)?));
         }
         let tool = self.create_tool?;
+        if self.is_drawing() && !self.is_drawn() {
+            return None;
+        }
         if self.params.surf.spec(tool).is_none() {
             return self.create_json(tool);
         }
@@ -1044,7 +1072,14 @@ impl StudioApp {
     }
 
     pub fn confirm_live_command(&mut self) {
+        let typed = self.live.typing.is_some();
         if !self.finish_typing() {
+            return;
+        }
+        if self.is_drawing() {
+            if !typed {
+                self.end_drawn();
+            }
             return;
         }
         let Some(spec) = self.live_spec() else { return };
@@ -1065,6 +1100,7 @@ impl StudioApp {
                 self.create_tool = None;
                 self.place_on_canvas = false;
                 self.active_snap_pt = None;
+                self.drawn = Default::default();
             }
             if tool == Some(CreateTool::HoleWizard) {
                 self.picked_face = self.picked_face.take_if(|_| !ok);
@@ -1167,7 +1203,11 @@ impl StudioApp {
         // Tools that only make something new have no use for a selection.
         let makes = !modal && self.create_tool.is_some_and(|t| t.is_placed());
         if makes && self.place_on_canvas && self.live.typing.is_none() {
-            self.place_with_pointer(ctx, rect, resp, pos, mods);
+            if self.is_drawing() {
+                self.draw_with_pointer(ctx, rect, resp, pos, mods);
+            } else {
+                self.place_with_pointer(ctx, rect, resp, pos, mods);
+            }
             return true;
         }
         if resp.clicked_by(egui::PointerButton::Primary) {

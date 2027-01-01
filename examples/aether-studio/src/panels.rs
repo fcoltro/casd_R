@@ -44,15 +44,16 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Transform", name: "Duplicate Selected", kbd: "⇧D", action: "duplicate" },
     PaletteCmd { cat: "Select", name: "Select All Visible Bodies", kbd: "Ctrl+A", action: "select_all" },
     PaletteCmd { cat: "File", name: "Close Active Document Tab", kbd: "Ctrl+W", action: "close_tab" },
-    PaletteCmd { cat: "Curves", name: "Create 3D PolySpline Curve", kbd: "", action: "tool_spline" },
-    PaletteCmd { cat: "Curves", name: "Create Exact Rational NURBS Circle", kbd: "", action: "tool_circle" },
-    PaletteCmd { cat: "Curves", name: "Create Rounded Slot Region", kbd: "", action: "tool_slot" },
-    PaletteCmd { cat: "Curves", name: "Create Line", kbd: "", action: "tool_line" },
-    PaletteCmd { cat: "Curves", name: "Create Rectangle", kbd: "", action: "tool_rect" },
-    PaletteCmd { cat: "Curves", name: "Create Polygon (Number of Sides)", kbd: "", action: "tool_polygon" },
-    PaletteCmd { cat: "Curves", name: "Create Arc", kbd: "", action: "tool_arc" },
-    PaletteCmd { cat: "Curves", name: "Create Ellipse", kbd: "", action: "tool_ellipse" },
-    PaletteCmd { cat: "Curves", name: "Create Helix", kbd: "", action: "tool_helix" },
+    PaletteCmd { cat: "Curves", name: "Draw Spline", kbd: "", action: "tool_spline" },
+    PaletteCmd { cat: "Curves", name: "Draw Circle", kbd: "", action: "tool_circle" },
+    PaletteCmd { cat: "Curves", name: "Draw Slot", kbd: "", action: "tool_slot" },
+    PaletteCmd { cat: "Curves", name: "Draw Line", kbd: "", action: "tool_line" },
+    PaletteCmd { cat: "Curves", name: "Draw Polyline", kbd: "", action: "tool_polyline" },
+    PaletteCmd { cat: "Curves", name: "Draw Rectangle", kbd: "", action: "tool_rect" },
+    PaletteCmd { cat: "Curves", name: "Draw Polygon (Number of Sides)", kbd: "", action: "tool_polygon" },
+    PaletteCmd { cat: "Curves", name: "Draw Arc", kbd: "", action: "tool_arc" },
+    PaletteCmd { cat: "Curves", name: "Draw Ellipse", kbd: "", action: "tool_ellipse" },
+    PaletteCmd { cat: "Curves", name: "Draw Helix", kbd: "", action: "tool_helix" },
     PaletteCmd { cat: "Curves", name: "Extrude Curve -> Solid or Ruled Sheet", kbd: "E", action: "extrude_curve" },
     PaletteCmd { cat: "Curves", name: "Revolve Selected Curve -> Watertight Solid", kbd: "", action: "revolve_curve" },
     PaletteCmd { cat: "Curves", name: "Pipe Tube Along 3D Curve (NURBS)", kbd: "P", action: "pipe" },
@@ -303,7 +304,7 @@ impl StudioApp {
             "tool_spline" => self.open_tool(CreateTool::CurveSpline),
             "tool_circle" => self.open_tool(CreateTool::CurveCircle),
             "tool_slot" => self.open_tool(CreateTool::CurveSlot),
-            "tool_line" | "tool_rect" | "tool_polygon" | "tool_arc" | "tool_ellipse" | "tool_helix" => {
+            "tool_line" | "tool_polyline" | "tool_rect" | "tool_polygon" | "tool_arc" | "tool_ellipse" | "tool_helix" => {
                 self.params.curve_subkind = action["tool_".len()..].into();
                 self.open_tool(CreateTool::CurveLine);
             }
@@ -4591,8 +4592,8 @@ impl StudioApp {
             ]
         } else {
             vec![
-                PieItem { label: "2D Sketch", kbd: "K", action: "sketch" },
-                PieItem { label: "3D Spline", kbd: "",  action: "tool_spline" },
+                PieItem { label: "Line",      kbd: "",  action: "tool_line" },
+                PieItem { label: "Spline", kbd: "",  action: "tool_spline" },
                 PieItem { label: "Box Solid", kbd: "",  action: "tool_box" },
                 PieItem { label: "Cylinder",  kbd: "",  action: "tool_cyl" },
                 PieItem { label: "xNURBS",    kbd: "",  action: "tool_xnurbs" },

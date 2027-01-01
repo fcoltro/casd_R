@@ -60,7 +60,7 @@ fn averaging_knot_vector(deg: usize, params: &[f64]) -> Vec<f64> {
 
 /// Solves a dense `n x n` linear system `A * X = B` for `rhs_cols` columns via Gaussian elimination
 /// with partial pivoting (exact for non-symmetric B-spline collocation matrices).
-fn solve_dense_multi_rhs(
+pub(crate) fn solve_dense_multi_rhs(
     n: usize,
     rhs_cols: usize,
     a_in: &[f64],
