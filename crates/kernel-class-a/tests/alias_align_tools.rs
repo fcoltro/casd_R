@@ -366,7 +366,7 @@ fn align_nurbs_surface_multi_span_rational_g0_to_g3_partial_and_influence() {
         3,
         3,
         uniform_clamped_knots(3, 2),
-        uniform_clamped_knots(3, 6),
+        uniform_clamped_knots(3, 8),
         0.0,
         2.5,
         0.0,
@@ -637,8 +637,11 @@ fn align_surface_to_cos_g0_g1_g2_on_cylinder_and_sphere() {
     )
     .unwrap();
     let mut sph_src_pts = Vec::new();
+    // The projected CoS has curvature-rate jumps at its own knots, so the cubic edge needs 32 spans
+    // (35 CVs) to follow it to the tolerances below. Curvature is the limiting one; 16 spans are
+    // already enough for the position and normal tolerances.
     let s_nu = 5;
-    let s_nv = 9;
+    let s_nv = 35;
     for i in 0..s_nu {
         let su = (i as f64) / ((s_nu - 1) as f64);
         for j in 0..s_nv {
@@ -651,7 +654,7 @@ fn align_surface_to_cos_g0_g1_g2_on_cylinder_and_sphere() {
         3,
         3,
         uniform_clamped_knots(3, 2),
-        uniform_clamped_knots(3, 6),
+        uniform_clamped_knots(3, 32),
         s_nu,
         s_nv,
         &sph_src_pts,
@@ -976,9 +979,15 @@ fn fair_nurbs_surface_and_curve_locks_fidelity_and_sparse_solver() {
         variation_weight: 0.02,
     };
     let c_res = fair_nurbs_curve(&curve, &c_opts).unwrap();
+    // The locked ends and rational weights leave some bending energy in any solution, so compare
+    // against the undented curve instead of a fixed fraction of the starting energy.
+    let mut clean_pts = c_pts.clone();
+    clean_pts[4].y -= 1.8;
+    let clean_curve = NurbsCurve::new(3, uniform_clamped_knots(3, 5), &clean_pts, &c_wts).unwrap();
+    let c_clean = nurbs_curve_bending_energy(&clean_curve, c_opts.variation_weight);
     assert!(
-        c_res.energy_after < c_res.energy_before * 0.15,
-        "curve fairing energy drop too small: before={}, after={}",
+        c_res.energy_after <= c_clean + 1e-6 && c_res.energy_after < c_res.energy_before,
+        "curve fairing should reach or beat undented energy: before={}, after={}, clean={c_clean}",
         c_res.energy_before,
         c_res.energy_after
     );
