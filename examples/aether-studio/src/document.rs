@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use crate::exact_surface::{follow_curve, smooth_trim, tolerance};
 use crate::nodes::StepEffect;
+use crate::sketch_ui::SketchSnapshot;
 use crate::features::{
     FeatureRecipe, FeatureStatus, ParametricFeature, TnpResolutionSummary,
     is_recordable_feature_op,
@@ -30,7 +31,7 @@ use kernel_fillet::{
     fillet_brep_edges, fillet_brep_edges_variable,
 };
 use kernel_geom::{
-    Axis3, BezierCurve, BezierSurface, Cylinder, EdgeSide, NurbsCurve, NurbsSurface,
+    Axis3, BezierCurve, BezierSurface, Cylinder, EdgeSide, HelixSpec, NurbsCurve, NurbsSurface,
     ParametricCurve, ParametricSurface, Plane, TrimLoop2D, TrimmedNurbsSurface, compute_bishop_frames, coons_patch,
     extrude_curve_to_nurbs, join_nurbs_curves, loft_curves, sweep_one_rail,
     sweep_one_rail_positioned, sweep_two_rails,
@@ -1411,14 +1412,13 @@ impl StudioDoc {
                 } => self
                     .revolve_sketch_profile(*plane, profile, *axis_origin_2d, *axis_dir_2d, *angle_deg)
                     .map(|_| ()),
-                FeatureRecipe::SketchCurves {
-                    plane,
-                    closed_loops,
-                    open_polylines,
-                    ..
-                } => self
-                    .commit_sketch_curves(*plane, closed_loops, open_polylines)
-                    .map(|_| ()),
+                FeatureRecipe::SketchCurves { plane, closed_loops, open_polylines, sketch } => match sketch {
+                    Some(snap) if closed_loops.is_empty() && open_polylines.is_empty() => {
+                        self.commit_sketch_curves(*plane, snap.clone())
+                    }
+                    _ => self.commit_sketch_polylines(*plane, closed_loops, open_polylines),
+                }
+                .map(|_| ()),
                 FeatureRecipe::SnapshotBodies { bodies } => {
                     for b in bodies {
                         let mut c = b.clone();
@@ -1499,7 +1499,7 @@ impl StudioDoc {
     /// Attaches a full re-editable `SketchSnapshot` to the most recently recorded sketch feature.
     pub fn attach_sketch_snapshot_to_last_feature(
         &mut self,
-        snap: crate::sketch_ui::SketchSnapshot,
+        snap: SketchSnapshot,
     ) {
         if let Some(last) = self.features.last_mut() {
             match &mut last.recipe {
@@ -3425,6 +3425,7 @@ impl StudioDoc {
             "create_curve" => {
                 let kind = json_str(json, "kind", "spline");
                 let frame = cplane_frame_from_json(json);
+                let failed = |e| format!("Create Curve failed: {e:?}");
                 let (curve, closed, label) = match kind.as_str() {
                     "circle" => {
                         let r = json_f64(json, "r", 1.6).clamp(0.15, 20.0);
@@ -3433,7 +3434,24 @@ impl StudioDoc {
                     "rect" | "rectangle" => {
                         let w = json_f64(json, "w", 3.6).clamp(0.2, 30.0);
                         let h = json_f64(json, "h", 2.4).clamp(0.2, 30.0);
-                        (make_rect_curve(frame, w, h), true, format!("Rect {w:.1}×{h:.1}"))
+                        let corner = json_f64(json, "corner", 0.0).clamp(0.0, 0.5 * w.min(h));
+                        let c = NurbsCurve::rectangle(frame, w, h, corner).map_err(failed)?;
+                        (c, true, format!("Rect {w:.1}×{h:.1}"))
+                    }
+                    "polygon" => {
+                        let sides = json_u64(json, "sides", 6).clamp(3, 64) as usize;
+                        let mut r = json_f64(json, "r", 1.8).clamp(0.1, 50.0);
+                        if json_str(json, "measure", "corners") == "sides" {
+                            r /= (TAU / 2.0 / sides as f64).cos();
+                        }
+                        let c = NurbsCurve::polygon(frame, r, sides).map_err(failed)?;
+                        (c, true, format!("Polygon, {sides} sides"))
+                    }
+                    "ellipse" => {
+                        let r = json_f64(json, "r", 1.8).clamp(0.1, 50.0);
+                        let r2 = json_f64(json, "r2", 1.1).clamp(0.1, 50.0);
+                        let c = NurbsCurve::ellipse(frame, r, r2).map_err(failed)?;
+                        (c, true, format!("Ellipse {:.1}×{:.1}", 2.0 * r, 2.0 * r2))
                     }
                     "slot" => {
                         let len = json_f64(json, "len", 4.2).clamp(0.6, 30.0);
@@ -3460,13 +3478,22 @@ impl StudioDoc {
                     "arc" => {
                         let r = json_f64(json, "r", 2.0).clamp(0.2, 20.0);
                         let deg = json_f64(json, "sweep_deg", 120.0).clamp(15.0, 355.0);
-                        (make_arc_curve(frame, r, deg.to_radians()), false, format!("Arc {deg:.0}°"))
+                        let c = NurbsCurve::arc(frame, r, 0.0, deg.to_radians()).map_err(failed)?;
+                        (c, false, format!("Arc {deg:.0}°"))
                     }
                     "helix" => {
                         let r = json_f64(json, "r", 1.2).clamp(0.2, 12.0);
                         let pitch = json_f64(json, "pitch", 1.2).clamp(0.2, 10.0);
-                        let turns = json_f64(json, "turns", 2.0).clamp(0.5, 6.0);
-                        (make_helix_curve(frame, r, pitch, turns), false, format!("Helix {turns:.1}T"))
+                        let turns = json_f64(json, "turns", 2.0).clamp(0.5, 20.0);
+                        let spec = HelixSpec {
+                            axis: frame,
+                            radius_start: r,
+                            radius_end: (r + json_f64(json, "widen", 0.0)).max(0.05),
+                            pitch,
+                            turns,
+                            right_handed: !json_bool(json, "left", false),
+                        };
+                        (NurbsCurve::helix(spec).map_err(failed)?, false, format!("Helix {turns:.1}T"))
                     }
                     _ => {
                         let pts2 = json_vec2_array(json, "points");
@@ -8207,19 +8234,6 @@ fn make_exact_circle_curve(frame: Axis3, radius: f64) -> NurbsCurve {
     NurbsCurve::new(2, knots, &pts, &weights).expect("exact rational circle NURBS valid")
 }
 
-fn make_rect_curve(frame: Axis3, w: f64, h: f64) -> NurbsCurve {
-    let hw = 0.5 * w;
-    let hh = 0.5 * h;
-    let pts = [
-        frame.origin + (-hw) * frame.x_axis + (-hh) * frame.y_axis,
-        frame.origin + (hw) * frame.x_axis + (-hh) * frame.y_axis,
-        frame.origin + (hw) * frame.x_axis + (hh) * frame.y_axis,
-        frame.origin + (-hw) * frame.x_axis + (hh) * frame.y_axis,
-        frame.origin + (-hw) * frame.x_axis + (-hh) * frame.y_axis,
-    ];
-    make_polyline_curve(&pts).expect("rect curve valid")
-}
-
 fn make_slot_curve(frame: Axis3, total_len: f64, width: f64) -> NurbsCurve {
     // Exact rational quadratic NURBS rounded slot (Piegl & Tiller):
     // 4 exact 90° rational circular arcs (middle weight √2/2) + 2 exact straight lines,
@@ -8251,45 +8265,7 @@ fn make_slot_curve(frame: Axis3, total_len: f64, width: f64) -> NurbsCurve {
 }
 
 fn make_polyline_curve(pts: &[DVec3]) -> Result<NurbsCurve, String> {
-    if pts.len() < 2 {
-        return Err("Polyline requires at least 2 points".into());
-    }
-    let n = pts.len();
-    let mut knots = Vec::with_capacity(n + 2);
-    knots.push(0.0);
-    for i in 0..n {
-        knots.push(i as f64 / (n - 1) as f64);
-    }
-    knots.push(1.0);
-    let weights = vec![1.0; n];
-    NurbsCurve::new(1, knots, pts, &weights).map_err(|e| format!("{e:?}"))
-}
-
-fn make_arc_curve(frame: Axis3, radius: f64, sweep_rad: f64) -> NurbsCurve {
-    let n = 13usize;
-    let pts: Vec<DVec3> = (0..n)
-        .map(|k| {
-            let a = sweep_rad * (k as f64 / (n - 1) as f64);
-            frame.origin + (radius * a.cos()) * frame.x_axis + (radius * a.sin()) * frame.y_axis
-        })
-        .collect();
-    interpolate_nurbs_curve(&pts, 3).expect("arc curve valid")
-}
-
-fn make_helix_curve(frame: Axis3, radius: f64, pitch: f64, turns: f64) -> NurbsCurve {
-    let n = ((turns * 12.0).ceil() as usize).clamp(12, 64);
-    let pts: Vec<DVec3> = (0..=n)
-        .map(|k| {
-            let s = k as f64 / n as f64;
-            let a = TAU * turns * s;
-            let z = pitch * turns * s;
-            frame.origin
-                + (radius * a.cos()) * frame.x_axis
-                + (radius * a.sin()) * frame.y_axis
-                + z * frame.z_axis
-        })
-        .collect();
-    interpolate_nurbs_curve(&pts, 3).expect("helix curve valid")
+    NurbsCurve::polyline(pts).map_err(|e| format!("{e:?}"))
 }
 
 fn make_spline_curve(frame: Axis3, span: f64, amp: f64) -> NurbsCurve {
@@ -8420,10 +8396,13 @@ fn extract_planar_curve_profile(curve: &NurbsCurve) -> Result<(Axis3, Vec<DVec2>
         }
         v
     } else {
-        let (t0, t1) = curve.domain();
-        let m = 36usize;
-        (0..m)
-            .map(|k| curve.evaluate(t0 + (t1 - t0) * (k as f64 / m as f64)).point)
+        // Corners lie on knots, so every span starts with a point of its own.
+        let mut spans = curve.knots()[curve.degree()..=curve.control_points_hom().len()].to_vec();
+        spans.dedup();
+        let m = 36usize.div_ceil(spans.len() - 1).max(4);
+        spans
+            .windows(2)
+            .flat_map(|w| (0..m).map(|k| curve.evaluate(w[0] + (w[1] - w[0]) * (k as f64 / m as f64)).point))
             .collect()
     };
     if raw_pts.len() < 3 {
@@ -8519,9 +8498,18 @@ fn best_fit_curve_plane_normal(pts: &[DVec3]) -> DVec3 {
     }
 }
 
+/// Whether the direction of a curve jumps at one of its knots.
+fn has_corner(curve: &NurbsCurve) -> bool {
+    let (t0, t1) = curve.domain();
+    let step = (t1 - t0) * 1e-7;
+    let dir = |t: f64| curve.evaluate(t).d1.normalize();
+    let inner = curve.knots().iter().filter(|k| **k > t0 + step && **k < t1 - step);
+    inner.into_iter().any(|k| dir(k - step).dot(dir(k + step)) < 0.99999)
+}
+
 fn offset_nurbs_curve_in_plane(curve: &NurbsCurve, closed: bool, dist: f64) -> Result<NurbsCurve, String> {
     // Exact sharp mitered polygon offset for closed degree-1 polygons (rectangles, polylines!)
-    if closed && curve.degree() == 1 {
+    if closed && (curve.degree() == 1 || has_corner(curve)) {
         let (frame, ccw2) = extract_planar_curve_profile(curve)?;
         // Positive `dist` offsets outward (`-dist` inward)
         let off2 = offset_polygon_2d(&ccw2, -dist)
@@ -9606,7 +9594,34 @@ impl StudioDoc {
     }
 
     /// Commits closed 2D loops and open 2D polylines from a sketch on `plane` as live `BodyKind::Curve3D` bodies.
-    pub fn commit_sketch_curves(
+    /// Puts the curves of a sketch into the document, each with the exact shape that was drawn.
+    pub fn commit_sketch_curves(&mut self, plane: Axis3, sketch: SketchSnapshot) -> Result<String, String> {
+        let t0 = Instant::now();
+        let curves = sketch.sketch.nurbs_curves(&plane, 1e-3).map_err(|e| format!("Sketch Curves failed: {e:?}"))?;
+        if curves.is_empty() {
+            return Err("There are no curves in this sketch".into());
+        }
+        self.push_undo();
+        let added = curves.len();
+        for (curve, closed) in curves {
+            let what = if closed { "Sketch Profile" } else { "Sketch Curve" };
+            self.add_body(format!("{what} #{}", self.next_id), BodyKind::Curve3D { curve, closed });
+        }
+        let label = format!("Sketch Curves ({added})");
+        self.stamp_last_op("create_curve", label.clone());
+        let (closed_loops, open_polylines) = (Vec::new(), Vec::new());
+        self.record_parametric_feature(
+            "create_curve",
+            label,
+            FeatureRecipe::SketchCurves { plane, closed_loops, open_polylines, sketch: Some(sketch) },
+        );
+        self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_message = format!("Created {added} curve{} from the sketch", if added == 1 { "" } else { "s" });
+        Ok(self.last_message.clone())
+    }
+
+    /// The sketch curves of older files: straight lines between points on the drawn curves.
+    fn commit_sketch_polylines(
         &mut self,
         plane: Axis3,
         closed_loops: &[Vec<DVec2>],

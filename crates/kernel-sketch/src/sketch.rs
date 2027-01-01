@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::fmt;
 
-use kernel_geom::{NurbsCurve, ParametricCurve};
+use kernel_geom::{Axis3, GeomError, NurbsCurve, ParametricCurve, join_exact};
 use kernel_math::{DVec2, DVec3, solve_spd_multi_rhs};
 
 /// Strongly-typed 2D sketch point handle.
@@ -768,16 +768,13 @@ impl Sketch2D {
         id
     }
 
-    /// Evaluates a 2D `Spline2` entity into `samples` ordered 2D points using `kernel_geom::NurbsCurve`.
-    pub fn sample_spline_2d(&self, id: Spline2Id, samples: usize) -> Vec<DVec2> {
-        let Some(sp) = self.splines.get(id.0) else {
-            return Vec::new();
-        };
+    /// The cubic B-spline of a `Spline2` entity, in the plane `z = 0`.
+    fn spline_curve(&self, sp: &Spline2) -> Option<NurbsCurve> {
         let n = sp.control_points.len();
         if n < 2 {
-            return Vec::new();
+            return None;
         }
-        let mut pts3: Vec<DVec3> = sp
+        let mut pts: Vec<DVec3> = sp
             .control_points
             .iter()
             .map(|&pid| {
@@ -785,48 +782,120 @@ impl Sketch2D {
                 DVec3::new(p.x, p.y, 0.0)
             })
             .collect();
-        if sp.closed && n >= 3 {
+        let deg = 3.min(n - 1);
+        let knots = if sp.closed && n >= 3 {
             // Smooth C2 periodic closed cubic spline via wrapping first 3 control points
-            let deg = 3.min(n - 1);
-            let mut ext = Vec::with_capacity(n + deg);
-            ext.extend_from_slice(&pts3);
-            ext.extend(pts3.iter().take(deg).copied());
-            let m = ext.len();
-            let knots: Vec<f64> = (0..(m + deg + 1)).map(|i| i as f64).collect();
-            let wts = vec![1.0; m];
-            if let Ok(curve) = NurbsCurve::new(deg, knots, &ext, &wts) {
-                let (t0, t1) = curve.domain();
-                let count = samples.max(12);
-                return (0..count)
-                    .map(|i| {
-                        let t = t0 + (t1 - t0) * (i as f64) / (count as f64);
-                        let p = curve.evaluate(t).point;
-                        DVec2::new(p.x, p.y)
-                    })
-                    .collect();
+            pts.extend_from_within(..deg);
+            (0..(n + 2 * deg + 1)).map(|i| i as f64).collect()
+        } else {
+            let inner = n - deg;
+            let mut knots = vec![0.0; deg];
+            knots.extend((0..=inner).map(|i| i as f64 / inner as f64));
+            knots.extend(std::iter::repeat_n(1.0, deg));
+            knots
+        };
+        NurbsCurve::new(deg, knots, &pts, &vec![1.0; pts.len()]).ok()
+    }
+
+    /// Evaluates a 2D `Spline2` entity into `samples` ordered 2D points using `kernel_geom::NurbsCurve`.
+    pub fn sample_spline_2d(&self, id: Spline2Id, samples: usize) -> Vec<DVec2> {
+        let Some((sp, curve)) = self.splines.get(id.0).and_then(|sp| Some((sp, self.spline_curve(sp)?))) else {
+            return Vec::new();
+        };
+        let (t0, t1) = curve.domain();
+        // A closed spline does not repeat its first point.
+        let closed = sp.closed && sp.control_points.len() >= 3;
+        let count = samples.max(if closed { 12 } else { 8 });
+        (0..count + usize::from(!closed))
+            .map(|i| {
+                let p = curve.evaluate(t0 + (t1 - t0) * (i as f64) / (count as f64)).point;
+                DVec2::new(p.x, p.y)
+            })
+            .collect()
+    }
+
+    /// Everything drawn that is not construction geometry, as NURBS curves in the XY plane of
+    /// `plane` with the exact shape of what was drawn. Lines, arcs and splines that meet end to end
+    /// (within `tol`) become one curve. Where three or more meet, each ends. Says for each curve
+    /// whether it is closed.
+    pub fn nurbs_curves(&self, plane: &Axis3, tol: f64) -> Result<Vec<(NurbsCurve, bool)>, GeomError> {
+        let at = |p: DVec2| plane.to_world_point(DVec3::new(p.x, p.y, 0.0));
+        let pos = |id: Point2Id| self.points[id.0].pos;
+        let lay = |c: &NurbsCurve| {
+            let pts: Vec<_> =
+                c.control_points_hom().iter().map(|h| at(DVec2::new(h.x / h.w, h.y / h.w))).collect();
+            let weights: Vec<_> = c.control_points_hom().iter().map(|h| h.w).collect();
+            NurbsCurve::new(c.degree(), c.knots().to_vec(), &pts, &weights)
+        };
+        let mut out = Vec::new();
+        for c in self.circles.iter().filter(|c| !c.construction && c.radius > tol) {
+            out.push((NurbsCurve::circle(Axis3 { origin: at(pos(c.center)), ..*plane }, c.radius)?, true));
+        }
+
+        let mut ends: Vec<DVec2> = Vec::new();
+        let mut node = |p: DVec2| {
+            ends.iter().position(|e| (*e - p).length() < tol).unwrap_or_else(|| {
+                ends.push(p);
+                ends.len() - 1
+            })
+        };
+        let mut pieces: Vec<(NurbsCurve, [usize; 2])> = Vec::new();
+        for l in self.lines.iter().filter(|l| !l.construction) {
+            let (a, b) = (pos(l.start), pos(l.end));
+            if (b - a).length() > tol {
+                pieces.push((NurbsCurve::line(at(a), at(b))?, [node(a), node(b)]));
             }
         }
-        let deg = 3.min(n - 1);
-        let num_internal = n - deg - 1;
-        let mut knots = vec![0.0; deg + 1];
-        for i in 1..=num_internal {
-            knots.push((i as f64) / ((num_internal + 1) as f64));
+        for arc in &self.arcs {
+            let (centre, a, b) = (pos(arc.center), pos(arc.start), pos(arc.end));
+            let angle = |p: DVec2| (p.y - centre.y).atan2(p.x - centre.x);
+            let radius = (a - centre).length();
+            if radius <= tol {
+                continue;
+            }
+            let sweep = if arc.ccw { angle(b) - angle(a) } else { angle(a) - angle(b) }.rem_euclid(TAU);
+            // An arc that ends where it starts is a whole circle.
+            let sweep = if sweep * radius < tol { TAU } else { sweep };
+            let frame = Axis3 { origin: at(centre), ..*plane };
+            let curve = NurbsCurve::arc(frame, radius, angle(a), if arc.ccw { sweep } else { -sweep })?;
+            pieces.push((curve, [node(a), node(b)]));
         }
-        knots.extend(std::iter::repeat_n(1.0, deg + 1));
-        let wts = vec![1.0; n];
-        if let Ok(curve) = NurbsCurve::new(deg, knots, &pts3, &wts) {
-            let (t0, t1) = curve.domain();
-            let count = samples.max(8);
-            (0..=count)
-                .map(|i| {
-                    let t = t0 + (t1 - t0) * (i as f64) / (count as f64);
-                    let p = curve.evaluate(t).point;
-                    DVec2::new(p.x, p.y)
-                })
-                .collect()
-        } else {
-            pts3.drain(..).map(|p| DVec2::new(p.x, p.y)).collect()
+        for sp in self.splines.iter().filter(|s| !s.construction) {
+            let Some(curve) = self.spline_curve(sp) else { continue };
+            if sp.closed && sp.control_points.len() >= 3 {
+                out.push((lay(&curve.clamped()?)?, true));
+            } else {
+                let last = sp.control_points.len() - 1;
+                let ends = [pos(sp.control_points[0]), pos(sp.control_points[last])];
+                pieces.push((lay(&curve)?, ends.map(&mut node)));
+            }
         }
+
+        let mut meet = vec![0; ends.len()];
+        for n in pieces.iter().flat_map(|p| p.1) {
+            meet[n] += 1;
+        }
+        while !pieces.is_empty() {
+            let (curve, [mut first, mut last]) = pieces.remove(0);
+            let mut chain = vec![curve];
+            // Goes on from the end, then from the start.
+            for _ in 0..2 {
+                while first != last && meet[last] == 2 {
+                    let Some(i) = pieces.iter().position(|p| p.1.contains(&last)) else { break };
+                    let (next, [a, b]) = pieces.remove(i);
+                    let back = b == last;
+                    chain.push(if back { next.reverse() } else { next });
+                    last = if back { a } else { b };
+                }
+                if first == last {
+                    break;
+                }
+                chain = chain.iter().rev().map(NurbsCurve::reverse).collect();
+                (first, last) = (last, first);
+            }
+            out.push((join_exact(&chain)?, first == last));
+        }
+        Ok(out)
     }
 
     /// Mirrors `pts` across construction/sketch line `axis`, creating mirrored `Point2Id`s
@@ -1430,5 +1499,79 @@ mod tests {
         let ax = sk2.add_construction_line(ax0, ax1);
         let m_pts = sk2.mirror_points_across_line(&[p], ax);
         assert!((sk2.point(m_pts[0]) - DVec2::new(-2.0, 0.0)).length() < 1e-10);
+    }
+
+    /// Largest distance from the points of a curve to a shape, measured in the plane.
+    fn off(curve: &NurbsCurve, plane: &Axis3, distance: impl Fn(DVec2) -> f64) -> f64 {
+        let (a, b) = curve.domain();
+        (0..=200)
+            .map(|i| {
+                let d = curve.evaluate(a + (b - a) * f64::from(i) / 200.0).point - plane.origin;
+                distance(DVec2::new(d.dot(plane.x_axis), d.dot(plane.y_axis))).max(d.dot(plane.z_axis).abs())
+            })
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn a_sketch_gives_the_exact_curves_that_were_drawn() {
+        let plane = Axis3 {
+            origin: DVec3::new(1.0, 2.0, 3.0),
+            x_axis: DVec3::new(0.0, 1.0, 0.0),
+            y_axis: DVec3::new(0.0, 0.0, 1.0),
+            z_axis: DVec3::new(1.0, 0.0, 0.0),
+        };
+        let mut sk = Sketch2D::new();
+        let centre = sk.add_point(10.0, 0.0);
+        sk.add_circle(centre, 1.5);
+        // A slot, drawn in no order, with one end drawn a little off.
+        let [a, b] = [-1.0, 1.0].map(|x| sk.add_point(x, 0.5));
+        let [c, d] = [1.0, -1.0].map(|x| sk.add_point(x, -0.5));
+        let b2 = sk.add_point(1.0, 0.5 + 1e-7);
+        let [left, right] = [-1.0, 1.0].map(|x| sk.add_point(x, 0.0));
+        sk.add_line(a, b);
+        sk.add_arc(left, a, d, true);
+        sk.add_line(d, c);
+        sk.add_arc(right, b2, c, false);
+        // An open chain, and a spline of its own.
+        let chain = [(0.0, 5.0), (1.0, 6.0), (2.0, 5.0)].map(|(x, y)| sk.add_point(x, y));
+        sk.add_line(chain[1], chain[2]);
+        sk.add_line(chain[0], chain[1]);
+        let wave = [(5.0, 5.0), (6.0, 7.0), (7.0, 3.0), (8.0, 5.0)].map(|(x, y)| sk.add_point(x, y));
+        let open = sk.add_spline(wave.to_vec(), false);
+        let ring = [(5.0, -5.0), (6.0, -6.0), (7.0, -4.0), (6.0, -3.0)].map(|(x, y)| sk.add_point(x, y));
+        let closed = sk.add_spline(ring.to_vec(), true);
+        sk.add_construction_line(chain[0], wave[0]);
+
+        let curves = sk.nurbs_curves(&plane, 1e-3).unwrap();
+        assert_eq!(curves.iter().map(|c| c.1).collect::<Vec<_>>(), [true, true, true, false, false]);
+        let ring_off = |p: DVec2| ((p - DVec2::new(10.0, 0.0)).length() - 1.5).abs();
+        assert!(off(&curves[0].0, &plane, ring_off) < 1e-12);
+        let slot_off = |p: DVec2| {
+            let x = p.x.clamp(-1.0, 1.0);
+            ((p - DVec2::new(x, 0.0)).length() - 0.5).abs()
+        };
+        assert_eq!(curves[2].0.degree(), 2);
+        assert!(off(&curves[2].0, &plane, slot_off) < 1e-6);
+        assert!((curves[2].0.arc_length(64) - (4.0 + TAU * 0.5)).abs() < 1e-5);
+        for (curve, id) in [(&curves[1].0, closed), (&curves[4].0, open)] {
+            let drawn = sk.sample_spline_2d(id, 2000);
+            let near = |p: DVec2| drawn.iter().map(|q| (*q - p).length()).fold(f64::MAX, f64::min);
+            assert!(off(curve, &plane, near) < 5e-3);
+        }
+        let corners: Vec<_> = curves[3].0.control_points_hom().iter().map(|h| h.y).collect();
+        assert!(corners == [2.0, 3.0, 4.0] || corners == [4.0, 3.0, 2.0], "{corners:?}");
+    }
+
+    #[test]
+    fn a_line_from_a_corner_does_not_open_a_loop() {
+        let mut sk = Sketch2D::new();
+        let p = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0), (4.0, 3.0)].map(|(x, y)| sk.add_point(x, y));
+        sk.add_line(p[2], p[4]);
+        for i in 0..4 {
+            sk.add_line(p[i], p[(i + 1) % 4]);
+        }
+        let curves = sk.nurbs_curves(&Axis3::world(DVec3::ZERO), 1e-3).unwrap();
+        let got: Vec<_> = curves.iter().map(|(c, closed)| (c.control_points_hom().len(), *closed)).collect();
+        assert_eq!(got, [(2, false), (5, true)]);
     }
 }

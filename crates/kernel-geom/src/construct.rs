@@ -615,41 +615,7 @@ pub fn join_nurbs_curves(curves: &[&NurbsCurve], tol: f64) -> Result<NurbsCurve,
         return NurbsCurve::new(1, knots, &pts, &weights);
     }
 
-    // General smooth/mixed curves: sample dense chord points preserving exact corner junctions
-    let mut sample_pts = Vec::new();
-    for (si, seg) in chain.iter().enumerate() {
-        let (t0, t1) = seg.domain();
-        let n_seg = (seg.control_points_hom().len() * 6).clamp(12, 48);
-        let start_k = usize::from(si > 0);
-        for k in start_k..=n_seg {
-            let t = t0 + (t1 - t0) * (k as f64) / (n_seg as f64);
-            sample_pts.push(seg.evaluate(t).point);
-        }
-    }
-    let m = sample_pts.len();
-    let deg = 3.min(m - 1).max(1);
-    let params = chord_length_params(&sample_pts);
-    let knots = averaging_knot_vector(deg, &params);
-    let mut mat = vec![0.0; m * m];
-    for (row, &u) in params.iter().enumerate() {
-        let span = find_knot_span(m, deg, u, &knots);
-        let basis = bspline_basis_derivs_stack(span, u, deg, &knots)[0];
-        for (k, &bk) in basis.iter().enumerate().take(deg + 1) {
-            mat[row * m + (span - deg + k)] = bk;
-        }
-    }
-    let mut rhs = vec![0.0; m * 3];
-    for (i, &p) in sample_pts.iter().enumerate() {
-        rhs[3 * i] = p.x;
-        rhs[3 * i + 1] = p.y;
-        rhs[3 * i + 2] = p.z;
-    }
-    let sol = solve_dense_multi_rhs(m, 3, &mat, &rhs)?;
-    let ctrl: Vec<DVec3> = (0..m)
-        .map(|i| DVec3::new(sol[3 * i], sol[3 * i + 1], sol[3 * i + 2]))
-        .collect();
-    let weights = vec![1.0; ctrl.len()];
-    NurbsCurve::new(deg, knots, &ctrl, &weights)
+    crate::shapes::join_exact(&chain)
 }
 
 /// **2-Rail Sweep** smoothly scaling and orienting `profile` between `rail_a(v)` (`u = 0`)

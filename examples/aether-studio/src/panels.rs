@@ -47,7 +47,12 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Curves", name: "Create 3D PolySpline Curve", kbd: "", action: "tool_spline" },
     PaletteCmd { cat: "Curves", name: "Create Exact Rational NURBS Circle", kbd: "", action: "tool_circle" },
     PaletteCmd { cat: "Curves", name: "Create Rounded Slot Region", kbd: "", action: "tool_slot" },
-    PaletteCmd { cat: "Curves", name: "Create Line / Rect / Arc / Helix", kbd: "", action: "tool_line" },
+    PaletteCmd { cat: "Curves", name: "Create Line", kbd: "", action: "tool_line" },
+    PaletteCmd { cat: "Curves", name: "Create Rectangle", kbd: "", action: "tool_rect" },
+    PaletteCmd { cat: "Curves", name: "Create Polygon (Number of Sides)", kbd: "", action: "tool_polygon" },
+    PaletteCmd { cat: "Curves", name: "Create Arc", kbd: "", action: "tool_arc" },
+    PaletteCmd { cat: "Curves", name: "Create Ellipse", kbd: "", action: "tool_ellipse" },
+    PaletteCmd { cat: "Curves", name: "Create Helix", kbd: "", action: "tool_helix" },
     PaletteCmd { cat: "Curves", name: "Extrude Curve -> Solid or Ruled Sheet", kbd: "E", action: "extrude_curve" },
     PaletteCmd { cat: "Curves", name: "Revolve Selected Curve -> Watertight Solid", kbd: "", action: "revolve_curve" },
     PaletteCmd { cat: "Curves", name: "Pipe Tube Along 3D Curve (NURBS)", kbd: "P", action: "pipe" },
@@ -298,7 +303,10 @@ impl StudioApp {
             "tool_spline" => self.open_tool(CreateTool::CurveSpline),
             "tool_circle" => self.open_tool(CreateTool::CurveCircle),
             "tool_slot" => self.open_tool(CreateTool::CurveSlot),
-            "tool_line" => self.open_tool(CreateTool::CurveLine),
+            "tool_line" | "tool_rect" | "tool_polygon" | "tool_arc" | "tool_ellipse" | "tool_helix" => {
+                self.params.curve_subkind = action["tool_".len()..].into();
+                self.open_tool(CreateTool::CurveLine);
+            }
             "tool_box" => self.open_tool(CreateTool::Box),
             "tool_cyl" => self.open_tool(CreateTool::Cylinder),
             "tool_sph" => self.open_tool(CreateTool::Sphere),

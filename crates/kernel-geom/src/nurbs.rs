@@ -213,25 +213,28 @@ impl NurbsCurve {
         ))
     }
 
-    /// Computes accurate curve arc length via composite 3-point Gauss–Legendre quadrature.
+    /// Computes accurate curve arc length via composite 3-point Gauss–Legendre quadrature, with
+    /// at least `intervals` steps. No step goes across a knot, where the speed may jump.
     pub fn arc_length(&self, intervals: usize) -> f64 {
         let (t0, t1) = self.domain();
-        let n = intervals.max(8);
-        let dt = (t1 - t0) / (n as f64);
+        let n = intervals.max(8) as f64;
         // 3-point Gauss-Legendre nodes & weights on [-1, 1]
         const NODES: [f64; 3] = [-0.774_596_669_241_483_4, 0.0, 0.774_596_669_241_483_4];
         const WEIGHTS: [f64; 3] = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
         let mut total = 0.0;
-        for i in 0..n {
-            let a = t0 + (i as f64) * dt;
-            let mid = a + 0.5 * dt;
-            let half = 0.5 * dt;
-            let mut seg = 0.0;
-            for (&xi, &w) in NODES.iter().zip(WEIGHTS.iter()) {
-                let t = (mid + half * xi).clamp(t0, t1);
-                seg += w * self.evaluate(t).d1.length();
+        for span in self.knots[self.degree..=self.ctrl_hom.len()].windows(2) {
+            let width = span[1] - span[0];
+            if width <= 0.0 {
+                continue;
             }
-            total += half * seg;
+            let steps = (n * width / (t1 - t0)).ceil().max(1.0);
+            let half = 0.5 * width / steps;
+            for i in 0..steps as usize {
+                let mid = span[0] + (2 * i + 1) as f64 * half;
+                for (&xi, &w) in NODES.iter().zip(WEIGHTS.iter()) {
+                    total += half * w * self.evaluate(mid + half * xi).d1.length();
+                }
+            }
         }
         total
     }

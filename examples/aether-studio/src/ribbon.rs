@@ -1519,8 +1519,17 @@ impl StudioApp {
                             if dropdown_cmd_row(ui, theme, StudioIcon::Slot, "Rounded Slot Region", "") {
                                 *pending_tool = Some(CreateTool::CurveSlot);
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::LinePoly, "Line / Rect / Arc / 3D Helix", "") {
-                                *pending_tool = Some(CreateTool::CurveLine);
+                            for (icon, label, action) in [
+                                (StudioIcon::LinePoly, "Line", "tool_line"),
+                                (StudioIcon::SketchRect, "Rectangle", "tool_rect"),
+                                (StudioIcon::SketchPolygon, "Polygon", "tool_polygon"),
+                                (StudioIcon::SketchArc, "Arc", "tool_arc"),
+                                (StudioIcon::Circle, "Ellipse", "tool_ellipse"),
+                                (StudioIcon::CircularPattern, "Helix", "tool_helix"),
+                            ] {
+                                if dropdown_cmd_row(ui, theme, icon, label, "") {
+                                    *pending_action = Some(action);
+                                }
                             }
                         }
                         "Create" => {

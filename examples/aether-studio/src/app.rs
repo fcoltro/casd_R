@@ -20,7 +20,7 @@ use crate::measure::{
 };
 use crate::project_io::NamedCameraView;
 use crate::ribbon::RibbonTab;
-use crate::sketch_ui::{SketchModalState, SketchSubmitAction, show_sketch_hud};
+use crate::sketch_ui::{FinishAs, SketchModalState, SketchSubmitAction, show_sketch_hud};
 use crate::theme::{
     StudioTheme, ThemeMode, ThemePreset, apply_studio_preset, install_studio_fonts,
 };
@@ -319,6 +319,12 @@ pub struct ToolParams {
     pub curve_w: f64,
     pub curve_subkind: String,
     pub curve_turns: f64,
+    pub curve_sides: usize,
+    pub curve_measure: String,
+    pub curve_r2: f64,
+    pub curve_widen: f64,
+    pub curve_left: bool,
+    pub rect_corner: f64,
     pub xnurbs_sides: usize,
     pub xnurbs_cont: String,
     pub xnurbs_bubble: f64,
@@ -404,6 +410,12 @@ impl Default for ToolParams {
             curve_w: 1.4,
             curve_subkind: "rect".into(),
             curve_turns: 2.0,
+            curve_sides: 6,
+            curve_measure: "corners".into(),
+            curve_r2: 1.1,
+            curve_widen: 0.0,
+            curve_left: false,
+            rect_corner: 0.0,
             xnurbs_sides: 5,
             xnurbs_cont: "G2".into(),
             xnurbs_bubble: 0.60,
@@ -4932,6 +4944,7 @@ impl StudioApp {
                     false,
                     360.0,
                 );
+                self.sketch.finish_as = FinishAs::Extrude;
                 true
             }
             crate::features::FeatureRecipe::SketchOnFace {
@@ -4982,6 +4995,7 @@ impl StudioApp {
                     boss,
                     360.0,
                 );
+                self.sketch.finish_as = FinishAs::Extrude;
                 true
             }
             crate::features::FeatureRecipe::SketchRevolve {
@@ -5000,6 +5014,7 @@ impl StudioApp {
                     false,
                     angle_deg,
                 );
+                self.sketch.finish_as = FinishAs::Revolve;
                 true
             }
             crate::features::FeatureRecipe::SketchCurves { plane, .. } => {
@@ -5082,16 +5097,10 @@ impl StudioApp {
                     angle_deg,
                     sketch: Some(sketch),
                 },
-                SketchSubmitAction::CommitCurves {
+                SketchSubmitAction::CommitCurves { plane, sketch, .. } => crate::features::FeatureRecipe::SketchCurves {
                     plane,
-                    closed_loops,
-                    open_polylines,
-                    sketch,
-                    ..
-                } => crate::features::FeatureRecipe::SketchCurves {
-                    plane,
-                    closed_loops,
-                    open_polylines,
+                    closed_loops: Vec::new(),
+                    open_polylines: Vec::new(),
                     sketch: Some(sketch),
                 },
             };
@@ -5157,17 +5166,9 @@ impl StudioApp {
                     .revolve_sketch_profile(plane, &profile, axis_origin_2d, axis_dir_2d, angle_deg),
                 sketch,
             ),
-            SketchSubmitAction::CommitCurves {
-                plane,
-                closed_loops,
-                open_polylines,
-                sketch,
-                ..
-            } => (
-                self.doc
-                    .commit_sketch_curves(plane, &closed_loops, &open_polylines),
-                sketch,
-            ),
+            SketchSubmitAction::CommitCurves { plane, sketch, .. } => {
+                (self.doc.commit_sketch_curves(plane, sketch.clone()), sketch)
+            }
         };
         match res {
             Ok(msg) => {
@@ -8770,5 +8771,92 @@ END-ISO-10303-21;"#;
             (dims.x - 25.4).abs() < 0.5 && (dims.z - 50.8).abs() < 0.5,
             "Inch cylinder must import at 25.4 x 25.4 x 50.8 mm, got {dims:?}"
         );
+    }
+
+    #[test]
+    fn a_finished_sketch_becomes_exact_curves_and_stays_so() {
+        use crate::document::BodyKind;
+        use crate::project_io::encode_project_bytes;
+        use kernel_geom::ParametricCurve;
+
+        let curves = |app: &StudioApp| -> Vec<(kernel_geom::NurbsCurve, bool)> {
+            let curve = |b: &crate::document::SceneBody| match &b.kind {
+                BodyKind::Curve3D { curve, closed } => (curve.clone(), *closed),
+                _ => panic!("{} is no curve", b.name),
+            };
+            app.doc.bodies.iter().map(curve).collect()
+        };
+        let mut app = StudioApp::new_headless();
+        app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false);
+        app.sketch.open_world(&app.cam, None);
+        // Half a disc, and a line beside it.
+        let sk = &mut app.sketch.sketch;
+        *sk = kernel_sketch::Sketch2D::new();
+        let [centre, a, b, c, d] =
+            [(0.0, 0.0), (2.0, 0.0), (-2.0, 0.0), (5.0, 0.0), (6.0, 1.0)].map(|(x, y)| sk.add_point(x, y));
+        sk.add_arc(centre, a, b, true);
+        sk.add_line(b, a);
+        sk.add_line(c, d);
+        app.sketch.recompute();
+        let act = app.sketch.submit_as(app.sketch.finish_as).unwrap();
+        assert!(matches!(act, SketchSubmitAction::CommitCurves { .. }));
+        app.apply_sketch_submit(act);
+        let check = |app: &StudioApp| {
+            let got = curves(app);
+            assert_eq!(got.iter().map(|c| (c.0.degree(), c.1)).collect::<Vec<_>>(), [(2, true), (1, false)]);
+            let (t0, t1) = got[0].0.domain();
+            for i in 0..=100 {
+                let p = got[0].0.evaluate(t0 + (t1 - t0) * f64::from(i) / 100.0).point;
+                assert!((p.length() - 2.0).abs() < 1e-9 || p.y.abs() < 1e-9, "{p:?}");
+            }
+        };
+        check(&app);
+        app.doc.rebuild_features(&app.eng.formulas);
+        check(&app);
+        let bytes = encode_project_bytes(&app.doc, &app.cam, &app.named_views, &app.eng.formulas.rows).unwrap();
+        let mut again = StudioApp::new_headless();
+        again.load_project_bytes("Curves", &bytes).unwrap();
+        check(&again);
+        again.doc.rebuild_features(&app.eng.formulas);
+        check(&again);
+
+        // Edited and finished again, it is still the same step.
+        let step = again.doc.features.last().unwrap().id;
+        let steps = again.doc.features.len();
+        assert!(again.edit_sketch_feature(step));
+        again.sketch.sketch.add_circle(kernel_sketch::Point2Id(3), 1.0);
+        again.apply_sketch_submit(again.sketch.submit_as(again.sketch.finish_as).unwrap());
+        assert_eq!((curves(&again).len(), again.doc.features.len()), (3, steps));
+
+        // Both corners of the half disc are kept when it is pulled up or offset.
+        let id = app.doc.bodies[0].id;
+        assert!(app.exec_cmd(&format!(r#"{{"op":"extrude_curve","id":{id},"depth":1.0}}"#), false));
+        let solid = app.doc.bodies.iter().find(|b| !matches!(b.kind, BodyKind::Curve3D { .. })).unwrap();
+        for x in [2.0, -2.0] {
+            let corner = DVec3::new(x, 0.0, 0.0);
+            let near = solid.cache.positions.iter().map(|p| (*p - corner).length()).fold(f64::MAX, f64::min);
+            assert!(near < 1e-9, "{near}");
+        }
+    }
+
+    #[test]
+    fn sketch_curves_of_older_files_stay_as_they_were() {
+        use crate::features::FeatureRecipe;
+        use kernel_math::DVec2;
+        let mut app = StudioApp::new_headless();
+        app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false);
+        app.sketch.open_world(&app.cam, None);
+        let sk = &mut app.sketch.sketch;
+        *sk = kernel_sketch::Sketch2D::new();
+        let centre = sk.add_point(0.0, 0.0);
+        sk.add_circle(centre, 1.0);
+        app.sketch.recompute();
+        app.apply_sketch_submit(app.sketch.submit_as(crate::sketch_ui::FinishAs::Curves).unwrap());
+        // Older files have the points instead.
+        if let FeatureRecipe::SketchCurves { closed_loops, .. } = &mut app.doc.features.last_mut().unwrap().recipe {
+            *closed_loops = vec![vec![DVec2::new(1.0, 0.0), DVec2::new(0.0, 1.0), DVec2::new(-1.0, 0.0)]];
+        }
+        app.doc.rebuild_features(&app.eng.formulas);
+        assert_eq!(app.doc.bodies.last().unwrap().cache.cv_points.len(), 4);
     }
 }

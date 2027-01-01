@@ -346,7 +346,8 @@ mod tests {
     fn every_slice_does_something() {
         for key in KEYS {
             for slice in pie(key).unwrap().1 {
-                let known = include_str!("panels.rs").contains(&format!("\"{}\" =>", slice.action));
+                let arm = |end| include_str!("panels.rs").contains(&format!("\"{}\" {end}", slice.action));
+                let known = arm("=>") || arm("|");
                 let mut app = StudioApp::new_headless();
                 assert!(known || app.run_pie_action(slice.action), "{}", slice.action);
             }

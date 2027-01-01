@@ -11,6 +11,7 @@ pub mod construct;
 pub mod curve_tools;
 pub mod features;
 pub mod nurbs;
+pub mod shapes;
 pub mod surface_tools;
 pub mod traits;
 pub mod trimmed_nurbs;
@@ -33,6 +34,7 @@ pub use features::{
     create_helical_thread_surface, eval_helix_point, loft_curves_g1_g2, sweep_variable_profile,
 };
 pub use nurbs::{NurbsCurve, NurbsSurface};
+pub use shapes::join_exact;
 pub use surface_tools::{
     BoundaryContinuity, CrossBoundarySource, FlangeEdge, OffsetSurfaceResult, RebuildSurfaceResult,
     SquareEdgeConstraint, SquareSurfaceResult, SurfaceExplicitControl, SurfaceExtendMode,

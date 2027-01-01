@@ -16,7 +16,7 @@ use crate::theme::{GOLD, StudioTheme, TEAL};
 const XYZ: &[&str] = &["x", "y", "z"];
 const PLANES: &[&str] = &["yz", "xz", "xy"];
 const KEEP: &[&str] = &["both", "neg", "pos"];
-const CURVES: &[&str] = &["rect", "arc", "helix", "line"];
+const CURVES: &[&str] = &["line", "rect", "polygon", "arc", "ellipse", "helix"];
 const BLENDS: &[&str] = &["g2", "setback", "boss"];
 const HOLES: &[&str] = &["simple", "counterbore", "countersink"];
 const LEVELS: &[&str] = &["RAW", "G0", "G1", "G2", "G3"];
@@ -88,7 +88,7 @@ impl CreateTool {
                 "spline" => Self::CurveSpline,
                 "circle" => Self::CurveCircle,
                 "slot" => Self::CurveSlot,
-                "line" | "rect" | "arc" | "helix" => Self::CurveLine,
+                kind if CURVES.contains(&kind) => Self::CurveLine,
                 _ => return None,
             },
             "create_box" => Self::Box,
@@ -171,6 +171,12 @@ impl ToolParams {
             (T::CurveLine, "sweep_deg") => Number(&mut self.curve_sweep),
             (T::CurveLine, "pitch") => Number(&mut self.curve_pitch),
             (T::CurveLine, "turns") => Number(&mut self.curve_turns),
+            (T::CurveLine, "widen") => Number(&mut self.curve_widen),
+            (T::CurveLine, "left") => Switch(&mut self.curve_left),
+            (T::CurveLine, "sides") => Count(&mut self.curve_sides),
+            (T::CurveLine, "measure") => Word(&mut self.curve_measure, &["corners", "sides"]),
+            (T::CurveLine, "r2") => Number(&mut self.curve_r2),
+            (T::CurveLine, "corner") => Number(&mut self.rect_corner),
             (T::Box, "w") => Number(&mut self.box_w),
             (T::Box, "d") => Number(&mut self.box_d),
             (T::Box, "h") => Number(&mut self.box_h),
@@ -332,7 +338,7 @@ impl StudioApp {
                 ],
             ),
             T::CurveLine => {
-                let kind = p("kind", "Shape", Key::T, Choice(&["Rectangle", "Arc", "Helix", "Line"]));
+                let kind = p("kind", "Shape", Key::T, Choice(&["Line", "Rectangle", "Polygon", "Arc", "Ellipse", "Helix"]));
                 let mut params = match now.curve_subkind.as_str() {
                     "arc" => vec![
                         len("r", "Radius", Key::R, 0.2, 20.0).quick(&[0.5, 1.0, 2.0, 5.0]),
@@ -341,12 +347,26 @@ impl StudioApp {
                     "helix" => vec![
                         len("r", "Radius", Key::R, 0.2, 12.0).quick(&[0.5, 1.0, 2.0, 5.0]),
                         len("pitch", "Rise", Key::I, 0.2, 10.0).quick(&[0.5, 1.0, 2.0]).help("Height of one turn"),
-                        p("turns", "Turns", Key::N, Number).range(0.5, 6.0).quick(&[1.0, 2.0, 4.0]),
+                        p("turns", "Turns", Key::N, Number).range(0.5, 20.0).quick(&[1.0, 2.0, 4.0, 10.0]),
+                        len("widen", "Widen", Key::W, 0.05 - now.curve_r, 20.0)
+                            .quick(&[0.0])
+                            .help("How much the radius grows from start to end"),
+                        p("left", "Left-handed", Key::L, Toggle),
+                    ],
+                    "polygon" => vec![
+                        p("sides", "Sides", Key::N, Count).range(3.0, 64.0).quick(&[3.0, 5.0, 6.0, 8.0]),
+                        len("r", "Radius", Key::R, 0.1, 50.0).quick(&[0.5, 1.0, 2.0, 5.0]),
+                        p("measure", "Radius to", Key::M, Choice(&["Corners", "Sides"])),
+                    ],
+                    "ellipse" => vec![
+                        len("r", "Radius", Key::R, 0.1, 50.0).quick(&[0.5, 1.0, 2.0, 5.0]),
+                        len("r2", "Other radius", Key::O, 0.1, 50.0).quick(&[0.5, 1.0, 2.0, 5.0]),
                     ],
                     "line" => vec![len("len", "Length", Key::L, 0.2, 30.0).quick(&[1.0, 2.0, 5.0, 10.0])],
                     _ => vec![
                         len("w", "Width", Key::W, 0.2, 30.0).quick(&[1.0, 2.0, 4.0, 10.0]),
                         len("h", "Height", Key::H, 0.2, 30.0).quick(&[1.0, 2.0, 4.0, 10.0]),
+                        len("corner", "Round corners", Key::C, 0.0, 0.5 * now.rect_w.min(now.rect_h)).quick(&[0.0]),
                     ],
                 };
                 params.insert(0, kind);
@@ -842,6 +862,12 @@ impl StudioApp {
             CreateTool::CurveSlot => vec![wide("len", u * (p.curve_len * 0.5)), wide("w", v * (p.curve_w * 0.5))],
             CreateTool::CurveLine => match p.curve_subkind.as_str() {
                 "arc" | "helix" => vec![out("r", at + u * p.curve_r, u)],
+                "ellipse" => vec![out("r", at + u * p.curve_r, u), out("r2", at + v * p.curve_r2, v)],
+                "polygon" => {
+                    let turn = if p.curve_measure == "sides" { std::f64::consts::PI / p.curve_sides as f64 } else { 0.0 };
+                    let dir = u * turn.cos() + v * turn.sin();
+                    vec![out("r", at + dir * p.curve_r, dir)]
+                }
                 "line" => vec![wide("len", u * (p.curve_len * 0.5))],
                 _ => vec![wide("w", u * (p.rect_w * 0.5)), wide("h", v * (p.rect_h * 0.5))],
             },
@@ -999,7 +1025,7 @@ mod tests {
     fn variants(tool: CreateTool) -> Vec<Vec<(&'static str, f64)>> {
         let each = |id, n: usize| (0..n).map(|i| vec![(id, i as f64)]).collect();
         match tool {
-            CreateTool::CurveLine => each("kind", 4),
+            CreateTool::CurveLine => each("kind", 6),
             CreateTool::G2Fillet => each("type", 3),
             CreateTool::Array => each("type", 2),
             CreateTool::Subd => each("topo", 2),

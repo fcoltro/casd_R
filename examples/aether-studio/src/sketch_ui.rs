@@ -337,11 +337,17 @@ pub enum SketchSubmitAction {
     },
     CommitCurves {
         plane: Axis3,
-        closed_loops: Vec<Vec<DVec2>>,
-        open_polylines: Vec<Vec<DVec2>>,
         sketch: SketchSnapshot,
         editing_feature_id: Option<u64>,
     },
+}
+
+/// What a finished sketch becomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishAs {
+    Curves,
+    Extrude,
+    Revolve,
 }
 
 /// Interactive On-Viewport 2D Parametric Sketcher & Live GCS Solver state.
@@ -357,6 +363,8 @@ pub struct SketchModalState {
     pub face_boss: bool,
     /// When `Some(fid)`, finishing this sketch updates that existing `ParametricFeature` in place!
     pub editing_feature_id: Option<u64>,
+    /// What the main button makes of the sketch.
+    pub finish_as: FinishAs,
 
     // Real parametric 2D sketch backed by `kernel_sketch::Sketch2D`
     pub sketch: Sketch2D,
@@ -463,6 +471,7 @@ impl Default for SketchModalState {
             request_look_at: false,
             face_boss: false,
             editing_feature_id: None,
+            finish_as: FinishAs::Curves,
             sketch: Self::fresh_sketch(),
             dim_exprs: BTreeMap::new(),
             dim_anchors: BTreeMap::new(),
@@ -686,7 +695,52 @@ impl SketchModalState {
         self.open = true;
     }
 
+    /// What becomes of the sketch. `None` if it has nothing that can become that.
+    pub fn submit_as(&self, how: FinishAs) -> Option<SketchSubmitAction> {
+        let (sketch, editing_feature_id) = (self.to_snapshot(), self.editing_feature_id);
+        let profiles = self.active_profiles();
+        match (how, profiles.is_empty(), &self.target_face) {
+            (FinishAs::Extrude, false, Some(face)) => Some(SketchSubmitAction::SketchOnFace {
+                body_id: face.body_id,
+                face_index: face.face_index,
+                profiles,
+                depth: self.depth,
+                draft_deg: self.draft_deg,
+                boss: self.face_boss,
+                sketch,
+                editing_feature_id,
+            }),
+            (FinishAs::Extrude, false, None) => Some(SketchSubmitAction::ExtrudeProfiles {
+                plane: self.plane,
+                profiles,
+                depth: self.depth,
+                draft_deg: self.draft_deg,
+                symmetric: self.symmetric,
+                sketch,
+                editing_feature_id,
+            }),
+            (FinishAs::Revolve, false, _) => {
+                let (axis_origin_2d, axis_dir_2d) =
+                    self.find_centerline_axis().unwrap_or((DVec2::ZERO, DVec2::new(0.0, 1.0)));
+                Some(SketchSubmitAction::RevolveProfile {
+                    plane: self.plane,
+                    profile: profiles[0].outer.clone(),
+                    axis_origin_2d,
+                    axis_dir_2d,
+                    angle_deg: self.revolve_deg,
+                    sketch,
+                    editing_feature_id,
+                })
+            }
+            (FinishAs::Curves, ..) if self.has_geometry() => {
+                Some(SketchSubmitAction::CommitCurves { plane: self.plane, sketch, editing_feature_id })
+            }
+            _ => None,
+        }
+    }
+
     fn reset_session(&mut self) {
+        self.finish_as = if self.target_face.is_some() { FinishAs::Extrude } else { FinishAs::Curves };
         self.sketch = Self::fresh_sketch();
         self.dim_exprs.clear();
         self.dim_anchors.clear();
@@ -1655,7 +1709,7 @@ impl SketchModalState {
             return;
         }
         let base_ang = (rim.y - center.y).atan2(rim.x - center.x);
-        let n = self.poly_sides.clamp(3, 12);
+        let n = self.poly_sides.clamp(3, 64);
         self.push_undo();
         let mut pids = Vec::with_capacity(n);
         for k in 0..n {
@@ -4754,7 +4808,7 @@ impl SketchModalState {
                     let cen = self.tool_pts[0];
                     let r = (snap.pos - cen).length();
                     let base = (snap.pos.y - cen.y).atan2(snap.pos.x - cen.x);
-                    let n = self.poly_sides.clamp(3, 12);
+                    let n = self.poly_sides.clamp(3, 64);
                     let pts: Vec<Pos2> = (0..n)
                         .filter_map(|k| {
                             let a = base + TAU * (k as f64) / (n as f64);
@@ -5357,6 +5411,60 @@ pub fn show_sketch_hud(
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
 
+                                    // Finish & Cancel come first, so that a narrow window does not cut them off
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        let row = ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let can_finish = !st.profiles.is_empty() || st.has_geometry();
+                                            let finish_cta = if st.editing_feature_id.is_some() {
+                                                "✓ Update Sketch"
+                                            } else {
+                                                "✓ Finish Sketch"
+                                            };
+                                            ui.add_enabled_ui(can_finish, |ui| {
+                                                let btn = egui::Button::new(
+                                                    egui::RichText::new(finish_cta)
+                                                        .strong()
+                                                        .size(10.6)
+                                                        .color(StudioTheme::contrast_ink(GREEN)),
+                                                )
+                                                .fill(GREEN)
+                                                .stroke(Stroke::new(1.0, GREEN))
+                                                .corner_radius(CornerRadius::same(6));
+                                                if ui
+                                                    .add_sized(Vec2::new(104.0, 42.0), btn)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text("Finish the sketch. Its lines, arcs and splines become NURBS curves")
+                                                    .clicked()
+                                                {
+                                                    finish_clicked = true;
+                                                }
+                                            });
+                                            let cbtn = egui::Button::new(
+                                                egui::RichText::new("✕ Cancel")
+                                                    .strong()
+                                                    .size(10.2)
+                                                    .color(RED),
+                                            )
+                                            .fill(Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 28))
+                                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 120)))
+                                            .corner_radius(CornerRadius::same(6));
+                                            if ui
+                                                .add_sized(Vec2::new(66.0, 42.0), cbtn)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Cancel 2D Sketch and return to 3D")
+                                                .clicked()
+                                            {
+                                                close_cancel = true;
+                                            }
+                                        });
+                                        let (fr, _) = ui.allocate_exact_size(Vec2::new(row.response.rect.width().max(110.0), 14.0), egui::Sense::hover());
+                                        ui.painter().text(fr.center(), Align2::CENTER_CENTER, "Finish", egui::FontId::proportional(9.2), GREEN);
+                                    });
+
+                                    ribbon_group_divider(ui, theme);
+
                                     // Group 1: Create 2D Geometry
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 1.0;
@@ -5470,60 +5578,6 @@ pub fn show_sketch_hud(
                                         let (fr, _) = ui.allocate_exact_size(Vec2::new(r1.response.rect.width().max(110.0), 14.0), egui::Sense::hover());
                                         ui.painter().text(fr.center(), Align2::CENTER_CENTER, "Constraints", egui::FontId::proportional(9.2), theme.muted);
                                     });
-
-                                    ribbon_group_divider(ui, theme);
-
-                                    // Group 4: Prominent Finish Sketch & Cancel CTA
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                        let row = ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                            let can_finish = !st.profiles.is_empty() || st.has_geometry();
-                                            let finish_cta = if st.editing_feature_id.is_some() {
-                                                "✓ Update Sketch"
-                                            } else {
-                                                "✓ Finish Sketch"
-                                            };
-                                            ui.add_enabled_ui(can_finish, |ui| {
-                                                let btn = egui::Button::new(
-                                                    egui::RichText::new(finish_cta)
-                                                        .strong()
-                                                        .size(10.6)
-                                                        .color(StudioTheme::contrast_ink(GREEN)),
-                                                )
-                                                .fill(GREEN)
-                                                .stroke(Stroke::new(1.0, GREEN))
-                                                .corner_radius(CornerRadius::same(6));
-                                                if ui
-                                                    .add_sized(Vec2::new(104.0, 42.0), btn)
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text("Finish 2D Sketch and commit profiles/curves to 3D")
-                                                    .clicked()
-                                                {
-                                                    finish_clicked = true;
-                                                }
-                                            });
-                                            let cbtn = egui::Button::new(
-                                                egui::RichText::new("✕ Cancel")
-                                                    .strong()
-                                                    .size(10.2)
-                                                    .color(RED),
-                                            )
-                                            .fill(Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 28))
-                                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 120)))
-                                            .corner_radius(CornerRadius::same(6));
-                                            if ui
-                                                .add_sized(Vec2::new(66.0, 42.0), cbtn)
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_text("Cancel 2D Sketch and return to 3D")
-                                                .clicked()
-                                            {
-                                                close_cancel = true;
-                                            }
-                                        });
-                                        let (fr, _) = ui.allocate_exact_size(Vec2::new(row.response.rect.width().max(110.0), 14.0), egui::Sense::hover());
-                                        ui.painter().text(fr.center(), Align2::CENTER_CENTER, "Finish", egui::FontId::proportional(9.2), GREEN);
-                                    });
                                 });
                             });
                     });
@@ -5605,7 +5659,7 @@ pub fn show_sketch_hud(
                             }
                             SketchTool::Polygon => {
                                 section_header(ui, "Polygon Options", None);
-                                prop_row(ui, theme, "Sides", |ui| ui.add(egui::Slider::new(&mut st.poly_sides, 3..=12)));
+                                prop_row(ui, theme, "Sides", |ui| ui.add(egui::Slider::new(&mut st.poly_sides, 3..=64)));
                             }
                             SketchTool::Fillet => {
                                 section_header(ui, "Corner Fillet Options", None);
@@ -5855,7 +5909,7 @@ pub fn show_sketch_hud(
                         hairline(ui, theme);
 
                         // 3D Finish Controls
-                        section_header(ui, "Finish Sketch -> 3D Feature", None);
+                        section_header(ui, "Finish Sketch", None);
                         if st.target_face.is_some() {
                             ui.columns(2, |c| {
                                 if toggle_button(&mut c[0], theme, "Cut Pocket (−)", !st.face_boss, ORANGE).clicked() {
@@ -5873,62 +5927,39 @@ pub fn show_sketch_hud(
                         }
 
                         let has_profiles = !st.profiles.is_empty();
+                        let main = st.finish_as;
+                        let drawn = st.has_geometry();
+                        let can = |how| if how == FinishAs::Curves { drawn } else { has_profiles };
                         let finish_lbl = if st.editing_feature_id.is_some() {
                             "Update Sketch & Rebuild Feature"
-                        } else if st.target_face.is_some() {
-                            if st.face_boss { "Finish & Extrude Boss (+)" } else { "Finish & Cut Pocket (−)" }
                         } else {
-                            "Finish & Extrude 3D Solid"
+                            match (main, st.target_face.is_some()) {
+                                (FinishAs::Curves, _) => "Finish as Curves",
+                                (FinishAs::Extrude, true) if st.face_boss => "Finish & Extrude Boss (+)",
+                                (FinishAs::Extrude, true) => "Finish & Cut Pocket (−)",
+                                (FinishAs::Extrude, false) => "Finish & Extrude",
+                                (FinishAs::Revolve, _) => "Finish & Revolve",
+                            }
                         };
-                        ui.add_enabled_ui(has_profiles, |ui| {
+                        ui.add_enabled_ui(can(main), |ui| {
                             if accent_button(ui, finish_lbl, GREEN, StudioTheme::contrast_ink(GREEN)).clicked() {
                                 finish_clicked = true;
                             }
                         });
-
+                        let others = [
+                            (FinishAs::Curves, "As Curves", TEAL, "Every line, arc, circle and spline as an exact NURBS curve"),
+                            (FinishAs::Extrude, "Extrude", theme.accent, "Extrude the closed profiles by the depth above"),
+                            (FinishAs::Revolve, "Revolve", VIOLET, "Turn the first closed profile around the centerline, or else the Y axis"),
+                        ];
                         ui.columns(2, |c| {
-                            c[0].add_enabled_ui(has_profiles && st.target_face.is_none(), |ui| {
-                                if soft_button(ui, "Revolve Solid", VIOLET)
-                                    .on_hover_text("Revolve selected (or first) closed profile around construction centerline or Y axis")
-                                    .clicked()
-                                {
-                                    let active_profs = st.active_profiles();
-                                    let (ax_o, ax_d) = st.find_centerline_axis().unwrap_or((DVec2::ZERO, DVec2::new(0.0, 1.0)));
-                                    if let Some(p0) = active_profs.first() {
-                                        action = Some(SketchSubmitAction::RevolveProfile {
-                                            plane: st.plane,
-                                            profile: p0.outer.clone(),
-                                            axis_origin_2d: ax_o,
-                                            axis_dir_2d: ax_d,
-                                            angle_deg: st.revolve_deg,
-                                            sketch: st.to_snapshot(),
-                                            editing_feature_id: st.editing_feature_id,
-                                        });
+                            for (c, (how, label, color, tip)) in c.iter_mut().zip(others.into_iter().filter(|o| o.0 != main)) {
+                                let enabled = can(how) && (how != FinishAs::Revolve || st.target_face.is_none());
+                                c.add_enabled_ui(enabled, |ui| {
+                                    if soft_button(ui, label, color).on_hover_text(tip).clicked() {
+                                        action = st.submit_as(how);
                                     }
-                                }
-                            });
-                            c[1].add_enabled_ui(st.has_geometry(), |ui| {
-                                if soft_button(ui, "As 3D Curves", TEAL)
-                                    .on_hover_text("Finish sketch as editable 3D Curves on this plane")
-                                    .clicked()
-                                {
-                                    let active_profs = st.active_profiles();
-                                    let closed_loops: Vec<Vec<DVec2>> = active_profs
-                                        .iter()
-                                        .flat_map(|p| {
-                                            std::iter::once(p.outer.clone()).chain(p.holes.iter().cloned())
-                                        })
-                                        .collect();
-                                    let open_polylines = extract_open_polylines(&st.sketch);
-                                    action = Some(SketchSubmitAction::CommitCurves {
-                                        plane: st.plane,
-                                        closed_loops,
-                                        open_polylines,
-                                        sketch: st.to_snapshot(),
-                                        editing_feature_id: st.editing_feature_id,
-                                    });
-                                }
-                            });
+                                });
+                            }
                         });
 
                         ui.add_space(4.0);
@@ -5942,42 +5973,7 @@ pub fn show_sketch_hud(
         });
 
     if finish_clicked && action.is_none() {
-        let snap = st.to_snapshot();
-        let edit_fid = st.editing_feature_id;
-        let active_profs = st.active_profiles();
-        if !active_profs.is_empty() {
-            action = if let Some(tf) = &st.target_face {
-                Some(SketchSubmitAction::SketchOnFace {
-                    body_id: tf.body_id,
-                    face_index: tf.face_index,
-                    profiles: active_profs,
-                    depth: st.depth,
-                    draft_deg: st.draft_deg,
-                    boss: st.face_boss,
-                    sketch: snap,
-                    editing_feature_id: edit_fid,
-                })
-            } else {
-                Some(SketchSubmitAction::ExtrudeProfiles {
-                    plane: st.plane,
-                    profiles: active_profs,
-                    depth: st.depth,
-                    draft_deg: st.draft_deg,
-                    symmetric: st.symmetric,
-                    sketch: snap,
-                    editing_feature_id: edit_fid,
-                })
-            };
-        } else if st.has_geometry() {
-            let open_polylines = extract_open_polylines(&st.sketch);
-            action = Some(SketchSubmitAction::CommitCurves {
-                plane: st.plane,
-                closed_loops: Vec::new(),
-                open_polylines,
-                sketch: snap,
-                editing_feature_id: edit_fid,
-            });
-        }
+        action = st.submit_as(st.finish_as).or_else(|| st.submit_as(FinishAs::Curves));
     }
 
     // 3. Inline Smart Dimension & Live `=fx` Formula Editor Modal (anchored right next to the dimension!)

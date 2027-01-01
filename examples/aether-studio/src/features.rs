@@ -385,11 +385,14 @@ impl ParametricFeature {
                 ..
             } if !snap.dim_exprs.is_empty() => {
                 let new_profs = snap.apply_formulas_and_solve(formulas)?;
-                *closed_loops = new_profs
-                    .into_iter()
-                    .flat_map(|p| std::iter::once(p.outer).chain(p.holes))
-                    .collect();
-                *open_polylines = snap.open_polylines();
+                // Only older files have these. Without them the curves come from the sketch itself.
+                if !(closed_loops.is_empty() && open_polylines.is_empty()) {
+                    *closed_loops = new_profs
+                        .into_iter()
+                        .flat_map(|p| std::iter::once(p.outer).chain(p.holes))
+                        .collect();
+                    *open_polylines = snap.open_polylines();
+                }
             }
             _ => {}
         }
@@ -540,6 +543,16 @@ impl ParametricFeature {
                 if *boss { "Boss +" } else { "Pocket −" }
             ),
             FeatureRecipe::SketchRevolve { angle_deg, .. } => format!("Revolve {angle_deg:.0}°"),
+            FeatureRecipe::SketchCurves {
+                closed_loops,
+                open_polylines,
+                sketch: Some(snap),
+                ..
+            } if closed_loops.is_empty() && open_polylines.is_empty() => {
+                let sk = &snap.sketch;
+                let drawn = sk.lines.len() + sk.arcs.len() + sk.circles.len() + sk.splines.len();
+                format!("{drawn} drawn")
+            }
             FeatureRecipe::SketchCurves {
                 closed_loops,
                 open_polylines,
