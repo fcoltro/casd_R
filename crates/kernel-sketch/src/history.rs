@@ -170,132 +170,6 @@ impl ParametricBracketModel {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parametric_feature_tree_replays_cleanly_across_upstream_dimension_edits() {
-        let mut model = ParametricBracketModel::new();
-
-        // Configuration 1: Default dimensions (6.0 x 4.2, 4° draft, 0.38 shell + side notch)
-        let r1 = model.rebuild().unwrap();
-        assert!(r1.sketch_report.converged && r1.sketch_report.max_residual < 1e-11);
-        assert!(
-            r1.manifold_report.is_closed_manifold
-                && r1.manifold_report.unmatched_half_edges == 0
-                && r1.manifold_report.euler_characteristic == 2,
-            "Rebuild 1 manifold failure: {:?}",
-            r1.manifold_report
-        );
-        assert!(
-            r1.tnp_resolved_top_faces >= 1,
-            "TNP lost upstream top face tag after shell + notch!"
-        );
-
-        // Configuration 2: Edit upstream 2D sketch width/height/chamfer + draft angle + wall thickness!
-        model.set("width", 9.0);
-        model.set("height", 5.5);
-        model.set("chamfer", 1.8);
-        model.set("depth", 3.4);
-        model.set("draft_deg", 7.0);
-        model.set("wall_thickness", 0.5);
-
-        let r2 = model.rebuild().unwrap();
-        assert!(r2.sketch_report.converged && r2.sketch_report.max_residual < 1e-11);
-        assert!(
-            r2.manifold_report.is_closed_manifold
-                && r2.manifold_report.unmatched_half_edges == 0
-                && r2.manifold_report.euler_characteristic == 2,
-            "Rebuild 2 manifold failure: {:?}",
-            r2.manifold_report
-        );
-        assert!(r2.tnp_resolved_top_faces >= 1);
-    }
-
-    #[test]
-    fn general_parametric_part_rebuilds_edits_suppresses_and_roundtrips_aether_format() {
-        let mut part = ParametricPart::new("aerospace_flange");
-        part.set_param("width", 6.0);
-        part.set_param("height", 4.0);
-        part.set_param("depth", 2.0);
-        part.set_param("boss_h", 1.2);
-        part.set_param("slot_d", 1.0);
-
-        part.push_feature(
-            "base_plate",
-            FeatureOp::ExtrudeRect {
-                origin: [ParamExpr::Const(0.0), ParamExpr::Const(0.0), ParamExpr::Const(0.0)],
-                width: ParamExpr::Param("width".into()),
-                height: ParamExpr::Param("height".into()),
-                depth: ParamExpr::Param("depth".into()),
-                draft_deg: ParamExpr::Const(0.0),
-            },
-        );
-        // Imprint & extrude a central boss directly on TNP-resolved "sketch_top" face
-        part.push_feature(
-            "center_boss",
-            FeatureOp::ImprintAndOffsetByTag {
-                target_tag: "sketch_top".into(),
-                polygon_3d: vec![
-                    [ParamExpr::Const(2.0), ParamExpr::Const(1.0), ParamExpr::Param("depth".into())],
-                    [ParamExpr::Const(4.0), ParamExpr::Const(1.0), ParamExpr::Param("depth".into())],
-                    [ParamExpr::Const(4.0), ParamExpr::Const(3.0), ParamExpr::Param("depth".into())],
-                    [ParamExpr::Const(2.0), ParamExpr::Const(3.0), ParamExpr::Param("depth".into())],
-                ],
-                offset: ParamExpr::Param("boss_h".into()),
-            },
-        );
-        // Side slot Boolean cut driven by parameters
-        part.push_feature(
-            "side_slot",
-            FeatureOp::BooleanBox {
-                op: BooleanOp::Difference,
-                min: [ParamExpr::Const(-0.5), ParamExpr::Const(1.5), ParamExpr::Const(0.5)],
-                max: [ParamExpr::Param("slot_d".into()), ParamExpr::Const(2.5), ParamExpr::Const(2.5)],
-            },
-        );
-
-        // 1. Rebuild baseline: V = 6*4*2 + 2*2*1.2 - 1*1*1.5 = 48 + 4.8 - 1.5 = 51.3
-        let r1 = part.rebuild().expect("baseline rebuild succeeds");
-        assert!(
-            r1.manifold_report.is_closed_manifold
-                && r1.manifold_report.unmatched_half_edges == 0
-                && r1.manifold_report.euler_characteristic == 2,
-            "Baseline manifold failure: {:?}",
-            r1.manifold_report
-        );
-        let vol1 = r1.brep.solid_volume(r1.final_solid);
-        assert!(
-            (vol1 - 51.3).abs() < 1e-5,
-            "Expected baseline volume 51.3, got {vol1:.6}"
-        );
-
-        // 2. Serialize to .aether text format and deserialize losslessly!
-        let text = part.to_aether_text();
-        let mut reloaded =
-            ParametricPart::from_aether_text(&text).expect("deserialize .aether format");
-        assert_eq!(reloaded, part);
-
-        // 3. Edit upstream dimensions AND suppress the side_slot feature -> replay cleanly!
-        reloaded.set_param("width", 8.0);
-        reloaded.set_param("boss_h", 2.0);
-        reloaded.set_suppressed("side_slot", true);
-        let r2 = reloaded.rebuild().expect("edited & suppressed rebuild succeeds");
-        assert!(
-            r2.manifold_report.is_closed_manifold
-                && r2.manifold_report.unmatched_half_edges == 0
-                && r2.manifold_report.euler_characteristic == 2
-        );
-        let vol2 = r2.brep.solid_volume(r2.final_solid);
-        // Expected: 8*4*2 + 2*2*2.0 = 64 + 8 = 72.0
-        assert!(
-            (vol2 - 72.0).abs() < 1e-5,
-            "Expected edited volume 72.0, got {vol2:.6}"
-        );
-    }
-}
-
 /// Evaluable scalar expression backed by a `ParametricPart`'s named parameter table.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParamExpr {
@@ -1006,5 +880,131 @@ impl ParametricPart {
         }
 
         part.ok_or(SketchError::InvalidGeometry("missing AETHER_PART header"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parametric_feature_tree_replays_cleanly_across_upstream_dimension_edits() {
+        let mut model = ParametricBracketModel::new();
+
+        // Configuration 1: Default dimensions (6.0 x 4.2, 4° draft, 0.38 shell + side notch)
+        let r1 = model.rebuild().unwrap();
+        assert!(r1.sketch_report.converged && r1.sketch_report.max_residual < 1e-11);
+        assert!(
+            r1.manifold_report.is_closed_manifold
+                && r1.manifold_report.unmatched_half_edges == 0
+                && r1.manifold_report.euler_characteristic == 2,
+            "Rebuild 1 manifold failure: {:?}",
+            r1.manifold_report
+        );
+        assert!(
+            r1.tnp_resolved_top_faces >= 1,
+            "TNP lost upstream top face tag after shell + notch!"
+        );
+
+        // Configuration 2: Edit upstream 2D sketch width/height/chamfer + draft angle + wall thickness!
+        model.set("width", 9.0);
+        model.set("height", 5.5);
+        model.set("chamfer", 1.8);
+        model.set("depth", 3.4);
+        model.set("draft_deg", 7.0);
+        model.set("wall_thickness", 0.5);
+
+        let r2 = model.rebuild().unwrap();
+        assert!(r2.sketch_report.converged && r2.sketch_report.max_residual < 1e-11);
+        assert!(
+            r2.manifold_report.is_closed_manifold
+                && r2.manifold_report.unmatched_half_edges == 0
+                && r2.manifold_report.euler_characteristic == 2,
+            "Rebuild 2 manifold failure: {:?}",
+            r2.manifold_report
+        );
+        assert!(r2.tnp_resolved_top_faces >= 1);
+    }
+
+    #[test]
+    fn general_parametric_part_rebuilds_edits_suppresses_and_roundtrips_aether_format() {
+        let mut part = ParametricPart::new("aerospace_flange");
+        part.set_param("width", 6.0);
+        part.set_param("height", 4.0);
+        part.set_param("depth", 2.0);
+        part.set_param("boss_h", 1.2);
+        part.set_param("slot_d", 1.0);
+
+        part.push_feature(
+            "base_plate",
+            FeatureOp::ExtrudeRect {
+                origin: [ParamExpr::Const(0.0), ParamExpr::Const(0.0), ParamExpr::Const(0.0)],
+                width: ParamExpr::Param("width".into()),
+                height: ParamExpr::Param("height".into()),
+                depth: ParamExpr::Param("depth".into()),
+                draft_deg: ParamExpr::Const(0.0),
+            },
+        );
+        // Imprint & extrude a central boss directly on TNP-resolved "sketch_top" face
+        part.push_feature(
+            "center_boss",
+            FeatureOp::ImprintAndOffsetByTag {
+                target_tag: "sketch_top".into(),
+                polygon_3d: vec![
+                    [ParamExpr::Const(2.0), ParamExpr::Const(1.0), ParamExpr::Param("depth".into())],
+                    [ParamExpr::Const(4.0), ParamExpr::Const(1.0), ParamExpr::Param("depth".into())],
+                    [ParamExpr::Const(4.0), ParamExpr::Const(3.0), ParamExpr::Param("depth".into())],
+                    [ParamExpr::Const(2.0), ParamExpr::Const(3.0), ParamExpr::Param("depth".into())],
+                ],
+                offset: ParamExpr::Param("boss_h".into()),
+            },
+        );
+        // Side slot Boolean cut driven by parameters
+        part.push_feature(
+            "side_slot",
+            FeatureOp::BooleanBox {
+                op: BooleanOp::Difference,
+                min: [ParamExpr::Const(-0.5), ParamExpr::Const(1.5), ParamExpr::Const(0.5)],
+                max: [ParamExpr::Param("slot_d".into()), ParamExpr::Const(2.5), ParamExpr::Const(2.5)],
+            },
+        );
+
+        // 1. Rebuild baseline: V = 6*4*2 + 2*2*1.2 - 1*1*1.5 = 48 + 4.8 - 1.5 = 51.3
+        let r1 = part.rebuild().expect("baseline rebuild succeeds");
+        assert!(
+            r1.manifold_report.is_closed_manifold
+                && r1.manifold_report.unmatched_half_edges == 0
+                && r1.manifold_report.euler_characteristic == 2,
+            "Baseline manifold failure: {:?}",
+            r1.manifold_report
+        );
+        let vol1 = r1.brep.solid_volume(r1.final_solid);
+        assert!(
+            (vol1 - 51.3).abs() < 1e-5,
+            "Expected baseline volume 51.3, got {vol1:.6}"
+        );
+
+        // 2. Serialize to .aether text format and deserialize losslessly!
+        let text = part.to_aether_text();
+        let mut reloaded =
+            ParametricPart::from_aether_text(&text).expect("deserialize .aether format");
+        assert_eq!(reloaded, part);
+
+        // 3. Edit upstream dimensions AND suppress the side_slot feature -> replay cleanly!
+        reloaded.set_param("width", 8.0);
+        reloaded.set_param("boss_h", 2.0);
+        reloaded.set_suppressed("side_slot", true);
+        let r2 = reloaded.rebuild().expect("edited & suppressed rebuild succeeds");
+        assert!(
+            r2.manifold_report.is_closed_manifold
+                && r2.manifold_report.unmatched_half_edges == 0
+                && r2.manifold_report.euler_characteristic == 2
+        );
+        let vol2 = r2.brep.solid_volume(r2.final_solid);
+        // Expected: 8*4*2 + 2*2*2.0 = 64 + 8 = 72.0
+        assert!(
+            (vol2 - 72.0).abs() < 1e-5,
+            "Expected edited volume 72.0, got {vol2:.6}"
+        );
     }
 }

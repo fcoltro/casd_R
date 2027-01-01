@@ -4550,30 +4550,38 @@ impl StudioDoc {
         } else {
             String::new()
         };
+        let dropped_note = if imp.dropped_faces > 0 {
+            format!(" · WARNING: {} face(s) could not be read and are missing", imp.dropped_faces)
+        } else {
+            String::new()
+        };
         let mut added = 0usize;
         self.push_undo();
-        if has_curved_trimmed && imp.assembly_instances <= 1 {
-            let trimmed_solid = TrimmedSolid {
-                faces: imp.trimmed_faces.clone(),
-                oracle: SolidOracle::Box {
-                    min: DVec3::ZERO,
-                    max: DVec3::splat(1.0),
-                },
-            };
-            let label = imp
+        if has_curved_trimmed {
+            let name = imp
                 .product_name
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .map(|p| format!("{p} (STEP Curved)"))
-                .unwrap_or_else(|| format!("{filename} (STEP Curved)"));
-            self.add_body(
-                label,
-                BodyKind::CurvedTrimmed {
-                    tbrep: imp.trimmed_brep.clone(),
-                    solid: trimmed_solid,
-                },
-            );
-            added += 1;
+                .unwrap_or(filename);
+            for (i, faces) in imp.trimmed_bodies.iter().enumerate() {
+                let label = if i == 0 {
+                    format!("{name} (STEP Curved)")
+                } else {
+                    format!("{name} Solid #{} (STEP Curved)", i + 1)
+                };
+                let source = TrimmedSolid {
+                    faces: faces.clone(),
+                    oracle: SolidOracle::Box {
+                        min: DVec3::ZERO,
+                        max: DVec3::splat(1.0),
+                    },
+                };
+                let mut tbrep = TrimmedBRep::new();
+                let solid =
+                    copy_trimmed_solid_into(&imp.trimmed_brep, &source, &mut tbrep, FeatureId(1));
+                self.add_body(label, BodyKind::CurvedTrimmed { tbrep, solid });
+                added += 1;
+            }
         } else {
             for (i, solid) in imp.solids.into_iter().enumerate() {
                 let label = if i == 0 {
@@ -4636,7 +4644,7 @@ impl StudioDoc {
         }
         let added_snaps: Vec<SceneBody> = self.bodies[self.bodies.len() - added..].to_vec();
         let msg = format!(
-            "Imported STEP '{filename}' -> {added} live kernel object(s){unit_note}{asm_note}"
+            "Imported STEP '{filename}' -> {added} live kernel object(s){unit_note}{asm_note}{dropped_note}"
         );
         self.stamp_last_op("import_step", format!("STEP: {filename}"));
         self.record_parametric_feature(
@@ -6767,11 +6775,15 @@ fn extract_loop_uv(tbrep: &TrimmedBRep, lid: kernel_brep::LoopId) -> Vec<DVec2> 
         let Some(ce) = tbrep.coedges.get(cid) else {
             continue;
         };
-        if ce.pcurve_uv.len() >= 2 {
-            for &uv in &ce.pcurve_uv[..ce.pcurve_uv.len() - 1] {
+        // Consecutive co-edges share an endpoint; keep it once.
+        for &uv in &ce.pcurve_uv {
+            if out.last().is_none_or(|&q: &DVec2| (uv - q).length() > 1e-12) {
                 out.push(uv);
             }
         }
+    }
+    while out.len() >= 2 && (out[0] - out[out.len() - 1]).length() <= 1e-12 {
+        out.pop();
     }
     out
 }
@@ -10057,6 +10069,49 @@ pub fn failed_targets_json(cmd_json: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_import_keeps_each_curved_solid_as_its_own_exact_body() {
+        let mut step = String::from("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n");
+        for (i, x) in [0.0, 10.0].into_iter().enumerate() {
+            let b = i * 20;
+            let id = |k: usize| b + k;
+            step.push_str(&format!(
+                "#{}=CARTESIAN_POINT('',({x:?},0.,0.));\n\
+                 #{}=DIRECTION('',(0.,0.,1.));\n\
+                 #{}=DIRECTION('',(1.,0.,0.));\n\
+                 #{}=AXIS2_PLACEMENT_3D('',#{},#{},#{});\n\
+                 #{}=SPHERICAL_SURFACE('',#{},2.);\n\
+                 #{}=CARTESIAN_POINT('',({x:?},0.,2.));\n\
+                 #{}=VERTEX_POINT('',#{});\n\
+                 #{}=VERTEX_LOOP('',#{});\n\
+                 #{}=FACE_BOUND('',#{},.T.);\n\
+                 #{}=ADVANCED_FACE('',(#{}),#{},.T.);\n\
+                 #{}=CLOSED_SHELL('',(#{}));\n\
+                 #{}=MANIFOLD_SOLID_BREP('',#{});\n",
+                id(1), id(2), id(3), id(4), id(1), id(2), id(3), id(5), id(4), id(6), id(7), id(6),
+                id(8), id(7), id(9), id(8), id(10), id(9), id(5), id(11), id(10), id(12), id(11)
+            ));
+        }
+        step.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+
+        let mut doc = StudioDoc::new();
+        let before = doc.bodies.len();
+        doc.import_step("two_balls.step", &step).expect("import succeeds");
+        let added = &doc.bodies[before..];
+        assert_eq!(added.len(), 2);
+        for (body, x) in added.iter().zip([0.0, 10.0]) {
+            let BodyKind::CurvedTrimmed { tbrep, solid } = &body.kind else {
+                panic!("curved solid must stay exact");
+            };
+            let mesh = tessellate_trimmed_solid(tbrep, solid, 32, 32);
+            let want = 4.0 / 3.0 * std::f64::consts::PI * 8.0;
+            let got = mesh_signed_volume(&mesh);
+            assert!((got - want).abs() < 0.02 * want, "got {got}, expected {want}");
+            let (lo, hi) = compute_aabb(&mesh.positions);
+            assert!((lo.x - (x - 2.0)).abs() < 0.05 && (hi.x - (x + 2.0)).abs() < 0.05);
+        }
+    }
 
     #[test]
     fn studio_doc_direct_modeling_workflow_booleans_edges_sketch_on_face_and_step_roundtrip() {
