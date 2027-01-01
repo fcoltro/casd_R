@@ -16,17 +16,17 @@ use eframe::egui::{
     Stroke, Vec2,
 };
 
+use crate::live_command::{can_reopen, step_title};
 use crate::app::{
-    CreateTool, ModalAxis, ModalKind, SelectMode, StudioApp, TimelineMode, TopPopover,
+    CreateTool, SelectMode, StudioApp, TimelineMode, TopPopover,
 };
 use crate::camera::{GizmoKind, GizmoMode};
 use crate::features::FeatureStatus;
 use crate::svg_icons::{IconAccent, StudioIcon, icon_for_body_kind, paint_studio_icon};
 use crate::theme::{
     ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, ThemePreset, VIOLET, hairline,
-    kbd_badge, unit_drag,
+    kbd_badge,
 };
-use kernel_math::DVec3;
 use crate::workbenches::{ActiveWorkbench, LengthUnit};
 
 /// Top-level contextual Ribbon tab in Aether Studio's 2-tier CAD chrome.
@@ -1833,7 +1833,7 @@ impl StudioApp {
     /// bottom Viewport Navigation Pill.
     pub fn has_contextual_action_bar(&self) -> bool {
         if self.sketch.open
-            || self.modal.is_some()
+            || self.live_tool().is_some()
             || self.gizmo_drag.is_some()
             || self.measure.active
             || self.pie_open
@@ -1855,8 +1855,8 @@ impl StudioApp {
     /// crisp keycap hints (`Drag · Shift Fine · Tab Type · Enter OK · Esc Cancel`).
     pub fn show_command_assist_bar(&mut self, ctx: &egui::Context) {
         if self.sketch.open
-            || (self.modal.is_none()
-                && self.gizmo_drag.is_none()
+            || self.live_tool().is_some()
+            || (self.gizmo_drag.is_none()
                 && self.create_tool.is_none()
                 && !self.measure.active
                 && !self.box_select_mode)
@@ -1865,15 +1865,11 @@ impl StudioApp {
         }
 
         let theme = self.theme();
-        let unit = self.eng.unit;
-        let u_scale = unit.factor();
-        let u_lbl = unit.suffix();
         let top_y = TOP_CHROME_H + if self.has_viewport_status_pills() { 34.0 } else { 8.0 };
 
         let mut apply_create_now = false;
         let mut cancel_active = false;
         let mut clear_measure_pins = false;
-        let mut confirm_modal_now = false;
 
         let preset_chip = |ui: &mut egui::Ui, lbl: &str, active: bool, accent: Color32| -> bool {
             let btn = egui::Button::new(
@@ -1899,227 +1895,7 @@ impl StudioApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
 
-                        if let Some(m) = &mut self.modal {
-                            match &mut m.kind {
-                                ModalKind::Move { axis, vec, value, .. }
-                                | ModalKind::MoveCv { axis, vec, value, .. } => {
-                                    ui.label(
-                                        RichText::new("QUICK STEP")
-                                            .size(9.2)
-                                            .strong()
-                                            .color(theme.readable_accent(theme.accent)),
-                                    );
-                                    for step in [-1.0_f64, -0.5, 0.5, 1.0, 2.0] {
-                                        let lbl = format!("{:+.1}{u_lbl}", step * u_scale);
-                                        let active = (*value - step).abs() < 1e-3;
-                                        if preset_chip(ui, &lbl, active, theme.accent) {
-                                            *value = step;
-                                            *vec = match *axis {
-                                                ModalAxis::Y => DVec3::new(0.0, step, 0.0),
-                                                ModalAxis::Z => DVec3::new(0.0, 0.0, step),
-                                                ModalAxis::Xy => DVec3::new(step, step, 0.0),
-                                                ModalAxis::Xz => DVec3::new(step, 0.0, step),
-                                                ModalAxis::Yz => DVec3::new(0.0, step, step),
-                                                _ => DVec3::new(step, 0.0, 0.0),
-                                            };
-                                        }
-                                    }
-                                    if preset_chip(ui, "±Flip", false, GOLD) {
-                                        *value = -*value;
-                                        *vec = -*vec;
-                                    }
-                                    kbd_badge(ui, &theme, "X/Y/Z", Some(theme.accent));
-                                    ui.label(RichText::new("axis").size(9.4).color(theme.muted));
-                                    kbd_badge(ui, &theme, "Shift", Some(GOLD));
-                                    ui.label(RichText::new("fine").size(9.4).color(theme.muted));
-                                    kbd_badge(ui, &theme, "Enter", Some(GREEN));
-                                    ui.label(RichText::new("apply").size(9.4).color(theme.muted));
-                                }
-                                ModalKind::Rotate { deg, .. } => {
-                                    ui.label(
-                                        RichText::new("ANGLE")
-                                            .size(9.2)
-                                            .strong()
-                                            .color(theme.readable_accent(GOLD)),
-                                    );
-                                    for ang in [15.0_f64, 30.0, 45.0, 90.0, 180.0] {
-                                        let lbl = format!("{ang:.0}°");
-                                        if preset_chip(ui, &lbl, (*deg - ang).abs() < 0.2, GOLD) {
-                                            *deg = ang;
-                                        }
-                                    }
-                                    if preset_chip(ui, "±Flip", false, theme.accent) {
-                                        *deg = -*deg;
-                                    }
-                                    kbd_badge(ui, &theme, "X/Y/Z", Some(GOLD));
-                                    ui.label(RichText::new("axis · Click/Enter apply").size(9.4).color(theme.muted));
-                                }
-                                ModalKind::Scale { factor, .. } => {
-                                    ui.label(
-                                        RichText::new("FACTOR")
-                                            .size(9.2)
-                                            .strong()
-                                            .color(theme.readable_accent(theme.accent)),
-                                    );
-                                    for fac in [0.5_f64, 0.75, 1.25, 1.5, 2.0] {
-                                        let lbl = format!("{fac:.2}×");
-                                        if preset_chip(ui, &lbl, (*factor - fac).abs() < 0.01, theme.accent) {
-                                            *factor = fac;
-                                        }
-                                    }
-                                    kbd_badge(ui, &theme, "X/Y/Z", Some(theme.accent));
-                                    ui.label(RichText::new("axis · Enter apply").size(9.4).color(theme.muted));
-                                }
-                                ModalKind::Bevel { value, end_value, segments, .. } => {
-                                    ui.label(
-                                        RichText::new("PRESETS")
-                                            .size(9.2)
-                                            .strong()
-                                            .color(theme.readable_accent(GOLD)),
-                                    );
-                                    for r in [0.10_f64, 0.25, 0.50, 1.00] {
-                                        let lbl = format!("R{:.2}", r * u_scale);
-                                        if preset_chip(ui, &lbl, (*value - r).abs() < 0.01 && end_value.is_none(), theme.accent) {
-                                            *value = r;
-                                            *end_value = None;
-                                        }
-                                    }
-                                    if preset_chip(ui, "Var R", end_value.is_some(), TEAL) {
-                                        if end_value.is_some() {
-                                            *end_value = None;
-                                        } else {
-                                            *value = value.abs().max(0.15);
-                                            *end_value = Some((*value * 2.2).clamp(0.10, 1.50));
-                                        }
-                                    }
-                                    if end_value.is_some() {
-                                        for (r0, r1) in [(0.10_f64, 0.40_f64), (0.15, 0.55)] {
-                                            let lbl = format!("{:.2}→{:.2}", r0 * u_scale, r1 * u_scale);
-                                            if preset_chip(ui, &lbl, false, TEAL) {
-                                                *value = r0;
-                                                *end_value = Some(r1);
-                                            }
-                                        }
-                                    } else {
-                                        for c in [-0.20_f64, -0.40] {
-                                            let lbl = format!("Chm {:.2}", c.abs() * u_scale);
-                                            if preset_chip(ui, &lbl, (*value - c).abs() < 0.01, GOLD) {
-                                                *value = c;
-                                            }
-                                        }
-                                    }
-                                    for s in [8usize, 14, 24] {
-                                        if preset_chip(ui, &format!("{s}s"), *segments == s, TEAL) {
-                                            *segments = s;
-                                        }
-                                    }
-                                    kbd_badge(ui, &theme, "D", Some(TEAL));
-                                    ui.label(RichText::new("segs").size(9.4).color(theme.muted));
-                                }
-                                ModalKind::PushPull { value, .. } => {
-                                    ui.label(
-                                        RichText::new("OFFSET")
-                                            .size(9.2)
-                                            .strong()
-                                            .color(theme.readable_accent(ORANGE)),
-                                    );
-                                    for dist in [-1.0_f64, -0.5, 0.5, 1.0, 2.0] {
-                                        let lbl = format!("{:+.1}{u_lbl}", dist * u_scale);
-                                        if preset_chip(ui, &lbl, (*value - dist).abs() < 0.01, ORANGE) {
-                                            *value = dist;
-                                        }
-                                    }
-                                    if preset_chip(ui, "±Flip", false, GOLD) {
-                                        *value = -*value;
-                                    }
-                                    ui.label(RichText::new("Drag or click preset · Enter apply").size(9.4).color(theme.muted));
-                                }
-                                ModalKind::Shell { thickness, .. } => {
-                                    ui.label(
-                                        RichText::new("WALL")
-                                            .size(9.2)
-                                            .strong()
-                                            .color(theme.readable_accent(ORANGE)),
-                                    );
-                                    for t in [0.10_f64, 0.20, 0.30, 0.50, 1.00] {
-                                        let lbl = format!("{:.2}{u_lbl}", t * u_scale);
-                                        if preset_chip(ui, &lbl, (*thickness - t).abs() < 0.01, ORANGE) {
-                                            *thickness = t;
-                                        }
-                                    }
-                                    ui.label(RichText::new("Enter apply").size(9.4).color(theme.muted));
-                                }
-                                ModalKind::Draft { pull_axis, angle_deg, .. } => {
-                                    ui.label(
-                                        RichText::new("DRAFT")
-                                            .size(9.2)
-                                            .strong()
-                                            .color(theme.readable_accent(GOLD)),
-                                    );
-                                    for a in [1.0_f64, 2.0, 5.0, 10.0, 15.0] {
-                                        let lbl = format!("{a:.0}°");
-                                        if preset_chip(ui, &lbl, (*angle_deg - a).abs() < 0.2, GOLD) {
-                                            *angle_deg = a;
-                                        }
-                                    }
-                                    if preset_chip(ui, "±Flip", false, theme.accent) {
-                                        *angle_deg = -*angle_deg;
-                                    }
-                                    for ax in [ModalAxis::X, ModalAxis::Y, ModalAxis::Z] {
-                                        if preset_chip(ui, ax.label(), *pull_axis == ax, TEAL) {
-                                            *pull_axis = ax;
-                                        }
-                                    }
-                                }
-                                ModalKind::ExtrudeCurve { depth, .. } => {
-                                    ui.label(
-                                        RichText::new("DEPTH")
-                                            .size(9.2)
-                                            .strong()
-                                            .color(theme.readable_accent(TEAL)),
-                                    );
-                                    for d in [0.5_f64, 1.0, 2.0, 4.0] {
-                                        let lbl = format!("{:.1}{u_lbl}", d * u_scale);
-                                        if preset_chip(ui, &lbl, (*depth - d).abs() < 0.02, TEAL) {
-                                            *depth = d;
-                                        }
-                                    }
-                                    ui.label(RichText::new("Enter apply").size(9.4).color(theme.muted));
-                                }
-                                ModalKind::Pipe { radius, .. } => {
-                                    ui.label(
-                                        RichText::new("RADIUS")
-                                            .size(9.2)
-                                            .strong()
-                                            .color(theme.readable_accent(TEAL)),
-                                    );
-                                    for r in [0.15_f64, 0.25, 0.40, 0.75] {
-                                        let lbl = format!("R{:.2}", r * u_scale);
-                                        if preset_chip(ui, &lbl, (*radius - r).abs() < 0.01, TEAL) {
-                                            *radius = r;
-                                        }
-                                    }
-                                    ui.label(RichText::new("Enter apply").size(9.4).color(theme.muted));
-                                }
-                                ModalKind::OffsetCurve { distance, .. } => {
-                                    ui.label(
-                                        RichText::new("OFFSET")
-                                            .size(9.2)
-                                            .strong()
-                                            .color(theme.readable_accent(TEAL)),
-                                    );
-                                    for d in [-0.5_f64, -0.25, 0.25, 0.5, 1.0] {
-                                        let lbl = format!("{:+.2}", d * u_scale);
-                                        if preset_chip(ui, &lbl, (*distance - d).abs() < 0.01, TEAL) {
-                                            *distance = d;
-                                        }
-                                    }
-                                }
-                            }
-                            if preset_chip(ui, "✓", true, GREEN) {
-                                confirm_modal_now = true;
-                            }
-                        } else if let Some(gd) = &self.gizmo_drag {
+                        if let Some(gd) = &self.gizmo_drag {
                             let label = match &gd.handle.kind {
                                 GizmoKind::TranslateAxis => format!("DRAG MOVE {}", gd.handle.axis_name),
                                 GizmoKind::TranslatePlane { .. } => format!("DRAG PLANE {}", gd.handle.axis_name),
@@ -2283,9 +2059,6 @@ impl StudioApp {
                 });
             });
 
-        if confirm_modal_now {
-            self.confirm_modal();
-        }
         if apply_create_now {
             self.apply_quick_create_tool();
         }
@@ -2656,237 +2429,15 @@ impl StudioApp {
             self.toast_until = None;
         }
 
-        // Floating Bottom-Center Viewport Nav Pill (or Interactive Mouse-First Live Modal Strip)
-        let unit = self.eng.unit;
-        let u_scale = unit.factor();
-        let u_lbl = unit.suffix();
+        // Floating Bottom-Center Viewport Nav Pill
         let compact_nav = ctx.content_rect().width() < 1180.0;
-        let mut modal_confirm = false;
-        let mut modal_cancel = false;
         egui::Area::new(egui::Id::unique("aether_vp_nav_pill"))
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -(HISTORY_BAR_H + 6.0)))
             .show(ctx, |ui| {
-                let frame = if self.modal.is_some() {
-                    theme.modal_frame(6)
-                } else {
-                    theme.panel_frame(4).corner_radius(CornerRadius::same(10))
-                };
+                let frame = theme.panel_frame(4).corner_radius(CornerRadius::same(10));
                 frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-
-                        if let Some(m) = &mut self.modal {
-                            let axis_chip = |ui: &mut egui::Ui, ax: ModalAxis, cur: ModalAxis| -> bool {
-                                let active = cur == ax;
-                                let col = match ax {
-                                    ModalAxis::X => RED,
-                                    ModalAxis::Y => GREEN,
-                                    ModalAxis::Z => ACCENT,
-                                    _ => theme.accent,
-                                };
-                                let btn = egui::Button::new(
-                                    RichText::new(ax.label())
-                                        .monospace()
-                                        .strong()
-                                        .size(9.8)
-                                        .color(if active { StudioTheme::contrast_ink(col) } else { theme.muted }),
-                                )
-                                .fill(if active { col } else { theme.control_fill })
-                                .stroke(Stroke::new(1.0, if active { col } else { theme.divider }))
-                                .corner_radius(CornerRadius::same(4));
-                                ui.add(btn)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                            };
-
-                            let is_cv = matches!(m.kind, ModalKind::MoveCv { .. });
-                            match &mut m.kind {
-                                ModalKind::Move { axis, vec, value, .. }
-                                | ModalKind::MoveCv { axis, vec, value, .. } => {
-                                    ui.label(RichText::new(if is_cv { "DRAG CV" } else { "MOVE" }).strong().color(theme.readable_accent(theme.accent)));
-                                    for ax in [
-                                        ModalAxis::Free,
-                                        ModalAxis::X,
-                                        ModalAxis::Y,
-                                        ModalAxis::Z,
-                                        ModalAxis::Xy,
-                                        ModalAxis::Yz,
-                                        ModalAxis::Xz,
-                                    ] {
-                                        if axis_chip(ui, ax, *axis) {
-                                            *axis = ax;
-                                        }
-                                    }
-                                    let mut dv = *value;
-                                    if unit_drag(ui, &mut dv, 0.05, None, "Δ ", unit, true).changed() {
-                                        *value = dv;
-                                        *vec = match *axis {
-                                            ModalAxis::Y => DVec3::new(0.0, dv, 0.0),
-                                            ModalAxis::Z => DVec3::new(0.0, 0.0, dv),
-                                            ModalAxis::Xy => DVec3::new(dv, dv, 0.0),
-                                            ModalAxis::Xz => DVec3::new(dv, 0.0, dv),
-                                            ModalAxis::Yz => DVec3::new(0.0, dv, dv),
-                                            _ => DVec3::new(dv, 0.0, 0.0),
-                                        };
-                                    }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "({:.2}, {:.2}, {:.2}) {u_lbl}",
-                                            vec.x * u_scale,
-                                            vec.y * u_scale,
-                                            vec.z * u_scale
-                                        ))
-                                        .monospace()
-                                        .size(9.6)
-                                        .color(theme.muted),
-                                    );
-                                }
-                                ModalKind::Rotate { axis, deg, .. } => {
-                                    ui.label(RichText::new("ROTATE").strong().color(theme.accent));
-                                    for ax in [ModalAxis::X, ModalAxis::Y, ModalAxis::Z] {
-                                        if axis_chip(ui, ax, *axis) {
-                                            *axis = ax;
-                                        }
-                                    }
-                                    ui.add(egui::DragValue::new(deg).speed(1.0).suffix("°"));
-                                }
-                                ModalKind::Scale { axis, factor, .. } => {
-                                    ui.label(RichText::new("SCALE").strong().color(theme.accent));
-                                    for ax in [ModalAxis::Xyz, ModalAxis::X, ModalAxis::Y, ModalAxis::Z] {
-                                        if axis_chip(ui, ax, *axis) {
-                                            *axis = ax;
-                                        }
-                                    }
-                                    ui.add(egui::DragValue::new(factor).speed(0.02).range(0.05..=20.0).suffix("×"));
-                                }
-                                ModalKind::Bevel { value, end_value, segments, .. } => {
-                                    let is_fil = *value >= 0.0;
-                                    ui.label(
-                                        RichText::new(if is_fil && end_value.is_some() {
-                                            "VAR FILLET"
-                                        } else if is_fil {
-                                            "FILLET"
-                                        } else {
-                                            "CHAMFER"
-                                        })
-                                        .strong()
-                                        .color(if is_fil { theme.accent } else { GOLD }),
-                                    );
-                                    if ui
-                                        .selectable_label(is_fil, "+Fil")
-                                        .on_hover_text("Rolling-ball Fillet (+)")
-                                        .clicked()
-                                    {
-                                        *value = value.abs().max(0.20);
-                                    }
-                                    if ui
-                                        .selectable_label(!is_fil, "−Chm")
-                                        .on_hover_text("Bevel Chamfer (−)")
-                                        .clicked()
-                                    {
-                                        *value = -(value.abs().max(0.20));
-                                        *end_value = None;
-                                    }
-                                    if is_fil
-                                        && ui
-                                            .selectable_label(end_value.is_some(), "Var")
-                                            .on_hover_text("Toggle Variable-Radius Fillet (R0 → R1)")
-                                            .clicked()
-                                    {
-                                        *end_value = if end_value.is_some() {
-                                            None
-                                        } else {
-                                            Some((*value * 1.8).clamp(0.05, 1.5))
-                                        };
-                                    }
-                                    unit_drag(
-                                        ui,
-                                        value,
-                                        0.01,
-                                        Some(-1.5..=1.5),
-                                        if is_fil && end_value.is_some() {
-                                            "R0 "
-                                        } else if is_fil {
-                                            "R "
-                                        } else {
-                                            "d "
-                                        },
-                                        unit,
-                                        true,
-                                    );
-                                    if is_fil
-                                        && let Some(r1) = end_value
-                                    {
-                                        unit_drag(ui, r1, 0.01, Some(0.02..=1.5), "→ ", unit, true);
-                                    }
-                                    ui.label(RichText::new(format!("{segments}s")).monospace().size(9.6).color(theme.muted));
-                                }
-                                ModalKind::PushPull { face_index, value, .. } => {
-                                    ui.label(RichText::new(format!("PUSH/PULL #{face_index}")).strong().color(ORANGE));
-                                    unit_drag(ui, value, 0.05, None, "Δ ", unit, true);
-                                }
-                                ModalKind::Shell { face_indices, thickness, .. } => {
-                                    let slbl = if face_indices.len() > 1 {
-                                        format!("SHELL ({} FACES)", face_indices.len())
-                                    } else {
-                                        format!("SHELL #{}", face_indices.first().copied().unwrap_or(0))
-                                    };
-                                    ui.label(RichText::new(slbl).strong().color(ORANGE));
-                                    unit_drag(ui, thickness, 0.02, Some(0.05..=2.0), "t ", unit, true);
-                                }
-                                ModalKind::Draft { face_index, pull_axis, angle_deg, .. } => {
-                                    ui.label(RichText::new(format!("DRAFT #{face_index}")).strong().color(GOLD));
-                                    for ax in [ModalAxis::X, ModalAxis::Y, ModalAxis::Z] {
-                                        if axis_chip(ui, ax, *pull_axis) {
-                                            *pull_axis = ax;
-                                        }
-                                    }
-                                    ui.add(egui::DragValue::new(angle_deg).speed(0.5).range(-35.0..=35.0).suffix("°"));
-                                }
-                                ModalKind::ExtrudeCurve { depth, .. } => {
-                                    ui.label(RichText::new("EXTRUDE").strong().color(TEAL));
-                                    unit_drag(ui, depth, 0.05, Some(0.1..=20.0), "d ", unit, true);
-                                }
-                                ModalKind::Pipe { radius, .. } => {
-                                    ui.label(RichText::new("PIPE").strong().color(TEAL));
-                                    unit_drag(ui, radius, 0.02, Some(0.05..=3.0), "R ", unit, true);
-                                }
-                                ModalKind::OffsetCurve { distance, .. } => {
-                                    ui.label(RichText::new("OFFSET").strong().color(TEAL));
-                                    unit_drag(ui, distance, 0.02, Some(-6.0..=6.0), "Δ ", unit, true);
-                                }
-                            }
-
-                            let ok_btn = egui::Button::new(
-                                RichText::new("✓ OK").strong().size(10.0).color(StudioTheme::contrast_ink(GREEN)),
-                            )
-                            .fill(GREEN)
-                            .stroke(Stroke::new(1.0, GREEN))
-                            .corner_radius(CornerRadius::same(5));
-                            if ui
-                                .add(ok_btn)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Confirm Command (Enter / RMB)")
-                                .clicked()
-                            {
-                                modal_confirm = true;
-                            }
-                            let cancel_btn = egui::Button::new(
-                                RichText::new("✕").strong().size(10.2).color(RED),
-                            )
-                            .fill(Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 28))
-                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 120)))
-                            .corner_radius(CornerRadius::same(5));
-                            if ui
-                                .add(cancel_btn)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Cancel Command (Esc)")
-                                .clicked()
-                            {
-                                modal_cancel = true;
-                            }
-                            return;
-                        }
 
                         // Responsive Selection Mode Segmented Pills (`1 CV`..`5 All`, compact `1`..`5` on <1180px)
                         let modes = [
@@ -3044,7 +2595,7 @@ impl StudioApp {
                         let snap_lbl = if compact_nav {
                             if self.snap.enabled { "Snap" } else { "Free" }.to_string()
                         } else {
-                            self.snap.short_label(unit)
+                            self.snap.short_label(self.eng.unit)
                         };
                         let snap_col = if self.snap.enabled { GREEN } else { theme.muted };
                         let snap_btn = egui::Button::new(
@@ -3119,11 +2670,6 @@ impl StudioApp {
                 });
             });
 
-        if modal_confirm {
-            self.confirm_modal();
-        } else if modal_cancel {
-            self.cancel_modal(false);
-        }
     }
 
     /// Renders a SolidCraft-style Right-Click 3D Viewport / Browser Context Menu tailored to
@@ -3139,7 +2685,7 @@ impl StudioApp {
         let theme = self.theme();
         let screen = ctx.content_rect();
         let menu_w = 232.0;
-        let menu_h_est = 250.0;
+        let menu_h_est = if self.selected_ids.len() == 1 { 440.0 } else { 250.0 };
         let pos = Pos2::new(
             anchor_pos.x.clamp(screen.left() + 8.0, (screen.right() - menu_w - 8.0).max(8.0)),
             anchor_pos.y.clamp(screen.top() + TOP_CHROME_H + 4.0, (screen.bottom() - menu_h_est - HISTORY_BAR_H).max(40.0)),
@@ -3147,6 +2693,7 @@ impl StudioApp {
 
         let mut act: Option<&'static str> = None;
         let mut rename_id: Option<u64> = None;
+        let mut reopen: Option<u64> = None;
         let mut open_shade = false;
         let mut open_snap = false;
         let mut close_now = false;
@@ -3202,6 +2749,18 @@ impl StudioApp {
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Mirror, "Mirror Across Plane", "Alt+X") { act = Some("tool_mirror"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::PlaneCut, "Plane Cut / Split", "C") { act = Some("tool_cut"); }
                         hairline(ui, &theme);
+                        // The steps that built this body, as far as they have a dialog.
+                        let steps = self.doc.features_of(first_id);
+                        let steps: Vec<_> = steps.into_iter().filter(|f| can_reopen(f)).take(4).collect();
+                        if !steps.is_empty() {
+                            ui.label(RichText::new("REOPEN TOOL").size(9.2).strong().color(theme.readable_accent(TEAL)));
+                            for f in steps {
+                                let step = self.doc.features.iter().position(|x| x.id == f.id).unwrap_or(0) + 1;
+                                let text = format!("Step {step} · {}", step_title(f));
+                                if dropdown_cmd_row(ui, &theme, icon_for_history_op(&f.op), &text, "") { reopen = Some(f.id); }
+                            }
+                            hairline(ui, &theme);
+                        }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::FormulaFx, "Rename Body", "F2") { rename_id = Some(first_id); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Duplicate", "⇧D") { act = Some("duplicate"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::FlatDisplay, "Isolate Selected", ".") { act = Some("isolate"); }
@@ -3243,6 +2802,10 @@ impl StudioApp {
             && !area_resp.response.rect.contains(p)
         {
             close_now = true;
+        }
+        if let Some(id) = reopen {
+            self.context_menu_pos = None;
+            self.reopen_feature(id);
         }
         if close_now {
             self.context_menu_pos = None;

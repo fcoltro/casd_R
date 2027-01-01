@@ -4,8 +4,9 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, RichText, Stroke
 use kernel_class_a::Continuity;
 use kernel_math::DVec3;
 
+use crate::live_command::can_reopen;
 use crate::app::{
-    CreateTool, ModalAxis, ModalKind, OutlinerTab, RepFilter, SelectMode, StudioApp, TopPopover,
+    CreateTool, OutlinerTab, RepFilter, SelectMode, StudioApp, TopPopover,
 };
 use crate::camera::GizmoMode;
 use crate::document::{BodyKind, RepInfo};
@@ -168,6 +169,8 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Material", name: "PBR Material: Cast Iron", kbd: "", action: "mat_cast_iron" },
     PaletteCmd { cat: "Material", name: "PBR Material: Optical Clear Glass", kbd: "", action: "mat_clear_glass" },
     PaletteCmd { cat: "Material", name: "PBR Material: Reset to Studio Satin", kbd: "", action: "mat_default" },
+    PaletteCmd { cat: "Help", name: "Switch Keys: Skeema Style (Q W E / 1 2 3) or Standard (G R S)", kbd: "", action: "skeema_keys" },
+    PaletteCmd { cat: "View", name: "Invert Visibility", kbd: "", action: "invert_visibility" },
     PaletteCmd { cat: "Help", name: "Show Keyboard Shortcuts Cheat-Sheet", kbd: "F1", action: "show_shortcuts" },
     PaletteCmd { cat: "Edit", name: "Undo", kbd: "^Z", action: "undo" },
     PaletteCmd { cat: "Edit", name: "Redo", kbd: "^Y", action: "redo" },
@@ -177,6 +180,9 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
 impl StudioApp {
     /// Dispatches a named command action from the Command Palette or Radial Pie Menu.
     pub fn run_action(&mut self, action: &str) {
+        if self.run_pie_action(action) {
+            return;
+        }
         match action {
             "move" => self.start_modal_move(),
             "rotate" => self.start_modal_rotate(),
@@ -1145,7 +1151,7 @@ impl StudioApp {
                     let mut quick_open_sketch = false;
                     let mut quick_load_starter = false;
                     let mut reset_filters = false;
-                    let shift = ui.input(|i| i.modifiers.shift);
+                    let shift = ui.input(|i| i.modifiers.shift || i.modifiers.command);
 
                     let used_h = (ui.cursor().top() - content_top).max(0.0);
                     let scroll_h = (ol_h - used_h - 18.0).max(100.0);
@@ -1473,6 +1479,7 @@ impl StudioApp {
         let mut do_rebuild = false;
         let mut open_edit: Option<u64> = None;
         let mut open_edit_sketch: Option<u64> = None;
+        let mut reopen: Option<u64> = None;
         let mut toggle_sup: Option<u64> = None;
         let mut del_feat: Option<u64> = None;
         let mut set_rollback: Option<Option<usize>> = None;
@@ -1672,12 +1679,14 @@ impl StudioApp {
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(format!(
-                                        "{}\n{}\nClick to Edit Feature",
+                                        "{}\n{}\nClick to Edit Feature · Double-click to reopen its tool",
                                         feat.recipe.title(),
                                         feat.summary_text()
                                     ));
                                 if lbl_r.double_clicked() && feat.recipe.has_editable_sketch() {
                                     open_edit_sketch = Some(feat.id);
+                                } else if lbl_r.double_clicked() && can_reopen(feat) {
+                                    reopen = Some(feat.id);
                                 } else if lbl_r.clicked() {
                                     open_edit = Some(feat.id);
                                 }
@@ -1802,7 +1811,9 @@ impl StudioApp {
         } else if do_rebuild {
             self.rebuild_parametric_features();
         }
-        if let Some(fid) = open_edit_sketch {
+        if let Some(fid) = reopen {
+            self.reopen_feature(fid);
+        } else if let Some(fid) = open_edit_sketch {
             self.edit_sketch_feature(fid);
         } else if let Some(fid) = open_edit {
             self.open_feature_editor(fid);
@@ -2373,6 +2384,10 @@ impl StudioApp {
     pub fn show_inspector(&mut self, ctx: &egui::Context) {
         let theme = self.theme();
         let insp_top = TOP_CHROME_H + 124.0;
+        // A running command has its own dialog beside the model.
+        if self.live_tool().is_some() {
+            return;
+        }
         if self.insp_collapsed {
             egui::Area::new(egui::Id::unique("aether_insp_reopen"))
                 .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, insp_top))
@@ -2392,7 +2407,6 @@ impl StudioApp {
         if !self.inspector_visible() {
             return;
         }
-        let is_modal = self.modal.is_some();
         let screen = ctx.content_rect();
         let max_insp_w = (screen.width() * 0.40).clamp(276.0, 460.0);
         let default_insp_w = (screen.width() * 0.23).clamp(264.0, 296.0);
@@ -2402,9 +2416,7 @@ impl StudioApp {
         let insp_h = self.insp_height.unwrap_or(default_insp_h).clamp(180.0, max_insp_h);
         let mut new_insp_h = self.insp_height;
         let mut new_insp_w = self.insp_width;
-        let ctx_title = if is_modal {
-            "Live Modal"
-        } else if self.measure.active {
+        let ctx_title = if self.measure.active {
             "3D Caliper"
         } else if self.create_tool.is_some() {
             "Create Tool"
@@ -2419,8 +2431,7 @@ impl StudioApp {
         egui::Area::new(egui::Id::unique("aether_inspector"))
             .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, insp_top))
             .show(ctx, |ui| {
-                let frame = if is_modal { theme.modal_frame(10) } else { theme.panel_frame(10) };
-                frame.show(ui, |ui| {
+                theme.panel_frame(10).show(ui, |ui| {
                     ui.set_width(insp_w);
                     ui.set_min_height(insp_h);
                     let content_top = ui.cursor().top();
@@ -2480,9 +2491,7 @@ impl StudioApp {
                             .auto_shrink([false, false])
                             .max_height(scroll_h)
                             .show(ui, |ui| {
-                                if is_modal {
-                                    self.show_modal_inspector(ui, &theme);
-                                } else if self.measure.active {
+                                if self.measure.active {
                                     self.show_measure_inspector(ui, &theme);
                                 } else if let Some(tool) = self.create_tool {
                                     self.show_create_tool_inspector(ui, &theme, tool);
@@ -2564,6 +2573,13 @@ impl StudioApp {
                     ui.label(RichText::new(format!("⚠ {err}")).size(10.0).color(RED));
                 });
             ui.add_space(4.0);
+        }
+
+        if can_reopen(&draft)
+            && accent_button(ui, "Reopen Tool with Live Preview", theme.accent, theme.accent_ink).clicked()
+        {
+            self.reopen_feature(feat_id);
+            return;
         }
 
         let mut dirty_meta = false;
@@ -3225,206 +3241,6 @@ impl StudioApp {
         }
     }
 
-    fn show_modal_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
-        let mut do_confirm = false;
-        let mut do_cancel = false;
-        let unit = self.eng.unit;
-        let u_scale = unit.factor();
-        let u_lbl = unit.suffix();
-        if let Some(m) = &mut self.modal {
-            let focus = std::mem::take(&mut m.focus_num);
-            let is_cv = matches!(m.kind, ModalKind::MoveCv { .. });
-            match &mut m.kind {
-                ModalKind::Move { axis, vec, value, .. } | ModalKind::MoveCv { axis, vec, value, .. } => {
-                    card_header_band(ui, theme, if is_cv { "Live 3D CV Drag (G)" } else { "Move Command (G)" }, Some((axis.label(), theme.accent)));
-                    ui.columns(4, |c| {
-                        for (i, ax) in [ModalAxis::Free, ModalAxis::X, ModalAxis::Y, ModalAxis::Z].into_iter().enumerate() {
-                            if toggle_button(&mut c[i], theme, ax.label(), *axis == ax, theme.accent).clicked() {
-                                *axis = ax;
-                            }
-                        }
-                    });
-                    let mut dv = *value;
-                    let resp = unit_drag(ui, &mut dv, 0.05, None, "Dist: ", unit, true);
-                    if focus { resp.request_focus(); }
-                    if resp.changed() {
-                        *value = dv;
-                        *vec = match *axis {
-                            ModalAxis::Y => DVec3::new(0.0, dv, 0.0),
-                            ModalAxis::Z => DVec3::new(0.0, 0.0, dv),
-                            _ => DVec3::new(dv, 0.0, 0.0),
-                        };
-                    }
-                    theme.metric_frame().show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Δ ({:.2}, {:.2}, {:.2}) {u_lbl}",
-                                vec.x * u_scale,
-                                vec.y * u_scale,
-                                vec.z * u_scale
-                            ))
-                            .monospace(),
-                        );
-                    });
-                }
-                ModalKind::Rotate { axis, deg, .. } => {
-                    card_header_band(ui, theme, "Rotate Command (R)", Some((axis.label(), theme.accent)));
-                    ui.columns(3, |c| {
-                        for (i, ax) in [ModalAxis::X, ModalAxis::Y, ModalAxis::Z].into_iter().enumerate() {
-                            if toggle_button(&mut c[i], theme, ax.label(), *axis == ax, theme.accent).clicked() {
-                                *axis = ax;
-                            }
-                        }
-                    });
-                    let resp = ui.add(egui::DragValue::new(deg).speed(1.0).suffix("°"));
-                    if focus { resp.request_focus(); }
-                    ui.columns(3, |c| {
-                        if c[0].button("-90°").clicked() { *deg = -90.0; }
-                        if c[1].button("+45°").clicked() { *deg = 45.0; }
-                        if c[2].button("+90°").clicked() { *deg = 90.0; }
-                    });
-                }
-                ModalKind::Scale { axis, factor, .. } => {
-                    card_header_band(ui, theme, "Scale Command (S)", Some((axis.label(), theme.accent)));
-                    ui.columns(4, |c| {
-                        for (i, ax) in [ModalAxis::Xyz, ModalAxis::X, ModalAxis::Y, ModalAxis::Z].into_iter().enumerate() {
-                            if toggle_button(&mut c[i], theme, ax.label(), *axis == ax, theme.accent).clicked() {
-                                *axis = ax;
-                            }
-                        }
-                    });
-                    let resp = ui.add(egui::DragValue::new(factor).speed(0.02).range(0.05..=20.0).suffix("×"));
-                    if focus { resp.request_focus(); }
-                }
-                ModalKind::Bevel { edges, value, end_value, segments, .. } => {
-                    let is_fil = *value >= 0.0;
-                    let is_var = is_fil && end_value.is_some();
-                    card_header_band(
-                        ui,
-                        theme,
-                        if is_var {
-                            "Variable-Radius Fillet (B+)"
-                        } else if is_fil {
-                            "Rolling-Ball Fillet (B+)"
-                        } else {
-                            "Bevel Chamfer (B−)"
-                        },
-                        Some((&format!("{} edge(s)", edges.len()), GOLD)),
-                    );
-                    let resp = unit_drag(
-                        ui,
-                        value,
-                        0.01,
-                        Some(-1.5..=1.5),
-                        if is_var {
-                            "R0 = "
-                        } else if is_fil {
-                            "R = "
-                        } else {
-                            "d = "
-                        },
-                        unit,
-                        true,
-                    );
-                    if focus { resp.request_focus(); }
-                    if is_fil {
-                        let mut var_on = end_value.is_some();
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut var_on, "Variable Radius (R0 → R1)").changed() {
-                                *end_value = if var_on {
-                                    Some((*value * 1.8).clamp(0.05, 1.5))
-                                } else {
-                                    None
-                                };
-                            }
-                        });
-                        if let Some(r1) = end_value {
-                            ui.horizontal(|ui| {
-                                unit_drag(ui, r1, 0.01, Some(0.02..=1.5), "R1 = ", unit, true);
-                                if ui.small_button("⇄").on_hover_text("Swap R0 ↔ R1").clicked() {
-                                    let tmp = *value;
-                                    *value = *r1;
-                                    *r1 = tmp.max(0.02);
-                                }
-                            });
-                        }
-                    }
-                    ui.add(egui::Slider::new(segments, 8..=24).step_by(2.0).text("Arc Segs (D)"));
-                    ui.columns(2, |c| {
-                        if toggle_button(&mut c[0], theme, "Fillet (+)", is_fil, theme.accent).clicked() {
-                            *value = value.abs().max(0.20);
-                        }
-                        if toggle_button(&mut c[1], theme, "Chamfer (−)", !is_fil, GOLD).clicked() {
-                            *value = -(value.abs().max(0.20));
-                            *end_value = None;
-                        }
-                    });
-                }
-                ModalKind::PushPull { face_index, value, .. } => {
-                    card_header_band(ui, theme, &format!("Push / Pull Face #{face_index} (E)"), Some(("Direct", ORANGE)));
-                    let resp = unit_drag(ui, value, 0.05, None, "Offset: ", unit, true);
-                    if focus { resp.request_focus(); }
-                }
-                ModalKind::Shell { face_indices, thickness, .. } => {
-                    let hdr = if face_indices.len() > 1 {
-                        format!("Shell Hollow ({} Open Faces) (O)", face_indices.len())
-                    } else {
-                        format!("Shell Hollow Face #{} (O)", face_indices.first().copied().unwrap_or(0))
-                    };
-                    card_header_band(ui, theme, &hdr, Some(("TNP", ORANGE)));
-                    let resp = unit_drag(ui, thickness, 0.02, Some(0.05..=2.0), "Wall: ", unit, true);
-                    if focus { resp.request_focus(); }
-                }
-                ModalKind::Draft { face_index, pull_axis, angle_deg, .. } => {
-                    card_header_band(ui, theme, &format!("Mold Draft Face #{face_index}"), Some((pull_axis.label(), GOLD)));
-                    ui.columns(3, |c| {
-                        for (i, ax) in [ModalAxis::X, ModalAxis::Y, ModalAxis::Z].into_iter().enumerate() {
-                            if toggle_button(&mut c[i], theme, ax.label(), *pull_axis == ax, GOLD).clicked() {
-                                *pull_axis = ax;
-                            }
-                        }
-                    });
-                    let resp = ui.add(egui::DragValue::new(angle_deg).speed(0.5).range(-35.0..=35.0).suffix("°"));
-                    if focus { resp.request_focus(); }
-                    ui.columns(4, |c| {
-                        for (i, a) in [-5.0_f64, 2.0, 5.0, 10.0].into_iter().enumerate() {
-                            if c[i].button(format!("{a:+.0}°")).clicked() {
-                                *angle_deg = a;
-                            }
-                        }
-                    });
-                }
-                ModalKind::ExtrudeCurve { depth, draft_deg, .. } => {
-                    card_header_band(ui, theme, "Extrude Closed Curve (E)", Some(("B-Rep", TEAL)));
-                    let resp = unit_drag(ui, depth, 0.05, Some(0.1..=20.0), "Depth: ", unit, true);
-                    if focus { resp.request_focus(); }
-                    ui.add(egui::Slider::new(draft_deg, 0.0..=15.0).text("Draft°"));
-                }
-                ModalKind::Pipe { radius, .. } => {
-                    card_header_band(ui, theme, "NURBS Pipe Along Curve (P)", Some(("Bishop RMF", TEAL)));
-                    let resp = unit_drag(ui, radius, 0.02, Some(0.05..=3.0), "Radius: ", unit, true);
-                    if focus { resp.request_focus(); }
-                }
-                ModalKind::OffsetCurve { distance, .. } => {
-                    card_header_band(ui, theme, "Offset 3D Curve (O)", Some(("NURBS", TEAL)));
-                    let resp = unit_drag(ui, distance, 0.02, Some(-6.0..=6.0), "Offset: ", unit, true);
-                    if focus { resp.request_focus(); }
-                }
-            }
-            hairline(ui, theme);
-            ui.columns(2, |c| {
-                if accent_button(&mut c[0], "OK (RMB / Enter)", GREEN, StudioTheme::contrast_ink(GREEN)).clicked() {
-                    do_confirm = true;
-                }
-                if accent_button(&mut c[1], "Cancel (Esc)", Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 36), RED).clicked() {
-                    do_cancel = true;
-                }
-            });
-        }
-        if do_confirm { self.confirm_modal(); }
-        if do_cancel { self.cancel_modal(false); }
-    }
-
     fn show_measure_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
         let u = self.eng.unit;
         let us = u.factor();
@@ -3523,7 +3339,8 @@ impl StudioApp {
     }
 
     fn show_create_tool_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, tool: CreateTool) {
-        if self.show_surface_tool_panel(ui, theme, tool) {
+        if tool == CreateTool::Evaluate {
+            self.show_evaluate_panel(ui, theme);
             return;
         }
         if let Some(cp) = &self.cplane {
@@ -4032,7 +3849,7 @@ impl StudioApp {
                     ));
                 }
             }
-            // Shown by `show_surface_tool_panel`.
+            // These have their own dialog or panel.
             CreateTool::SurfaceFillet | CreateTool::FreeformBlend | CreateTool::TubeOffset
             | CreateTool::CornerBlend | CreateTool::FillSurface | CreateTool::Evaluate => return,
         }

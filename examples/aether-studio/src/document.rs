@@ -552,6 +552,8 @@ pub struct StudioDoc {
     pub features: Vec<ParametricFeature>,
     /// Optional rollback bar limit (`Some(k)` replays only `features[0..k]`).
     pub rollback_limit: Option<usize>,
+    /// Bodies and the features that made them.
+    makers: Vec<(u64, u64)>,
     next_id: u64,
     next_feature: u64,
     next_param_feat_id: u64,
@@ -591,6 +593,7 @@ impl StudioDoc {
             feature_seed_next_id: 1,
             features: Vec::new(),
             rollback_limit: None,
+            makers: Vec::new(),
             next_id: 1,
             next_feature: 10,
             next_param_feat_id: 1,
@@ -1222,6 +1225,7 @@ impl StudioDoc {
             match outcome {
                 Ok(Ok(())) => {
                     self.features[idx].status = FeatureStatus::Ok;
+                    self.note_maker(saved_next_id, self.features[idx].id);
                     ok_count += 1;
                 }
                 Ok(Err(err_msg)) => {
@@ -1581,6 +1585,29 @@ impl StudioDoc {
         f
     }
 
+    /// A document of its own with copies of `ids`, without history, that numbers new bodies alike.
+    pub(crate) fn with_only(&self, ids: &[u64]) -> Self {
+        Self {
+            bodies: self.bodies.iter().filter(|b| ids.contains(&b.id)).cloned().collect(),
+            custom_assets: Vec::new(),
+            feature_seed_bodies: Vec::new(),
+            feature_seed_next_id: self.feature_seed_next_id,
+            features: Vec::new(),
+            rollback_limit: None,
+            makers: Vec::new(),
+            next_id: self.next_id,
+            next_feature: self.next_feature,
+            next_param_feat_id: self.next_param_feat_id,
+            replaying: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            undo_ops: Vec::new(),
+            redo_ops: Vec::new(),
+            last_message: String::new(),
+            last_ms: 0.0,
+        }
+    }
+
     pub(crate) fn push_undo(&mut self) {
         if self.replaying {
             return;
@@ -1791,6 +1818,58 @@ impl StudioDoc {
 
     /// Executes a JSON direct-modeling command from the Aether Studio frontend and records
     /// it into the live Parametric Feature Tree with captured Persistent Topological Naming refs.
+    /// Remembers that `feature` made the bodies from `first_new` on.
+    fn note_maker(&mut self, first_new: u64, feature: u64) {
+        self.makers.retain(|(body, _)| *body < first_new);
+        let new = self.bodies.iter().map(|b| b.id).filter(|id| *id >= first_new);
+        self.makers.extend(new.map(|id| (id, feature)));
+    }
+
+    /// The features that made or changed a body, latest first.
+    pub fn features_of(&self, body: u64) -> Vec<&ParametricFeature> {
+        let made = self.makers.iter().find(|(b, _)| *b == body).map(|m| m.1);
+        let works_on = |f: &ParametricFeature| {
+            f.recipe.to_command_json().is_some_and(|j| {
+                target_ids_from_json(&j).contains(&body)
+                    || ["id", "curve_id", "target_id"].iter().any(|k| json_u64(&j, k, 0) == body)
+            })
+        };
+        self.features.iter().rev().filter(|f| Some(f.id) == made || works_on(f)).collect()
+    }
+
+    /// Gives a feature a new command and rebuilds everything after it.
+    pub fn change_feature(&mut self, id: u64, json: &str, formulas: &FormulaSheetState) -> Result<String, String> {
+        let idx = self.features.iter().position(|f| f.id == id).ok_or("This step is no longer in the history")?;
+        let broken = |doc: &Self| doc.features.iter().filter(|f| f.status.is_error()).count();
+        let before = broken(self);
+        let op = json_str(json, "op", "");
+        self.features[idx].recipe = FeatureRecipe::from_command_json(&op, json);
+        self.features[idx].op = op;
+        self.rebuild_features(formulas);
+        match &self.features[idx].status {
+            FeatureStatus::Error(e) => return Err(e.clone()),
+            FeatureStatus::RolledBack => return Err("This step is behind the rollback bar".into()),
+            _ => {}
+        }
+        let (later, lost) = (self.features.len() - idx - 1, broken(self).saturating_sub(before));
+        Ok(match (later, lost) {
+            (0, _) => format!("Updated step {}", idx + 1),
+            (_, 0) => format!("Updated step {} and {later} after it", idx + 1),
+            _ => format!("Updated step {}, but {lost} after it no longer work", idx + 1),
+        })
+    }
+
+    /// A copy that can do everything but undo.
+    pub(crate) fn without_history(&self) -> Self {
+        Self {
+            custom_assets: Vec::new(),
+            feature_seed_bodies: self.feature_seed_bodies.clone(),
+            features: self.features.clone(),
+            rollback_limit: self.rollback_limit,
+            ..self.with_only(&self.bodies.iter().map(|b| b.id).collect::<Vec<_>>())
+        }
+    }
+
     pub fn execute_command(&mut self, json: &str) -> Result<String, String> {
         let op = json_str(json, "op", "");
         let pre_capture = if !self.replaying
@@ -1803,12 +1882,15 @@ impl StudioDoc {
         } else {
             None
         };
+        let first_new = self.next_id;
         let msg = self.execute_command_inner(json)?;
         if !self.replaying && !matches!(op.as_str(), "undo" | "redo" | "preset") {
             let short_lbl: String = msg.chars().take(46).collect();
             self.stamp_last_op(&op, short_lbl.clone());
             if let Some((recipe, fr, er)) = pre_capture {
                 self.record_parametric_feature_with_refs(&op, short_lbl, recipe, fr, er);
+                let feature = self.next_param_feat_id - 1;
+                self.note_maker(first_new, feature);
             }
         }
         Ok(msg)
@@ -2939,7 +3021,12 @@ impl StudioDoc {
                     pivot_sum += (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
                     indices.push(idx);
                 }
-                let pivot = pivot_sum / (indices.len() as f64);
+                let middle = pivot_sum / (indices.len() as f64);
+                let pivot = DVec3::new(
+                    json_f64(json, "px", middle.x),
+                    json_f64(json, "py", middle.y),
+                    json_f64(json, "pz", middle.z),
+                );
                 self.push_undo();
                 for idx in indices {
                     rotate_body_kind(&mut self.bodies[idx].kind, pivot, axis, deg.to_radians());
@@ -2968,7 +3055,12 @@ impl StudioDoc {
                     pivot_sum += (self.bodies[idx].cache.aabb_min + self.bodies[idx].cache.aabb_max) * 0.5;
                     indices.push(idx);
                 }
-                let pivot = pivot_sum / (indices.len() as f64);
+                let middle = pivot_sum / (indices.len() as f64);
+                let pivot = DVec3::new(
+                    json_f64(json, "px", middle.x),
+                    json_f64(json, "py", middle.y),
+                    json_f64(json, "pz", middle.z),
+                );
                 self.push_undo();
                 for idx in indices {
                     scale_body_kind(&mut self.bodies[idx].kind, pivot, factor);
