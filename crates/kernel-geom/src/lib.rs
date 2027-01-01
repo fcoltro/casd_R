@@ -11,7 +11,9 @@ pub mod construct;
 pub mod curve_tools;
 pub mod features;
 pub mod nurbs;
+pub mod surface_tools;
 pub mod traits;
+pub mod trimmed_nurbs;
 
 pub use analytic::{Axis3, Cone, Cylinder, Plane, Sphere, Torus};
 pub use bezier::{BezierCurve, BezierSurface, CurveEnd, EdgeSide};
@@ -31,6 +33,15 @@ pub use features::{
     create_helical_thread_surface, eval_helix_point, loft_curves_g1_g2, sweep_variable_profile,
 };
 pub use nurbs::{NurbsCurve, NurbsSurface};
+pub use surface_tools::{
+    BoundaryContinuity, CrossBoundarySource, FlangeEdge, OffsetSurfaceResult, RebuildSurfaceResult,
+    SquareEdgeConstraint, SquareSurfaceResult, SurfaceExplicitControl, SurfaceExtendMode,
+    draft_surface, extend_surface, flange_surface, min_principal_radius, offset_surface_nurbs,
+    principal_curvatures, rebuild_surface, square_surface,
+};
 pub use traits::{
     CertifiedPatchBounds, CurveEval, GeomError, ParametricCurve, ParametricSurface, SurfaceEval,
+};
+pub use trimmed_nurbs::{
+    TrimConvertResult, TrimLoop2D, TrimmedNurbsSurface, trim_convert_four_sided,
 };

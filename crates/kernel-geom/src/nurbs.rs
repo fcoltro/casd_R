@@ -3,6 +3,7 @@ use kernel_math::{
     bspline_basis_derivs_stack, find_knot_span, rational_curve_derivs, rational_surface_derivs,
 };
 
+use crate::analytic::Axis3;
 use crate::bezier::{BezierCurve, BezierSurface};
 use crate::traits::{
     CertifiedPatchBounds, CurveEval, GeomError, ParametricCurve, ParametricSurface, SurfaceEval,
@@ -1281,16 +1282,32 @@ impl NurbsSurface {
         NurbsCurve::new(self.deg_u, self.knots_u.clone(), &pts, &wts)
     }
 
-    /// Finds the closest point on the NURBS surface to `target` via coarse grid seeding +
-    /// damped 2D Gauss-Newton refinement. Returns `(u, v, closest_point, distance)`.
+    /// Finds the closest point on the NURBS surface to `target` via adaptive grid seeding +
+    /// periodic seam-aware damped 2D Newton/Gauss-Newton refinement.
+    /// Returns `(u, v, closest_point, distance)`.
     pub fn closest_point(&self, target: DVec3) -> (f64, f64, DVec3, f64) {
         let (u0, u1) = self.domain_u();
         let (v0, v1) = self.domain_v();
-        let mut best_u = 0.5 * (u0 + u1);
-        let mut best_v = 0.5 * (v0 + v1);
+        let u_span = (u1 - u0).abs();
+        let v_span = (v1 - v0).abs();
+        let param_scale = u_span.hypot(v_span).max(1.0);
+        let geom_scale = self.bounding_box().diagonal_len().max(1.0);
+        let seam_tol2 = (1e-8 * geom_scale) * (1e-8 * geom_scale);
+
+        let u_mid = 0.5 * (u0 + u1);
+        let v_mid = 0.5 * (v0 + v1);
+        let closed_u = (self.evaluate(u0, v_mid).point - self.evaluate(u1, v_mid).point)
+            .length_squared()
+            <= seam_tol2;
+        let closed_v = (self.evaluate(u_mid, v0).point - self.evaluate(u_mid, v1).point)
+            .length_squared()
+            <= seam_tol2;
+
+        let nu_g = (self.nu * 2).clamp(16, 48);
+        let nv_g = (self.nv * 2).clamp(16, 48);
+        let mut best_u = u_mid;
+        let mut best_v = v_mid;
         let mut best_d2 = f64::INFINITY;
-        let nu_g = 12usize;
-        let nv_g = 12usize;
         for iu in 0..=nu_g {
             let u = u0 + (u1 - u0) * (iu as f64) / (nu_g as f64);
             for iv in 0..=nv_g {
@@ -1303,57 +1320,112 @@ impl NurbsSurface {
                 }
             }
         }
-        let mut u = best_u;
-        let mut v = best_v;
-        for _ in 0..24 {
-            let e = self.evaluate(u, v);
-            let r = e.point - target;
-            let a = e.du.dot(e.du) + r.dot(e.duu) + 1e-12;
-            let b = e.du.dot(e.dv) + r.dot(e.duv);
-            let c = e.dv.dot(e.dv) + r.dot(e.dvv) + 1e-12;
-            let (h00, h01, h11) = if a > 0.0 && c > 0.0 && a * c - b * b > 1e-16 {
-                (a, b, c)
+
+        let mut seeds = Vec::with_capacity(4);
+        seeds.push((best_u, best_v));
+        let du_step = u_span / (nu_g as f64);
+        let dv_step = v_span / (nv_g as f64);
+        let near_u_seam = closed_u && (best_u <= u0 + 1.5 * du_step || best_u >= u1 - 1.5 * du_step);
+        let near_v_seam = closed_v && (best_v <= v0 + 1.5 * dv_step || best_v >= v1 - 1.5 * dv_step);
+        if near_u_seam {
+            seeds.push((if best_u <= u_mid { u1 } else { u0 }, best_v));
+        }
+        if near_v_seam {
+            seeds.push((best_u, if best_v <= v_mid { v1 } else { v0 }));
+        }
+        if near_u_seam && near_v_seam {
+            seeds.push((
+                if best_u <= u_mid { u1 } else { u0 },
+                if best_v <= v_mid { v1 } else { v0 },
+            ));
+        }
+
+        let step_param = |val: f64, lo: f64, hi: f64, closed: bool| -> f64 {
+            if closed {
+                let span = hi - lo;
+                if span <= 0.0 {
+                    lo
+                } else {
+                    lo + (val - lo).rem_euclid(span)
+                }
             } else {
-                (e.du.dot(e.du) + 1e-12, e.du.dot(e.dv), e.dv.dot(e.dv) + 1e-12)
-            };
-            let det = h00 * h11 - h01 * h01;
-            if det.abs() < 1e-24 {
-                break;
+                val.clamp(lo, hi)
             }
-            let gu = -e.du.dot(r);
-            let gv = -e.dv.dot(r);
-            let du = ((h11 * gu - h01 * gv) / det).clamp(-0.2 * (u1 - u0), 0.2 * (u1 - u0));
-            let dv = ((-h01 * gu + h00 * gv) / det).clamp(-0.2 * (v1 - v0), 0.2 * (v1 - v0));
-            let nu_try = (u + du).clamp(u0, u1);
-            let nv_try = (v + dv).clamp(v0, v1);
-            let new_d2 = (self.evaluate(nu_try, nv_try).point - target).length_squared();
-            if new_d2 <= r.length_squared() + 1e-16 {
-                u = nu_try;
-                v = nv_try;
-            } else {
-                let mut alpha = 0.5;
-                let mut accepted = false;
-                for _ in 0..6 {
-                    let ut = (u + alpha * du).clamp(u0, u1);
-                    let vt = (v + alpha * dv).clamp(v0, v1);
-                    if (self.evaluate(ut, vt).point - target).length_squared() < r.length_squared() {
-                        u = ut;
-                        v = vt;
-                        accepted = true;
+        };
+
+        let mut final_u = best_u;
+        let mut final_v = best_v;
+        let mut final_pt = self.evaluate(best_u, best_v).point;
+        let mut final_d2 = best_d2;
+
+        for (seed_u, seed_v) in seeds {
+            let mut u = seed_u;
+            let mut v = seed_v;
+            for _ in 0..32 {
+                let e = self.evaluate(u, v);
+                let r = e.point - target;
+                let r_d2 = r.length_squared();
+                if r_d2 <= 1e-28 * geom_scale * geom_scale {
+                    break;
+                }
+                let a = e.du.dot(e.du) + r.dot(e.duu) + 1e-12;
+                let b = e.du.dot(e.dv) + r.dot(e.duv);
+                let c = e.dv.dot(e.dv) + r.dot(e.dvv) + 1e-12;
+                let (h00, h01, h11) = if a > 0.0 && c > 0.0 && a * c - b * b > 1e-16 {
+                    (a, b, c)
+                } else {
+                    (
+                        e.du.dot(e.du) + 1e-12,
+                        e.du.dot(e.dv),
+                        e.dv.dot(e.dv) + 1e-12,
+                    )
+                };
+                let det = h00 * h11 - h01 * h01;
+                if det.abs() < 1e-24 {
+                    break;
+                }
+                let gu = -e.du.dot(r);
+                let gv = -e.dv.dot(r);
+                let du = ((h11 * gu - h01 * gv) / det).clamp(-0.2 * u_span, 0.2 * u_span);
+                let dv = ((-h01 * gu + h00 * gv) / det).clamp(-0.2 * v_span, 0.2 * v_span);
+                let nu_try = step_param(u + du, u0, u1, closed_u);
+                let nv_try = step_param(v + dv, v0, v1, closed_v);
+                let new_d2 = (self.evaluate(nu_try, nv_try).point - target).length_squared();
+                if new_d2 <= r_d2 * (1.0 + 1e-12) {
+                    u = nu_try;
+                    v = nv_try;
+                } else {
+                    let mut alpha = 0.5;
+                    let mut accepted = false;
+                    for _ in 0..8 {
+                        let ut = step_param(u + alpha * du, u0, u1, closed_u);
+                        let vt = step_param(v + alpha * dv, v0, v1, closed_v);
+                        if (self.evaluate(ut, vt).point - target).length_squared() < r_d2 {
+                            u = ut;
+                            v = vt;
+                            accepted = true;
+                            break;
+                        }
+                        alpha *= 0.5;
+                    }
+                    if !accepted {
                         break;
                     }
-                    alpha *= 0.5;
                 }
-                if !accepted {
+                if du.hypot(dv) < 1e-13 * param_scale {
                     break;
                 }
             }
-            if du.hypot(dv) < 1e-12 {
-                break;
+            let pt = self.evaluate(u, v).point;
+            let d2 = (pt - target).length_squared();
+            if d2 < final_d2 {
+                final_d2 = d2;
+                final_u = u;
+                final_v = v;
+                final_pt = pt;
             }
         }
-        let pt = self.evaluate(u, v).point;
-        (u, v, pt, (pt - target).length())
+        (final_u, final_v, final_pt, final_d2.sqrt())
     }
 
     /// Extracts the exact NURBS sub-patch over `[u0, u1] × [v0, v1]` via lossless Boehm knot insertion.
@@ -1394,6 +1466,558 @@ impl NurbsSurface {
         }
         cur
     }
+
+    /// Exact degree-(1, 1) NURBS planar surface: `S(u, v) = origin + u * x_axis + v * y_axis`
+    /// over `u ∈ [u_range.0, u_range.1]`, `v ∈ [v_range.0, v_range.1]`.
+    pub fn plane(
+        origin: DVec3,
+        x_axis: DVec3,
+        y_axis: DVec3,
+        u_range: (f64, f64),
+        v_range: (f64, f64),
+    ) -> Result<Self, GeomError> {
+        let (u0, u1) = u_range;
+        let (v0, v1) = v_range;
+        if !(is_finite_vec3(origin) && is_finite_vec3(x_axis) && is_finite_vec3(y_axis)) {
+            return Err(GeomError::InvalidParameter(
+                "plane origin and axes must be finite",
+            ));
+        }
+        if x_axis.cross(y_axis).length_squared() <= 1e-24 {
+            return Err(GeomError::InvalidParameter(
+                "plane x_axis and y_axis must be linearly independent",
+            ));
+        }
+        if !(u0.is_finite() && u1.is_finite() && u1 > u0) {
+            return Err(GeomError::InvalidParameter(
+                "plane u_range must satisfy u0 < u1",
+            ));
+        }
+        if !(v0.is_finite() && v1.is_finite() && v1 > v0) {
+            return Err(GeomError::InvalidParameter(
+                "plane v_range must satisfy v0 < v1",
+            ));
+        }
+        let pts = [
+            origin + u0 * x_axis + v0 * y_axis,
+            origin + u0 * x_axis + v1 * y_axis,
+            origin + u1 * x_axis + v0 * y_axis,
+            origin + u1 * x_axis + v1 * y_axis,
+        ];
+        Self::new(
+            1,
+            1,
+            vec![u0, u0, u1, u1],
+            vec![v0, v0, v1, v1],
+            2,
+            2,
+            &pts,
+            &[1.0; 4],
+        )
+    }
+
+    /// Exact 4-span rational quadratic circular cylinder extruded along `+frame.z_axis`.
+    /// Parameter `u ∈ [0, 1]` sweeps `[0, 2π]` around `z_axis`; `v ∈ [0, 1]` runs from `z = 0` to `z = height`.
+    pub fn cylinder(frame: Axis3, radius: f64, height: f64) -> Result<Self, GeomError> {
+        if !is_finite_frame(&frame) {
+            return Err(GeomError::InvalidParameter("cylinder frame must be finite"));
+        }
+        if !(radius > 0.0 && radius.is_finite() && height > 0.0 && height.is_finite()) {
+            return Err(GeomError::InvalidParameter(
+                "cylinder radius and height must be positive",
+            ));
+        }
+        let mut pts = Vec::with_capacity(9 * 2);
+        let mut wts = Vec::with_capacity(9 * 2);
+        for &(cx, cy, wu) in &UNIT_CIRCLE_9 {
+            pts.push(frame.to_world_point(DVec3::new(radius * cx, radius * cy, 0.0)));
+            wts.push(wu);
+            pts.push(frame.to_world_point(DVec3::new(radius * cx, radius * cy, height)));
+            wts.push(wu);
+        }
+        Self::new(
+            2,
+            1,
+            UNIT_CIRCLE_KNOTS.to_vec(),
+            vec![0.0, 0.0, 1.0, 1.0],
+            9,
+            2,
+            &pts,
+            &wts,
+        )
+    }
+
+    /// Exact rational biquadratic sphere centered at `frame.origin` with exact radius `radius`.
+    /// Parameter `u ∈ [0, 1]` sweeps azimuth `[0, 2π]`; `v ∈ [0, 1]` runs from South Pole (`-R*z`) to North Pole (`+R*z`).
+    pub fn sphere(frame: Axis3, radius: f64) -> Result<Self, GeomError> {
+        const W: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        const MERIDIAN_5: [(f64, f64, f64); 5] = [
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, W),
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, W),
+            (0.0, 1.0, 1.0),
+        ];
+        const MERIDIAN_KNOTS: [f64; 8] = [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+
+        if !is_finite_frame(&frame) {
+            return Err(GeomError::InvalidParameter("sphere frame must be finite"));
+        }
+        if !(radius > 0.0 && radius.is_finite()) {
+            return Err(GeomError::InvalidParameter(
+                "sphere radius must be positive",
+            ));
+        }
+        let mut pts = Vec::with_capacity(9 * 5);
+        let mut wts = Vec::with_capacity(9 * 5);
+        for &(cx, cy, wu) in &UNIT_CIRCLE_9 {
+            for &(rf, zf, wv) in &MERIDIAN_5 {
+                let r = radius * rf;
+                pts.push(frame.to_world_point(DVec3::new(r * cx, r * cy, radius * zf)));
+                wts.push(wu * wv);
+            }
+        }
+        Self::new(
+            2,
+            2,
+            UNIT_CIRCLE_KNOTS.to_vec(),
+            MERIDIAN_KNOTS.to_vec(),
+            9,
+            5,
+            &pts,
+            &wts,
+        )
+    }
+
+    /// Exact rational quadratic-linear circular cone or frustum along `+frame.z_axis`.
+    /// Supports `r_bottom >= 0.0`, `r_top >= 0.0` (not both zero) and `height > 0.0`.
+    pub fn cone(
+        frame: Axis3,
+        r_bottom: f64,
+        r_top: f64,
+        height: f64,
+    ) -> Result<Self, GeomError> {
+        if !is_finite_frame(&frame) {
+            return Err(GeomError::InvalidParameter("cone frame must be finite"));
+        }
+        if !(r_bottom.is_finite()
+            && r_top.is_finite()
+            && height.is_finite()
+            && r_bottom >= 0.0
+            && r_top >= 0.0
+            && (r_bottom > 0.0 || r_top > 0.0)
+            && height > 0.0)
+        {
+            return Err(GeomError::InvalidParameter(
+                "cone requires r_bottom >= 0, r_top >= 0 (not both zero), and height > 0",
+            ));
+        }
+        let mut pts = Vec::with_capacity(9 * 2);
+        let mut wts = Vec::with_capacity(9 * 2);
+        for &(cx, cy, wu) in &UNIT_CIRCLE_9 {
+            pts.push(frame.to_world_point(DVec3::new(r_bottom * cx, r_bottom * cy, 0.0)));
+            wts.push(wu);
+            pts.push(frame.to_world_point(DVec3::new(r_top * cx, r_top * cy, height)));
+            wts.push(wu);
+        }
+        Self::new(
+            2,
+            1,
+            UNIT_CIRCLE_KNOTS.to_vec(),
+            vec![0.0, 0.0, 1.0, 1.0],
+            9,
+            2,
+            &pts,
+            &wts,
+        )
+    }
+
+    /// Exact 4×4-span rational biquadratic torus centered at `frame.origin` in `frame`'s XY plane.
+    /// Requires `major_radius > minor_radius > 0`.
+    pub fn torus(
+        frame: Axis3,
+        major_radius: f64,
+        minor_radius: f64,
+    ) -> Result<Self, GeomError> {
+        if !is_finite_frame(&frame) {
+            return Err(GeomError::InvalidParameter("torus frame must be finite"));
+        }
+        if !(major_radius.is_finite()
+            && minor_radius.is_finite()
+            && major_radius > 0.0
+            && minor_radius > 0.0
+            && minor_radius < major_radius)
+        {
+            return Err(GeomError::InvalidParameter(
+                "torus requires major_radius > minor_radius > 0",
+            ));
+        }
+        let mut pts = Vec::with_capacity(9 * 9);
+        let mut wts = Vec::with_capacity(9 * 9);
+        for &(cx_u, cy_u, wu) in &UNIT_CIRCLE_9 {
+            for &(cx_v, cy_v, wv) in &UNIT_CIRCLE_9 {
+                let rho = major_radius + minor_radius * cx_v;
+                let z = minor_radius * cy_v;
+                pts.push(frame.to_world_point(DVec3::new(rho * cx_u, rho * cy_u, z)));
+                wts.push(wu * wv);
+            }
+        }
+        Self::new(
+            2,
+            2,
+            UNIT_CIRCLE_KNOTS.to_vec(),
+            UNIT_CIRCLE_KNOTS.to_vec(),
+            9,
+            9,
+            &pts,
+            &wts,
+        )
+    }
+
+    /// Exact Piegl & Tiller (Algorithm A8.1) rational NURBS surface of revolution obtained by
+    /// revolving `profile` around `(axis_origin, axis_dir)` through `sweep_angle ∈ [-2π, 2π] \ {0}`.
+    ///
+    /// Parameter `u ∈ [0, 1]` follows the revolution angle (degree 2, 1..=4 rational quadratic spans);
+    /// parameter `v` preserves `profile`'s exact degree, knot vector, and rational weights.
+    pub fn revolve(
+        profile: &NurbsCurve,
+        axis_origin: DVec3,
+        axis_dir: DVec3,
+        sweep_angle: f64,
+    ) -> Result<Self, GeomError> {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+
+        if !(is_finite_vec3(axis_origin) && is_finite_vec3(axis_dir)) {
+            return Err(GeomError::InvalidParameter(
+                "revolve axis origin and direction must be finite",
+            ));
+        }
+        if axis_dir.length_squared() <= 1e-24 {
+            return Err(GeomError::InvalidParameter(
+                "revolve axis_dir cannot be zero",
+            ));
+        }
+        if !(sweep_angle.is_finite()
+            && sweep_angle.abs() > 1e-12
+            && sweep_angle.abs() <= TAU + 1e-12)
+        {
+            return Err(GeomError::InvalidParameter(
+                "revolve sweep_angle must lie in (0, 2π] in magnitude",
+            ));
+        }
+
+        let z_axis = axis_dir.normalize();
+        let narcs = ((sweep_angle.abs() / FRAC_PI_2).ceil() as usize).clamp(1, 4);
+        let dtheta = sweep_angle / (narcs as f64);
+        let wm = (0.5 * dtheta).cos();
+        let nu = 2 * narcs + 1;
+        let nv = profile.control_points_hom().len();
+
+        let mut knots_u = Vec::with_capacity(nu + 3);
+        knots_u.extend_from_slice(&[0.0, 0.0, 0.0]);
+        for k in 1..narcs {
+            let u = (k as f64) / (narcs as f64);
+            knots_u.push(u);
+            knots_u.push(u);
+        }
+        knots_u.extend_from_slice(&[1.0, 1.0, 1.0]);
+
+        let is_full_turn = (sweep_angle.abs() - TAU).abs() <= 1e-12;
+        let mut arc_steps = Vec::with_capacity(nu);
+        for k in 0..narcs {
+            let ang0 = (k as f64) * dtheta;
+            let (s0, c0) = if k == 0 { (0.0, 1.0) } else { ang0.sin_cos() };
+            arc_steps.push((c0, s0, 1.0, 1.0));
+            let ang_m = (k as f64 + 0.5) * dtheta;
+            let (sm, cm) = ang_m.sin_cos();
+            arc_steps.push((cm, sm, 1.0 / wm, wm));
+        }
+        let (s_end, c_end) = if is_full_turn {
+            (0.0, 1.0)
+        } else {
+            sweep_angle.sin_cos()
+        };
+        arc_steps.push((c_end, s_end, 1.0, 1.0));
+
+        let mut pts = vec![DVec3::ZERO; nu * nv];
+        let mut wts = vec![1.0; nu * nv];
+        let mut max_r = 0.0_f64;
+
+        for (j, &h) in profile.control_points_hom().iter().enumerate() {
+            let wj = h.w;
+            let pj = h.truncate() / wj;
+            let rel = pj - axis_origin;
+            let oj = axis_origin + rel.dot(z_axis) * z_axis;
+            let radial = pj - oj;
+            let rj = radial.length();
+            max_r = max_r.max(rj);
+
+            if rj <= 1e-14 {
+                for (i, &(_, _, _, wu)) in arc_steps.iter().enumerate() {
+                    pts[i * nv + j] = oj;
+                    wts[i * nv + j] = wu * wj;
+                }
+            } else {
+                let xj = radial / rj;
+                let yj = z_axis.cross(xj);
+                for (i, &(c, s, scale, wu)) in arc_steps.iter().enumerate() {
+                    pts[i * nv + j] = oj + (rj * scale) * (c * xj + s * yj);
+                    wts[i * nv + j] = wu * wj;
+                }
+            }
+        }
+
+        if max_r <= 1e-12 {
+            return Err(GeomError::InvalidParameter(
+                "revolve profile lies entirely on the revolution axis",
+            ));
+        }
+
+        Self::new(
+            2,
+            profile.degree(),
+            knots_u,
+            profile.knots().to_vec(),
+            nu,
+            nv,
+            &pts,
+            &wts,
+        )
+    }
+
+    /// Exact affine knot reparameterization mapping `domain_u` onto `[u0, u1]` and `domain_v`
+    /// onto `[v0, v1]` without altering the 3D surface geometry.
+    pub fn reparameterize(
+        &self,
+        u0: f64,
+        u1: f64,
+        v0: f64,
+        v1: f64,
+    ) -> Result<Self, GeomError> {
+        if !(u0.is_finite() && u1.is_finite() && u1 > u0) {
+            return Err(GeomError::InvalidParameter(
+                "target u domain must satisfy u0 < u1",
+            ));
+        }
+        if !(v0.is_finite() && v1.is_finite() && v1 > v0) {
+            return Err(GeomError::InvalidParameter(
+                "target v domain must satisfy v0 < v1",
+            ));
+        }
+        let (au, bu) = self.domain_u();
+        let (av, bv) = self.domain_v();
+        let knots_u = remap_knots(&self.knots_u, au, bu, u0, u1);
+        let knots_v = remap_knots(&self.knots_v, av, bv, v0, v1);
+        Ok(Self {
+            deg_u: self.deg_u,
+            deg_v: self.deg_v,
+            knots_u,
+            knots_v,
+            nu: self.nu,
+            nv: self.nv,
+            ctrl_hom: self.ctrl_hom.clone(),
+        })
+    }
+
+    /// Exact lossless degree elevation by `+1` in the `u` direction for arbitrary multi-span
+    /// rational NURBS surfaces, reusing [`NurbsCurve::elevate_degree`] column-wise and unifying
+    /// knot vectors across all `v` columns.
+    pub fn elevate_u(&self) -> Result<Self, GeomError> {
+        let mut cols = Vec::with_capacity(self.nv);
+        let mut pts = Vec::with_capacity(self.nu);
+        let mut wts = Vec::with_capacity(self.nu);
+        for j in 0..self.nv {
+            pts.clear();
+            wts.clear();
+            for i in 0..self.nu {
+                let h = self.ctrl_hom[i * self.nv + j];
+                pts.push(h.truncate() / h.w);
+                wts.push(h.w);
+            }
+            let curve = NurbsCurve::new(self.deg_u, self.knots_u.clone(), &pts, &wts)?;
+            cols.push(curve.elevate_degree()?);
+        }
+        unify_curve_knots(&mut cols)?;
+
+        let new_deg_u = self.deg_u + 1;
+        let new_nu = cols[0].control_points_hom().len();
+        let new_knots_u = cols[0].knots().to_vec();
+        let mut new_ctrl = vec![DVec4::ZERO; new_nu * self.nv];
+        for (j, col) in cols.iter().enumerate() {
+            for (i, &h) in col.control_points_hom().iter().enumerate() {
+                new_ctrl[i * self.nv + j] = h;
+            }
+        }
+        Ok(Self {
+            deg_u: new_deg_u,
+            deg_v: self.deg_v,
+            knots_u: new_knots_u,
+            knots_v: self.knots_v.clone(),
+            nu: new_nu,
+            nv: self.nv,
+            ctrl_hom: new_ctrl,
+        })
+    }
+
+    /// Exact lossless degree elevation by `+1` in the `v` direction for arbitrary multi-span
+    /// rational NURBS surfaces, reusing [`NurbsCurve::elevate_degree`] row-wise and unifying
+    /// knot vectors across all `u` rows.
+    pub fn elevate_v(&self) -> Result<Self, GeomError> {
+        let mut rows = Vec::with_capacity(self.nu);
+        let mut pts = Vec::with_capacity(self.nv);
+        let mut wts = Vec::with_capacity(self.nv);
+        for i in 0..self.nu {
+            pts.clear();
+            wts.clear();
+            for j in 0..self.nv {
+                let h = self.ctrl_hom[i * self.nv + j];
+                pts.push(h.truncate() / h.w);
+                wts.push(h.w);
+            }
+            let curve = NurbsCurve::new(self.deg_v, self.knots_v.clone(), &pts, &wts)?;
+            rows.push(curve.elevate_degree()?);
+        }
+        unify_curve_knots(&mut rows)?;
+
+        let new_deg_v = self.deg_v + 1;
+        let new_nv = rows[0].control_points_hom().len();
+        let new_knots_v = rows[0].knots().to_vec();
+        let mut new_ctrl = vec![DVec4::ZERO; self.nu * new_nv];
+        for (i, row) in rows.iter().enumerate() {
+            for (j, &h) in row.control_points_hom().iter().enumerate() {
+                new_ctrl[i * new_nv + j] = h;
+            }
+        }
+        Ok(Self {
+            deg_u: self.deg_u,
+            deg_v: new_deg_v,
+            knots_u: self.knots_u.clone(),
+            knots_v: new_knots_v,
+            nu: self.nu,
+            nv: new_nv,
+            ctrl_hom: new_ctrl,
+        })
+    }
+}
+
+const CIRCLE_WEIGHT: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+/// Exact 4-span rational quadratic unit circle `(x, y, weight)` control points in XY.
+const UNIT_CIRCLE_9: [(f64, f64, f64); 9] = [
+    (1.0, 0.0, 1.0),
+    (1.0, 1.0, CIRCLE_WEIGHT),
+    (0.0, 1.0, 1.0),
+    (-1.0, 1.0, CIRCLE_WEIGHT),
+    (-1.0, 0.0, 1.0),
+    (-1.0, -1.0, CIRCLE_WEIGHT),
+    (0.0, -1.0, 1.0),
+    (1.0, -1.0, CIRCLE_WEIGHT),
+    (1.0, 0.0, 1.0),
+];
+
+/// Exact clamped knot vector for the 4-span rational quadratic full circle.
+const UNIT_CIRCLE_KNOTS: [f64; 12] = [
+    0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+];
+
+#[inline]
+fn is_finite_vec3(v: DVec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+#[inline]
+fn is_finite_frame(f: &Axis3) -> bool {
+    is_finite_vec3(f.origin)
+        && is_finite_vec3(f.x_axis)
+        && is_finite_vec3(f.y_axis)
+        && is_finite_vec3(f.z_axis)
+}
+
+fn remap_knots(knots: &[f64], old_lo: f64, old_hi: f64, new_lo: f64, new_hi: f64) -> Vec<f64> {
+    let span = (old_hi - old_lo).abs().max(1e-300);
+    let scale = (new_hi - new_lo) / span;
+    let end_tol = 1e-13 * span;
+    let mut out: Vec<f64> = knots
+        .iter()
+        .map(|&k| {
+            if (k - old_lo).abs() <= end_tol {
+                new_lo
+            } else if (k - old_hi).abs() <= end_tol {
+                new_hi
+            } else {
+                new_lo + (k - old_lo) * scale
+            }
+        })
+        .collect();
+    for i in 1..out.len() {
+        if out[i] < out[i - 1] {
+            out[i] = out[i - 1];
+        }
+    }
+    out
+}
+
+/// Ensures all curves in `curves` (same degree and domain) share an identical knot vector by
+/// inserting any missing interior knot multiplicities via lossless Boehm knot insertion.
+fn unify_curve_knots(curves: &mut [NurbsCurve]) -> Result<(), GeomError> {
+    if curves.len() <= 1 {
+        return Ok(());
+    }
+    let (d0, d1) = curves[0].domain();
+    let span = (d1 - d0).abs().max(1e-300);
+    let eq_tol = 1e-12 * span;
+    let knot_tol = 1e-11 * span;
+
+    let ref_knots = curves[0].knots();
+    let all_same = curves[1..].iter().all(|c| {
+        c.knots().len() == ref_knots.len()
+            && c.knots()
+                .iter()
+                .zip(ref_knots.iter())
+                .all(|(&a, &b)| (a - b).abs() <= eq_tol)
+    });
+    if all_same {
+        return Ok(());
+    }
+
+    let mut target: Vec<(f64, usize)> = Vec::new();
+    for c in curves.iter() {
+        let mut local: Vec<(f64, usize)> = Vec::new();
+        for &k in c.knots() {
+            if k <= d0 + eq_tol || k >= d1 - eq_tol {
+                continue;
+            }
+            if let Some(last) = local.last_mut()
+                && (last.0 - k).abs() <= knot_tol
+            {
+                last.1 += 1;
+            } else {
+                local.push((k, 1));
+            }
+        }
+        for (u, m) in local {
+            if let Some(entry) = target.iter_mut().find(|(tu, _)| (*tu - u).abs() <= knot_tol) {
+                entry.1 = entry.1.max(m);
+            } else {
+                target.push((u, m));
+            }
+        }
+    }
+    target.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    for c in curves.iter_mut() {
+        for &(u, mult) in &target {
+            let cur_mult = c
+                .knots()
+                .iter()
+                .filter(|&&kv| (kv - u).abs() <= knot_tol)
+                .count();
+            for _ in cur_mult..mult {
+                *c = c.insert_knot(u)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ParametricSurface for NurbsSurface {
@@ -1736,6 +2360,224 @@ mod tests {
             let t = k as f64 / 16.0;
             let p = off.evaluate(t).point;
             assert!((p.x.hypot(p.y) - 2.5).abs() < 1e-3, "r={}", p.x.hypot(p.y));
+        }
+    }
+
+    #[test]
+    fn nurbs_surface_exact_rational_primitives_plane_cylinder_sphere_cone_torus() {
+        let frame = Axis3::from_origin_z(
+            DVec3::new(1.5, -2.0, 3.0),
+            DVec3::new(1.0, 2.0, 3.0),
+        )
+        .unwrap();
+
+        // 1. Plane
+        let plane = NurbsSurface::plane(
+            frame.origin,
+            frame.x_axis,
+            frame.y_axis,
+            (-2.0, 5.0),
+            (1.0, 4.0),
+        )
+        .unwrap();
+        assert_eq!(plane.domain_u(), (-2.0, 5.0));
+        assert_eq!(plane.domain_v(), (1.0, 4.0));
+        for iu in 0..=6 {
+            let u = -2.0 + 7.0 * (iu as f64) / 6.0;
+            for iv in 0..=6 {
+                let v = 1.0 + 3.0 * (iv as f64) / 6.0;
+                let ev = plane.evaluate(u, v);
+                let expected = frame.origin + u * frame.x_axis + v * frame.y_axis;
+                assert!((ev.point - expected).length() < 1e-13);
+                assert!((ev.normal().unwrap() - frame.z_axis).length() < 1e-13);
+            }
+        }
+
+        // 2. Cylinder
+        let cyl = NurbsSurface::cylinder(frame, 2.5, 6.0).unwrap();
+        for iu in 0..=16 {
+            let u = (iu as f64) / 16.0;
+            for iv in 0..=8 {
+                let v = (iv as f64) / 8.0;
+                let ev = cyl.evaluate(u, v);
+                let rel = ev.point - frame.origin;
+                let lx = rel.dot(frame.x_axis);
+                let ly = rel.dot(frame.y_axis);
+                let lz = rel.dot(frame.z_axis);
+                assert!((lx.hypot(ly) - 2.5).abs() < 1e-12);
+                assert!((lz - 6.0 * v).abs() < 1e-12);
+                let expected_n = (lx * frame.x_axis + ly * frame.y_axis).normalize();
+                assert!((ev.normal().unwrap() - expected_n).length() < 1e-11);
+            }
+        }
+
+        // 3. Sphere (exact radius < 1e-12 everywhere!)
+        let sphere = NurbsSurface::sphere(frame, 4.25).unwrap();
+        for iu in 0..=16 {
+            let u = (iu as f64) / 16.0;
+            for iv in 0..=16 {
+                let v = (iv as f64) / 16.0;
+                let ev = sphere.evaluate(u, v);
+                let r = (ev.point - frame.origin).length();
+                assert!((r - 4.25).abs() < 1e-12, "sphere radius error at ({u},{v}): {r}");
+                if iv > 0 && iv < 16 {
+                    let expected_n = (ev.point - frame.origin).normalize();
+                    assert!((ev.normal().unwrap() - expected_n).length() < 1e-11);
+                }
+            }
+        }
+
+        // 4. Cone (frustum, bottom-apex, and top-apex)
+        let frustum = NurbsSurface::cone(frame, 3.0, 1.0, 4.0).unwrap();
+        let top_apex = NurbsSurface::cone(frame, 2.0, 0.0, 5.0).unwrap();
+        let bot_apex = NurbsSurface::cone(frame, 0.0, 2.5, 5.0).unwrap();
+        assert!(NurbsSurface::cone(frame, 0.0, 0.0, 5.0).is_err());
+        for iu in 0..=12 {
+            let u = (iu as f64) / 12.0;
+            for iv in 0..=8 {
+                let v = (iv as f64) / 8.0;
+                for (surf, rb, rt, h) in [
+                    (&frustum, 3.0, 1.0, 4.0),
+                    (&top_apex, 2.0, 0.0, 5.0),
+                    (&bot_apex, 0.0, 2.5, 5.0),
+                ] {
+                    let p = surf.evaluate(u, v).point - frame.origin;
+                    let r_actual = p.dot(frame.x_axis).hypot(p.dot(frame.y_axis));
+                    let r_exp = (1.0 - v) * rb + v * rt;
+                    assert!((r_actual - r_exp).abs() < 1e-12);
+                    assert!((p.dot(frame.z_axis) - v * h).abs() < 1e-12);
+                }
+            }
+        }
+
+        // 5. Torus
+        let big_r = 5.0;
+        let small_r = 1.5;
+        let torus = NurbsSurface::torus(frame, big_r, small_r).unwrap();
+        assert!(NurbsSurface::torus(frame, 2.0, 2.0).is_err());
+        for iu in 0..=16 {
+            let u = (iu as f64) / 16.0;
+            for iv in 0..=16 {
+                let v = (iv as f64) / 16.0;
+                let ev = torus.evaluate(u, v);
+                let rel = ev.point - frame.origin;
+                let lx = rel.dot(frame.x_axis);
+                let ly = rel.dot(frame.y_axis);
+                let lz = rel.dot(frame.z_axis);
+                let tube_r = (lx.hypot(ly) - big_r).hypot(lz);
+                assert!((tube_r - small_r).abs() < 1e-12, "torus tube radius mismatch: {tube_r}");
+            }
+        }
+    }
+
+    #[test]
+    fn nurbs_surface_revolve_reparameterize_and_degree_elevation() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+        // 1. Revolve a rational circular arc meridian by 2π -> exact sphere radius < 1e-12
+        let meridian_frame = Axis3 {
+            origin: DVec3::new(0.0, 0.0, 2.0),
+            x_axis: DVec3::X,
+            y_axis: DVec3::Z,
+            z_axis: -DVec3::Y,
+        };
+        let meridian = NurbsCurve::arc(meridian_frame, 3.0, -FRAC_PI_2, PI).unwrap();
+        let rev_sphere =
+            NurbsSurface::revolve(&meridian, DVec3::new(0.0, 0.0, 2.0), DVec3::Z, TAU).unwrap();
+        for iu in 0..=12 {
+            let u = (iu as f64) / 12.0;
+            for iv in 0..=12 {
+                let v = (iv as f64) / 12.0;
+                let p = rev_sphere.evaluate(u, v).point;
+                assert!(((p - DVec3::new(0.0, 0.0, 2.0)).length() - 3.0).abs() < 1e-12);
+            }
+        }
+
+        // 2. Partial negative revolution of a skew 3D cubic profile
+        let skew = NurbsCurve::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            &[
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(2.5, 0.5, 1.0),
+                DVec3::new(1.5, -0.4, 2.0),
+                DVec3::new(3.0, 0.2, 3.0),
+            ],
+            &[1.0, 1.2, 0.8, 1.0],
+        )
+        .unwrap();
+        let partial = NurbsSurface::revolve(&skew, DVec3::ZERO, DVec3::Z, -PI).unwrap();
+        for iv in 0..=10 {
+            let v = (iv as f64) / 10.0;
+            let p_prof = skew.evaluate(v).point;
+            // u = 0 matches profile identically; u = 1 rotates by -π around Z
+            assert!((partial.evaluate(0.0, v).point - p_prof).length() < 1e-12);
+            let p_end = partial.evaluate(1.0, v).point;
+            let expected_end = DVec3::new(-p_prof.x, -p_prof.y, p_prof.z);
+            assert!((p_end - expected_end).length() < 1e-12);
+            // Constant radial distance and Z at u = 0.5 (-π/2 rotation)
+            let p_mid = partial.evaluate(0.5, v).point;
+            let expected_mid = DVec3::new(p_prof.y, -p_prof.x, p_prof.z);
+            assert!((p_mid - expected_mid).length() < 1e-12);
+        }
+
+        // 3. Reparameterize preserves exact geometry on arbitrary domains
+        let rep = rev_sphere.reparameterize(-2.0, 6.0, 10.0, 20.0).unwrap();
+        assert_eq!(rep.domain_u(), (-2.0, 6.0));
+        assert_eq!(rep.domain_v(), (10.0, 20.0));
+        for iu in 0..=8 {
+            let s = (iu as f64) / 8.0;
+            for iv in 0..=8 {
+                let t = (iv as f64) / 8.0;
+                let p0 = rev_sphere.evaluate(s, t).point;
+                let p1 = rep.evaluate(-2.0 + 8.0 * s, 10.0 + 10.0 * t).point;
+                assert!((p0 - p1).length() < 1e-12);
+            }
+        }
+
+        // 4. Exact lossless degree elevation in U and V on multi-span rational sphere & torus
+        let torus = NurbsSurface::torus(Axis3::world(DVec3::ZERO), 4.0, 1.2).unwrap();
+        let elev_u = torus.elevate_u().unwrap();
+        let elev_uv = elev_u.elevate_v().unwrap();
+        assert_eq!(elev_u.deg_u(), 3);
+        assert_eq!(elev_u.deg_v(), 2);
+        assert_eq!(elev_uv.deg_u(), 3);
+        assert_eq!(elev_uv.deg_v(), 3);
+        for iu in 0..=12 {
+            let u = (iu as f64) / 12.0;
+            for iv in 0..=12 {
+                let v = (iv as f64) / 12.0;
+                let e0 = torus.evaluate(u, v);
+                let e1 = elev_uv.evaluate(u, v);
+                assert!((e0.point - e1.point).length() < 1e-11);
+                assert!((e0.du - e1.du).length() < 1e-9);
+                assert!((e0.dv - e1.dv).length() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn nurbs_surface_closest_point_across_closed_seams() {
+        let cyl = NurbsSurface::cylinder(Axis3::world(DVec3::ZERO), 2.5, 6.0).unwrap();
+        for &u in &[0.0, 0.005, 0.25, 0.5, 0.75, 0.9625, 0.995, 1.0] {
+            let p = cyl.evaluate(u, 0.5).point;
+            let (_, _, cp, dist) = cyl.closest_point(p);
+            assert!(
+                dist < 1e-12 && (cp - p).length() < 1e-12,
+                "cylinder closest_point missed seam at u={u}: dist={dist:e}"
+            );
+        }
+
+        let torus = NurbsSurface::torus(Axis3::world(DVec3::ZERO), 4.0, 1.2).unwrap();
+        for &u in &[0.005, 0.9625, 0.995] {
+            for &v in &[0.005, 0.9625, 0.995] {
+                let p = torus.evaluate(u, v).point;
+                let (_, _, cp, dist) = torus.closest_point(p);
+                assert!(
+                    dist < 1e-11 && (cp - p).length() < 1e-11,
+                    "torus closest_point missed seam at ({u},{v}): dist={dist:e}"
+                );
+            }
         }
     }
 }
