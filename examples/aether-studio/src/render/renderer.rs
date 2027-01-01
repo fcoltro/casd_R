@@ -1,52 +1,41 @@
 //! The renderer: what the graphics card gets, and the order of drawing.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use eframe::egui_wgpu::wgpu;
-use kernel_math::DVec3;
 
-use crate::render::exact::{ExactSurfaces, Lens, MAX_LEVEL};
-use crate::render::pack::{
-    floats, make_dyn_ub, pack_line_uniform, pack_segments, pack_surface_uniform, push_f32,
-    push_mat4, push_seg,
-};
-use crate::render::shaders::{
-    WGSL_BACKDROP, WGSL_BLIT, WGSL_COLOR_MESH, WGSL_FLOOR, WGSL_POINT, WGSL_SURFACE,
-    WGSL_THICK_LINE,
-};
+use crate::render::exact::ExactSurfaces;
+use crate::render::pack::{floats, pack_segments};
+use crate::render::pipelines::create_buffer_with_data;
 use crate::render::uploads::{BodyUpload, PREVIEW_ID, ViewportFrame};
-use crate::render::{exact, shaders};
-use crate::view::matrix::{MAT4_IDENTITY, Mat4};
 
-const MSAA_SAMPLES: u32 = 4;
+pub(crate) const MSAA_SAMPLES: u32 = 4;
 
 pub(crate) const UNIFORM_STRIDE: usize = 256;
 
-struct GpuBodyBuffers {
-    surf_vb: Option<wgpu::Buffer>,
-    surf_ib: Option<wgpu::Buffer>,
-    tri_count: u32,
-    edge_vb: Option<wgpu::Buffer>,
-    edge_count: u32,
-    tan_edge_vb: Option<wgpu::Buffer>,
-    tan_edge_count: u32,
-    wire_vb: Option<wgpu::Buffer>,
-    wire_count: u32,
-    cage_vb: Option<wgpu::Buffer>,
-    cage_count: u32,
-    comb_vb: Option<wgpu::Buffer>,
-    comb_count: u32,
-    cv_vb: Option<wgpu::Buffer>,
-    cv_count: u32,
-    exact: Option<GpuExact>,
+pub(crate) struct GpuBodyBuffers {
+    pub(crate) surf_vb: Option<wgpu::Buffer>,
+    pub(crate) surf_ib: Option<wgpu::Buffer>,
+    pub(crate) tri_count: u32,
+    pub(crate) edge_vb: Option<wgpu::Buffer>,
+    pub(crate) edge_count: u32,
+    pub(crate) tan_edge_vb: Option<wgpu::Buffer>,
+    pub(crate) tan_edge_count: u32,
+    pub(crate) wire_vb: Option<wgpu::Buffer>,
+    pub(crate) wire_count: u32,
+    pub(crate) cage_vb: Option<wgpu::Buffer>,
+    pub(crate) cage_count: u32,
+    pub(crate) comb_vb: Option<wgpu::Buffer>,
+    pub(crate) comb_count: u32,
+    pub(crate) cv_vb: Option<wgpu::Buffer>,
+    pub(crate) cv_count: u32,
+    pub(crate) exact: Option<GpuExact>,
 }
 
 impl GpuBodyBuffers {
     /// The part of the triangles that is drawn.
-    fn triangles(&self) -> std::ops::Range<u32> {
+    pub(crate) fn triangles(&self) -> std::ops::Range<u32> {
         self.exact
             .as_ref()
             .map_or(0..self.tri_count, |e| e.rest.clone())
@@ -54,35 +43,35 @@ impl GpuBodyBuffers {
 }
 
 /// The exact surfaces of a body on the graphics card.
-struct GpuExact {
-    surfaces: Arc<ExactSurfaces>,
+pub(crate) struct GpuExact {
+    pub(crate) surfaces: Arc<ExactSurfaces>,
     group: wgpu::BindGroup,
     /// The triangles that are still drawn.
     rest: std::ops::Range<u32>,
 }
 
 /// Cells drawn with the same grid.
-struct ExactDraw {
-    body: u64,
-    slot: u32,
-    is_blend: bool,
-    level: u32,
-    cells: std::ops::Range<u32>,
+pub(crate) struct ExactDraw {
+    pub(crate) body: u64,
+    pub(crate) slot: u32,
+    pub(crate) is_blend: bool,
+    pub(crate) level: u32,
+    pub(crate) cells: std::ops::Range<u32>,
 }
 
 /// What draws exact surfaces. Needs storage buffers, which some old graphics cards do not have.
-struct ExactPipelines {
-    opaque: wgpu::RenderPipeline,
-    blend: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
+pub(crate) struct ExactPipelines {
+    pub(crate) opaque: wgpu::RenderPipeline,
+    pub(crate) blend: wgpu::RenderPipeline,
+    pub(crate) layout: wgpu::BindGroupLayout,
     /// Triangles of the grid of each level.
-    grids: Vec<(wgpu::Buffer, u32)>,
-    instances: wgpu::Buffer,
-    cap_bytes: usize,
+    pub(crate) grids: Vec<(wgpu::Buffer, u32)>,
+    pub(crate) instances: wgpu::Buffer,
+    pub(crate) cap_bytes: usize,
 }
 
 impl ExactPipelines {
-    fn draw(
+    pub(crate) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         draw: &ExactDraw,
@@ -98,811 +87,69 @@ impl ExactPipelines {
     }
 }
 
-struct OffscreenTargets {
+pub(crate) struct OffscreenTargets {
     width: u32,
     height: u32,
-    msaa_color_view: wgpu::TextureView,
+    pub(crate) msaa_color_view: wgpu::TextureView,
     #[cfg_attr(not(test), expect(dead_code, reason = "tests read it back"))]
     resolved: wgpu::Texture,
-    resolved_view: wgpu::TextureView,
-    depth_view: wgpu::TextureView,
+    pub(crate) resolved_view: wgpu::TextureView,
+    pub(crate) depth_view: wgpu::TextureView,
     blit_bg: wgpu::BindGroup,
 }
 
 pub(crate) struct CadGpuRenderer {
     // Pipelines
-    backdrop_pipeline: wgpu::RenderPipeline,
-    floor_pipeline: wgpu::RenderPipeline,
-    surf_opaque_pipeline: wgpu::RenderPipeline,
-    surf_blend_pipeline: wgpu::RenderPipeline,
-    exact: Option<ExactPipelines>,
-    color_mesh_pipeline: wgpu::RenderPipeline,
-    line_depth_pipeline: wgpu::RenderPipeline,
-    line_overlay_pipeline: wgpu::RenderPipeline,
-    point_overlay_pipeline: wgpu::RenderPipeline,
-    blit_pipeline: wgpu::RenderPipeline,
+    pub(crate) backdrop_pipeline: wgpu::RenderPipeline,
+    pub(crate) floor_pipeline: wgpu::RenderPipeline,
+    pub(crate) surf_opaque_pipeline: wgpu::RenderPipeline,
+    pub(crate) surf_blend_pipeline: wgpu::RenderPipeline,
+    pub(crate) exact: Option<ExactPipelines>,
+    pub(crate) color_mesh_pipeline: wgpu::RenderPipeline,
+    pub(crate) line_depth_pipeline: wgpu::RenderPipeline,
+    pub(crate) line_overlay_pipeline: wgpu::RenderPipeline,
+    pub(crate) point_overlay_pipeline: wgpu::RenderPipeline,
+    pub(crate) blit_pipeline: wgpu::RenderPipeline,
     // Shared dynamic uniform layouts & growing staging buffers
-    backdrop_ub: wgpu::Buffer,
-    backdrop_bg: wgpu::BindGroup,
-    floor_ub: wgpu::Buffer,
-    floor_bg: wgpu::BindGroup,
-    color_mesh_ub: wgpu::Buffer,
-    color_mesh_bg: wgpu::BindGroup,
-    surf_bgl: wgpu::BindGroupLayout,
-    line_bgl: wgpu::BindGroupLayout,
-    point_bgl: wgpu::BindGroupLayout,
-    blit_bgl: wgpu::BindGroupLayout,
-    blit_sampler: wgpu::Sampler,
-    surf_ub: wgpu::Buffer,
-    surf_bg: wgpu::BindGroup,
-    surf_cap_slots: usize,
-    line_ub: wgpu::Buffer,
-    line_bg: wgpu::BindGroup,
-    line_cap_slots: usize,
-    point_ub: wgpu::Buffer,
-    point_bg: wgpu::BindGroup,
-    point_cap_slots: usize,
+    pub(crate) backdrop_ub: wgpu::Buffer,
+    pub(crate) backdrop_bg: wgpu::BindGroup,
+    pub(crate) floor_ub: wgpu::Buffer,
+    pub(crate) floor_bg: wgpu::BindGroup,
+    pub(crate) color_mesh_ub: wgpu::Buffer,
+    pub(crate) color_mesh_bg: wgpu::BindGroup,
+    pub(crate) surf_bgl: wgpu::BindGroupLayout,
+    pub(crate) line_bgl: wgpu::BindGroupLayout,
+    pub(crate) point_bgl: wgpu::BindGroupLayout,
+    pub(crate) blit_bgl: wgpu::BindGroupLayout,
+    pub(crate) blit_sampler: wgpu::Sampler,
+    pub(crate) surf_ub: wgpu::Buffer,
+    pub(crate) surf_bg: wgpu::BindGroup,
+    pub(crate) surf_cap_slots: usize,
+    pub(crate) line_ub: wgpu::Buffer,
+    pub(crate) line_bg: wgpu::BindGroup,
+    pub(crate) line_cap_slots: usize,
+    pub(crate) point_ub: wgpu::Buffer,
+    pub(crate) point_bg: wgpu::BindGroup,
+    pub(crate) point_cap_slots: usize,
     // Static vertical Z axis
-    axis_z_vb: wgpu::Buffer,
+    pub(crate) axis_z_vb: wgpu::Buffer,
     // Dynamic per-frame color mesh, line & point vertex buffers
-    dyn_mesh_vb: wgpu::Buffer,
-    dyn_mesh_cap_bytes: usize,
-    dyn_line_vb: wgpu::Buffer,
-    dyn_line_cap_bytes: usize,
-    dyn_point_vb: wgpu::Buffer,
-    dyn_point_cap_bytes: usize,
+    pub(crate) dyn_mesh_vb: wgpu::Buffer,
+    pub(crate) dyn_mesh_cap_bytes: usize,
+    pub(crate) dyn_line_vb: wgpu::Buffer,
+    pub(crate) dyn_line_cap_bytes: usize,
+    pub(crate) dyn_point_vb: wgpu::Buffer,
+    pub(crate) dyn_point_cap_bytes: usize,
     // Cached scene body GPU buffers
-    uploaded_rev: u64,
+    pub(crate) uploaded_rev: u64,
     /// Number of the live preview in `bodies`, 0 for none.
-    uploaded_preview: u64,
-    bodies: HashMap<u64, GpuBodyBuffers>,
-    targets: Option<OffscreenTargets>,
+    pub(crate) uploaded_preview: u64,
+    pub(crate) bodies: HashMap<u64, GpuBodyBuffers>,
+    pub(crate) targets: Option<OffscreenTargets>,
 }
 
 impl CadGpuRenderer {
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        egui_target_format: wgpu::TextureFormat,
-    ) -> Self {
-        let color_fmt = wgpu::TextureFormat::Rgba8Unorm;
-        let depth_fmt = wgpu::TextureFormat::Depth32Float;
-
-        let shader_backdrop = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("aether_backdrop_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_BACKDROP)),
-        });
-        let shader_floor = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("aether_floor_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_FLOOR)),
-        });
-        let shader_surf = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("aether_surface_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_SURFACE)),
-        });
-        let shader_color_mesh = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("aether_color_mesh_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_COLOR_MESH)),
-        });
-        let shader_line = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("aether_thick_line_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_THICK_LINE)),
-        });
-        let shader_point = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("aether_point_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_POINT)),
-        });
-        let shader_blit = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("aether_blit_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WGSL_BLIT)),
-        });
-
-        let make_dyn_ub_bgl = |label: &str, min_size: u64| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(label),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: NonZeroU64::new(min_size),
-                    },
-                    count: None,
-                }],
-            })
-        };
-
-        let surf_bgl = make_dyn_ub_bgl("surf_bgl", 224);
-        let line_bgl = make_dyn_ub_bgl("line_bgl", 160);
-        let point_bgl = make_dyn_ub_bgl("point_bgl", 160);
-
-        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("blit_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
-        let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("blit_sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-
-        let msaa = wgpu::MultisampleState {
-            count: MSAA_SAMPLES,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        };
-
-        // 1. Backdrop radial vignette pipeline (theme-aware center/edge gradient uniform)
-        let backdrop_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("backdrop_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(32),
-                },
-                count: None,
-            }],
-        });
-        let backdrop_ub = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("backdrop_ub"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let backdrop_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("backdrop_bg"),
-            layout: &backdrop_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: backdrop_ub.as_entire_binding(),
-            }],
-        });
-        let backdrop_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("backdrop_pl"),
-            bind_group_layouts: &[Some(&backdrop_bgl)],
-            immediate_size: 0,
-        });
-        let backdrop_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("backdrop_pipe"),
-            layout: Some(&backdrop_pl),
-            vertex: wgpu::VertexState {
-                module: &shader_backdrop,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_fmt,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: msaa,
-            fragment: Some(wgpu::FragmentState {
-                module: &shader_backdrop,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_fmt,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // 1b. Procedural infinite anti-aliased multi-scale studio floor grid + soft contact shadow
-        let floor_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("floor_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(112),
-                },
-                count: None,
-            }],
-        });
-        let floor_ub = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("floor_ub"),
-            size: 112,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let floor_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("floor_bg"),
-            layout: &floor_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: floor_ub.as_entire_binding(),
-            }],
-        });
-        let floor_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("floor_pl"),
-            bind_group_layouts: &[Some(&floor_bgl)],
-            immediate_size: 0,
-        });
-        let floor_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("floor_pipe"),
-            layout: Some(&floor_pl),
-            vertex: wgpu::VertexState {
-                module: &shader_floor,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_fmt,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                // Behind what lies on it. Surfaces have a bias of their own, which is smaller.
-                bias: wgpu::DepthBiasState {
-                    constant: 16,
-                    slope_scale: 4.0,
-                    clamp: 0.0,
-                },
-            }),
-            multisample: msaa,
-            fragment: Some(wgpu::FragmentState {
-                module: &shader_floor,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_fmt,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // 2. CAD Surface pipelines (Opaque + Alpha-Blended X-Ray/Regions)
-        let surf_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("surf_pl"),
-            bind_group_layouts: &[Some(&surf_bgl)],
-            immediate_size: 0,
-        });
-        let surf_attrs = [
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 0,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 12,
-                shader_location: 1,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x2,
-                offset: 24,
-                shader_location: 2,
-            },
-        ];
-        let surf_vb_layout = wgpu::VertexBufferLayout {
-            array_stride: 32,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &surf_attrs,
-        };
-        let make_surf_pipe = |label: &str,
-                              blend: bool,
-                              layout: &wgpu::PipelineLayout,
-                              module: &wgpu::ShaderModule,
-                              (vertex, fragment): (&str, &str),
-                              buffer: &wgpu::VertexBufferLayout| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some(vertex),
-                    buffers: &[Some(buffer.clone())],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_fmt,
-                    depth_write_enabled: Some(!blend),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 1.5,
-                        clamp: 0.0,
-                    },
-                }),
-                multisample: msaa,
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(fragment),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_fmt,
-                        blend: if blend {
-                            Some(wgpu::BlendState::ALPHA_BLENDING)
-                        } else {
-                            None
-                        },
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let triangles = |label: &str, blend: bool| {
-            make_surf_pipe(
-                label,
-                blend,
-                &surf_pl,
-                &shader_surf,
-                ("vs_main", "fs_main"),
-                &surf_vb_layout,
-            )
-        };
-        let surf_opaque_pipeline = triangles("surf_opaque_pipe", false);
-        let surf_blend_pipeline = triangles("surf_blend_pipe", true);
-
-        // 2a. The same surfaces without triangles in between, where the graphics card can do it.
-        let exact = (device.limits().max_storage_buffers_per_shader_stage >= 3).then(|| {
-            let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("aether_exact_wgsl"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(
-                    [WGSL_SURFACE, shaders::WGSL_EXACT].concat(),
-                )),
-            });
-            let entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            };
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("exact_bgl"),
-                entries: &[entry(0), entry(1), entry(2)],
-            });
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("exact_pl"),
-                bind_group_layouts: &[Some(&surf_bgl), Some(&layout)],
-                immediate_size: 0,
-            });
-            let attributes = [0, 1, 2].map(|k| wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Uint32,
-                offset: u64::from(k) * 4,
-                shader_location: k,
-            });
-            let buffer = wgpu::VertexBufferLayout {
-                array_stride: 12,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &attributes,
-            };
-            let pipe = |label: &str, blend: bool| {
-                make_surf_pipe(
-                    label,
-                    blend,
-                    &pipeline_layout,
-                    &shader,
-                    ("vs_exact", "fs_exact"),
-                    &buffer,
-                )
-            };
-            let (opaque, blend) = (
-                pipe("exact_opaque_pipe", false),
-                pipe("exact_blend_pipe", true),
-            );
-            let grids = (0..=MAX_LEVEL)
-                .map(|level| {
-                    let indices = exact::grid_indices(level);
-                    let bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-                    let usage = wgpu::BufferUsages::INDEX;
-                    (
-                        create_buffer_with_data(device, queue, "exact_grid", usage, &bytes),
-                        indices.len() as u32,
-                    )
-                })
-                .collect();
-            let instances = create_buffer_with_data(
-                device,
-                queue,
-                "exact_cells",
-                wgpu::BufferUsages::VERTEX,
-                &[0; 12],
-            );
-            // A driver that cannot do it gets the triangles. The answer is there at once on desktops.
-            let mut error = std::pin::pin!(guard.pop());
-            match error
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-            {
-                std::task::Poll::Ready(None) => Some(ExactPipelines {
-                    opaque,
-                    blend,
-                    layout,
-                    grids,
-                    instances,
-                    cap_bytes: 12,
-                }),
-                error => {
-                    eprintln!("Surfaces are drawn with triangles: {error:?}");
-                    None
-                }
-            }
-        });
-        let exact = exact.flatten();
-
-        // 2b. Pipeline for triangles with their own colors
-        let color_mesh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("color_mesh_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(80),
-                },
-                count: None,
-            }],
-        });
-        let color_mesh_ub = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("color_mesh_ub"),
-            size: 80,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let color_mesh_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("color_mesh_bg"),
-            layout: &color_mesh_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: color_mesh_ub.as_entire_binding(),
-            }],
-        });
-        let color_mesh_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("color_mesh_pl"),
-            bind_group_layouts: &[Some(&color_mesh_bgl)],
-            immediate_size: 0,
-        });
-        let color_mesh_attrs = [
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 0,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 12,
-                shader_location: 1,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x4,
-                offset: 24,
-                shader_location: 2,
-            },
-        ];
-        let color_mesh_vb_layout = wgpu::VertexBufferLayout {
-            array_stride: 40,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &color_mesh_attrs,
-        };
-        let color_mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("color_mesh_pipe"),
-            layout: Some(&color_mesh_pl),
-            vertex: wgpu::VertexState {
-                module: &shader_color_mesh,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(color_mesh_vb_layout)],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_fmt,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: -2,
-                    slope_scale: -1.5,
-                    clamp: 0.0,
-                },
-            }),
-            multisample: msaa,
-            fragment: Some(wgpu::FragmentState {
-                module: &shader_color_mesh,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_fmt,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // 3. Screen-Space Anti-Aliased Variable-Width Line pipelines (Depth + Overlay)
-        let line_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("line_pl"),
-            bind_group_layouts: &[Some(&line_bgl)],
-            immediate_size: 0,
-        });
-        let line_attrs = [
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 0,
-                shader_location: 0,
-            },
-            wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x3,
-                offset: 12,
-                shader_location: 1,
-            },
-        ];
-        let line_vb_layout = wgpu::VertexBufferLayout {
-            array_stride: 24,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &line_attrs,
-        };
-        let make_line_pipe = |label: &str, depth_test: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&line_pl),
-                vertex: wgpu::VertexState {
-                    module: &shader_line,
-                    entry_point: Some("vs_main"),
-                    buffers: &[Some(line_vb_layout.clone())],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_fmt,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(if depth_test {
-                        wgpu::CompareFunction::LessEqual
-                    } else {
-                        wgpu::CompareFunction::Always
-                    }),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: msaa,
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader_line,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_fmt,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let line_depth_pipeline = make_line_pipe("line_depth_pipe", true);
-        let line_overlay_pipeline = make_line_pipe("line_overlay_pipe", false);
-
-        // 4. Anti-Aliased Circular Point Overlay pipeline (CV Handles)
-        let point_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("point_pl"),
-            bind_group_layouts: &[Some(&point_bgl)],
-            immediate_size: 0,
-        });
-        let pt_attrs = [wgpu::VertexAttribute {
-            format: wgpu::VertexFormat::Float32x3,
-            offset: 0,
-            shader_location: 0,
-        }];
-        let pt_vb_layout = wgpu::VertexBufferLayout {
-            array_stride: 12,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &pt_attrs,
-        };
-        let point_overlay_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("point_overlay_pipe"),
-                layout: Some(&point_pl),
-                vertex: wgpu::VertexState {
-                    module: &shader_point,
-                    entry_point: Some("vs_main"),
-                    buffers: &[Some(pt_vb_layout)],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_fmt,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: msaa,
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader_point,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_fmt,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-
-        // 5. Blit pipeline targeting egui's exact swapchain format
-        let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("blit_pl"),
-            bind_group_layouts: &[Some(&blit_bgl)],
-            immediate_size: 0,
-        });
-        let blit_fs = if egui_target_format.is_srgb() {
-            "fs_to_linear"
-        } else {
-            "fs_gamma_passthrough"
-        };
-        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("blit_pipe"),
-            layout: Some(&blit_pl),
-            vertex: wgpu::VertexState {
-                module: &shader_blit,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader_blit,
-                entry_point: Some(blit_fs),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: egui_target_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let (surf_ub, surf_bg) = make_dyn_ub(device, &surf_bgl, "surf_ub", 64, 224);
-        let (line_ub, line_bg) = make_dyn_ub(device, &line_bgl, "line_ub", 128, 160);
-        let (point_ub, point_bg) = make_dyn_ub(device, &point_bgl, "point_ub", 64, 160);
-
-        // Static vertical Z world axis (XY grid + red X / green Y axes are rendered procedurally by WGSL_FLOOR)
-        let axis_z_vb = create_buffer_with_data(
-            device,
-            queue,
-            "axis_z_vb",
-            wgpu::BufferUsages::VERTEX,
-            &pack_segments(&[[DVec3::ZERO, DVec3::new(0.0, 0.0, 5.0)]]),
-        );
-
-        let dyn_mesh_cap_bytes = 64 * 1024;
-        let dyn_mesh_vb = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("dyn_mesh_vb"),
-            size: dyn_mesh_cap_bytes as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dyn_line_cap_bytes = 64 * 1024;
-        let dyn_line_vb = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("dyn_line_vb"),
-            size: dyn_line_cap_bytes as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dyn_point_cap_bytes = 16 * 1024;
-        let dyn_point_vb = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("dyn_point_vb"),
-            size: dyn_point_cap_bytes as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        Self {
-            backdrop_pipeline,
-            floor_pipeline,
-            surf_opaque_pipeline,
-            surf_blend_pipeline,
-            exact,
-            color_mesh_pipeline,
-            line_depth_pipeline,
-            line_overlay_pipeline,
-            point_overlay_pipeline,
-            blit_pipeline,
-            backdrop_ub,
-            backdrop_bg,
-            floor_ub,
-            floor_bg,
-            color_mesh_ub,
-            color_mesh_bg,
-            surf_bgl,
-            line_bgl,
-            point_bgl,
-            blit_bgl,
-            blit_sampler,
-            surf_ub,
-            surf_bg,
-            surf_cap_slots: 64,
-            line_ub,
-            line_bg,
-            line_cap_slots: 128,
-            point_ub,
-            point_bg,
-            point_cap_slots: 64,
-            axis_z_vb,
-            dyn_mesh_vb,
-            dyn_mesh_cap_bytes,
-            dyn_line_vb,
-            dyn_line_cap_bytes,
-            dyn_point_vb,
-            dyn_point_cap_bytes,
-            uploaded_rev: 0,
-            uploaded_preview: 0,
-            bodies: HashMap::new(),
-            targets: None,
-        }
-    }
-
-    fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+    pub(crate) fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         if self
             .targets
             .as_ref()
@@ -975,7 +222,12 @@ impl CadGpuRenderer {
         });
     }
 
-    fn sync_uploads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &ViewportFrame) {
+    pub(crate) fn sync_uploads(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &ViewportFrame,
+    ) {
         if frame.doc_rev != self.uploaded_rev
             && let Some(uploads) = &frame.uploads
         {
@@ -1083,563 +335,6 @@ impl CadGpuRenderer {
         }
     }
 
-    pub(crate) fn render_offscreen(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        width: u32,
-        height: u32,
-        frame: &ViewportFrame,
-    ) {
-        self.ensure_targets(device, width, height);
-        self.sync_uploads(device, queue, frame);
-
-        let vp_size = [width as f32, height as f32];
-
-        // 1. Pack all uniform slots for this frame
-        let mut surf_u_bytes: Vec<u8> = Vec::new();
-        let mut surf_draws: Vec<(u64, u32, bool)> = Vec::new(); // (body_id, slot, is_blend)
-        let mut exact_draws: Vec<ExactDraw> = Vec::new();
-        let mut instances: Vec<u8> = Vec::new();
-        let eff_mode = if frame.rep_mode { 0 } else { frame.shader_mode };
-
-        for b in &frame.bodies {
-            let Some(gb) = self.bodies.get(&b.id) else {
-                continue;
-            };
-            if gb.tri_count == 0 {
-                continue;
-            }
-            let slot = (surf_u_bytes.len() / UNIFORM_STRIDE) as u32;
-            let is_blend = frame.xray || b.is_curve || b.alpha < 0.99;
-            let alpha = if b.is_curve {
-                b.alpha
-            } else if frame.xray {
-                0.40
-            } else {
-                b.alpha.clamp(0.08, 1.0)
-            };
-            pack_surface_uniform(
-                &mut surf_u_bytes,
-                &frame.vp,
-                &b.model,
-                frame.eye,
-                b.color,
-                frame.mat_tint,
-                alpha,
-                eff_mode,
-                b.sel_state,
-                frame.clip_axis,
-                frame.clip_pos,
-                frame.clip_sign,
-                (frame.draft_min_deg * 10.0).round() as i32,
-                [
-                    frame.zebra_freq.clamp(2.0, 64.0),
-                    frame.zebra_angle_deg.to_radians(),
-                    frame.curv_gain.clamp(0.1, 10.0),
-                    frame.isophote_freq.clamp(2.0, 48.0),
-                ],
-                b.pbr_params,
-            );
-            surf_draws.push((b.id, slot, is_blend));
-            if let Some(exact) = &gb.exact {
-                let lens = Lens::new(&frame.vp, &b.model, height as f32);
-                let mut by_level = vec![Vec::new(); MAX_LEVEL as usize + 1];
-                for (k, cell) in exact.surfaces.shapes.iter().enumerate() {
-                    if let Some((level, sides)) = cell.levels(&lens) {
-                        by_level[level as usize].push([k as u32, level, sides]);
-                    }
-                }
-                for (level, cells) in by_level.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
-                    let first = (instances.len() / 12) as u32;
-                    instances.extend(cells.iter().flatten().flat_map(|w| w.to_le_bytes()));
-                    let cells = first..first + cells.len() as u32;
-                    exact_draws.push(ExactDraw {
-                        body: b.id,
-                        slot,
-                        is_blend,
-                        level: level as u32,
-                        cells,
-                    });
-                }
-            }
-        }
-        if let Some(pipes) = &mut self.exact
-            && !instances.is_empty()
-        {
-            if instances.len() > pipes.cap_bytes {
-                pipes.cap_bytes = instances.len().next_power_of_two().next_multiple_of(12);
-                pipes.instances = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("exact_cells"),
-                    size: pipes.cap_bytes as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-            }
-            queue.write_buffer(&pipes.instances, 0, &instances);
-        }
-
-        // Pack all line uniforms & dynamic line vertices
-        let mut line_u_bytes: Vec<u8> = Vec::new();
-        let mut dyn_line_bytes: Vec<u8> = Vec::new();
-
-        enum LineSource {
-            AxisZ,
-            BodyEdges(u64),
-            BodyTanEdges(u64),
-            BodyWire(u64),
-            BodyCage(u64),
-            BodyCombs(u64),
-            DynRange { start_inst: u32, count: u32 },
-        }
-        let mut line_draws_depth: Vec<(LineSource, u32)> = Vec::new();
-        let mut line_draws_overlay: Vec<(LineSource, u32)> = Vec::new();
-
-        let mut push_line_u = |model: &Mat4, color: [f32; 4], width_px: f32| -> u32 {
-            let slot = (line_u_bytes.len() / UNIFORM_STRIDE) as u32;
-            pack_line_uniform(
-                &mut line_u_bytes,
-                &frame.vp,
-                model,
-                color,
-                vp_size,
-                width_px,
-            );
-            slot
-        };
-
-        // Vertical world Z axis (XY multi-scale grid & X/Y axes rendered by procedural floor shader)
-        let s_az = push_line_u(&MAT4_IDENTITY, [0.26, 0.60, 0.98, 0.72], 1.6);
-        line_draws_depth.push((LineSource::AxisZ, s_az));
-
-        // Body edges, wireframe, cages, curvature combs
-        for b in &frame.bodies {
-            let Some(gb) = self.bodies.get(&b.id) else {
-                continue;
-            };
-            if b.draw_wire && gb.wire_count > 0 && !b.is_curve {
-                let wcol = if b.is_polygon {
-                    [1.0, 0.52, 0.58, 0.38]
-                } else {
-                    [1.0, 1.0, 1.0, 0.18]
-                };
-                let slot = push_line_u(&b.model, wcol, 1.0);
-                line_draws_depth.push((LineSource::BodyWire(b.id), slot));
-            }
-            if b.draw_edges && gb.edge_count > 0 {
-                let slot = push_line_u(&b.model, b.edge_color, b.edge_width);
-                line_draws_depth.push((LineSource::BodyEdges(b.id), slot));
-            }
-            if b.draw_tangent_edges && gb.tan_edge_count > 0 {
-                let slot = push_line_u(&b.model, b.tan_edge_color, b.tan_edge_width);
-                line_draws_depth.push((LineSource::BodyTanEdges(b.id), slot));
-            }
-            if b.draw_cage && gb.cage_count > 0 {
-                let slot = push_line_u(&b.model, [0.96, 0.66, 0.16, 0.80], 1.4);
-                line_draws_depth.push((LineSource::BodyCage(b.id), slot));
-            }
-            if b.draw_combs && gb.comb_count > 0 {
-                let slot = push_line_u(&b.model, [0.18, 0.96, 0.68, 0.92], 1.5);
-                line_draws_depth.push((LineSource::BodyCombs(b.id), slot));
-            }
-        }
-
-        // Dynamic line batches (CPlane grid, Picked Face/Edges, Failure Flash, Modal Axis Guidelines, Gizmos)
-        for batch in &frame.dyn_lines {
-            if batch.segments.is_empty() {
-                continue;
-            }
-            let start_inst = (dyn_line_bytes.len() / 24) as u32;
-            for &[a, b] in &batch.segments {
-                push_seg(&mut dyn_line_bytes, a, b);
-            }
-            let count = batch.segments.len() as u32;
-            let slot = push_line_u(&batch.model, batch.color, batch.width_px);
-            let src = LineSource::DynRange { start_inst, count };
-            if batch.depth_test {
-                line_draws_depth.push((src, slot));
-            } else {
-                line_draws_overlay.push((src, slot));
-            }
-        }
-
-        // Point overlay uniforms & dynamic point vertices
-        let mut pt_u_bytes: Vec<u8> = Vec::new();
-        let mut dyn_pt_bytes: Vec<u8> = Vec::new();
-        enum PtSource {
-            BodyCvs(u64),
-            DynRange { start_inst: u32, count: u32 },
-        }
-        let mut pt_draws: Vec<(PtSource, u32)> = Vec::new();
-        for b in &frame.bodies {
-            let Some(gb) = self.bodies.get(&b.id) else {
-                continue;
-            };
-            if b.draw_cvs && gb.cv_count > 0 {
-                let slot = (pt_u_bytes.len() / UNIFORM_STRIDE) as u32;
-                pack_line_uniform(
-                    &mut pt_u_bytes,
-                    &frame.vp,
-                    &b.model,
-                    [0.78, 0.58, 1.0, 0.95],
-                    vp_size,
-                    b.cv_size,
-                );
-                pt_draws.push((PtSource::BodyCvs(b.id), slot));
-            }
-        }
-        for batch in &frame.dyn_points {
-            if batch.points.is_empty() {
-                continue;
-            }
-            let start_inst = (dyn_pt_bytes.len() / 12) as u32;
-            for &p in &batch.points {
-                push_f32(&mut dyn_pt_bytes, p.x as f32);
-                push_f32(&mut dyn_pt_bytes, p.y as f32);
-                push_f32(&mut dyn_pt_bytes, p.z as f32);
-            }
-            let slot = (pt_u_bytes.len() / UNIFORM_STRIDE) as u32;
-            pack_line_uniform(
-                &mut pt_u_bytes,
-                &frame.vp,
-                &MAT4_IDENTITY,
-                batch.color,
-                vp_size,
-                batch.size_px,
-            );
-            pt_draws.push((
-                PtSource::DynRange {
-                    start_inst,
-                    count: batch.points.len() as u32,
-                },
-                slot,
-            ));
-        }
-
-        // Upload theme-aware studio radial backdrop colors (32 bytes)
-        let mut bd_bytes = Vec::with_capacity(32);
-        push_f32(&mut bd_bytes, frame.backdrop_center[0]);
-        push_f32(&mut bd_bytes, frame.backdrop_center[1]);
-        push_f32(&mut bd_bytes, frame.backdrop_center[2]);
-        push_f32(&mut bd_bytes, 1.0);
-        push_f32(&mut bd_bytes, frame.backdrop_edge[0]);
-        push_f32(&mut bd_bytes, frame.backdrop_edge[1]);
-        push_f32(&mut bd_bytes, frame.backdrop_edge[2]);
-        push_f32(&mut bd_bytes, 1.0);
-        queue.write_buffer(&self.backdrop_ub, 0, &bd_bytes);
-
-        // Upload procedural studio floor grid & soft contact shadow uniform (112 bytes)
-        let mut fl_bytes = Vec::with_capacity(112);
-        push_mat4(&mut fl_bytes, &frame.vp);
-        for c in frame.grid_color {
-            push_f32(&mut fl_bytes, c);
-        }
-        for s in frame.shadow_disk {
-            push_f32(&mut fl_bytes, s);
-        }
-        push_f32(&mut fl_bytes, frame.eye[0]);
-        push_f32(&mut fl_bytes, frame.eye[1]);
-        push_f32(&mut fl_bytes, frame.eye[2]);
-        push_f32(&mut fl_bytes, 46.0);
-        queue.write_buffer(&self.floor_ub, 0, &fl_bytes);
-
-        // Grow & upload uniform / dynamic buffers cleanly
-        let surf_slots = (surf_u_bytes.len() / UNIFORM_STRIDE).max(1);
-        if surf_slots > self.surf_cap_slots {
-            self.surf_cap_slots = surf_slots.next_power_of_two();
-            let (b, bg) = make_dyn_ub(device, &self.surf_bgl, "surf_ub", self.surf_cap_slots, 224);
-            self.surf_ub = b;
-            self.surf_bg = bg;
-        }
-        if !surf_u_bytes.is_empty() {
-            queue.write_buffer(&self.surf_ub, 0, &surf_u_bytes);
-        }
-
-        let line_slots = (line_u_bytes.len() / UNIFORM_STRIDE).max(1);
-        if line_slots > self.line_cap_slots {
-            self.line_cap_slots = line_slots.next_power_of_two();
-            let (b, bg) = make_dyn_ub(device, &self.line_bgl, "line_ub", self.line_cap_slots, 160);
-            self.line_ub = b;
-            self.line_bg = bg;
-        }
-        if !line_u_bytes.is_empty() {
-            queue.write_buffer(&self.line_ub, 0, &line_u_bytes);
-        }
-
-        let pt_slots = (pt_u_bytes.len() / UNIFORM_STRIDE).max(1);
-        if pt_slots > self.point_cap_slots {
-            self.point_cap_slots = pt_slots.next_power_of_two();
-            let (b, bg) = make_dyn_ub(
-                device,
-                &self.point_bgl,
-                "point_ub",
-                self.point_cap_slots,
-                160,
-            );
-            self.point_ub = b;
-            self.point_bg = bg;
-        }
-        if !pt_u_bytes.is_empty() {
-            queue.write_buffer(&self.point_ub, 0, &pt_u_bytes);
-        }
-
-        // Triangles with their own colors
-        let mut dyn_mesh_bytes: Vec<u8> = Vec::with_capacity(frame.dyn_color_tris.len() * 120);
-        for tri in &frame.dyn_color_tris {
-            for k in 0..3 {
-                let p = tri.positions[k];
-                let c = tri.colors[k];
-                push_f32(&mut dyn_mesh_bytes, p.x as f32);
-                push_f32(&mut dyn_mesh_bytes, p.y as f32);
-                push_f32(&mut dyn_mesh_bytes, p.z as f32);
-                push_f32(&mut dyn_mesh_bytes, tri.normal.x as f32);
-                push_f32(&mut dyn_mesh_bytes, tri.normal.y as f32);
-                push_f32(&mut dyn_mesh_bytes, tri.normal.z as f32);
-                push_f32(&mut dyn_mesh_bytes, c[0]);
-                push_f32(&mut dyn_mesh_bytes, c[1]);
-                push_f32(&mut dyn_mesh_bytes, c[2]);
-                push_f32(&mut dyn_mesh_bytes, c[3]);
-            }
-        }
-        let dyn_mesh_vert_count = (frame.dyn_color_tris.len() * 3) as u32;
-        if dyn_mesh_vert_count > 0 {
-            let mut cm_u = Vec::with_capacity(80);
-            push_mat4(&mut cm_u, &frame.vp);
-            push_f32(&mut cm_u, frame.eye[0]);
-            push_f32(&mut cm_u, frame.eye[1]);
-            push_f32(&mut cm_u, frame.eye[2]);
-            push_f32(&mut cm_u, 1.0);
-            queue.write_buffer(&self.color_mesh_ub, 0, &cm_u);
-
-            if dyn_mesh_bytes.len() > self.dyn_mesh_cap_bytes {
-                self.dyn_mesh_cap_bytes = dyn_mesh_bytes.len().next_power_of_two();
-                self.dyn_mesh_vb = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("dyn_mesh_vb"),
-                    size: self.dyn_mesh_cap_bytes as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-            }
-            queue.write_buffer(&self.dyn_mesh_vb, 0, &dyn_mesh_bytes);
-        }
-
-        if dyn_line_bytes.len() > self.dyn_line_cap_bytes {
-            self.dyn_line_cap_bytes = dyn_line_bytes.len().next_power_of_two();
-            self.dyn_line_vb = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("dyn_line_vb"),
-                size: self.dyn_line_cap_bytes as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        if !dyn_line_bytes.is_empty() {
-            queue.write_buffer(&self.dyn_line_vb, 0, &dyn_line_bytes);
-        }
-
-        if dyn_pt_bytes.len() > self.dyn_point_cap_bytes {
-            self.dyn_point_cap_bytes = dyn_pt_bytes.len().next_power_of_two();
-            self.dyn_point_vb = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("dyn_point_vb"),
-                size: self.dyn_point_cap_bytes as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        if !dyn_pt_bytes.is_empty() {
-            queue.write_buffer(&self.dyn_point_vb, 0, &dyn_pt_bytes);
-        }
-
-        // 2. Record the 4x MSAA + Depth32Float Offscreen Render Pass!
-        let Some(targets) = &self.targets else {
-            return;
-        };
-        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("aether_3d_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.msaa_color_view,
-                depth_slice: None,
-                resolve_target: Some(&targets.resolved_view),
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.04,
-                        g: 0.05,
-                        b: 0.08,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Discard,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &targets.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        // Pass 0: Fullscreen studio radial gradient backdrop
-        rpass.set_pipeline(&self.backdrop_pipeline);
-        rpass.set_bind_group(0, &self.backdrop_bg, &[]);
-        rpass.draw(0..3, 0..1);
-
-        // Pass 1: Opaque CAD Surfaces
-        rpass.set_pipeline(&self.surf_opaque_pipeline);
-        for &(bid, slot, is_blend) in &surf_draws {
-            if is_blend {
-                continue;
-            }
-            if let Some(gb) = self.bodies.get(&bid)
-                && let (Some(vb), Some(ib)) = (&gb.surf_vb, &gb.surf_ib)
-            {
-                rpass.set_bind_group(0, &self.surf_bg, &[slot * UNIFORM_STRIDE as u32]);
-                rpass.set_vertex_buffer(0, vb.slice(..));
-                rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(gb.triangles(), 0, 0..1);
-            }
-        }
-
-        if let Some(pipes) = &self.exact {
-            rpass.set_pipeline(&pipes.opaque);
-            for draw in exact_draws.iter().filter(|d| !d.is_blend) {
-                if let Some(body) = self.bodies.get(&draw.body).and_then(|b| b.exact.as_ref()) {
-                    pipes.draw(&mut rpass, draw, body, &self.surf_bg);
-                }
-            }
-        }
-
-        // Pass 1b: Triangles with their own colors
-        if dyn_mesh_vert_count > 0 {
-            rpass.set_pipeline(&self.color_mesh_pipeline);
-            rpass.set_bind_group(0, &self.color_mesh_bg, &[]);
-            rpass.set_vertex_buffer(0, self.dyn_mesh_vb.slice(..));
-            rpass.draw(0..dyn_mesh_vert_count, 0..1);
-        }
-
-        // Pass 1c: Procedural Anti-Aliased Multi-Scale Studio Floor Grid + Soft Contact Shadow
-        rpass.set_pipeline(&self.floor_pipeline);
-        rpass.set_bind_group(0, &self.floor_bg, &[]);
-        rpass.draw(0..6, 0..1);
-
-        // Pass 2: Alpha-blended X-Ray / Translucent Planar Curve Regions
-        rpass.set_pipeline(&self.surf_blend_pipeline);
-        for &(bid, slot, is_blend) in &surf_draws {
-            if !is_blend {
-                continue;
-            }
-            if let Some(gb) = self.bodies.get(&bid)
-                && let (Some(vb), Some(ib)) = (&gb.surf_vb, &gb.surf_ib)
-            {
-                rpass.set_bind_group(0, &self.surf_bg, &[slot * UNIFORM_STRIDE as u32]);
-                rpass.set_vertex_buffer(0, vb.slice(..));
-                rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(gb.triangles(), 0, 0..1);
-            }
-        }
-
-        if let Some(pipes) = &self.exact {
-            rpass.set_pipeline(&pipes.blend);
-            for draw in exact_draws.iter().filter(|d| d.is_blend) {
-                if let Some(body) = self.bodies.get(&draw.body).and_then(|b| b.exact.as_ref()) {
-                    pipes.draw(&mut rpass, draw, body, &self.surf_bg);
-                }
-            }
-        }
-
-        // Pass 3: Depth-tested thick lines (Grid, Axes, CPlane, Edges, 3D Curves, Wire, Cages, Combs)
-        rpass.set_pipeline(&self.line_depth_pipeline);
-        for (src, slot) in &line_draws_depth {
-            rpass.set_bind_group(0, &self.line_bg, &[*slot * UNIFORM_STRIDE as u32]);
-            match *src {
-                LineSource::AxisZ => {
-                    rpass.set_vertex_buffer(0, self.axis_z_vb.slice(..));
-                    rpass.draw(0..6, 0..1);
-                }
-                LineSource::BodyEdges(bid) => {
-                    if let Some(gb) = self.bodies.get(&bid)
-                        && let Some(vb) = &gb.edge_vb
-                    {
-                        rpass.set_vertex_buffer(0, vb.slice(..));
-                        rpass.draw(0..6, 0..gb.edge_count);
-                    }
-                }
-                LineSource::BodyTanEdges(bid) => {
-                    if let Some(gb) = self.bodies.get(&bid)
-                        && let Some(vb) = &gb.tan_edge_vb
-                    {
-                        rpass.set_vertex_buffer(0, vb.slice(..));
-                        rpass.draw(0..6, 0..gb.tan_edge_count);
-                    }
-                }
-                LineSource::BodyWire(bid) => {
-                    if let Some(gb) = self.bodies.get(&bid)
-                        && let Some(vb) = &gb.wire_vb
-                    {
-                        rpass.set_vertex_buffer(0, vb.slice(..));
-                        rpass.draw(0..6, 0..gb.wire_count);
-                    }
-                }
-                LineSource::BodyCage(bid) => {
-                    if let Some(gb) = self.bodies.get(&bid)
-                        && let Some(vb) = &gb.cage_vb
-                    {
-                        rpass.set_vertex_buffer(0, vb.slice(..));
-                        rpass.draw(0..6, 0..gb.cage_count);
-                    }
-                }
-                LineSource::BodyCombs(bid) => {
-                    if let Some(gb) = self.bodies.get(&bid)
-                        && let Some(vb) = &gb.comb_vb
-                    {
-                        rpass.set_vertex_buffer(0, vb.slice(..));
-                        rpass.draw(0..6, 0..gb.comb_count);
-                    }
-                }
-                LineSource::DynRange { start_inst, count } => {
-                    rpass.set_vertex_buffer(0, self.dyn_line_vb.slice(..));
-                    rpass.draw(0..6, start_inst..(start_inst + count));
-                }
-            }
-        }
-
-        // Pass 4: Depth-disabled overlay lines (Picked Face, Picked Edges, Error Flash, Modal Axes, 3D Gizmos)
-        rpass.set_pipeline(&self.line_overlay_pipeline);
-        for (src, slot) in &line_draws_overlay {
-            rpass.set_bind_group(0, &self.line_bg, &[*slot * UNIFORM_STRIDE as u32]);
-            if let LineSource::DynRange { start_inst, count } = *src {
-                rpass.set_vertex_buffer(0, self.dyn_line_vb.slice(..));
-                rpass.draw(0..6, start_inst..(start_inst + count));
-            }
-        }
-
-        // Pass 5: Depth-disabled circular CV Handles
-        if !pt_draws.is_empty() {
-            rpass.set_pipeline(&self.point_overlay_pipeline);
-            for (src, slot) in &pt_draws {
-                rpass.set_bind_group(0, &self.point_bg, &[*slot * UNIFORM_STRIDE as u32]);
-                match *src {
-                    PtSource::BodyCvs(bid) => {
-                        if let Some(gb) = self.bodies.get(&bid)
-                            && let Some(vb) = &gb.cv_vb
-                        {
-                            rpass.set_vertex_buffer(0, vb.slice(..));
-                            rpass.draw(0..6, 0..gb.cv_count);
-                        }
-                    }
-                    PtSource::DynRange { start_inst, count } => {
-                        rpass.set_vertex_buffer(0, self.dyn_point_vb.slice(..));
-                        rpass.draw(0..6, start_inst..(start_inst + count));
-                    }
-                }
-            }
-        }
-    }
-
     pub(crate) fn blit_to_egui(&self, render_pass: &mut wgpu::RenderPass<'static>) {
         let Some(targets) = &self.targets else {
             return;
@@ -1650,29 +345,13 @@ impl CadGpuRenderer {
     }
 }
 
-fn create_buffer_with_data(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    usage: wgpu::BufferUsages,
-    bytes: &[u8],
-) -> wgpu::Buffer {
-    let size = (bytes.len().max(4) as u64).next_multiple_of(4);
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size,
-        usage: usage | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if !bytes.is_empty() {
-        queue.write_buffer(&buf, 0, bytes);
-    }
-    buf
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kernel_math::DVec3;
+
+    use crate::render::pack::{pack_line_uniform, pack_surface_uniform};
+    use crate::view::matrix::MAT4_IDENTITY;
 
     use crate::document::state::{SceneBody, StudioDoc};
     use crate::objects::kind::BodyKind;

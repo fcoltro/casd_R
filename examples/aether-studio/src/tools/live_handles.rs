@@ -9,7 +9,7 @@ use crate::curves::shape;
 use crate::objects::kind::BodyKind;
 use crate::selection::modal::ModalKind;
 use crate::selection::pick::{pick_curve_body, pick_edge, pick_surface};
-use crate::tools::live::Armed;
+use crate::tools::live_keys::Armed;
 use crate::tools::param::{Kind, Param, Spec};
 use crate::tools::preview::Status;
 use crate::ui::theme::{GOLD, ORANGE, StudioTheme};

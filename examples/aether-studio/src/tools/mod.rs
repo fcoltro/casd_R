@@ -6,6 +6,7 @@ pub mod edit_object;
 pub mod live;
 pub mod live_dialog;
 pub mod live_handles;
+pub mod live_keys;
 pub mod modal_options;
 pub mod param;
 pub mod pies;

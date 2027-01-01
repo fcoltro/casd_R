@@ -9,7 +9,7 @@ use crate::app::workbench::LengthUnit;
 use crate::document::features::FeatureStatus;
 use crate::parameters::sheet::FormulaSheetState;
 use crate::tools::reopen::can_reopen;
-use crate::ui::outliner::number_label;
+use crate::ui::outliner::steps::number_label;
 use crate::ui::theme::{
     GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, accent_button, card_header_band, dialog_footer,
     hairline, prop_row, section_header, soft_button,
