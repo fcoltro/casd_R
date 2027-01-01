@@ -1867,7 +1867,6 @@ impl StudioApp {
         let theme = self.theme();
         let top_y = TOP_CHROME_H + if self.has_viewport_status_pills() { 34.0 } else { 8.0 };
 
-        let mut apply_create_now = false;
         let mut cancel_active = false;
         let mut clear_measure_pins = false;
 
@@ -1905,8 +1904,6 @@ impl StudioApp {
                                 GizmoKind::PushPullFace => format!("DRAG PUSH/PULL #{}", gd.handle.face_index),
                                 GizmoKind::EdgeBevel { .. } => "DRAG EDGE FILLET (+) / CHAMFER (−)".into(),
                                 GizmoKind::ExtrudeCurve => "DRAG EXTRUDE CURVE DEPTH".into(),
-                                GizmoKind::HoleDepth => "DRAG HOLE DEPTH".into(),
-                                GizmoKind::HoleDiameter => "DRAG HOLE BORE Ø".into(),
                                 GizmoKind::SectionPlane { .. } => "DRAG SECTION CUTAWAY PLANE".into(),
                             };
                             ui.label(
@@ -1925,98 +1922,13 @@ impl StudioApp {
                                 );
                             }
                             ui.label(RichText::new("· Release LMB to commit").size(9.6).color(theme.muted));
-                        } else if let Some(tool) = self.create_tool {
-                            let title = match tool {
-                                CreateTool::Box => "CREATE BOX",
-                                CreateTool::Cylinder => "CREATE CYLINDER",
-                                CreateTool::Sphere => "CREATE SPHERE",
-                                CreateTool::Mirror => "MIRROR BODY",
-                                CreateTool::PlaneCut => "PLANE CUT / SPLIT",
-                                CreateTool::Array => "LINEAR / RADIAL PATTERN",
-                                CreateTool::HoleWizard => "HOLE WIZARD",
-                                CreateTool::SurfaceFillet => "SURFACE FILLET",
-                                CreateTool::FreeformBlend => "FREEFORM BLEND",
-                                CreateTool::TubeOffset => "TUBULAR OFFSET",
-                                CreateTool::CornerBlend => "CORNER BLEND",
-                                CreateTool::FillSurface => "FILL SURFACE",
-                                CreateTool::Evaluate => "EVALUATE",
-                                _ => "ACTIVE TOOL",
-                            };
+                        } else if self.create_tool.is_some() {
                             ui.label(
-                                RichText::new(title)
+                                RichText::new("EVALUATE")
                                     .size(9.6)
                                     .strong()
                                     .color(theme.readable_accent(theme.accent)),
                             );
-                            match tool {
-                                CreateTool::Box | CreateTool::Cylinder | CreateTool::Sphere => {
-                                    let p_lbl = if self.place_on_canvas {
-                                        "◎ Click Canvas to Drop (Shift=Multi)"
-                                    } else {
-                                        "◎ Place on Canvas"
-                                    };
-                                    if preset_chip(ui, p_lbl, self.place_on_canvas, TEAL) {
-                                        self.place_on_canvas = !self.place_on_canvas;
-                                        if !self.place_on_canvas {
-                                            self.active_snap_pt = None;
-                                        }
-                                    }
-                                    if preset_chip(ui, "✓ Create", true, GREEN) {
-                                        apply_create_now = true;
-                                    }
-                                }
-                                CreateTool::Mirror => {
-                                    for (k, lbl) in [("yz", "YZ"), ("xz", "XZ"), ("xy", "XY")] {
-                                        if preset_chip(ui, lbl, self.params.mirror_plane == k, TEAL) {
-                                            self.params.mirror_plane = k.into();
-                                        }
-                                    }
-                                    if preset_chip(ui, "✓ Apply", true, GREEN) {
-                                        apply_create_now = true;
-                                    }
-                                }
-                                CreateTool::PlaneCut => {
-                                    for (k, lbl) in [("x", "X"), ("y", "Y"), ("z", "Z")] {
-                                        if preset_chip(ui, lbl, self.params.plane_cut_axis == k, ORANGE) {
-                                            self.params.plane_cut_axis = k.into();
-                                        }
-                                    }
-                                    if preset_chip(ui, "✓ Split", true, GREEN) {
-                                        apply_create_now = true;
-                                    }
-                                }
-                                CreateTool::Array => {
-                                    if preset_chip(ui, "Radial", self.params.array_radial, TEAL) {
-                                        self.params.array_radial = true;
-                                    }
-                                    if preset_chip(ui, "Linear", !self.params.array_radial, TEAL) {
-                                        self.params.array_radial = false;
-                                    }
-                                    if preset_chip(ui, "✓ Pattern", true, GREEN) {
-                                        apply_create_now = true;
-                                    }
-                                }
-                                CreateTool::HoleWizard => {
-                                    for (k, lbl) in [("simple", "Simple"), ("counterbore", "CBore"), ("countersink", "CSink")] {
-                                        if preset_chip(ui, lbl, self.params.hole_type == k, ORANGE) {
-                                            self.params.hole_type = k.into();
-                                        }
-                                    }
-                                    if preset_chip(ui, "Thru-All", self.params.hole_through_all, TEAL) {
-                                        self.params.hole_through_all = !self.params.hole_through_all;
-                                    }
-                                    if preset_chip(ui, "✓ Drill", true, GREEN) {
-                                        apply_create_now = true;
-                                    }
-                                }
-                                _ => {
-                                    ui.label(
-                                        RichText::new("Adjust parameters in Right Inspector")
-                                            .size(9.6)
-                                            .color(theme.muted),
-                                    );
-                                }
-                            }
                             if preset_chip(ui, "✕ Esc", false, RED) {
                                 cancel_active = true;
                             }
@@ -2059,9 +1971,6 @@ impl StudioApp {
                 });
             });
 
-        if apply_create_now {
-            self.apply_quick_create_tool();
-        }
         if clear_measure_pins {
             self.measure.pinned.clear();
             self.measure.first = None;

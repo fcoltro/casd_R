@@ -114,6 +114,14 @@ impl CreateTool {
                 | Self::CornerBlend
                 | Self::FillSurface
                 | Self::Evaluate
+                | Self::Loft
+                | Self::Sweep
+                | Self::Square
+                | Self::Xnurbs
+                | Self::Mirror
+                | Self::Array
+                | Self::PlaneCut
+                | Self::Thicken
         )
     }
 }
@@ -357,6 +365,24 @@ pub struct ToolParams {
     pub hole_csink_angle: f64,
     pub hole_offset_u: f64,
     pub hole_offset_v: f64,
+    pub rect_w: f64,
+    pub rect_h: f64,
+    pub curve_sweep: f64,
+    pub curve_pitch: f64,
+    pub loft_solid: bool,
+    pub g2_full: f64,
+    pub g2_angle: f64,
+    pub g2_len: f64,
+    pub ca_fair: bool,
+    pub subd_poly: bool,
+    pub sdf_size: f64,
+    pub mirror_keep: bool,
+    pub array_axis: String,
+    pub array_deg: f64,
+    pub array_dy: f64,
+    pub array_dz: f64,
+    /// Place of the cut along its axis. `None` keeps it in the middle of the body.
+    pub cut_pos: Option<f64>,
     pub surf: crate::surface_panels::SurfaceToolParams,
 }
 
@@ -424,6 +450,23 @@ impl Default for ToolParams {
             hole_csink_angle: 90.0,
             hole_offset_u: 0.0,
             hole_offset_v: 0.0,
+            rect_w: 3.6,
+            rect_h: 2.4,
+            curve_sweep: 120.0,
+            curve_pitch: 1.2,
+            loft_solid: false,
+            g2_full: 0.85,
+            g2_angle: 90.0,
+            g2_len: 4.5,
+            ca_fair: true,
+            subd_poly: true,
+            sdf_size: 1.5,
+            mirror_keep: true,
+            array_axis: "z".into(),
+            array_deg: 360.0,
+            array_dy: 0.0,
+            array_dz: 0.0,
+            cut_pos: None,
             surf: Default::default(),
         }
     }
@@ -535,6 +578,8 @@ pub struct StudioApp {
     pub snap: SnapSettings,
     pub active_snap_pt: Option<MeasurePoint>,
     pub place_on_canvas: bool,
+    /// Where the new body was before it followed the cursor.
+    pub place_from: DVec3,
     pub fail_flash: Option<FailFlash>,
     pub toast: String,
     pub toast_err: bool,
@@ -655,6 +700,7 @@ impl StudioApp {
             snap: SnapSettings::default(),
             active_snap_pt: None,
             place_on_canvas: false,
+            place_from: DVec3::ZERO,
             fail_flash: None,
             toast: msg,
             toast_err: false,
@@ -1108,20 +1154,6 @@ impl StudioApp {
         format!("[{}]", inner.join(","))
     }
 
-    pub fn cplane_json_fields(&self) -> String {
-        if let Some(cp) = &self.cplane {
-            format!(
-                r#","ox":{:.5},"oy":{:.5},"oz":{:.5},"ux":{:.5},"uy":{:.5},"uz":{:.5},"vx":{:.5},"vy":{:.5},"vz":{:.5},"nx":{:.5},"ny":{:.5},"nz":{:.5}"#,
-                cp.origin.x, cp.origin.y, cp.origin.z,
-                cp.u.x, cp.u.y, cp.u.z,
-                cp.v.x, cp.v.y, cp.v.z,
-                cp.n.x, cp.n.y, cp.n.z,
-            )
-        } else {
-            String::new()
-        }
-    }
-
     pub fn set_select_mode(&mut self, mode: SelectMode) {
         self.select_mode = mode;
         if !matches!(mode, SelectMode::Cv | SelectMode::All) {
@@ -1252,6 +1284,7 @@ impl StudioApp {
         self.modal = None;
         self.create_tool = Some(tool);
         self.tool_feature = None;
+        self.start_placing(tool);
         self.insp_collapsed = false;
         if tool.picks_bodies() {
             self.set_select_mode(SelectMode::Body);
@@ -1960,44 +1993,6 @@ impl StudioApp {
     fn active_selection_gizmo_handles(&self) -> Vec<GizmoHandle> {
         let vp_h = self.last_viewport_rect.height().max(240.0);
 
-        // 0. Parametric Hole Wizard active -> Interactive 3D Depth Arrow & Radial Bore Ø Handle!
-        if self.create_tool == Some(CreateTool::HoleWizard)
-            && let Some((bid, fidx, hole_origin, u_ax, _v_ax, normal, through_d)) = self.active_hole_frame()
-        {
-            let drill_dir = -normal;
-            let cur_depth = if self.params.hole_through_all {
-                through_d
-            } else {
-                self.params.hole_depth
-            };
-            let min_d = self.cam.world_length_for_px(hole_origin, 42.0, vp_h);
-            let r_bore = (self.params.hole_diameter * 0.5).max(0.05);
-            let rim_pt = hole_origin + u_ax * r_bore;
-            let diam_len = self.cam.world_length_for_px(rim_pt, 32.0, vp_h);
-            return vec![
-                GizmoHandle {
-                    kind: GizmoKind::HoleDepth,
-                    body_id: bid,
-                    face_index: fidx,
-                    axis_name: "Depth",
-                    origin: hole_origin,
-                    axis: drill_dir,
-                    tip: hole_origin + drill_dir * cur_depth.max(min_d),
-                    color: [1.0, 0.54, 0.17, 1.0],
-                },
-                GizmoHandle {
-                    kind: GizmoKind::HoleDiameter,
-                    body_id: bid,
-                    face_index: fidx,
-                    axis_name: "Hole Ø",
-                    origin: rim_pt,
-                    axis: u_ax,
-                    tip: rim_pt + u_ax * diam_len,
-                    color: [0.97, 0.78, 0.19, 1.0],
-                },
-            ];
-        }
-
         // 1. Face picked -> Compact Modern Push/Pull Normal Arrow (~50 px)
         if let Some(pf) = &self.picked_face
             && let Some(b) = self.doc.bodies.iter().find(|x| x.id == pf.body_id)
@@ -2228,8 +2223,6 @@ impl StudioApp {
                 GizmoKind::PushPullFace
                 | GizmoKind::EdgeBevel { .. }
                 | GizmoKind::ExtrudeCurve
-                | GizmoKind::HoleDepth
-                | GizmoKind::HoleDiameter
                 | GizmoKind::SectionPlane { .. } => {}
             }
         }
@@ -2880,27 +2873,32 @@ impl StudioApp {
         let mut preview = None;
         if let Some((serial, ghost)) = self.live_tool().and_then(|t| self.live_preview.shown(self.doc_rev, t)) {
             preview = Some((serial, ghost.uploads.clone()));
-            let style = bodies.first().cloned();
             bodies.retain(|b| !ghost.removed.contains(&b.id));
             for b in bodies.iter_mut().filter(|b| ghost.changed.contains(&b.id)) {
                 b.id |= PREVIEW_ID;
             }
             for &(id, is_curve) in &ghost.added {
-                if let Some(style) = &style {
-                    bodies.push(BodyDrawCmd {
-                        id: id | PREVIEW_ID,
-                        model: MAT4_IDENTITY,
-                        color: [0.20, 0.78, 0.68],
-                        alpha: 1.0,
-                        sel_state: 0,
-                        is_curve,
-                        is_polygon: false,
-                        draw_wire: false,
-                        draw_cage: false,
-                        draw_cvs: false,
-                        ..style.clone()
-                    });
-                }
+                bodies.push(BodyDrawCmd {
+                    id: id | PREVIEW_ID,
+                    model: MAT4_IDENTITY,
+                    color: if is_curve { [0.16, 0.86, 0.90] } else { [0.20, 0.78, 0.68] },
+                    alpha: 1.0,
+                    pbr_params: crate::document::PbrMaterialPreset::Default.pbr_params(),
+                    sel_state: 0,
+                    is_curve,
+                    is_polygon: false,
+                    edge_color: if is_curve { [0.14, 0.78, 0.86, 0.96] } else { theme.edge_unselected },
+                    edge_width: if is_curve { 2.4 } else { 1.45 },
+                    draw_edges: self.show_edges || is_curve,
+                    tan_edge_color: theme.tan_edge_unselected,
+                    tan_edge_width: 1.05,
+                    draw_tangent_edges: self.show_edges && self.show_tangent_edges && !is_curve,
+                    draw_wire: false,
+                    draw_cage: false,
+                    draw_combs: self.show_combs,
+                    draw_cvs: false,
+                    cv_size: 6.5,
+                });
             }
             dyn_lines.push(DynamicLineBatch {
                 segments: ghost.edges.clone(),
@@ -2965,7 +2963,7 @@ impl StudioApp {
         self.append_hover_preselect(&mut dyn_lines);
 
         // Live 3D Wireframe Ghost Preview for active Create / Modify Tools (Box, Cyl, Sphere, Cut, Mirror, Array)
-        self.append_tool_ghost_preview(&mut dyn_lines);
+        self.append_tool_ghost_preview(&mut dyn_lines, exact_preview && !self.place_on_canvas);
 
         // Compute soft ground contact shadow footprint on z = 0 from visible scene bodies
         let mut s_mn = DVec3::splat(f64::INFINITY);
@@ -3080,7 +3078,8 @@ impl StudioApp {
         }
     }
 
-    fn append_tool_ghost_preview(&self, dyn_lines: &mut Vec<DynamicLineBatch>) {
+    /// With `exact` the live preview shows the result, and only planes are left to draw.
+    fn append_tool_ghost_preview(&self, dyn_lines: &mut Vec<DynamicLineBatch>, exact: bool) {
         let Some(tool) = self.create_tool else {
             return;
         };
@@ -3107,7 +3106,7 @@ impl StudioApp {
         };
 
         match tool {
-            CreateTool::Box => {
+            CreateTool::Box if !exact => {
                 let mut segs = Vec::with_capacity(12);
                 let mn = DVec3::new(
                     self.params.pos_x - self.params.box_w * 0.5,
@@ -3128,7 +3127,7 @@ impl StudioApp {
                     depth_test: true,
                 });
             }
-            CreateTool::Cylinder => {
+            CreateTool::Cylinder if !exact => {
                 let mut segs = Vec::with_capacity(56);
                 let n = 24usize;
                 let r = self.params.cyl_r;
@@ -3155,11 +3154,11 @@ impl StudioApp {
                     depth_test: true,
                 });
             }
-            CreateTool::Sphere => {
+            CreateTool::Sphere if !exact => {
                 let mut segs = Vec::with_capacity(96);
                 let n = 28usize;
                 let r = self.params.sph_r;
-                let c = DVec3::new(self.params.pos_x, self.params.pos_y, self.params.pos_z.max(r));
+                let c = DVec3::new(self.params.pos_x, self.params.pos_y, self.params.pos_z);
                 for k in 0..n {
                     let a0 = std::f64::consts::TAU * (k as f64) / (n as f64);
                     let a1 = std::f64::consts::TAU * ((k + 1) as f64) / (n as f64);
@@ -3193,7 +3192,7 @@ impl StudioApp {
                         _ => (DVec3::ZERO, DVec3::Y, DVec3::Z),
                     }
                 } else {
-                    let c = self.compute_selection_pivot(&self.selected_ids);
+                    let c = self.cut_plane().0;
                     match self.params.plane_cut_axis.as_str() {
                         "y" => (c, DVec3::X, DVec3::Z),
                         "z" => (c, DVec3::X, DVec3::Y),
@@ -3215,11 +3214,9 @@ impl StudioApp {
                     depth_test: false,
                 });
             }
-            CreateTool::Array => {
-                if let Some(&bid) = self.selected_ids.first()
-                    && let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid)
-                {
-                    let count = self.params.array_count.clamp(2, 16);
+            CreateTool::Array if !exact => {
+                for b in self.doc.bodies.iter().filter(|b| self.selected_ids.contains(&b.id)) {
+                    let count = self.params.array_count.clamp(2, 24);
                     let mut segs = Vec::new();
                     let mn = b.cache.aabb_min;
                     let mx = b.cache.aabb_max;
@@ -3227,12 +3224,19 @@ impl StudioApp {
                     let half = (mx - mn) * 0.5;
                     for k in 1..count {
                         let off = if self.params.array_radial {
-                            let ang = std::f64::consts::TAU * (k as f64) / (count as f64);
-                            let r = cen.x.hypot(cen.y).max(self.params.array_step * 0.5);
-                            let base_a = cen.y.atan2(cen.x);
-                            DVec3::new(r * (base_a + ang).cos(), r * (base_a + ang).sin(), cen.z) - cen
+                            let total = self.params.array_deg;
+                            let parts = if total > 359.999 { count } else { count - 1 };
+                            let (sin, cos) = (total.to_radians() * (k as f64) / (parts as f64)).sin_cos();
+                            let turn = |a: f64, b: f64| (a * cos - b * sin, a * sin + b * cos);
+                            let mut to = cen;
+                            match self.params.array_axis.as_str() {
+                                "x" => (to.y, to.z) = turn(cen.y, cen.z),
+                                "y" => (to.z, to.x) = turn(cen.z, cen.x),
+                                _ => (to.x, to.y) = turn(cen.x, cen.y),
+                            }
+                            to - cen
                         } else {
-                            DVec3::new(self.params.array_step * (k as f64), 0.0, 0.0)
+                            DVec3::new(self.params.array_step, self.params.array_dy, self.params.array_dz) * (k as f64)
                         };
                         push_box_wire(&mut segs, cen + off - half, cen + off + half);
                     }
@@ -3439,75 +3443,6 @@ impl StudioApp {
             return;
         }
 
-        // Active Click-to-Place Mode for Box / Cylinder / Sphere (with live 3D Object Snap!)
-        if self.place_on_canvas
-            && matches!(
-                self.create_tool,
-                Some(CreateTool::Box | CreateTool::Cylinder | CreateTool::Sphere)
-            )
-        {
-            if resp.dragged_by(egui::PointerButton::Secondary)
-                || (resp.dragged_by(egui::PointerButton::Middle) && mods.shift)
-                || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt && mods.shift)
-            {
-                let d = resp.drag_delta();
-                self.cam.pan(d.x, d.y);
-                return;
-            } else if resp.dragged_by(egui::PointerButton::Middle)
-                || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt)
-            {
-                let d = resp.drag_delta();
-                self.cam.orbit(d.x, d.y);
-                return;
-            }
-            if resp.hovered()
-                && let Some(pos) = ptr_pos
-            {
-                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                let snapped = snap_3d_object_point(
-                    &self.doc,
-                    &self.cam,
-                    &self.last_vp,
-                    rect,
-                    pos,
-                    &self.snap,
-                    None,
-                )
-                .or_else(|| {
-                    let (ro, rd) = self.cam.ray(rect, pos);
-                    if rd.z.abs() > 1e-6 {
-                        let t = -ro.z / rd.z;
-                        if t > 0.0 && t < 1e4 {
-                            let p = ro + rd * t;
-                            return Some(MeasurePoint {
-                                pos: DVec3::new(p.x, p.y, 0.0),
-                                kind: crate::measure::MeasureSnapKind::Grid,
-                                body_id: None,
-                            });
-                        }
-                    }
-                    None
-                });
-                self.active_snap_pt = snapped;
-                if let Some(pt) = snapped {
-                    self.params.pos_x = pt.pos.x;
-                    self.params.pos_y = pt.pos.y;
-                    self.params.pos_z = pt.pos.z;
-                }
-                if resp.clicked_by(egui::PointerButton::Primary) {
-                    self.apply_quick_create_tool();
-                    if !mods.shift {
-                        self.place_on_canvas = false;
-                        self.active_snap_pt = None;
-                    }
-                } else if resp.clicked_by(egui::PointerButton::Secondary) {
-                    self.place_on_canvas = false;
-                    self.active_snap_pt = None;
-                }
-            }
-            return;
-        }
-
         // 1. Multi-Mode 3D Gizmo Drag Start (prioritized on LMB drag unless Box-Select lock `V`/`Ctrl` is active)
         if !self.box_select_mode
             && !mods.ctrl
@@ -3532,8 +3467,6 @@ impl StudioApp {
                 let start_angle_rad = f64::from((pos.y - p0.y).atan2(pos.x - p0.x));
                 let init_val = match gh.kind {
                     GizmoKind::ScaleAxis | GizmoKind::ScaleUniform { .. } => 1.0,
-                    GizmoKind::HoleDepth => self.params.hole_depth,
-                    GizmoKind::HoleDiameter => self.params.hole_diameter,
                     GizmoKind::SectionPlane { .. } => f64::from(self.section_pos),
                     _ => 0.0,
                 };
@@ -3743,35 +3676,6 @@ impl StudioApp {
                                 gd.value * u_scale
                             ));
                         }
-                        GizmoKind::HoleDepth => {
-                            let delta_d = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
-                            let step = if mods.shift { 0.02 } else { 0.05 };
-                            let next_d = (((gd.start_value + delta_d) / step).round() * step).clamp(0.08, 30.0);
-                            gd.value = next_d;
-                            self.params.hole_through_all = false;
-                            self.params.hole_depth = next_d;
-                            live_msg = Some(format!(
-                                "Hole Depth: {:.2} {u_lbl}",
-                                next_d * u_scale
-                            ));
-                        }
-                        GizmoKind::HoleDiameter => {
-                            let delta_r = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
-                            let step = if mods.shift { 0.02 } else { 0.05 };
-                            let next_d = (((gd.start_value + delta_r * 2.0) / step).round() * step).clamp(0.10, 12.0);
-                            gd.value = next_d;
-                            self.params.hole_diameter = next_d;
-                            if self.params.hole_cbore_d < next_d + 0.14 {
-                                self.params.hole_cbore_d = next_d + 0.35;
-                            }
-                            if self.params.hole_csink_d < next_d + 0.14 {
-                                self.params.hole_csink_d = next_d + 0.40;
-                            }
-                            live_msg = Some(format!(
-                                "Hole Bore Ø: {:.2} {u_lbl}",
-                                next_d * u_scale
-                            ));
-                        }
                         GizmoKind::SectionPlane { axis, .. } => {
                             let delta_along = f64::from(d.x * gd.screen_axis.x + d.y * gd.screen_axis.y);
                             let sign_f = if self.section_sign >= 0.0 { 1.0 } else { -1.0 };
@@ -3912,8 +3816,8 @@ impl StudioApp {
                             self.select_body(last.id, false);
                         }
                     }
-                    GizmoKind::HoleDepth | GizmoKind::HoleDiameter | GizmoKind::SectionPlane { .. } => {
-                        // Parameters / section position already updated live during drag!
+                    GizmoKind::SectionPlane { .. } => {
+                        // Section position already updated live during drag!
                     }
                 }
             }
@@ -4084,9 +3988,6 @@ impl StudioApp {
                     m.focus_num = true;
                 }
             }
-            GizmoKind::HoleDepth | GizmoKind::HoleDiameter => {
-                self.insp_collapsed = false;
-            }
             GizmoKind::SectionPlane { axis, .. } => {
                 self.section_sign *= -1.0;
                 let ax = match axis {
@@ -4129,104 +4030,6 @@ impl StudioApp {
             }
         } else {
             self.cam.frame_scene_animated(&self.doc, &[]);
-        }
-    }
-
-    /// Commits the active quick primitive/modifier `CreateTool` right from the canvas HUD or Click-to-Place.
-    pub fn apply_quick_create_tool(&mut self) {
-        let Some(tool) = self.create_tool else {
-            return;
-        };
-        let p = self.params.clone();
-        match tool {
-            CreateTool::Box => {
-                self.exec_cmd(
-                    &format!(
-                        r#"{{"op":"create_box","w":{:.4},"d":{:.4},"h":{:.4},"x":{:.4},"y":{:.4},"z":{:.4}}}"#,
-                        p.box_w, p.box_d, p.box_h, p.pos_x, p.pos_y, p.pos_z
-                    ),
-                    false,
-                );
-            }
-            CreateTool::Cylinder => {
-                self.exec_cmd(
-                    &format!(
-                        r#"{{"op":"create_cylinder","r":{:.4},"h":{:.4},"x":{:.4},"y":{:.4},"z":{:.4}}}"#,
-                        p.cyl_r, p.cyl_h, p.pos_x, p.pos_y, p.pos_z
-                    ),
-                    false,
-                );
-            }
-            CreateTool::Sphere => {
-                self.exec_cmd(
-                    &format!(
-                        r#"{{"op":"create_sphere","r":{:.4},"x":{:.4},"y":{:.4},"z":{:.4}}}"#,
-                        p.sph_r, p.pos_x, p.pos_y, p.pos_z.max(p.sph_r)
-                    ),
-                    false,
-                );
-            }
-            CreateTool::Mirror if !self.selected_ids.is_empty() => {
-                self.exec_cmd(
-                    &format!(
-                        r#"{{"op":"mirror","ids":{},"plane":"{}","union":{}}}"#,
-                        Self::ids_json(&self.selected_ids),
-                        p.mirror_plane,
-                        p.mirror_union
-                    ),
-                    false,
-                );
-            }
-            CreateTool::PlaneCut if !self.selected_ids.is_empty() => {
-                self.exec_cmd(
-                    &format!(
-                        r#"{{"op":"plane_cut","ids":{},"axis":"{}","keep":"{}"}}"#,
-                        Self::ids_json(&self.selected_ids),
-                        p.plane_cut_axis,
-                        p.plane_cut_keep
-                    ),
-                    false,
-                );
-            }
-            CreateTool::Array if !self.selected_ids.is_empty() => {
-                self.exec_cmd(
-                    &format!(
-                        r#"{{"op":"array","ids":{},"radial":{},"count":{},"step":{:.4}}}"#,
-                        Self::ids_json(&self.selected_ids),
-                        p.array_radial,
-                        p.array_count,
-                        p.array_step
-                    ),
-                    false,
-                );
-            }
-            CreateTool::HoleWizard => {
-                if let Some((bid, fidx, _, _, _, _, _)) = self.active_hole_frame() {
-                    let ok = self.exec_cmd(
-                        &format!(
-                            r#"{{"op":"hole_wizard","id":{bid},"face_index":{fidx},"hole_type":"{}","diameter":{:.4},"depth":{:.4},"through_all":{},"cbore_diameter":{:.4},"cbore_depth":{:.4},"csink_diameter":{:.4},"csink_angle_deg":{:.2},"offset_u":{:.4},"offset_v":{:.4}}}"#,
-                            p.hole_type,
-                            p.hole_diameter,
-                            p.hole_depth,
-                            p.hole_through_all,
-                            p.hole_cbore_d,
-                            p.hole_cbore_depth,
-                            p.hole_csink_d,
-                            p.hole_csink_angle,
-                            p.hole_offset_u,
-                            p.hole_offset_v
-                        ),
-                        false,
-                    );
-                    if ok {
-                        self.create_tool = None;
-                        self.picked_face = None;
-                    }
-                } else {
-                    self.set_toast("Pick a planar face on a solid body for Hole Wizard", true);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -4759,11 +4562,7 @@ impl StudioApp {
                 continue;
             }
             if mods.shift && key == egui::Key::P {
-                if self.selected_curve_ids().len() >= 2 {
-                    self.exec_cmd(&format!(r#"{{"op":"sweep","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
-                } else {
-                    self.open_tool(CreateTool::Sweep);
-                }
+                self.open_tool(CreateTool::Sweep);
                 continue;
             }
 
@@ -4887,13 +4686,7 @@ impl StudioApp {
                     self.set_toast("Select a 3D Curve for Pipe (P)", true);
                 }
             }
-            egui::Key::L => {
-                if self.selected_curve_ids().len() >= 2 {
-                    self.exec_cmd(&format!(r#"{{"op":"loft","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
-                } else {
-                    self.open_tool(CreateTool::Loft);
-                }
-            }
+            egui::Key::L => self.open_tool(CreateTool::Loft),
             egui::Key::C if self.selected_ids.len() == 1 => self.open_tool(CreateTool::PlaneCut),
             egui::Key::K => self.open_sketch_context(),
             egui::Key::Q if self.selected_ids.len() == 2 => self.do_boolean("difference"),
@@ -7842,7 +7635,7 @@ mod tests {
         app.params.pos_x = 4.5;
         app.params.pos_y = 0.0;
         app.params.pos_z = 0.0;
-        app.apply_quick_create_tool();
+        app.confirm_live_command();
         assert_eq!(app.doc.bodies.len(), before_cnt + 1);
         let box2 = app.doc.bodies.last().unwrap().clone();
         let vtx_target = box2.cache.edges_meta[0].start;
@@ -7859,6 +7652,9 @@ mod tests {
         .expect("must snap to box2 vertex while excluding body 1");
         assert_eq!(snapped.body_id, Some(box2.id));
         assert_eq!(snapped.kind, crate::measure::MeasureSnapKind::Vertex);
+        // While the next one follows the cursor:
+        app.open_tool(CreateTool::Box);
+        assert!(app.place_on_canvas);
         app.active_snap_pt = Some(snapped);
 
         // Escape cascade clears place_on_canvas + create_tool + active_snap_pt
@@ -8285,14 +8081,13 @@ mod tests {
 
         // 1. Hole Wizard exposes interactive 3D Depth & Diameter handles + live 3D wireframe preview!
         app.open_tool(CreateTool::HoleWizard);
-        let h_handles = app.active_gizmo_handles();
-        assert_eq!(h_handles.len(), 2, "Hole Wizard must expose Depth + Bore Ø 3D handles");
-        assert!(h_handles.iter().any(|h| matches!(h.kind, GizmoKind::HoleDepth)));
-        assert!(h_handles.iter().any(|h| matches!(h.kind, GizmoKind::HoleDiameter)));
+        let handles = app.create_handles(CreateTool::HoleWizard);
+        let ids: Vec<_> = handles.iter().map(|h| h.id).collect();
+        assert_eq!(ids, ["diameter", "depth"], "Hole Wizard must expose Depth + Bore Ø 3D handles");
         let f_hole = app.build_viewport_frame(rect);
         assert!(!f_hole.dyn_lines.is_empty(), "Hole Wizard must emit live 3D wireframe preview lines");
         app.params.hole_type = "counterbore".into();
-        app.apply_quick_create_tool();
+        app.confirm_live_command();
         assert!(!app.toast_err, "Hole Wizard quick commit failed: {}", app.toast);
         assert!(app.create_tool.is_none());
 

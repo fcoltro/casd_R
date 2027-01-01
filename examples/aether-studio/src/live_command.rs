@@ -14,6 +14,7 @@ use kernel_math::DVec3;
 
 use crate::app::{CreateTool, ModalAxis, ModalKind, ModalOp, StudioApp};
 use crate::camera::{pick_curve_body, pick_edge, pick_surface, project_to_screen};
+use crate::create_tools::create_tool;
 use crate::document::{json_bool, json_f64, json_find_val, json_str, json_u64, json_usize, json_usize_array, target_ids_from_json};
 use crate::features::ParametricFeature;
 use crate::surface_panels::SurfaceToolParams;
@@ -58,6 +59,8 @@ pub struct Param {
     /// Values offered as buttons.
     pub quick: &'static [f64],
     pub help: &'static str,
+    /// Where something goes, which is different every time and so not kept.
+    pub place: bool,
 }
 
 impl Param {
@@ -67,7 +70,7 @@ impl Param {
             Kind::Choice(names) => (0.0, names.len() as f64 - 1.0),
             _ => (f64::NEG_INFINITY, f64::INFINITY),
         };
-        Self { id, label, key, kind, value, min, max, quick: &[], help: "" }
+        Self { id, label, key, kind, value, min, max, quick: &[], help: "", place: false }
     }
 
     pub fn toggle(id: &'static str, label: &'static str, key: Key, on: bool) -> Self {
@@ -86,13 +89,17 @@ impl Param {
         Self { help, ..self }
     }
 
-    fn clamp(&self, v: f64) -> f64 {
+    pub fn of_place(self) -> Self {
+        Self { place: true, ..self }
+    }
+
+    pub fn clamp(&self, v: f64) -> f64 {
         let v = if matches!(self.kind, Kind::Length | Kind::Angle | Kind::Number) { v } else { v.round() };
         v.clamp(self.min, self.max)
     }
 
     /// The choice after (or before) the current one.
-    fn step(&self, back: bool) -> f64 {
+    pub fn step(&self, back: bool) -> f64 {
         let n = self.max + 1.0;
         (self.value + if back { n - 1.0 } else { 1.0 }).rem_euclid(n)
     }
@@ -281,11 +288,23 @@ pub struct LiveCommand {
 }
 
 /// The handle on the model.
-struct Handle {
-    foot: Option<DVec3>,
-    tip: DVec3,
-    /// Direction in which the main number grows by the distance moved.
-    dir: Option<DVec3>,
+#[derive(Debug, Clone)]
+pub struct Handle {
+    /// The option that it changes.
+    pub id: &'static str,
+    pub foot: Option<DVec3>,
+    pub tip: DVec3,
+    /// Direction in which the number grows, by `scale` times the distance moved.
+    pub dir: Option<DVec3>,
+    pub scale: f64,
+}
+
+impl Handle {
+    /// A handle that moves along `dir`, which may have any length.
+    pub fn along(id: &'static str, tip: DVec3, dir: DVec3, scale: f64) -> Self {
+        let dir = (dir.length() > 1e-9).then(|| dir.normalize());
+        Self { id, foot: None, tip, dir, scale }
+    }
 }
 
 const AXES: [ModalAxis; 7] = [
@@ -376,10 +395,13 @@ fn modal_from_json(json: &str) -> Option<ModalKind> {
 /// The name of the tool that made this step.
 pub fn step_title(feature: &ParametricFeature) -> String {
     let json = feature.recipe.to_command_json().unwrap_or_default();
-    match (modal_from_json(&json), surface_tool(&json)) {
-        (Some(kind), _) => kind.spec().title,
-        (_, Some(tool)) => SurfaceToolParams::default().spec(tool).map_or_else(String::new, |s| s.title),
-        _ => feature.name.clone(),
+    if let Some(kind) = modal_from_json(&json) {
+        return kind.spec().title;
+    }
+    match surface_tool(&json) {
+        Some(tool) => SurfaceToolParams::default().spec(tool).map_or_else(String::new, |s| s.title),
+        // These are named after what they made.
+        None => feature.name.trim_start_matches("Created ").split(" (").next().unwrap_or("").into(),
     }
 }
 
@@ -390,7 +412,7 @@ pub fn can_reopen(feature: &ParametricFeature) -> bool {
         && feature
             .recipe
             .to_command_json()
-            .is_some_and(|j| modal_from_json(&j).is_some() || surface_tool(&j).is_some())
+            .is_some_and(|j| modal_from_json(&j).is_some() || surface_tool(&j).is_some() || create_tool(&j).is_some())
 }
 
 impl ModalKind {
@@ -599,7 +621,7 @@ impl StudioApp {
     pub fn live_spec(&self) -> Option<Spec> {
         let mut spec = match (&self.modal, self.create_tool) {
             (Some(m), _) => m.kind.spec(),
-            (None, Some(tool)) => self.params.surf.spec(tool)?,
+            (None, Some(tool)) => self.params.surf.spec(tool).or_else(|| self.create_spec(tool))?,
             _ => return None,
         };
         if matches!(spec.tool, "rotate" | "scale") {
@@ -630,6 +652,11 @@ impl StudioApp {
         self.doc.features.iter().position(|f| f.id == id)
     }
 
+    /// The command of the step that the running one changes.
+    pub fn changed_json(&self) -> Option<String> {
+        self.doc.features[self.changed_step()?].recipe.to_command_json()
+    }
+
     /// Opens the tool of a step in the history again, with the values it was made with.
     pub fn reopen_feature(&mut self, id: u64) {
         let Some(feature) = self.doc.features.iter().find(|f| f.id == id) else { return };
@@ -649,6 +676,10 @@ impl StudioApp {
             self.open_tool(tool);
             self.params.surf.read(tool, &json);
             self.tool_feature = Some(id);
+        } else if let Some(tool) = create_tool(&json) {
+            self.open_tool(tool);
+            self.tool_feature = Some(id);
+            self.read_create(tool, &json);
         }
     }
 
@@ -698,7 +729,11 @@ impl StudioApp {
             Some(m) => m.kind.set(id, value),
             None => {
                 if let Some(tool) = self.create_tool {
-                    self.params.surf.set(tool, id, value);
+                    if self.params.surf.spec(tool).is_some() {
+                        self.params.surf.set(tool, id, value);
+                    } else {
+                        self.set_create_value(tool, id, value);
+                    }
                 }
             }
         }
@@ -712,7 +747,7 @@ impl StudioApp {
             let old = std::mem::take(&mut self.live);
             self.live = LiveCommand { tool, last: old.last, folded: old.folded, pos: old.pos.filter(|p| p.1), ..Default::default() };
             if let Some(spec) = &spec {
-                self.live.opened = spec.params.iter().map(|p| (p.id, p.value)).collect();
+                self.live.opened = spec.params.iter().filter(|p| !p.place).map(|p| (p.id, p.value)).collect();
                 // Moving, turning and scaling follow the cursor at once. Elsewhere that would
                 // change the value on the way to the dialog.
                 if self.moves_with_pointer()
@@ -917,6 +952,8 @@ impl StudioApp {
     /// Hands a number to the cursor, or steps a switch.
     fn use_param(&mut self, p: &Param, back: bool) {
         if p.kind.is_number() {
+            // It stays where it is now, so that the cursor can change something else.
+            self.place_on_canvas = false;
             let again = self.live.armed.as_ref().is_some_and(|a| a.id == p.id && !a.first);
             self.live.armed =
                 (!again).then_some(Armed { id: p.id, from: None, start: p.value, first: false, held: false });
@@ -932,15 +969,18 @@ impl StudioApp {
         if let Some(m) = &self.modal {
             return Some((m.kind.bodies(), self.command_json(&m.kind)?));
         }
+        let tool = self.create_tool?;
+        if self.params.surf.spec(tool).is_none() {
+            return self.create_json(tool);
+        }
         let ids = self.command_ids();
-        let json = self.params.surf.json(self.create_tool?, &Self::ids_json(&ids))?;
+        let json = self.params.surf.json(tool, &Self::ids_json(&ids))?;
         (!ids.is_empty()).then_some((ids, json))
     }
 
     /// The bodies of the running surface tool: the selection, or those of the step it changes.
     fn command_ids(&self) -> Vec<u64> {
-        let step = self.changed_step().and_then(|i| self.doc.features[i].recipe.to_command_json());
-        step.map_or_else(|| self.selected_ids.clone(), |json| target_ids_from_json(&json))
+        self.changed_json().map_or_else(|| self.selected_ids.clone(), |json| target_ids_from_json(&json))
     }
 
     pub fn confirm_live_command(&mut self) {
@@ -952,28 +992,34 @@ impl StudioApp {
             self.confirm_modal();
             self.modal.is_none()
         } else {
-            let json = self.params.surf.json(
-                self.create_tool.unwrap_or(CreateTool::SurfaceFillet),
-                &Self::ids_json(&self.command_ids()),
-            );
-            let step = self.changed_feature();
-            let ok = json.is_some_and(|j| match step {
-                Some(id) => self.change_feature(id, &j),
-                None => self.exec_cmd(&j, false),
-            });
-            if ok && step.is_some() {
+            let Some((_, json)) = self.live_json() else {
+                self.set_toast("Select something for this command first", true);
+                return;
+            };
+            let (step, tool) = (self.changed_feature(), self.create_tool);
+            let ok = match step {
+                Some(id) => self.change_feature(id, &json),
+                None => self.exec_cmd(&json, false),
+            };
+            if ok {
                 self.create_tool = None;
-            } else if ok {
-                self.create_tool = None;
-                if let Some(last) = self.doc.bodies.last() {
-                    self.select_body(last.id, false);
-                }
+                self.place_on_canvas = false;
+                self.active_snap_pt = None;
+            }
+            if tool == Some(CreateTool::HoleWizard) {
+                self.picked_face = self.picked_face.take_if(|_| !ok);
+            } else if ok
+                && step.is_none()
+                && !matches!(tool, Some(CreateTool::Mirror | CreateTool::Array | CreateTool::PlaneCut))
+                && let Some(last) = self.doc.bodies.last()
+            {
+                self.select_body(last.id, false);
             }
             ok
         };
         if ok {
             self.live.last.retain(|(t, _)| *t != spec.tool);
-            self.live.last.push((spec.tool, spec.params.iter().map(|p| (p.id, p.value)).collect()));
+            self.live.last.push((spec.tool, spec.params.iter().filter(|p| !p.place).map(|p| (p.id, p.value)).collect()));
         } else {
             // Stay open, so that another value can be tried, and keep this one until then.
             self.live.armed = None;
@@ -985,6 +1031,8 @@ impl StudioApp {
             self.cancel_modal(false);
         } else {
             self.create_tool = None;
+            self.place_on_canvas = false;
+            self.active_snap_pt = None;
         }
     }
 
@@ -997,18 +1045,14 @@ impl StudioApp {
         let mods = ctx.input(|i| i.modifiers);
         self.snap_switched = mods.ctrl || mods.command;
         let Some(pos) = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())) else { return modal };
-        let over_handle = self
-            .handle_on_screen(rect)
-            .is_some_and(|(tip, _)| tip.distance(pos) < 14.0 && resp.hovered() && self.live.typing.is_none());
-        if over_handle {
+        if resp.hovered() && self.live.typing.is_none() && self.handle_at(rect, pos).is_some() {
             ctx.set_cursor_icon(CursorIcon::Grab);
         }
 
         // Dragging the handle.
         if resp.drag_started_by(egui::PointerButton::Primary)
-            && let Some(p) = spec.main()
             && let Some(origin) = ctx.input(|i| i.pointer.press_origin())
-            && self.handle_on_screen(rect).is_some_and(|(tip, _)| tip.distance(origin) < 14.0)
+            && let Some(p) = self.handle_at(rect, origin).and_then(|h| spec.get(h.id))
         {
             self.live.typing = None;
             self.live.armed =
@@ -1049,6 +1093,12 @@ impl StudioApp {
             self.confirm_live_command();
             return true;
         }
+        // Tools that only make something new have no use for a selection.
+        let makes = !modal && self.create_tool.is_some_and(|t| t.is_placed());
+        if makes && self.place_on_canvas && self.live.typing.is_none() {
+            self.place_with_pointer(ctx, rect, resp, pos, mods);
+            return true;
+        }
         if resp.clicked_by(egui::PointerButton::Primary) {
             let picks = matches!(spec.tool, "bevel" | "shell") && self.changed_feature().is_none();
             if picks && (mods.ctrl || mods.command) {
@@ -1068,12 +1118,12 @@ impl StudioApp {
                 // A click on nothing finishes, once there is a result to keep.
                 None if !mods.any()
                     && matches!(self.live_preview.status(), Some(Status::Ready(_)))
-                    && self.nothing_at(rect, pos) =>
+                    && (makes || self.nothing_at(rect, pos)) =>
                 {
                     self.confirm_live_command();
                     true
                 }
-                None => modal || self.changed_feature().is_some(),
+                None => modal || makes || self.changed_feature().is_some(),
             };
         }
         if self.live.armed.is_some() && self.live.typing.is_none() {
@@ -1122,8 +1172,9 @@ impl StudioApp {
             return;
         };
         let d = pos - from;
-        let handle = self.handle();
-        let at = handle.as_ref().map_or_else(|| self.compute_selection_pivot(&self.selected_ids), |h| h.tip);
+        let handles = self.handles();
+        let handle = handles.iter().find(|h| h.id == p.id);
+        let at = handle.or(handles.first()).map_or_else(|| self.compute_selection_pivot(&self.selected_ids), |h| h.tip);
         let height = f64::from(rect.height().max(240.0));
         let per_px = self.cam.world_length_for_px(at, 1.0, rect.height().max(240.0));
         // Right and up make a number larger.
@@ -1131,14 +1182,23 @@ impl StudioApp {
         let value = match p.kind {
             Kind::Length => {
                 let on_axis = handle.and_then(|h| {
-                    let dir = h.dir.filter(|_| spec.main().is_some_and(|m| m.id == p.id))?;
+                    let dir = h.dir?;
                     let (a, _) = project_to_screen(h.tip, &self.last_vp, rect)?;
                     let (b, _) = project_to_screen(h.tip + dir * (per_px * 50.0), &self.last_vp, rect)?;
                     let v = (b - a) / 50.0;
                     // Seen from its end, an axis gives no measure.
-                    (v.length() > 0.25).then(|| f64::from(d.dot(v) / v.length_sq()))
+                    if v.length() <= 0.25 {
+                        return None;
+                    }
+                    // Where along the axis the cursor is, so that the handle stays under it.
+                    let along = |pos| {
+                        let (eye, ray) = self.cam.ray(rect, pos);
+                        let (to, b) = (h.tip - eye, dir.dot(ray));
+                        (b * ray.dot(to) - dir.dot(to)) / (1.0 - b * b)
+                    };
+                    Some(h.scale * (along(pos) - along(from)))
                 });
-                on_axis.unwrap_or(plain) * per_px
+                on_axis.unwrap_or(plain * per_px)
             }
             Kind::Angle => plain * 0.25,
             Kind::Count => plain / 16.0,
@@ -1194,12 +1254,32 @@ impl StudioApp {
 
     // ------------------------------------------------------------------------------- viewport
 
+    /// The handles of the running command, the main one first.
+    fn handles(&self) -> Vec<Handle> {
+        if let Some(tool) = self.create_tool.filter(|_| self.modal.is_none()) {
+            // Later steps may have moved what this one made.
+            let latest = self.changed_step().is_none_or(|i| i + 1 == self.doc.features.len());
+            let handles = if latest { self.create_handles(tool) } else { Vec::new() };
+            if !handles.is_empty() || self.place_on_canvas {
+                return handles;
+            }
+        }
+        self.handle().into_iter().collect()
+    }
+
     fn handle(&self) -> Option<Handle> {
+        let id = match &self.modal {
+            Some(m) => m.kind.spec(),
+            None => self.live_spec()?,
+        }
+        .main()?
+        .id;
+        let scale = 1.0;
         let body = |id: u64| self.doc.bodies.iter().find(|b| b.id == id);
         let middle = |id: u64| body(id).map(|b| (b.cache.aabb_min + b.cache.aabb_max) * 0.5);
         let unit = |v: DVec3| (v.length() > 1e-9).then(|| v.normalize());
         let h = self.last_viewport_rect.height().max(240.0);
-        let free = |tip: DVec3| Some(Handle { foot: None, tip, dir: None });
+        let free = |tip: DVec3| Some(Handle { id, scale, foot: None, tip, dir: None });
         let shown = || self.live_preview.shown(self.doc_rev, self.live_tool()?).and_then(|s| s.1.anchor);
         let Some(m) = &self.modal else { return free(shown()?) };
         if m.feature.is_some() {
@@ -1211,11 +1291,11 @@ impl StudioApp {
             ModalKind::Rotate { pivot, .. } | ModalKind::Scale { pivot, .. } => free(*pivot),
             ModalKind::PushPull { body_id, face_index, normal, value } => {
                 let f = body(*body_id)?.cache.faces_meta.iter().find(|f| f.face_index == *face_index)?;
-                Some(Handle { foot: Some(f.centroid), tip: f.centroid + *normal * *value, dir: Some(*normal) })
+                Some(Handle { id, scale, foot: Some(f.centroid), tip: f.centroid + *normal * *value, dir: Some(*normal) })
             }
             ModalKind::ExtrudeCurve { body_id, depth, .. } => {
                 let c = middle(*body_id)?;
-                Some(Handle { foot: Some(c), tip: c + DVec3::Z * *depth, dir: Some(DVec3::Z) })
+                Some(Handle { id, scale, foot: Some(c), tip: c + DVec3::Z * *depth, dir: Some(DVec3::Z) })
             }
             ModalKind::Shell { body_id, face_indices, thickness } => {
                 let first = face_indices.first()?;
@@ -1223,7 +1303,7 @@ impl StudioApp {
                 let [a, b] = *f.boundary_segments.first()?;
                 let foot = (a + b) * 0.5;
                 let dir = unit(f.centroid - foot)?;
-                Some(Handle { foot: Some(foot), tip: foot + dir * *thickness, dir: Some(dir) })
+                Some(Handle { id, scale, foot: Some(foot), tip: foot + dir * *thickness, dir: Some(dir) })
             }
             ModalKind::Draft { body_id, face_index, .. } => {
                 free(body(*body_id)?.cache.faces_meta.iter().find(|f| f.face_index == *face_index)?.centroid)
@@ -1237,7 +1317,7 @@ impl StudioApp {
                 let dir = unit(out - along * out.dot(along))?;
                 // Off the edge, so that it stays visible at small sizes.
                 let clear = self.cam.world_length_for_px(foot, 30.0, h);
-                Some(Handle { foot: Some(foot), tip: foot + dir * (clear + *value), dir: Some(dir) })
+                Some(Handle { id, scale, foot: Some(foot), tip: foot + dir * (clear + *value), dir: Some(dir) })
             }
             ModalKind::Pipe { body_id, .. } | ModalKind::OffsetCurve { body_id, .. } => {
                 free(shown().or(middle(*body_id))?)
@@ -1245,22 +1325,40 @@ impl StudioApp {
         }
     }
 
-    /// Places of the tip and the foot of the handle in the viewport.
-    fn handle_on_screen(&self, rect: Rect) -> Option<(Pos2, Option<Pos2>)> {
-        let h = self.handle()?;
-        let (tip, _) = project_to_screen(h.tip, &self.last_vp, rect)?;
-        Some((tip, h.foot.and_then(|f| project_to_screen(f, &self.last_vp, rect)).map(|f| f.0)))
+    /// The handle under the cursor.
+    fn handle_at(&self, rect: Rect, pos: Pos2) -> Option<Handle> {
+        let far = |h: &Handle| project_to_screen(h.tip, &self.last_vp, rect).map_or(f32::INFINITY, |p| p.0.distance(pos));
+        self.handles().into_iter().filter(|h| far(h) < 14.0).min_by(|a, b| far(a).total_cmp(&far(b)))
     }
 
     /// Draws the handle with the value that is being changed.
     pub fn paint_live_command(&self, painter: &egui::Painter, rect: Rect, theme: &StudioTheme) {
         let Some(spec) = self.live_spec() else { return };
-        let Some((tip, foot)) = self.handle_on_screen(rect) else { return };
-        let Some(main) = spec.main() else { return };
         let armed = self.live.armed.as_ref().and_then(|a| spec.get(a.id));
         let typing = self.live.typing.as_ref();
-        let shown = typing.and_then(|t| spec.get(t.id)).or(armed).unwrap_or(main);
-        let active = armed.is_some() || typing.is_some();
+        let in_use = typing.and_then(|t| spec.get(t.id)).or(armed);
+        let handles = self.handles();
+        // A number without a handle of its own is shown at the first one.
+        let borrowed = in_use.filter(|p| handles.iter().all(|h| h.id != p.id));
+        for (i, h) in handles.iter().enumerate() {
+            let Some((tip, _)) = project_to_screen(h.tip, &self.last_vp, rect) else { continue };
+            let foot = h.foot.and_then(|f| project_to_screen(f, &self.last_vp, rect)).map(|f| f.0);
+            let Some(shown) = borrowed.filter(|_| i == 0).or_else(|| spec.get(h.id)) else { continue };
+            let active = in_use.is_some_and(|p| p.id == shown.id);
+            self.paint_handle(painter, theme, tip, foot, shown, active);
+        }
+    }
+
+    fn paint_handle(
+        &self,
+        painter: &egui::Painter,
+        theme: &StudioTheme,
+        tip: Pos2,
+        foot: Option<Pos2>,
+        shown: &Param,
+        active: bool,
+    ) {
+        let typing = self.live.typing.as_ref().filter(|_| active);
         let dark = Color32::from_rgba_unmultiplied(8, 12, 20, 220);
         if let Some(foot) = foot
             && foot.distance(tip) > 4.0
@@ -1294,7 +1392,11 @@ impl StudioApp {
             Pos2::new(screen.left() + 306.0, screen.top() + 172.0),
             Pos2::new(screen.right() - 12.0, screen.bottom() - 96.0),
         );
-        let ids = self.modal.as_ref().map_or_else(|| self.selected_ids.clone(), |m| m.kind.bodies());
+        let ids = match (&self.modal, self.create_tool) {
+            (Some(m), _) => m.kind.bodies(),
+            (_, Some(tool)) if self.params.surf.spec(tool).is_none() => self.create_ids(tool),
+            _ => self.selected_ids.clone(),
+        };
         let mut seen = Rect::NOTHING;
         for b in self.doc.bodies.iter().filter(|b| ids.contains(&b.id)) {
             let (lo, hi) = (b.cache.aabb_min, b.cache.aabb_max);
@@ -1324,7 +1426,9 @@ impl StudioApp {
         let screen = ctx.content_rect();
         const WIDTH: f32 = 268.0;
         // The place is chosen once something is selected and then stays.
-        let ready = self.modal.is_some() || !self.selected_ids.is_empty();
+        let ready = self.modal.is_some()
+            || !self.selected_ids.is_empty()
+            || self.create_tool.is_some_and(|t| self.params.surf.spec(t).is_none());
         let pos = match self.live.pos {
             Some((p, _)) => p,
             None => {
@@ -1357,6 +1461,9 @@ impl StudioApp {
                     }
                 });
             });
+        if area.response.contains_pointer() {
+            self.unplace();
+        }
         // On the way to the dialog the cursor has changed the number, without a click to keep it.
         if area.response.contains_pointer()
             && let Some(a) = self.live.armed.take_if(|a| a.from.is_some() && !a.held)
@@ -1442,7 +1549,10 @@ impl StudioApp {
     fn dialog_options(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, spec: &Spec) {
         ui.label(RichText::new(spec.hint).size(9.8).color(theme.muted));
         if self.modal.is_none() && self.changed_feature().is_none() {
-            self.selection_line(ui, theme);
+            match self.create_tool {
+                Some(tool) if self.params.surf.spec(tool).is_none() => self.create_selection_line(ui, theme, tool),
+                _ => self.selection_line(ui, theme),
+            }
         }
         self.dialog_presets(ui, theme, spec);
         let hidden = |p: &&Param| self.prefs.commands.is_hidden(spec.tool, p.id);
@@ -1647,7 +1757,7 @@ impl StudioApp {
             if ui.add_enabled(!name.is_empty(), egui::Button::new("Store")).clicked() {
                 let presets = &mut self.prefs.commands.presets;
                 presets.retain(|p| !(p.tool == spec.tool && p.name == name));
-                let values = spec.params.iter().map(|p| (p.id.to_owned(), p.value)).collect();
+                let values = spec.params.iter().filter(|p| !p.place).map(|p| (p.id.to_owned(), p.value)).collect();
                 presets.push(Preset { tool: spec.tool.into(), name, values });
                 self.live.preset_name.clear();
                 changed = true;
@@ -1809,8 +1919,10 @@ mod tests {
         let go = |app: &mut StudioApp, fine: bool| {
             press(app, vec![key(Key::V), key(Key::V), key(Key::D)]);
             let spec = app.live_spec().unwrap();
-            let (tip, foot) = app.handle_on_screen(rect).unwrap();
-            let out = (tip - foot.unwrap()).normalized();
+            let handle = app.handles().remove(0);
+            let on = |p| project_to_screen(p, &app.last_vp, rect).unwrap().0;
+            let (tip, foot) = (on(handle.tip), on(handle.foot.unwrap()));
+            let out = (tip - foot).normalized();
             app.follow_pointer(&spec, tip, fine, rect);
             assert_eq!(value(app, "size"), 0.25, "nothing until the cursor moves");
             app.follow_pointer(&spec, tip + out * 40.0, fine, rect);

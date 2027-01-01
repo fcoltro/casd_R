@@ -776,9 +776,7 @@ pub fn paint_modern_3d_gizmo(
                 | GizmoKind::ScaleAxis
                 | GizmoKind::PushPullFace
                 | GizmoKind::EdgeBevel { .. }
-                | GizmoKind::ExtrudeCurve
-                | GizmoKind::HoleDepth
-                | GizmoKind::HoleDiameter => 2,
+                | GizmoKind::ExtrudeCurve => 2,
                 GizmoKind::ScaleUniform { .. } => 3,
             };
             (idx, depth, layer)
@@ -944,8 +942,7 @@ pub fn paint_modern_3d_gizmo(
             }
             GizmoKind::TranslateAxis
             | GizmoKind::PushPullFace
-            | GizmoKind::ExtrudeCurve
-            | GizmoKind::HoleDepth => {
+            | GizmoKind::ExtrudeCurve => {
                 let Some((p1, _)) = project_to_screen(tip, vp, rect) else {
                     continue;
                 };
@@ -958,7 +955,7 @@ pub fn paint_modern_3d_gizmo(
                 let perp = Vec2::new(-dir.y, dir.x);
                 let is_feature_arrow = matches!(
                     h.kind,
-                    GizmoKind::PushPullFace | GizmoKind::ExtrudeCurve | GizmoKind::HoleDepth
+                    GizmoKind::PushPullFace | GizmoKind::ExtrudeCurve
                 );
                 let start_off: f32 = if is_feature_arrow { 2.0 } else { 5.2 };
                 let head_len: f32 = if is_hot { 12.5 } else { 10.8 };
@@ -993,7 +990,7 @@ pub fn paint_modern_3d_gizmo(
                 painter.line_segment([p1, notch], Stroke::new(1.0, spec));
 
                 // Show crisp compact label cleanly beyond tip when hovered/active or for feature handles
-                if is_hot && matches!(h.kind, GizmoKind::TranslateAxis | GizmoKind::ExtrudeCurve | GizmoKind::HoleDepth) {
+                if is_hot && matches!(h.kind, GizmoKind::TranslateAxis | GizmoKind::ExtrudeCurve) {
                     let lbl_pos = p1 + dir * 12.0;
                     painter.text(
                         lbl_pos + Vec2::new(0.8, 0.8),
@@ -1050,7 +1047,7 @@ pub fn paint_modern_3d_gizmo(
                 painter.circle_stroke(p0, rad, Stroke::new(2.1, fg));
                 painter.circle_filled(p0, 2.4, fg);
             }
-            GizmoKind::EdgeBevel { .. } | GizmoKind::HoleDiameter => {
+            GizmoKind::EdgeBevel { .. } => {
                 let Some((p1, _)) = project_to_screen(tip, vp, rect) else {
                     continue;
                 };

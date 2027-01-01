@@ -3,6 +3,7 @@
 mod app;
 mod camera;
 mod configs;
+mod create_tools;
 mod document;
 mod features;
 mod icons;

@@ -92,7 +92,7 @@ impl LivePreview {
         request: Option<Request>,
         ctx: &egui::Context,
     ) {
-        self.wanted = request.filter(|r| self.on && !r.ids.is_empty());
+        self.wanted = request.filter(|_| self.on);
         if let Some((_, result)) = &self.running {
             let outcome = match result.try_recv() {
                 Ok(outcome) => outcome,
