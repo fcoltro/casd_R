@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::future::Future;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -696,6 +697,7 @@ impl CadGpuRenderer {
 
         // 2a. The same surfaces without triangles in between, where the graphics card can do it.
         let exact = (device.limits().max_storage_buffers_per_shader_stage >= 3).then(|| {
+            let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("aether_exact_wgsl"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Owned([WGSL_SURFACE, exact_surface::WGSL].concat())),
@@ -742,8 +744,19 @@ impl CadGpuRenderer {
                 })
                 .collect();
             let instances = create_buffer_with_data(device, queue, "exact_cells", wgpu::BufferUsages::VERTEX, &[0; 12]);
-            ExactPipelines { opaque, blend, layout, grids, instances, cap_bytes: 12 }
+            // A driver that cannot do it gets the triangles. The answer is there at once on desktops.
+            let mut error = std::pin::pin!(guard.pop());
+            match error.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(None) => {
+                    Some(ExactPipelines { opaque, blend, layout, grids, instances, cap_bytes: 12 })
+                }
+                error => {
+                    eprintln!("Surfaces are drawn with triangles: {error:?}");
+                    None
+                }
+            }
         });
+        let exact = exact.flatten();
 
         // 2b. Per-vertex Color-Mapped 3D Engineering Contour Mesh pipeline (FEA von Mises / Thermal)
         let color_mesh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2635,6 +2648,8 @@ mod tests {
 
         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut renderer = CadGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        // Not a reason to fail for users, but for us.
+        assert_eq!(renderer.exact.is_some(), device.limits().max_storage_buffers_per_shader_stage >= 3);
         // Also verify non-sRGB blit path shader/pipeline creation
         let _linear_renderer = CadGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8Unorm);
 

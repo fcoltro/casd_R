@@ -609,12 +609,6 @@ struct ExactOut {
     @location(1) @interpolate(flat) cell: u32,
 };
 
-struct Basis {
-    b: array<f32, 13>,
-    d: array<f32, 13>,
-    dd: array<f32, 13>,
-};
-
 struct Place {
     p: vec3<f32>,
     pu: vec3<f32>,
@@ -624,36 +618,43 @@ struct Place {
     pvv: vec3<f32>,
 };
 
-// The Bernstein polynomials of degree n with their derivatives.
-fn basis(n: i32, t: f32) -> Basis {
-    var r: Basis;
-    var b: array<f32, 13>;
-    b[0] = 1.0;
-    let f = f32(n);
-    for (var k = 1; k <= n; k++) {
-        if (k == n - 1) {
-            for (var i = 0; i <= n; i++) {
-                var s = 0.0;
-                if (i >= 2) { s += b[i - 2]; }
-                if (i >= 1 && i <= n - 1) { s -= 2.0 * b[i - 1]; }
-                if (i <= n - 2) { s += b[i]; }
-                r.dd[i] = f * (f - 1.0) * s;
-            }
+// The next factor binomial(n, k) * t^k, from the one before.
+fn next(f: f32, n: i32, k: i32, t: f32) -> f32 {
+    if (k == 0) { return 1.0; }
+    return f * t * f32(n - k + 1) / f32(k);
+}
+
+struct Row {
+    p: vec4<f32>,
+    d: vec4<f32>,
+    dd: vec4<f32>,
+};
+
+// A Bezier curve with its derivatives, from points beside each other. The compiler of DirectX
+// cannot do loops that write to arrays, so the sums run along with the points.
+fn row(first: u32, n: i32, t: f32) -> Row {
+    let s = 1.0 - t;
+    var r: Row;
+    var f = vec3<f32>(0.0);
+    var q1 = vec4<f32>(0.0);
+    var q2 = vec4<f32>(0.0);
+    for (var i = 0; i <= n; i++) {
+        let q = points[first + u32(i)];
+        f.x = next(f.x, n, i, t);
+        r.p = r.p * s + f.x * q;
+        if (i >= 1) {
+            f.y = next(f.y, n - 1, i - 1, t);
+            r.d = r.d * s + f.y * (q - q1);
         }
-        if (k == n) {
-            for (var i = 0; i <= n; i++) {
-                var s = 0.0;
-                if (i >= 1) { s += b[i - 1]; }
-                if (i <= n - 1) { s -= b[i]; }
-                r.d[i] = f * s;
-            }
+        if (i >= 2) {
+            f.z = next(f.z, n - 2, i - 2, t);
+            r.dd = r.dd * s + f.z * (q - 2.0 * q1 + q2);
         }
-        for (var i = k; i >= 1; i--) {
-            b[i] = b[i] * (1.0 - t) + b[i - 1] * t;
-        }
-        b[0] = b[0] * (1.0 - t);
+        q2 = q1;
+        q1 = q;
     }
-    r.b = b;
+    r.d *= f32(n);
+    r.dd *= f32(n * (n - 1));
     return r;
 }
 
@@ -688,31 +689,38 @@ fn place(c: Cell, at: vec2<f32>) -> Place {
     }
     let n = i32(c.piece.z);
     let m = i32(c.piece.w);
-    let bu = basis(n, uv.x);
-    let bv = basis(m, uv.y);
-    var h = vec4<f32>();
-    var hu = vec4<f32>();
-    var hv = vec4<f32>();
-    var huu = vec4<f32>();
-    var huv = vec4<f32>();
-    var hvv = vec4<f32>();
+    let t = uv.x;
+    let s = 1.0 - t;
+    var f = vec3<f32>(0.0);
+    var q1: Row;
+    var q2 = vec4<f32>(0.0);
+    var h = vec4<f32>(0.0);
+    var hu = vec4<f32>(0.0);
+    var hv = vec4<f32>(0.0);
+    var huu = vec4<f32>(0.0);
+    var huv = vec4<f32>(0.0);
+    var hvv = vec4<f32>(0.0);
     for (var i = 0; i <= n; i++) {
-        var s = vec4<f32>();
-        var sv = vec4<f32>();
-        var svv = vec4<f32>();
-        for (var j = 0; j <= m; j++) {
-            let q = points[o + u32(i * (m + 1) + j)];
-            s += bv.b[j] * q;
-            sv += bv.d[j] * q;
-            svv += bv.dd[j] * q;
+        let q = row(o + u32(i * (m + 1)), m, uv.y);
+        f.x = next(f.x, n, i, t);
+        h = h * s + f.x * q.p;
+        hv = hv * s + f.x * q.d;
+        hvv = hvv * s + f.x * q.dd;
+        if (i >= 1) {
+            f.y = next(f.y, n - 1, i - 1, t);
+            hu = hu * s + f.y * (q.p - q1.p);
+            huv = huv * s + f.y * (q.d - q1.d);
         }
-        h += bu.b[i] * s;
-        hu += bu.d[i] * s;
-        huu += bu.dd[i] * s;
-        hv += bu.b[i] * sv;
-        huv += bu.d[i] * sv;
-        hvv += bu.b[i] * svv;
+        if (i >= 2) {
+            f.z = next(f.z, n - 2, i - 2, t);
+            huu = huu * s + f.z * (q.p - 2.0 * q1.p + q2);
+        }
+        q2 = q1.p;
+        q1 = q;
     }
+    hu *= f32(n);
+    huv *= f32(n);
+    huu *= f32(n * (n - 1));
     r.p = h.xyz / h.w;
     r.pu = (hu.xyz - hu.w * r.p) / h.w;
     r.pv = (hv.xyz - hv.w * r.p) / h.w;
