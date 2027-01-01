@@ -1,0 +1,228 @@
+//! Surfaces from curves, and joining surfaces.
+
+use kernel_geom::{NurbsCurve, TrimmedNurbsSurface, coons_patch, revolve_faces, sweep_two_rails};
+use kernel_math::DVec3;
+
+use crate::curves::shape;
+use crate::document::json::{
+    extrude_dir, json_axis, json_bool, json_f64, json_str, json_u64, target_ids_from_json,
+};
+use crate::document::state::StudioDoc;
+use crate::objects::display::build_display_cache;
+use crate::objects::kind::BodyKind;
+use crate::surfaces::from_curves;
+
+impl StudioDoc {
+    pub(crate) fn run_extrude_curve(&mut self, json: &str) -> Result<String, String> {
+        let (idx, curve) = self.curve_of(json, "id")?;
+        let depth = json_f64(json, "depth", 2.0).clamp(-1e4, 1e4);
+        let lean = json_f64(json, "draft_deg", 0.0).clamp(0.0, 80.0);
+        let ends = json_bool(json, "solid", true) && shape::is_closed(&curve);
+        let way = extrude_dir(json).unwrap_or_else(|| shape::natural_way(&curve)) * depth;
+        let both = json_bool(json, "symmetric", false);
+        let start = if both {
+            shape::mapped(&curve, |p| p - way * 0.5)
+        } else {
+            curve
+        };
+        let faces = from_curves::extrude(&start, way, lean.to_radians(), ends)
+            .map_err(|e| format!("Extrude failed: {e}"))?;
+        let (id, name) = (
+            self.bodies[idx].id,
+            format!("{} Extruded", self.bodies[idx].name),
+        );
+        let n = faces.len();
+        self.push_undo();
+        let new_id = self.add_body(name, BodyKind::Surfaces { faces });
+        Ok(format!(
+            "Extruded Curve #{id} -> #{new_id} (depth {depth:.2}, {n} face(s))"
+        ))
+    }
+
+    pub(crate) fn run_revolve_curve(&mut self, json: &str) -> Result<String, String> {
+        let (idx, curve) = self.curve_of(json, "id")?;
+        let axis_str = json_str(json, "axis", "z");
+        let angle = json_f64(json, "angle_deg", 360.0).clamp(-360.0, 360.0);
+        let ends = json_bool(json, "solid", true) && shape::is_closed(&curve);
+        let axis = json_axis(&axis_str);
+        let origin = DVec3::new(
+            json_f64(json, "px", 0.0),
+            json_f64(json, "py", 0.0),
+            json_f64(json, "pz", 0.0),
+        );
+        let faces = revolve_faces(&curve, origin, axis, angle.to_radians(), ends)
+            .map_err(|e| format!("Revolve failed: {e}"))?;
+        let (id, name) = (
+            self.bodies[idx].id,
+            format!("{} Revolved", self.bodies[idx].name),
+        );
+        self.push_undo();
+        let new_id = self.add_body(name, BodyKind::Surfaces { faces });
+        Ok(format!(
+            "Revolved Curve #{id} ({angle:.0}° around {}) -> #{new_id}",
+            axis_str.to_uppercase()
+        ))
+    }
+
+    pub(crate) fn run_pipe(&mut self, json: &str) -> Result<String, String> {
+        let (idx, curve) = self.curve_of(json, "curve_id")?;
+        let radius = json_f64(json, "radius", 0.35).clamp(1e-3, 1e3);
+        let faces = from_curves::pipe(&curve, radius, json_bool(json, "solid", true))
+            .map_err(|e| format!("Pipe failed: {e}"))?;
+        let (id, name) = (
+            self.bodies[idx].id,
+            format!("{} Pipe", self.bodies[idx].name),
+        );
+        self.push_undo();
+        let new_id = self.add_body(name, BodyKind::Surfaces { faces });
+        Ok(format!(
+            "Created Pipe #{new_id} along Curve #{id} (R={radius:.2})"
+        ))
+    }
+
+    pub(crate) fn run_thicken(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let thickness = json_f64(json, "thickness", 0.25).clamp(1e-3, 1e3);
+        let idx = self.find_idx(id)?;
+        let faces = self.bodies[idx].kind.faces();
+        if faces.is_empty() {
+            return Err("Select a surface to thicken".into());
+        }
+        let faces = crate::surfaces::thicken::thicken(&faces, thickness)
+            .map_err(|e| format!("Thicken failed: {e}"))?;
+        let name = format!("{} Thickened", self.bodies[idx].name);
+        self.push_undo();
+        let new_id = self.add_body(name, BodyKind::Surfaces { faces });
+        Ok(format!(
+            "Thickened Surface #{id} (t={thickness:.2}) -> #{new_id}"
+        ))
+    }
+
+    pub(crate) fn run_join_bodies(&mut self, json: &str) -> Result<String, String> {
+        let ids = target_ids_from_json(json);
+        if ids.len() < 2 {
+            return Err("Select 2 or more surfaces to join".into());
+        }
+        let mut kinds = Vec::with_capacity(ids.len());
+        for id in &ids {
+            kinds.push(self.bodies[self.find_idx(*id)?].kind.clone());
+        }
+        let patches = |k: &BodyKind| match k {
+            BodyKind::BezierGroup { patches, .. } => Some(patches.clone()),
+            _ => None,
+        };
+        let all: Option<Vec<_>> = kinds.iter().map(patches).collect();
+        let kind = match (all, &kinds[0]) {
+            (Some(all), BodyKind::BezierGroup { continuity, .. }) => BodyKind::BezierGroup {
+                patches: all.concat(),
+                continuity: continuity.clone(),
+            },
+            _ => {
+                let faces: Vec<_> = kinds.iter().map(BodyKind::faces).collect();
+                if faces.iter().any(Vec::is_empty) {
+                    return Err("Only surfaces can be joined".into());
+                }
+                BodyKind::Surfaces {
+                    faces: faces.concat(),
+                }
+            }
+        };
+        self.push_undo();
+        let idx = self.find_idx(ids[0])?;
+        self.bodies[idx].cache = build_display_cache(&kind);
+        self.bodies[idx].kind = kind;
+        self.bodies.retain(|b| !ids[1..].contains(&b.id));
+        Ok(format!("Joined {} objects -> #{}", ids.len(), ids[0]))
+    }
+
+    pub(crate) fn run_unjoin_body(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let idx = self.find_idx(id)?;
+        let parts: Vec<BodyKind> = match self.bodies[idx].kind.clone() {
+            BodyKind::Surfaces { faces } => faces
+                .into_iter()
+                .map(|f| BodyKind::Surfaces { faces: vec![f] })
+                .collect(),
+            BodyKind::BezierGroup {
+                patches,
+                continuity,
+            } => patches
+                .into_iter()
+                .map(|p| BodyKind::BezierGroup {
+                    patches: vec![p],
+                    continuity: continuity.clone(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if parts.len() < 2 {
+            return Err("Select an object with several surfaces".into());
+        }
+        let (name, n) = (self.bodies[idx].name.clone(), parts.len());
+        self.push_undo();
+        for (k, kind) in parts.into_iter().enumerate() {
+            let name = format!("{name} [{}]", k + 1);
+            if k > 0 {
+                self.add_body(name, kind);
+                continue;
+            }
+            self.bodies[idx].cache = build_display_cache(&kind);
+            (self.bodies[idx].name, self.bodies[idx].kind) = (name, kind);
+        }
+        Ok(format!("Took #{id} apart into {n} surfaces"))
+    }
+
+    pub(crate) fn run_loft(&mut self, json: &str) -> Result<String, String> {
+        let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
+        if curves.len() < 2 {
+            return Err("Select two or more curves in order".into());
+        }
+        let faces = from_curves::loft(&curves, json_bool(json, "solid", false))
+            .map_err(|e| format!("Loft failed: {e}"))?;
+        self.push_undo();
+        let id = self.add_body(
+            format!("Loft #{}", self.next_id),
+            BodyKind::Surfaces { faces },
+        );
+        Ok(format!(
+            "Created Loft #{id} through {} curves",
+            curves.len()
+        ))
+    }
+
+    pub(crate) fn run_sweep(&mut self, json: &str) -> Result<String, String> {
+        let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
+        let faces = match curves.as_slice() {
+            [rail, profile] => from_curves::sweep(rail, profile),
+            [a, b, profile, ..] => sweep_two_rails(a, b, profile, 24, 24)
+                .map(|s| vec![TrimmedNurbsSurface::untrimmed(s)])
+                .map_err(|e| e.to_string()),
+            _ => {
+                return Err(
+                    "Select a path and a profile, or two rails and then the profile".into(),
+                );
+            }
+        };
+        let faces = faces.map_err(|e| format!("Sweep failed: {e}"))?;
+        self.push_undo();
+        let id = self.add_body(
+            format!("Sweep #{}", self.next_id),
+            BodyKind::Surfaces { faces },
+        );
+        Ok(format!("Created Sweep #{id}"))
+    }
+
+    pub(crate) fn run_square_patch(&mut self, json: &str) -> Result<String, String> {
+        let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
+        let [a, b, c, d] = curves.as_slice() else {
+            return Err("Select the four curves around the patch".into());
+        };
+        let surface = coons_patch(a, b, c, d, 18, 18).map_err(|e| format!("Patch failed: {e}"))?;
+        self.push_undo();
+        let id = self.add_body(
+            format!("Patch #{}", self.next_id),
+            BodyKind::surface(surface),
+        );
+        Ok(format!("Created four-sided Patch #{id}"))
+    }
+}

@@ -1,13 +1,12 @@
 //! What all alignments of NURBS surfaces share: the rows of control points next to an edge, and the systems they solve.
 
-use crate::continuity::boundary::directional_normal_curvature;
-use kernel_geom::numeric::h_from;
-use kernel_geom::numeric::h_proj;
+use kernel_geom::numeric::{h_from, h_proj};
 use kernel_geom::{EdgeSide, GeomError, NurbsSurface, ParametricSurface, SurfaceEval};
 use kernel_math::{DVec3, DVec4, bspline_basis_derivs, find_knot_span, solve_spd_multi_rhs};
 
 use crate::ClassAError;
 use crate::align::nurbs_curve::clamped_start_deriv_table;
+use crate::continuity::boundary::directional_normal_curvature;
 use crate::continuity::order::Continuity;
 
 #[inline]

@@ -1,7 +1,6 @@
 //! Continuity where curves join.
 
-use kernel_class_a::Continuity;
-use kernel_class_a::curve_invariants;
+use kernel_class_a::{Continuity, curve_invariants};
 use kernel_geom::{CurveEnd, NurbsCurve, ParametricCurve};
 use kernel_math::DVec3;
 

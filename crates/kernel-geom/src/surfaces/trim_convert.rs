@@ -1,8 +1,8 @@
 //! A trimmed part with four sides as a surface of its own without trims.
 
-use crate::numeric::uniform_knots;
 use kernel_math::{DVec2, DVec3, bspline_basis_derivs, find_knot_span, solve_spd_multi_rhs};
 
+use crate::numeric::uniform_knots;
 use crate::surfaces::nurbs::NurbsSurface;
 use crate::traits::{GeomError, ParametricSurface};
 

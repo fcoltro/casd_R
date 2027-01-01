@@ -1,8 +1,6 @@
 //! Aligning a NURBS curve to another curve or to a surface.
 
-use kernel_geom::numeric::angle_deg;
-use kernel_geom::numeric::h_from;
-use kernel_geom::numeric::h_proj;
+use kernel_geom::numeric::{angle_deg, h_from, h_proj};
 use kernel_geom::{CurveEnd, CurveEval, GeomError, NurbsCurve, ParametricCurve};
 use kernel_math::{DVec3, DVec4, bspline_basis_derivs, find_knot_span};
 

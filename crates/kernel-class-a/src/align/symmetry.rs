@@ -1,11 +1,8 @@
 //! Mirror images, and surfaces that continue smoothly into theirs.
 
-use kernel_geom::numeric::h_from;
-use kernel_geom::numeric::h_proj;
-use kernel_geom::numeric::is_finite_vec3;
-use kernel_geom::numeric::linspace;
-use kernel_geom::numeric::span_samples;
-use kernel_geom::numeric::unoriented_angle_deg;
+use kernel_geom::numeric::{
+    h_from, h_proj, is_finite_vec3, linspace, span_samples, unoriented_angle_deg,
+};
 use kernel_geom::surfaces::curvature::robust_normal;
 use kernel_geom::{CurveEval, EdgeSide, GeomError, NurbsSurface, ParametricSurface, SurfaceEval};
 use kernel_math::DVec3;

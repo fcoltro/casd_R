@@ -1,8 +1,7 @@
 //! The same surface with other degrees and numbers of spans.
 
 use crate::fitting::{SurfaceExplicitControl, fit_surface_sampler};
-use crate::numeric::angle_deg;
-use crate::numeric::linspace;
+use crate::numeric::{angle_deg, linspace};
 use crate::surfaces::curvature::robust_normal;
 use crate::surfaces::nurbs::NurbsSurface;
 use crate::traits::{GeomError, ParametricSurface};

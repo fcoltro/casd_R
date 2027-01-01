@@ -1,6 +1,5 @@
 use kernel_geom::{BasicSurface, Sphere};
 use kernel_math::DVec3;
-
 use kernel_mesh::*;
 
 type Mesh = (Vec<DVec3>, Vec<[u32; 3]>);

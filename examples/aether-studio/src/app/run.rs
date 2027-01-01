@@ -1,0 +1,169 @@
+//! Running commands on the document, and saying how they went.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::{Duration, Instant};
+
+use crate::app::options::CreateTool;
+use crate::app::state::StudioApp;
+use crate::render::uploads::build_doc_uploads;
+use crate::selection::state::SelectMode;
+
+#[derive(Debug, Clone)]
+pub struct FailFlash {
+    pub body_id: u64,
+    pub edges: Vec<usize>,
+    pub face: Option<usize>,
+    pub until: Instant,
+}
+
+impl StudioApp {
+    /// Refreshes GPU uploads and reconciles selection after a direct `StudioDoc` mutation.
+    pub fn sync_doc_changed(&mut self) {
+        self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
+        self.cached_uploads = Some(build_doc_uploads(
+            &self.doc,
+            self.cached_uploads.as_deref().map_or(&[], |u| u),
+        ));
+        self.reconcile_selection();
+    }
+
+    /// Deterministically replays the active document's Parametric Feature Tree against the
+    /// current `fx` Formula Sheet, refreshes GPU meshes, and updates status toast.
+    pub fn rebuild_parametric_features(&mut self) -> (usize, usize) {
+        let (ok, err) = self.doc.rebuild_features(&self.eng.formulas);
+        self.sync_doc_changed();
+        self.set_toast(self.doc.last_message.clone(), err > 0);
+        (ok, err)
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>, err: bool) {
+        self.toast = msg.into();
+        self.toast_err = err;
+        let ttl = if err { 8 } else { 4 };
+        self.toast_until = if self.toast.is_empty() {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_secs(ttl))
+        };
+    }
+
+    /// Clears expired floating status toasts so the 3D canvas stays unobstructed.
+    pub fn clear_expired_toast(&mut self) {
+        if let Some(until) = self.toast_until
+            && Instant::now() >= until
+        {
+            self.toast.clear();
+            self.toast_err = false;
+            self.toast_until = None;
+        }
+    }
+
+    /// Returns smooth opacity `[0.0..=1.0]` for the active floating status toast (fades in final 0.6s).
+    pub fn toast_opacity(&self) -> f32 {
+        let Some(until) = self.toast_until else {
+            return if self.toast.is_empty() { 0.0 } else { 1.0 };
+        };
+        let now = Instant::now();
+        if now >= until {
+            return 0.0;
+        }
+        let rem = (until - now).as_secs_f32();
+        (rem / 0.6).clamp(0.0, 1.0)
+    }
+
+    /// Executes any `StudioDoc` command inside a panic-safe snapshot so kernel edge cases never crash the UI.
+    pub fn exec_cmd(&mut self, json: &str, reframe: bool) -> bool {
+        let mut working = self.doc.clone();
+        let outcome = catch_unwind(AssertUnwindSafe(|| working.run(json, &self.eng.formulas)));
+        match outcome {
+            Ok(Ok(msg)) => {
+                let old = std::mem::replace(&mut self.doc, working);
+                // What is new belongs to the scene, so that is where to go.
+                let new =
+                    |b: &crate::document::state::SceneBody| old.bodies.iter().all(|o| o.id != b.id);
+                if crate::document::json::json_str(json, "op", "") != "duplicate"
+                    && self.doc.bodies.iter().any(new)
+                {
+                    self.doc.editing = None;
+                }
+                self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
+                self.cached_uploads = Some(build_doc_uploads(
+                    &self.doc,
+                    self.cached_uploads.as_deref().map_or(&[], |u| u),
+                ));
+                self.fail_flash = None;
+                self.set_toast(msg, false);
+                self.reconcile_selection();
+                if reframe {
+                    self.cam.frame_scene(&self.doc, &self.selected_ids);
+                }
+                true
+            }
+            Ok(Err(e)) => {
+                self.set_toast(e, true);
+                self.trigger_fail_flash_from_selection();
+                false
+            }
+            Err(_) => {
+                self.set_toast("Kernel operation aborted safely (try other values)", true);
+                self.trigger_fail_flash_from_selection();
+                false
+            }
+        }
+    }
+
+    fn trigger_fail_flash_from_selection(&mut self) {
+        let until = Instant::now() + Duration::from_millis(1800);
+        if let Some(pe) = &self.picked_edges {
+            self.fail_flash = Some(FailFlash {
+                body_id: pe.body_id,
+                edges: pe.edge_indices.clone(),
+                face: None,
+                until,
+            });
+        } else if let Some(pf) = &self.picked_face {
+            self.fail_flash = Some(FailFlash {
+                body_id: pf.body_id,
+                edges: Vec::new(),
+                face: Some(pf.face_index),
+                until,
+            });
+        }
+    }
+
+    pub fn open_tool(&mut self, tool: CreateTool) {
+        self.modal = None;
+        self.create_tool = Some(tool);
+        self.tool_feature = None;
+        // New ones are linked, whatever the step has that was open before.
+        self.params.surf.live = true;
+        self.start_placing(tool);
+        self.insp_collapsed = false;
+        if tool.picks_bodies() {
+            self.set_select_mode(SelectMode::Body);
+        }
+    }
+
+    /// Says so if all of these follow other objects, and can only be changed when applied.
+    pub(crate) fn refuses_change(&mut self, ids: &[u64]) -> bool {
+        let held = !ids.is_empty() && ids.iter().all(|id| self.doc.follows(*id).is_some());
+        if held {
+            self.set_toast("This is live and follows the surfaces it was made from. Press Apply to change it by hand", true);
+        }
+        held
+    }
+
+    /// Lets the selected objects keep their shape, so that they can be changed by hand.
+    pub fn apply_selected(&mut self) {
+        for id in self.selected_ids.clone() {
+            let last = self
+                .doc
+                .nodes_of(id)
+                .last()
+                .map(|n| self.doc.features[n.index].id);
+            if let Some(step) = last.filter(|_| self.doc.follows(id).is_some()) {
+                self.apply_node(step, id);
+            }
+        }
+    }
+}

@@ -1,0 +1,359 @@
+//! Fillets, blends between edges, tubes along them, and corners between fillets.
+
+use kernel_class_a::Continuity;
+use kernel_fillet::{
+    BlendSide, BlendTolerances, CornerBlendOptions, CornerFillet, FilletError, FilletSection,
+    FreeformBlendOptions, SizeLaw, SurfaceFilletOptions, corner_blend, freeform_blend,
+    surface_fillet, tubular_offset,
+};
+use kernel_geom::{EdgeSide, ParametricCurve, TrimmedNurbsSurface};
+use kernel_math::DVec3;
+use kernel_variational::FillBoundary;
+
+use crate::document::json::{json_bool, json_f64, json_str, json_usize};
+use crate::document::state::StudioDoc;
+use crate::objects::kind::BodyKind;
+use crate::surfaces::edges::{
+    Picked, edge_gap, edge_point, edges, faces_of, parse_edge, replace_faces, trim_to_rails,
+};
+use crate::surfaces::tools::{parse_continuity, positive, verdict};
+
+pub(crate) fn run_surface_fillet(
+    doc: &mut StudioDoc,
+    picks: &[Picked],
+    json: &str,
+) -> Result<String, String> {
+    let faces = faces_of(picks);
+    if faces.len() < 2 {
+        return Err("Select the two surfaces to fillet (Shift+Click)".into());
+    }
+    let (r0, r1) = (
+        positive(json, "r_start", 0.5)?,
+        positive(json, "r_end", json_f64(json, "r_start", 0.5))?,
+    );
+    let form_factor = json_f64(json, "form", 1.0);
+    let section = match json_str(json, "section", "g2").as_str() {
+        "linear" => FilletSection::Linear,
+        "circular" => FilletSection::Circular,
+        "chordal" => FilletSection::Chordal,
+        "g1" => FilletSection::Conic { form_factor },
+        "g2" => FilletSection::Curvature {
+            continuity: Continuity::G2,
+            form_factor,
+        },
+        "g3" => FilletSection::Curvature {
+            continuity: Continuity::G3,
+            form_factor,
+        },
+        other => return Err(format!("Unknown fillet section '{other}'")),
+    };
+    let size = if r0 == r1 {
+        SizeLaw::Constant(r0)
+    } else {
+        SizeLaw::Linear { start: r0, end: r1 }
+    };
+    let mut options = SurfaceFilletOptions::new(section, size);
+    const SIDES: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
+    let sides = match json_usize(json, "side", 0) {
+        0 => &SIDES[..],
+        k @ 1..=4 => &SIDES[k - 1..k],
+        k => return Err(format!("Fillet side {k} does not exist")),
+    };
+    // Two bodies are filleted with each other, a single one between its own faces.
+    let pairs: Vec<(usize, usize)> = (0..faces.len())
+        .flat_map(|i| (i + 1..faces.len()).map(move |j| (i, j)))
+        .filter(|&(i, j)| picks.len() == 1 || faces[i].0.0 != faces[j].0.0)
+        .take(24)
+        .collect();
+    let mut failure = FilletError::DoesNotFit;
+    let mut found = None;
+    'search: for (i, j) in pairs {
+        for (k, &(flip_a, flip_b)) in sides.iter().enumerate() {
+            (options.flip_a, options.flip_b) = (flip_a, flip_b);
+            match surface_fillet(&faces[i].1.surface, &faces[j].1.surface, &options) {
+                Ok(r) => {
+                    let side = if sides.len() == 1 {
+                        json_usize(json, "side", 0)
+                    } else {
+                        k + 1
+                    };
+                    // Of the fillets between two surfaces, one that reaches across both of them.
+                    let across = [(i, &r.rail_a), (j, &r.rail_b)]
+                        .iter()
+                        .all(|(f, rail)| rail.trim_face(faces[*f].1).is_ok());
+                    if across || found.is_none() {
+                        found = Some((i, j, side, r));
+                    }
+                    if across {
+                        break 'search;
+                    }
+                }
+                Err(e) => failure = e,
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((i, j, side, r)) = found else {
+        return Err(format!(
+            "Surface Fillet failed: {failure}. Try another size or side"
+        ));
+    };
+    let (edits, notes) = if json_bool(json, "trim", true) {
+        trim_to_rails(&[
+            (faces[i].0, faces[i].1, &r.rail_a),
+            (faces[j].0, faces[j].1, &r.rail_b),
+        ])
+    } else {
+        Default::default()
+    };
+    let size = if r0 == r1 {
+        format!("{r0:.3}")
+    } else {
+        format!("{r0:.3} to {r1:.3}")
+    };
+    doc.push_undo();
+    replace_faces(doc, edits)?;
+    let id = doc.add_body("Surface Fillet", BodyKind::surface(r.surface));
+    Ok(format!(
+        "Surface Fillet #{id} (size {size}, side {side}){}{notes}",
+        verdict(r.converged)
+    ))
+}
+
+pub(crate) fn run_freeform_blend(
+    doc: &mut StudioDoc,
+    picks: &[Picked],
+    json: &str,
+) -> Result<String, String> {
+    struct Candidate {
+        body: usize,
+        boundary: FillBoundary,
+        points: Vec<DVec3>,
+        label: String,
+    }
+    if picks.is_empty() || (picks.len() == 1 && picks[0].faces.len() < 2) {
+        return Err("Select two surfaces, or a surface and a curve (Shift+Click)".into());
+    }
+    let two_bodies = picks.len() > 1;
+    let wanted = [parse_edge(json, "edge_a")?, parse_edge(json, "edge_b")?];
+    let side_of = |k: usize| -> Vec<Candidate> {
+        let p = &picks[if two_bodies { k } else { 0 }];
+        if let Some(c) = &p.curve {
+            let (t0, t1) = c.domain();
+            return vec![Candidate {
+                body: 0,
+                boundary: FillBoundary::Curve(c.clone()),
+                points: (0..=8)
+                    .map(|i| c.evaluate(t0 + (t1 - t0) * f64::from(i) / 8.0).point)
+                    .collect(),
+                label: "curve".into(),
+            }];
+        }
+        let mut out = Vec::new();
+        for (i, f) in p.faces.iter().enumerate() {
+            for edge in edges(f) {
+                if wanted[k].is_none_or(|w| w == edge.side) {
+                    let s = &f.surface;
+                    out.push(Candidate {
+                        body: i,
+                        points: (0..=8).map(|i| edge.point(s, f64::from(i) / 8.0)).collect(),
+                        boundary: edge.boundary(s),
+                        label: format!("edge {:?}", edge.side),
+                    });
+                }
+            }
+        }
+        out
+    };
+    let (ca, cb) = (side_of(0), side_of(1));
+    let (a, b) = ca
+        .iter()
+        .flat_map(|a| cb.iter().map(move |b| (a, b)))
+        // Within one body the sides belong to different faces.
+        .filter(|(a, b)| two_bodies || a.body < b.body)
+        .min_by(|x, y| {
+            edge_gap(&x.0.points, &x.1.points).total_cmp(&edge_gap(&y.0.points, &y.1.points))
+        })
+        .ok_or("The chosen edges are trimmed away")?;
+    let (shape, crown) = (positive(json, "shape", 1.0)?, json_f64(json, "crown", 0.0));
+    let side = |c: &Candidate, key: &str| -> Result<BlendSide, String> {
+        let continuity = match c.boundary {
+            FillBoundary::Curve(_) => Continuity::G0,
+            _ => parse_continuity(json, key)?,
+        };
+        let mut s = BlendSide::new(c.boundary.clone(), continuity);
+        (s.tangent_scale, s.crown) = (shape, crown);
+        Ok(s)
+    };
+    let (sa, sb) = (side(a, "cont_a")?, side(b, "cont_b")?);
+    let options = FreeformBlendOptions {
+        flip_direction: json_bool(json, "flip", false),
+        ..Default::default()
+    };
+    let r =
+        freeform_blend(&sa, &sb, &options).map_err(|e| format!("Freeform Blend failed: {e}"))?;
+    let text = format!(
+        "{} {:?} ↔ {} {:?}{}",
+        a.label,
+        sa.continuity,
+        b.label,
+        sb.continuity,
+        verdict(r.converged)
+    );
+    doc.push_undo();
+    let id = doc.add_body("Freeform Blend", BodyKind::surface(r.surface));
+    Ok(format!("Freeform Blend #{id} ({text})"))
+}
+
+pub(crate) fn run_tube_offset(
+    doc: &mut StudioDoc,
+    picks: &[Picked],
+    json: &str,
+) -> Result<String, String> {
+    let radius = positive(json, "radius", 0.3)?;
+    let hint = "Select one surface and a curve that lies on it (Shift+Click)";
+    let curve = picks.iter().find_map(|p| p.curve.as_ref()).ok_or(hint)?;
+    let faces = faces_of(picks);
+    let mid = curve
+        .evaluate(0.5 * (curve.domain().0 + curve.domain().1))
+        .point;
+    let (at, face) = faces
+        .iter()
+        .min_by(|a, b| {
+            let d = |f: &TrimmedNurbsSurface| f.surface.closest_point(mid).3;
+            d(a.1).total_cmp(&d(b.1))
+        })
+        .ok_or(hint)?;
+    let r = tubular_offset(&face.surface, curve, radius, &BlendTolerances::default())
+        .map_err(|e| format!("Tubular Offset failed: {e}"))?;
+    let rails: Vec<_> = r.left.iter().chain(&r.right).collect();
+    if rails.is_empty() {
+        return Err("Tubular Offset failed: the tube does not reach the surface".into());
+    }
+    let converged = rails.iter().all(|x| x.converged);
+    let mut note = verdict(converged).to_string();
+    let mut edits = Vec::new();
+    if json_bool(json, "trim", false) {
+        // The strip between two rails goes, so that each side stays as a face of its own.
+        let pieces: Result<Vec<_>, _> = rails.iter().map(|x| x.rail.trim_face(face)).collect();
+        match pieces {
+            Ok(p) => edits.push((*at, p.concat())),
+            Err(e) => note += &format!(" · surface not trimmed: {e}"),
+        }
+    }
+    doc.push_undo();
+    replace_faces(doc, edits)?;
+    for (side, rail) in [("left", &r.left), ("right", &r.right)] {
+        match rail {
+            Some(x) => {
+                let curve = x.rail.curve.clone();
+                let closed = x.rail.is_closed;
+                doc.add_body(
+                    format!("Tube Rail {side}"),
+                    BodyKind::Curve3D { curve, closed },
+                );
+            }
+            None => note += &format!(" · no {side} rail, it runs off the surface"),
+        }
+    }
+    if json_bool(json, "keep_tube", false) {
+        doc.add_body("Offset Tube", BodyKind::surface(r.tube));
+    }
+    Ok(format!(
+        "Tubular Offset R={radius:.3}: {} rail(s){note}",
+        rails.len()
+    ))
+}
+
+pub(crate) fn run_corner_blend(
+    doc: &mut StudioDoc,
+    picks: &[Picked],
+    json: &str,
+) -> Result<String, String> {
+    let faces = faces_of(picks);
+    let n = faces.len() / 2;
+    if n < 3 || faces.len() != 2 * n {
+        return Err(format!(
+            "Select the fillets in order around the corner, then as many surfaces between them \
+             (3 + 3 for a box corner; {} selected)",
+            faces.len()
+        ));
+    }
+    let (fillets, between) = faces.split_at(n);
+    let setback = json_f64(json, "setback", 0.0).max(0.0);
+    // The corner is where the ends of all fillets are closest together.
+    let ends: Vec<[[DVec3; 3]; 2]> = fillets
+        .iter()
+        .map(|(_, f)| {
+            [EdgeSide::V0, EdgeSide::V1]
+                .map(|e| [0.0, 0.5, 1.0].map(|t| edge_point(&f.surface, e, t)))
+        })
+        .collect();
+    let end_of = |i: usize| -> usize {
+        let reach = |e: usize| -> f64 {
+            (0..n)
+                .filter(|&j| j != i)
+                .map(|j| {
+                    (ends[i][e][1] - ends[j][0][1])
+                        .length()
+                        .min((ends[i][e][1] - ends[j][1][1]).length())
+                })
+                .sum()
+        };
+        usize::from(reach(1) < reach(0))
+    };
+    let at: Vec<usize> = (0..n).map(end_of).collect();
+    // Between fillets `i` and `i + 1` lies the surface that both touch. That is looked up half-way
+    // along the fillets, as at the corner they also end on a surface they do not touch.
+    let touch = |i: usize, f: &TrimmedNurbsSurface| -> f64 {
+        let fillet = &fillets[i].1.surface;
+        [EdgeSide::U0, EdgeSide::U1]
+            .into_iter()
+            .map(|e| f.surface.closest_point(edge_point(fillet, e, 0.5)).3)
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut free: Vec<usize> = (0..n).collect();
+    let mut ordered = Vec::with_capacity(n);
+    for i in 0..n {
+        let cost = |k: usize| touch(i, between[k].1) + touch((i + 1) % n, between[k].1);
+        let best = (0..free.len()).min_by(|&x, &y| cost(free[x]).total_cmp(&cost(free[y])));
+        ordered.push(between[free.remove(best.unwrap_or(0))].1.surface.clone());
+    }
+    let specs: Vec<CornerFillet> = fillets
+        .iter()
+        .zip(&at)
+        .map(|((_, f), &e)| CornerFillet {
+            surface: f.surface.clone(),
+            end: [EdgeSide::V0, EdgeSide::V1][e],
+            setback,
+        })
+        .collect();
+    let continuity = parse_continuity(json, "continuity")?;
+    let options = CornerBlendOptions {
+        continuity,
+        ..Default::default()
+    };
+    let r = corner_blend(&specs, &ordered, &options)
+        .map_err(|e| format!("Corner Blend failed: {e}"))?;
+    let text = verdict(r.patch.converged);
+    let patch = if r.patch.is_four_sided {
+        BodyKind::surface(r.patch.surface.surface)
+    } else {
+        BodyKind::Surfaces {
+            faces: vec![r.patch.surface],
+        }
+    };
+    let edits = fillets
+        .iter()
+        .zip(r.fillets)
+        .map(|((at, _), cut)| (*at, vec![TrimmedNurbsSurface::untrimmed(cut)]))
+        .collect();
+    doc.push_undo();
+    replace_faces(doc, edits)?;
+    let id = doc.add_body("Corner Blend", patch);
+    Ok(format!(
+        "Corner Blend #{id} ({n} fillets cut back, {continuity:?}){text}"
+    ))
+}

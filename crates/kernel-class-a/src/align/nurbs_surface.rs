@@ -1,8 +1,6 @@
 //! Aligning an edge of a NURBS surface to an edge of another one.
 
-use kernel_geom::numeric::linspace;
-use kernel_geom::numeric::span_samples;
-use kernel_geom::numeric::unoriented_angle_deg;
+use kernel_geom::numeric::{linspace, span_samples, unoriented_angle_deg};
 use kernel_geom::surfaces::curvature::robust_normal;
 use kernel_geom::{CurveEval, EdgeSide, NurbsSurface, ParametricSurface, SurfaceEval};
 

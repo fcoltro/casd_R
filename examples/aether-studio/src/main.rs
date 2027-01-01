@@ -1,42 +1,21 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
+mod analysis;
 mod app;
-mod body;
-mod camera;
-mod configs;
-mod create_tools;
-mod curve_ops;
+mod commands;
+mod curves;
 mod document;
-mod draw;
-mod drawing_import;
-mod edit_object;
-mod exact_surface;
-mod features;
-mod formula;
-mod icons;
-mod inside;
-mod links;
-mod live_command;
-mod live_preview;
-mod measure;
-mod menubar;
-mod nodes;
-mod panels;
-mod pies;
-mod project_io;
-mod ribbon;
-mod surface_evaluate;
-mod surface_ops;
-mod surface_panels;
-mod surface_tools;
-mod svg_icons;
-mod theme;
-mod thicken;
-mod viewport;
-mod widgets;
-mod workbench_panels;
-mod workbenches;
-mod workspace;
+mod io;
+mod objects;
+mod parameters;
+mod render;
+mod selection;
+mod surfaces;
+#[cfg(test)]
+mod tests;
+mod tools;
+mod ui;
+mod view;
 
 use eframe::egui;
 
@@ -53,6 +32,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Aether Studio",
         options,
-        Box::new(|cc| Ok(Box::new(app::StudioApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(app::state::StudioApp::new(cc)))),
     )
 }
