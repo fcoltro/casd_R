@@ -146,7 +146,7 @@ impl StudioApp {
                     for (tag, desc, col) in [
                         ("Curves", "Lines, arcs, splines, helices and more as exact NURBS, each one an object of its own", ACCENT),
                         ("Surfaces", "Loft, sweep, revolve, pipe, patches over any number of sides, trims", GREEN),
-                        ("Blends", "Fillets between two surfaces: round, chordal, G2 or G3, and corners between them", TEAL),
+                        ("Blends", "Fillets between two surfaces: linear, arc, chord, G1, G2 or G3, and corners between them", TEAL),
                         ("Class A", "Single-span Bézier surfaces, matching up to G3, fairing, zebra and isophotes", GOLD),
                         ("History", "Every step can be changed again, and its numbers can follow formulas", ORANGE),
                         ("Files", "STEP, IGES, DXF, SVG, and meshes as OBJ, PLY, STL, 3MF and GLB", VIOLET),

@@ -217,7 +217,8 @@ pub fn pick_surface_point(doc: &StudioDoc, cam: &Camera, rect: Rect, pos: Pos2) 
     pick_surface_hit(doc, cam, rect, pos).map(|(p, _, _)| p)
 }
 
-fn pick_surface_hit(
+/// The point on the nearest surface under the pointer, its object, and the face of it.
+pub(crate) fn pick_surface_hit(
     doc: &StudioDoc,
     cam: &Camera,
     rect: Rect,

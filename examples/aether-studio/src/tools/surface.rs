@@ -6,6 +6,7 @@ use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
 use crate::document::json::{json_bool, json_f64, json_str};
 use crate::objects::kind::BodyKind;
+use crate::surfaces::blends::faces_between;
 use crate::tools::param::{Kind, Param, Spec};
 use crate::ui::theme::{GOLD, StudioTheme, TEAL, prop_row, toggle_button};
 
@@ -13,6 +14,9 @@ use crate::ui::theme::{GOLD, StudioTheme, TEAL, prop_row, toggle_button};
 pub struct SurfaceToolParams {
     /// The result follows the surfaces when they change later.
     pub live: bool,
+    /// The surfaces a fillet goes between, each by its object and its place in there. Empty for
+    /// the first two that fit.
+    pub between: Vec<(u64, usize)>,
     section: &'static str,
     r_start: f64,
     r_end: f64,
@@ -45,6 +49,7 @@ impl Default for SurfaceToolParams {
     fn default() -> Self {
         Self {
             live: true,
+            between: Vec::new(),
             section: "g2",
             r_start: 0.5,
             r_end: 0.5,
@@ -123,7 +128,7 @@ impl SurfaceToolParams {
                 (
                     "surface_fillet",
                     "Surface Fillet",
-                    "Ctrl+click adds the second surface. A single body is filleted between its own surfaces.",
+                    "Click the two surfaces. A click on a picked one lets it go.",
                     "Create Fillet",
                     params,
                 )
@@ -267,6 +272,7 @@ impl SurfaceToolParams {
                 self.form = num("form", self.form);
                 self.side = num("side", 0.0) as usize;
                 self.trim = on("trim", self.trim);
+                self.between = faces_between(json);
             }
             CreateTool::FreeformBlend => {
                 self.cont_a = name("cont_a", LEVELS, self.cont_a);
@@ -304,10 +310,14 @@ impl SurfaceToolParams {
         let (op, options) = match tool {
             CreateTool::SurfaceFillet => {
                 let end = if p.variable { p.r_end } else { p.r_start };
-                let options = format!(
+                let mut options = format!(
                     r#""section":"{}","r_start":{:.6},"r_end":{end:.6},"form":{:.4},"side":{},"trim":{}"#,
                     p.section, p.r_start, p.form, p.side, p.trim
                 );
+                if !p.between.is_empty() {
+                    let flat: Vec<u64> = p.between.iter().flat_map(|f| [f.0, f.1 as u64]).collect();
+                    options += &format!(r#","between":{flat:?}"#);
+                }
                 ("surface_fillet", options)
             }
             CreateTool::FreeformBlend => {
@@ -383,7 +393,16 @@ impl StudioApp {
                 _ => other += 1,
             }
         }
-        let mut text = format!("Selected: {surfaces} surface(s), {curves} curve(s)");
+        let between = match self.params.surf.between.as_slice() {
+            _ if self.create_tool != Some(CreateTool::SurfaceFillet) => None,
+            [] => None,
+            [_] => Some("One surface picked, click the second one"),
+            _ => Some("Two surfaces picked"),
+        };
+        let mut text = between.map_or_else(
+            || format!("Selected: {surfaces} surface(s), {curves} curve(s)"),
+            str::to_owned,
+        );
         if other > 0 {
             text += &format!(", {other} unsuitable");
         }

@@ -340,7 +340,7 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Surface",
-        name: "Fillet Two Surfaces (Arc / Chordal / G2 / G3)",
+        name: "Fillet Two Surfaces (Linear / Arc / Chord / G1 / G2 / G3)",
         kbd: "B",
         action: "fillet",
     },

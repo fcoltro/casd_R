@@ -139,8 +139,14 @@ impl StudioApp {
         self.params.surf.live = true;
         self.start_placing(tool);
         self.insp_collapsed = false;
+        self.params.surf.between = if tool == CreateTool::SurfaceFillet {
+            self.faces_to_start_with()
+        } else {
+            Vec::new()
+        };
         if tool.picks_bodies() {
             self.set_select_mode(SelectMode::Body);
+            self.select_picked_faces();
         }
     }
 

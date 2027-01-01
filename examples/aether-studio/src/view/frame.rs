@@ -304,6 +304,21 @@ impl StudioApp {
                 }
             }
 
+            // The surfaces a fillet goes between
+            if self.create_tool == Some(CreateTool::SurfaceFillet) {
+                for &(_, face) in self.params.surf.between.iter().filter(|f| f.0 == b.id) {
+                    if let Some(fm) = b.cache.faces_meta.iter().find(|f| f.face_index == face) {
+                        dyn_lines.push(DynamicLineBatch {
+                            segments: fm.boundary_segments.clone(),
+                            model,
+                            color: [1.0, 0.56, 0.16, 1.0],
+                            width_px: 2.7,
+                            depth_test: false,
+                        });
+                    }
+                }
+            }
+
             // Live 3D Ghost Preview for the running extrude and pipe
             if let Some(m) = self.modal.as_ref().filter(|_| !exact_preview) {
                 match &m.kind {

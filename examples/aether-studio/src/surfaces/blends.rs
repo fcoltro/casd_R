@@ -10,13 +10,20 @@ use kernel_geom::{EdgeSide, ParametricCurve, TrimmedNurbsSurface};
 use kernel_math::DVec3;
 use kernel_variational::FillBoundary;
 
-use crate::document::json::{json_bool, json_f64, json_str, json_usize};
+use crate::document::json::{json_bool, json_f64, json_str, json_u64_array, json_usize};
 use crate::document::state::StudioDoc;
 use crate::objects::kind::BodyKind;
 use crate::surfaces::edges::{
     Picked, edge_gap, edge_point, edges, faces_of, parse_edge, replace_faces, trim_to_rails,
 };
 use crate::surfaces::tools::{parse_continuity, positive, verdict};
+
+/// The surfaces a fillet was asked for: pairs of an object and the place of a face in it.
+pub(crate) fn faces_between(json: &str) -> Vec<(u64, usize)> {
+    let list = json_u64_array(json, "between");
+    let (pairs, _) = list.as_chunks::<2>();
+    pairs.iter().map(|f| (f[0], f[1] as usize)).collect()
+}
 
 pub(crate) fn run_surface_fillet(
     doc: &mut StudioDoc,
@@ -59,12 +66,23 @@ pub(crate) fn run_surface_fillet(
         k @ 1..=4 => &SIDES[k - 1..k],
         k => return Err(format!("Fillet side {k} does not exist")),
     };
-    // Two bodies are filleted with each other, a single one between its own faces.
-    let pairs: Vec<(usize, usize)> = (0..faces.len())
-        .flat_map(|i| (i + 1..faces.len()).map(move |j| (i, j)))
-        .filter(|&(i, j)| picks.len() == 1 || faces[i].0.0 != faces[j].0.0)
-        .take(24)
-        .collect();
+    // Without picked surfaces, two bodies are filleted with each other, and a single one between
+    // its own faces.
+    let pairs: Vec<(usize, usize)> = match faces_between(json).as_slice() {
+        [] => (0..faces.len())
+            .flat_map(|i| (i + 1..faces.len()).map(move |j| (i, j)))
+            .filter(|&(i, j)| picks.len() == 1 || faces[i].0.0 != faces[j].0.0)
+            .take(24)
+            .collect(),
+        [a, b] if a != b => {
+            let place = |f: &(u64, usize)| {
+                let at = faces.iter().position(|x| x.0 == *f);
+                at.ok_or("One of the picked surfaces is not there any more")
+            };
+            vec![(place(a)?, place(b)?)]
+        }
+        _ => return Err("Click the second surface".into()),
+    };
     let mut failure = FilletError::DoesNotFit;
     let mut found = None;
     'search: for (i, j) in pairs {

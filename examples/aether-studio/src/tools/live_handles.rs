@@ -151,6 +151,7 @@ impl StudioApp {
                 }
                 Some(_) => true,
                 // A click on nothing finishes, once there is a result to keep.
+                None if self.pick_face_to_blend(rect, pos) => true,
                 None if !mods.any()
                     && matches!(self.live_preview.status(), Some(Status::Ready(_)))
                     && (makes || self.nothing_at(rect, pos)) =>
