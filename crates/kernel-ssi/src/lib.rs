@@ -5,18 +5,19 @@
 //! - Curvature-adaptive predictor-corrector marching with small closed-loop isolation
 //! - Synchronized 3D + 2D `(u_a, v_a)` / `(u_b, v_b)` CoS and NURBS cross-section curves
 
-pub mod intersections;
-pub mod march;
-pub mod singular;
-pub mod subdivide;
+pub mod curve_curve;
+pub mod curve_surface;
+pub mod sections;
+pub mod surfaces;
 
-pub use intersections::{
-    CrossSectionResult, CurveCurveHit, CurveSurfaceHit, intersect_curve_surface,
-    intersect_curves_3d, section_surfaces_with_planes,
+pub use curve_curve::{CurveCurveHit, intersect_curves_3d};
+pub use curve_surface::{CurveSurfaceHit, intersect_curve_surface};
+pub use sections::{CrossSectionResult, section_surfaces_with_planes};
+pub use surfaces::intersect::{
+    IntersectionCurve, IntersectionPoint, SsiConfig, SsiResult, intersect_surfaces,
 };
-pub use march::{IntersectionCurve, IntersectionPoint, SsiConfig, SsiResult, intersect_surfaces};
-pub use singular::{
+pub use surfaces::singular::{
     SingularKind, SingularPoint, classify_singular_point, isolate_singular_points,
     solve_deflated_singular,
 };
-pub use subdivide::OverlapCell;
+pub use surfaces::subdivide::OverlapCell;

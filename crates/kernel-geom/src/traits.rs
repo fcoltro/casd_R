@@ -18,10 +18,16 @@ impl fmt::Display for GeomError {
         match self {
             Self::InvalidDegree(d, max) => write!(f, "invalid degree {d}: must be in 1..={max}"),
             Self::GridMismatch { expected, actual } => {
-                write!(f, "control point grid mismatch: expected {expected} points, got {actual}")
+                write!(
+                    f,
+                    "control point grid mismatch: expected {expected} points, got {actual}"
+                )
             }
             Self::InvalidKnotVectorLength { expected, actual } => {
-                write!(f, "invalid knot vector length: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "invalid knot vector length: expected {expected}, got {actual}"
+                )
             }
             Self::NonMonotonicKnots => write!(f, "knot vector must be non-decreasing"),
             Self::NonPositiveWeight => write!(f, "all NURBS weights must be strictly positive"),
@@ -62,11 +68,7 @@ impl SurfaceEval {
     pub fn normal(&self) -> Option<DVec3> {
         let n = self.du.cross(self.dv);
         let len = n.length();
-        if len > 1e-14 {
-            Some(n / len)
-        } else {
-            None
-        }
+        if len > 1e-14 { Some(n / len) } else { None }
     }
 }
 

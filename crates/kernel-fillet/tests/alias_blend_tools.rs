@@ -11,7 +11,7 @@ use kernel_fillet::{
     corner_blend, freeform_blend, surface_fillet, tubular_offset,
 };
 use kernel_geom::{
-    Axis3, EdgeSide, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface,
+    Axis3, EdgeSide, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, TrimLoop2D,
     TrimmedNurbsSurface,
 };
 use kernel_math::{DVec2, DVec3};
@@ -24,7 +24,17 @@ fn v(x: f64, y: f64, z: f64) -> DVec3 {
 /// Flat rectangle from `o` spanned by `a` and `b`, with normal `a × b`.
 fn flat(o: DVec3, a: DVec3, b: DVec3) -> NurbsSurface {
     let k = vec![0.0, 0.0, 1.0, 1.0];
-    NurbsSurface::new(1, 1, k.clone(), k, 2, 2, &[o, o + b, o + a, o + a + b], &[1.0; 4]).unwrap()
+    NurbsSurface::new(
+        1,
+        1,
+        k.clone(),
+        k,
+        2,
+        2,
+        &[o, o + b, o + a, o + a + b],
+        &[1.0; 4],
+    )
+    .unwrap()
 }
 
 /// Bicubic sheet over `[0, 4] × [0, 4]` with the given height.
@@ -90,7 +100,11 @@ fn uv_area(t: &TrimmedNurbsSurface) -> f64 {
 fn assert_rails_on_surfaces(r: &SurfaceFilletResult, a: &NurbsSurface, b: &NurbsSurface) {
     for (rail, s) in [(&r.rail_a, a), (&r.rail_b, b)] {
         let cos = rail.to_curve_on_surface(s);
-        assert!(cos.max_distance < 2e-5, "rail off its surface by {}", cos.max_distance);
+        assert!(
+            cos.max_distance < 2e-5,
+            "rail off its surface by {}",
+            cos.max_distance
+        );
     }
     for (x, y) in r.rail_a.params.iter().zip(&r.rail_b.params) {
         assert_eq!(x, y, "rails must share their parameters");
@@ -103,22 +117,81 @@ fn fillet_between_planes_is_exact_and_trims_both() {
     let side = flat(DVec3::ZERO, DVec3::Y * 5.0, DVec3::Z * 3.0);
     let r = surface_fillet(&floor, &side, &options(FilletSection::Circular, 0.5)).unwrap();
     assert!(r.converged && !r.is_closed);
-    assert_eq!((r.surface.deg_u(), r.surface.deg_v(), r.surface.nv()), (2, 1, 2));
+    assert_eq!(
+        (r.surface.deg_u(), r.surface.deg_v(), r.surface.nv()),
+        (2, 1, 2)
+    );
     for i in 0..=8 {
         for j in 0..=8 {
-            let p = r.surface.evaluate(f64::from(i) / 8.0, f64::from(j) / 8.0).point;
+            let p = r
+                .surface
+                .evaluate(f64::from(i) / 8.0, f64::from(j) / 8.0)
+                .point;
             assert!(((p.x - 0.5).hypot(p.z - 0.5) - 0.5).abs() < 1e-12);
             assert!(p.x <= 0.5 + 1e-12 && p.z <= 0.5 + 1e-12);
         }
     }
     let ends = [0.0, 1.0].map(|t| r.surface.evaluate(0.5, t).point.y);
-    assert!((ends[0] - ends[1]).abs() > 5.0 - 1e-6, "must run the full length: {ends:?}");
+    assert!(
+        (ends[0] - ends[1]).abs() > 5.0 - 1e-6,
+        "must run the full length: {ends:?}"
+    );
     assert_rails_on_surfaces(&r, &floor, &side);
-    let (ta, tb) = (r.rail_a.trim(&floor).unwrap(), r.rail_b.trim(&side).unwrap());
+    let (ta, tb) = (
+        r.rail_a.trim(&floor).unwrap(),
+        r.rail_b.trim(&side).unwrap(),
+    );
     assert!((uv_area(&ta) - 3.5 / 4.0).abs() < 1e-6);
     assert!((uv_area(&tb) - 2.5 / 3.0).abs() < 1e-6);
     assert!(ta.contains_uv(0.5, 0.5) && !ta.contains_uv(0.05, 0.5));
     assert!(tb.contains_uv(0.5, 0.5) && !tb.contains_uv(0.5, 0.05));
+}
+
+#[test]
+fn trimmed_faces_are_cut_again() {
+    let floor = flat(DVec3::ZERO, DVec3::X * 4.0, DVec3::Y * 5.0);
+    let side = flat(DVec3::ZERO, DVec3::Y * 5.0, DVec3::Z * 3.0);
+    let rail = surface_fillet(&floor, &side, &options(FilletSection::Circular, 0.5))
+        .unwrap()
+        .rail_a;
+    let uv = |points: &[(f64, f64)]| {
+        points
+            .iter()
+            .map(|p| DVec2::new(p.0, p.1))
+            .collect::<Vec<_>>()
+    };
+    let face = |outer: &[(f64, f64)], holes: Vec<TrimLoop2D>| {
+        let rim = TrimLoop2D::new(uv(outer), true).unwrap();
+        TrimmedNurbsSurface::with_trim_loops(floor.clone(), rim, holes).unwrap()
+    };
+    let hole = TrimLoop2D::new(uv(&[(0.5, 0.4), (0.5, 0.6), (0.7, 0.5)]), false).unwrap();
+    // The rail is at u = 0.125. A triangle that reaches over it loses its tip.
+    let cut = rail
+        .trim_face(&face(
+            &[(0.0, 0.5), (1.0, 0.0), (1.0, 1.0)],
+            vec![hole.clone()],
+        ))
+        .unwrap();
+    assert_eq!((cut.len(), cut[0].inner_loops.len()), (1, 1));
+    assert!((uv_area(&cut[0]) - (0.5 - 0.5 * 0.125 * 0.125 - 0.02)).abs() < 1e-6);
+    // A notch from the other side leaves two pieces.
+    let notched = [
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (1.0, 0.4),
+        (0.1, 0.4),
+        (0.1, 0.6),
+        (1.0, 0.6),
+        (1.0, 1.0),
+        (0.0, 1.0),
+    ];
+    let cut = rail.trim_face(&face(&notched, Vec::new())).unwrap();
+    assert_eq!(cut.len(), 2);
+    assert!(cut.iter().all(|f| (uv_area(f) - 0.875 * 0.4).abs() < 1e-6));
+    assert!(
+        rail.trim_face(&face(&[(0.5, 0.0), (1.0, 0.0), (1.0, 1.0)], Vec::new()))
+            .is_err()
+    );
 }
 
 #[test]
@@ -129,15 +202,33 @@ fn fillet_around_a_cylinder_is_a_closed_torus() {
     assert!(r.converged && r.is_closed, "{:?} {:?}", r.seam_a, r.seam_b);
     for i in 0..=8 {
         for j in 0..=97 {
-            let p = r.surface.evaluate(f64::from(i) / 8.0, f64::from(j) / 97.0).point;
+            let p = r
+                .surface
+                .evaluate(f64::from(i) / 8.0, f64::from(j) / 97.0)
+                .point;
             let d = (p.x.hypot(p.y) - 1.9).hypot(p.z - 0.4);
             assert!((d - 0.4).abs() < 2e-5, "off the torus by {}", d - 0.4);
         }
     }
-    let seam = measure_parametric_seam(&r.surface, EdgeSide::V1, &r.surface, EdgeSide::V0, false, 21);
+    let seam = measure_parametric_seam(
+        &r.surface,
+        EdgeSide::V1,
+        &r.surface,
+        EdgeSide::V0,
+        false,
+        21,
+    );
     assert!(seam.summary.max_position_gap < 1e-11, "{:?}", seam.summary);
-    assert!(seam.summary.max_normal_angle_deg < 1e-6, "{:?}", seam.summary);
-    assert!(seam.summary.max_normal_curvature_diff < 1e-6, "{:?}", seam.summary);
+    assert!(
+        seam.summary.max_normal_angle_deg < 1e-6,
+        "{:?}",
+        seam.summary
+    );
+    assert!(
+        seam.summary.max_normal_curvature_diff < 1e-6,
+        "{:?}",
+        seam.summary
+    );
     assert_rails_on_surfaces(&r, &post, &base);
 
     // The plane keeps its outside, the post the part above the fillet.
@@ -189,12 +280,20 @@ fn fillets_do_not_depend_on_the_model_scale() {
         let mut o = options(curvature(Continuity::G3, 1.0), 0.4 * s);
         o.tolerances.position = 1e-5 * s;
         let r = surface_fillet(&main, &branch, &o).unwrap();
-        assert!(r.converged && r.is_closed, "scale {s}: {:?} {:?}", r.seam_a, r.seam_b);
+        assert!(
+            r.converged && r.is_closed,
+            "scale {s}: {:?} {:?}",
+            r.seam_a,
+            r.seam_b
+        );
         r.rail_a.trim(&main).unwrap();
         r.rail_b.trim(&branch).unwrap();
         r.surface.nv()
     });
-    assert!(columns[0] == columns[1] && columns[1] == columns[2], "{columns:?}");
+    assert!(
+        columns[0] == columns[1] && columns[1] == columns[2],
+        "{columns:?}"
+    );
 }
 
 #[test]
@@ -210,7 +309,10 @@ fn curvature_fillets_reach_g2_and_g3_on_curved_surfaces() {
             assert!(m.max_normal_angle_deg < 0.05, "{m:?}");
             assert!(m.max_normal_curvature_diff < 1e-2, "{m:?}");
         }
-        let worst = r.seam_a.max_cross_curvature_rate_diff.max(r.seam_b.max_cross_curvature_rate_diff);
+        let worst = r
+            .seam_a
+            .max_cross_curvature_rate_diff
+            .max(r.seam_b.max_cross_curvature_rate_diff);
         if level == Continuity::G3 {
             assert!(worst < 5e-2, "{worst}");
         } else {
@@ -245,7 +347,46 @@ fn form_factor_moves_the_fillet_towards_the_corner() {
             .collect();
         assert!(depth.windows(2).all(|w| w[1] < w[0] - 0.02), "{depth:?}");
         let arc = 2.0_f64.sqrt() - 1.0;
-        assert!((depth[2] - arc).abs() < 0.12, "form 1 must be near the arc: {depth:?}");
+        assert!(
+            (depth[2] - arc).abs() < 0.12,
+            "form 1 must be near the arc: {depth:?}"
+        );
+    }
+}
+
+#[test]
+fn linear_and_conic_fillets_meet_curved_surfaces() {
+    let (a, b) = curved_pair();
+    let middle = |r: &SurfaceFilletResult| {
+        let at = |u: f64| r.surface.evaluate(u, 0.5).point;
+        (at(0.5) - 0.5 * (at(0.0) + at(1.0))).length()
+    };
+    let linear = surface_fillet(&a, &b, &options(FilletSection::Linear, 0.5)).unwrap();
+    assert!(linear.converged && middle(&linear) < 1e-12);
+    assert_eq!(linear.surface.deg_u(), 1);
+    assert_rails_on_surfaces(&linear, &a, &b);
+    let arc = surface_fillet(&a, &b, &options(FilletSection::Circular, 0.5)).unwrap();
+    let mut height = 0.0;
+    for form_factor in [0.3, 1.0, 1.7] {
+        let r =
+            surface_fillet(&a, &b, &options(FilletSection::Conic { form_factor }, 0.5)).unwrap();
+        assert!(r.converged, "{form_factor}");
+        assert!(
+            r.seam_a
+                .max_normal_angle_deg
+                .max(r.seam_b.max_normal_angle_deg)
+                < 0.02
+        );
+        assert!(middle(&r) > height);
+        height = middle(&r);
+        if form_factor == 1.0 {
+            for (u, v) in [(0.3, 0.2), (0.5, 0.6), (0.8, 0.9)] {
+                assert!(
+                    (r.surface.evaluate(u, v).point - arc.surface.evaluate(u, v).point).length()
+                        < 1e-9
+                );
+            }
+        }
     }
 }
 
@@ -262,7 +403,10 @@ fn chordal_fillet_keeps_its_width_where_the_angle_changes() {
         assert!((w - 0.8).abs() < 3e-5, "width {w}");
     }
     let radii = [0.0, 1.0].map(|t| section_radius(&r.surface, t));
-    assert!((radii[0] - radii[1]).abs() > 0.1, "radius must follow the angle: {radii:?}");
+    assert!(
+        (radii[0] - radii[1]).abs() > 0.1,
+        "radius must follow the angle: {radii:?}"
+    );
 }
 
 #[test]
@@ -276,12 +420,18 @@ fn variable_radius_follows_its_keys() {
     for (t, size) in keys {
         let found = section_radius(&r.surface, t);
         // The path may end a little inside the guide where the ball is larger than its mean.
-        assert!((found - size).abs() < 5e-3, "radius {found} at {t}, wanted {size}");
+        assert!(
+            (found - size).abs() < 5e-3,
+            "radius {found} at {t}, wanted {size}"
+        );
     }
     // On a closed rail the two ends must match.
     let base = flat(v(-4.0, -4.0, 0.0), DVec3::X * 8.0, DVec3::Y * 8.0);
     let post = NurbsSurface::cylinder(Axis3::world(v(0.0, 0.0, -1.0)), 1.5, 4.0).unwrap();
-    o.size = SizeLaw::Linear { start: 0.3, end: 0.5 };
+    o.size = SizeLaw::Linear {
+        start: 0.3,
+        end: 0.5,
+    };
     assert!(surface_fillet(&post, &base, &o).is_err());
     o.size = SizeLaw::Keys(vec![(0.0, 0.3), (0.5, 0.5), (1.0, 0.3)]);
     let r = surface_fillet(&post, &base, &o).unwrap();
@@ -311,7 +461,10 @@ fn fillet_bridges_a_gap_and_rejects_balls_that_do_not_fit() {
     o.size = SizeLaw::Constant(1.3);
     assert!(surface_fillet(&pipe, &base, &o).is_err());
     o.size = SizeLaw::Constant(-1.0);
-    assert_eq!(surface_fillet(&pipe, &base, &o).unwrap_err(), FilletError::InvalidRadius);
+    assert_eq!(
+        surface_fillet(&pipe, &base, &o).unwrap_err(),
+        FilletError::InvalidRadius
+    );
 }
 
 #[test]
@@ -320,7 +473,11 @@ fn freeform_blend_meets_each_side_at_its_own_level() {
     let right = {
         let s = sheet(|x, y| 1.5 + 0.1 * x * y - 0.08 * x * x);
         let k = s.knots_u().to_vec();
-        let p: Vec<DVec3> = s.control_points_hom().iter().map(|h| h.truncate() + v(7.0, 0.0, 0.0)).collect();
+        let p: Vec<DVec3> = s
+            .control_points_hom()
+            .iter()
+            .map(|h| h.truncate() + v(7.0, 0.0, 0.0))
+            .collect();
         NurbsSurface::new(3, 3, k.clone(), k, 4, 4, &p, &[1.0; 16]).unwrap()
     };
     for (ca, cb) in [
@@ -345,8 +502,14 @@ fn freeform_blend_meets_each_side_at_its_own_level() {
                 let curve = &rail.as_ref().unwrap().curve;
                 let m = measure_cos_seam(&r.surface, edge, s, curve, None, false, 33).unwrap();
                 assert!(m.max_position_gap < 2e-5, "{m:?}");
-                assert!(c < Continuity::G1 || m.max_normal_angle_deg < 0.05, "{c:?} {m:?}");
-                assert!(c < Continuity::G2 || m.max_normal_curvature_diff < 1e-2, "{c:?} {m:?}");
+                assert!(
+                    c < Continuity::G1 || m.max_normal_angle_deg < 0.05,
+                    "{c:?} {m:?}"
+                );
+                assert!(
+                    c < Continuity::G2 || m.max_normal_curvature_diff < 1e-2,
+                    "{c:?} {m:?}"
+                );
             }
         }
     }
@@ -366,7 +529,11 @@ fn freeform_blend_shape_controls_work_and_stay_light() {
         r.surface
     };
     let base = blend(1.0, 0.0);
-    assert_eq!((base.nu(), base.nv()), (6, 2), "straight edges need no spans along them");
+    assert_eq!(
+        (base.nu(), base.nv()),
+        (6, 2),
+        "straight edges need no spans along them"
+    );
     let x = |s: &NurbsSurface| s.evaluate(0.5, 0.5).point.x;
     assert!(x(&blend(1.5, 0.0)) > x(&base) + 0.05);
     assert!(x(&blend(0.5, 0.0)) < x(&base) - 0.05);
@@ -395,7 +562,10 @@ fn freeform_blend_joins_closed_edges_and_curves_on_surfaces() {
     // Without twist every section stays in a plane through the axis.
     for i in 0..20 {
         let t = f64::from(i) / 20.0;
-        let (p, q) = (r.surface.evaluate(0.0, t).point, r.surface.evaluate(1.0, t).point);
+        let (p, q) = (
+            r.surface.evaluate(0.0, t).point,
+            r.surface.evaluate(1.0, t).point,
+        );
         let turn = (p.x * q.y - p.y * q.x) / (p.x.hypot(p.y) * q.x.hypot(q.y));
         assert!(turn.abs() < 0.02, "twist {turn} at {t}");
     }
@@ -424,7 +594,10 @@ fn freeform_blend_joins_closed_edges_and_curves_on_surfaces() {
     .unwrap();
     assert!(r.converged, "{:?}", r.seams);
     assert!(r.rails[1].is_none());
-    assert!(r.surface.evaluate(0.1, 0.5).point.x > 1.0, "must leave towards the other side");
+    assert!(
+        r.surface.evaluate(0.1, 0.5).point.x > 1.0,
+        "must leave towards the other side"
+    );
     assert!((r.surface.evaluate(1.0, 0.5).point - v(3.0, 2.0, 2.0)).length() < 1e-5);
 }
 
@@ -438,7 +611,12 @@ fn tubular_offset_rails_keep_their_distance() {
     assert!(r.max_tube_deviation < 1e-12);
     for (rail, x) in [(r.left.unwrap(), -0.5), (r.right.unwrap(), 0.5)] {
         assert!(rail.converged && rail.range == (0.0, 1.0));
-        assert!(rail.rail.params.iter().all(|t| (rail.rail.curve.evaluate(*t).point.x - x).abs() < 1e-12));
+        assert!(
+            rail.rail
+                .params
+                .iter()
+                .all(|t| (rail.rail.curve.evaluate(*t).point.x - x).abs() < 1e-12)
+        );
         let kept = rail.rail.trim(&plane).unwrap();
         assert!((uv_area(&kept) - 1.5 / 4.0).abs() < 1e-9);
     }
@@ -450,13 +628,19 @@ fn tubular_offset_rails_keep_their_distance() {
             .map(|i| a + (b - a) * (f64::from(i) / 12.0))
             .map(|q| ground.evaluate(q.x, q.y).point)
             .collect();
-        kernel_geom::interpolate_ep_curve(&pts, 3, kernel_geom::Parameterization::ChordLength).unwrap()
+        kernel_geom::interpolate_ep_curve(&pts, 3, kernel_geom::Parameterization::ChordLength)
+            .unwrap()
     };
     let path = across(DVec2::new(0.1, 0.5), DVec2::new(0.9, 0.02));
     let r = tubular_offset(&ground, &path, 0.4, &tol).unwrap();
     assert!(r.max_tube_deviation < 1e-5);
     let (left, right) = (r.left.unwrap(), r.right.unwrap());
-    assert!(left.range == (0.0, 1.0) && right.range.1 < 0.9, "{:?} {:?}", left.range, right.range);
+    assert!(
+        left.range == (0.0, 1.0) && right.range.1 < 0.9,
+        "{:?} {:?}",
+        left.range,
+        right.range
+    );
     for rail in [&left, &right] {
         assert!(rail.converged && rail.max_surface_gap < 2e-5, "{rail:?}");
         for t in &rail.rail.params {
@@ -489,11 +673,16 @@ fn box_corner(radii: [f64; 3], section: FilletSection) -> (Vec<NurbsSurface>, Ve
     let faces = vec![flat(o, x, y), flat(o, y, z), flat(o, z, x)];
     let fillets = (0..3)
         .map(|i| {
-            let r = surface_fillet(&faces[(i + 2) % 3], &faces[i], &options(section, radii[i])).unwrap();
+            let r = surface_fillet(&faces[(i + 2) % 3], &faces[i], &options(section, radii[i]))
+                .unwrap();
             assert!(r.converged);
             let near = |t: f64| r.surface.evaluate(0.5, t).point.length();
             CornerFillet {
-                end: if near(0.0) < near(1.0) { EdgeSide::V0 } else { EdgeSide::V1 },
+                end: if near(0.0) < near(1.0) {
+                    EdgeSide::V0
+                } else {
+                    EdgeSide::V1
+                },
                 surface: r.surface,
                 setback: 0.0,
             }
@@ -514,14 +703,19 @@ fn ball_corner_is_close_to_the_sphere() {
     assert_eq!(net.patches.len(), 3);
     for p in &net.patches {
         for i in 0..=100 {
-            let q = p.evaluate(f64::from(i % 10) / 9.0, f64::from(i / 10) / 10.0).point;
+            let q = p
+                .evaluate(f64::from(i % 10) / 9.0, f64::from(i / 10) / 10.0)
+                .point;
             let off = (q - c).length() - 0.8;
             assert!(off.abs() < 0.01 * 0.8, "off the ball by {off}");
         }
     }
     // The fillets end exactly at the ball.
     for f in &r.fillets {
-        let end = [0.0, 1.0].map(|t| f.evaluate(0.5, f.domain_v().0 + t * (f.domain_v().1 - f.domain_v().0)).point);
+        let end = [0.0, 1.0].map(|t| {
+            f.evaluate(0.5, f.domain_v().0 + t * (f.domain_v().1 - f.domain_v().0))
+                .point
+        });
         assert!(end.iter().any(|p| ((*p - c).length() - 0.8).abs() < 1e-6));
     }
 }
@@ -544,12 +738,19 @@ fn setback_and_unequal_corners_are_smooth() {
     let (faces, fillets) = box_corner([0.5, 0.7, 0.9], FilletSection::Circular);
     o.continuity = Continuity::G1;
     let r = corner_blend(&fillets, &faces, &o).unwrap();
-    assert!(r.patch.converged, "{:?} {}", r.patch.sides, r.patch.max_corner_mismatch_deg);
+    assert!(
+        r.patch.converged,
+        "{:?} {}",
+        r.patch.sides, r.patch.max_corner_mismatch_deg
+    );
     assert!(r.ball_radius.is_none());
 
     let mut long = fillets.clone();
     long[0].setback = 10.0;
-    assert_eq!(corner_blend(&long, &faces, &o).unwrap_err(), FilletError::DoesNotFit);
+    assert_eq!(
+        corner_blend(&long, &faces, &o).unwrap_err(),
+        FilletError::DoesNotFit
+    );
     assert!(corner_blend(&fillets[..2], &faces[..2], &o).is_err());
 }
 
@@ -561,6 +762,9 @@ fn rails_that_end_inside_a_surface_cannot_trim_it() {
     let r = surface_fillet(&floor, &side, &options(FilletSection::Circular, 0.5)).unwrap();
     assert!(r.converged);
     let trim = |rail: &BlendRail, s| rail.trim(s).map(|t| uv_area(&t));
-    assert_eq!(trim(&r.rail_a, &floor), Err(FilletError::RailDoesNotDivideSurface));
+    assert_eq!(
+        trim(&r.rail_a, &floor),
+        Err(FilletError::RailDoesNotDivideSurface)
+    );
     assert!((trim(&r.rail_b, &side).unwrap() - 2.5 / 3.0).abs() < 1e-6);
 }

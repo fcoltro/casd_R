@@ -1,0 +1,193 @@
+//! The values of the tools, and which tool is open.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateTool {
+    CurveSpline,
+    CurveCircle,
+    CurveSlot,
+    CurveLine,
+    Box,
+    Cylinder,
+    Sphere,
+    Loft,
+    Sweep,
+    Square,
+    Xnurbs,
+    Revolve,
+    ClassA,
+    Mirror,
+    Array,
+    Thicken,
+    SurfaceFillet,
+    FreeformBlend,
+    TubeOffset,
+    CornerBlend,
+    FillSurface,
+    TrimCurve,
+    ExtendCurve,
+    RoundCurves,
+    Evaluate,
+}
+
+impl CreateTool {
+    /// Whether the tool works on selected bodies, so that selecting one must not close it.
+    pub fn picks_bodies(self) -> bool {
+        matches!(
+            self,
+            Self::SurfaceFillet
+                | Self::FreeformBlend
+                | Self::TubeOffset
+                | Self::CornerBlend
+                | Self::FillSurface
+                | Self::Evaluate
+                | Self::Loft
+                | Self::Sweep
+                | Self::Square
+                | Self::Xnurbs
+                | Self::Mirror
+                | Self::Array
+                | Self::Thicken
+                | Self::Revolve
+                | Self::ExtendCurve
+                | Self::RoundCurves
+        )
+    }
+}
+
+/// Persistent parameter values for creation & operation tool forms in the Inspector.
+#[derive(Debug, Clone)]
+pub struct ToolParams {
+    pub box_w: f64,
+    pub box_d: f64,
+    pub box_h: f64,
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub pos_z: f64,
+    pub cyl_r: f64,
+    pub cyl_h: f64,
+    pub sph_r: f64,
+    pub curve_len: f64,
+    pub curve_amp: f64,
+    pub curve_r: f64,
+    pub curve_w: f64,
+    pub curve_subkind: String,
+    pub curve_turns: f64,
+    pub curve_sides: usize,
+    pub curve_measure: String,
+    pub curve_r2: f64,
+    pub curve_widen: f64,
+    pub curve_left: bool,
+    pub rect_corner: f64,
+    pub curve_closed: bool,
+    /// Whether a spline runs "through" its points or has them as "control" points.
+    pub curve_by: String,
+    pub curve_degree: usize,
+    pub xnurbs_sides: usize,
+    pub xnurbs_cont: String,
+    pub xnurbs_bubble: f64,
+    pub xnurbs_tension: f64,
+    pub ca_crown_a: f64,
+    pub ca_crown_b: f64,
+    pub ca_cont: String,
+    pub mirror_plane: String,
+    pub array_radial: bool,
+    pub array_count: usize,
+    pub array_step: f64,
+    pub thicken_val: f64,
+    pub curve_array_count: usize,
+    pub ms_bubble: f64,
+    pub ms_fullness: f64,
+    pub rect_w: f64,
+    pub rect_h: f64,
+    pub curve_sweep: f64,
+    pub curve_pitch: f64,
+    pub loft_solid: bool,
+    pub ca_fair: bool,
+    pub mirror_keep: bool,
+    pub array_axis: String,
+    pub array_deg: f64,
+    pub array_dy: f64,
+    pub array_dz: f64,
+    pub rev_axis: String,
+    pub rev_deg: f64,
+    pub rev_at: [f64; 3],
+    pub rev_ends: bool,
+    pub ext_len: f64,
+    pub ext_shape: String,
+    pub ext_end: String,
+    pub round_r: f64,
+    pub round_section: String,
+    pub round_join: bool,
+    /// The curve under the cursor and where on it, from 0 to 1. What lies there is cut off.
+    pub trim_at: Option<(u64, f64)>,
+    pub surf: crate::tools::surface::SurfaceToolParams,
+}
+
+impl Default for ToolParams {
+    fn default() -> Self {
+        Self {
+            box_w: 3.0,
+            box_d: 3.0,
+            box_h: 2.0,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            pos_z: 0.0,
+            cyl_r: 0.9,
+            cyl_h: 3.2,
+            sph_r: 1.8,
+            curve_len: 4.6,
+            curve_amp: 0.9,
+            curve_r: 1.8,
+            curve_w: 1.4,
+            curve_subkind: "rect".into(),
+            curve_turns: 2.0,
+            curve_sides: 6,
+            curve_measure: "corners".into(),
+            curve_r2: 1.1,
+            curve_widen: 0.0,
+            curve_left: false,
+            rect_corner: 0.0,
+            curve_closed: false,
+            curve_by: "through".into(),
+            curve_degree: 3,
+            xnurbs_sides: 5,
+            xnurbs_cont: "G2".into(),
+            xnurbs_bubble: 0.60,
+            xnurbs_tension: 0.55,
+            ca_crown_a: 0.4,
+            ca_crown_b: -0.8,
+            ca_cont: "G3".into(),
+            mirror_plane: "yz".into(),
+            array_radial: true,
+            array_count: 6,
+            array_step: 3.8,
+            thicken_val: 0.25,
+            curve_array_count: 5,
+            ms_bubble: 0.50,
+            ms_fullness: 0.50,
+            rect_w: 3.6,
+            rect_h: 2.4,
+            curve_sweep: 120.0,
+            curve_pitch: 1.2,
+            loft_solid: false,
+            ca_fair: true,
+            mirror_keep: true,
+            array_axis: "z".into(),
+            array_deg: 360.0,
+            array_dy: 0.0,
+            array_dz: 0.0,
+            rev_axis: "z".into(),
+            rev_deg: 360.0,
+            rev_at: [0.0; 3],
+            rev_ends: true,
+            ext_len: 1.0,
+            ext_shape: "natural".into(),
+            ext_end: "end".into(),
+            round_r: 0.3,
+            round_section: "arc".into(),
+            round_join: true,
+            trim_at: None,
+            surf: Default::default(),
+        }
+    }
+}

@@ -1,9 +1,7 @@
-use std::fmt::Write as _;
-
 use kernel_geom::ParametricSurface;
 use kernel_math::DVec3;
 
-use crate::differential::{ZebraConfig, analyze_surface_eval};
+use crate::differential::surfaces::{ZebraConfig, analyze_surface_eval};
 
 /// Vertex with exact analytical surface normal and Class-A curvature/Zebra diagnostics.
 #[derive(Debug, Clone, Copy)]
@@ -25,36 +23,7 @@ pub struct DiagnosticMesh {
     pub triangles: Vec<[u32; 3]>,
 }
 
-impl DiagnosticMesh {
-    /// Exports the mesh (positions, UVs, and exact analytical normals) to Wavefront `.obj` format.
-    pub fn to_obj(&self, object_name: &str) -> String {
-        let mut out = String::with_capacity(self.vertices.len() * 80);
-        let _ = writeln!(out, "# Aether Kernel Class-A Diagnostic Mesh");
-        let _ = writeln!(out, "o {object_name}");
-        for v in &self.vertices {
-            let _ = writeln!(
-                out,
-                "v {:.9} {:.9} {:.9}",
-                v.position.x, v.position.y, v.position.z
-            );
-        }
-        for v in &self.vertices {
-            let _ = writeln!(out, "vt {:.9} {:.9}", v.uv[0], v.uv[1]);
-        }
-        for v in &self.vertices {
-            let _ = writeln!(
-                out,
-                "vn {:.9} {:.9} {:.9}",
-                v.normal.x, v.normal.y, v.normal.z
-            );
-        }
-        for &[a, b, c] in &self.triangles {
-            let (i, j, k) = (a + 1, b + 1, c + 1);
-            let _ = writeln!(out, "f {i}/{i}/{i} {j}/{j}/{j} {k}/{k}/{k}");
-        }
-        out
-    }
-}
+impl DiagnosticMesh {}
 
 /// Parallel (`std::thread::scope`) structured tessellation of any `ParametricSurface`
 /// with exact analytical normals, curvatures, and Zebra diagnostics.

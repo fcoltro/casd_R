@@ -1,15 +1,10 @@
 //! Regression tests for STEP constructs written by mainstream CAD exporters.
 //! Each test checks an analytically known volume, area, or extent.
 
-#![cfg(feature = "brep")]
-
 use std::f64::consts::PI;
 
-use kernel_brep::{
-    FeatureId, SolidOracle, TrimmedBRep, TrimmedSolid, create_trimmed_sphere, mesh_signed_volume,
-    tessellate_trimmed_solid,
-};
-use kernel_io::{StepImportResult, export_trimmed_solid_step, import_step_ap242};
+use kernel_geom::{BasicSurface, Sphere, SurfaceMesh, tessellate_faces};
+use kernel_io::{NurbsModelRef, StepNurbsImport, export_nurbs_model_step, import_step_nurbs};
 use kernel_math::DVec3;
 
 /// Minimal Part 21 writer: each call appends one entity and returns its id.
@@ -27,7 +22,10 @@ impl Step {
     }
 
     fn point(&mut self, p: [f64; 3]) -> usize {
-        self.add(&format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", p[0], p[1], p[2]))
+        self.add(&format!(
+            "CARTESIAN_POINT('',({:?},{:?},{:?}))",
+            p[0], p[1], p[2]
+        ))
     }
 
     fn dir(&mut self, d: [f64; 3]) -> usize {
@@ -64,7 +62,10 @@ impl Step {
             .iter()
             .map(|&(e, s)| {
                 let s = if s { "T" } else { "F" };
-                format!("#{}", self.add(&format!("ORIENTED_EDGE('',*,*,#{e},.{s}.)")))
+                format!(
+                    "#{}",
+                    self.add(&format!("ORIENTED_EDGE('',*,*,#{e},.{s}.)"))
+                )
             })
             .collect();
         let l = self.add(&format!("EDGE_LOOP('',({}))", oes.join(",")));
@@ -109,8 +110,9 @@ impl Step {
                 let plane = self.add(&format!("PLANE('',#{ax})"));
                 let vs = corners.map(|p| self.vertex(p));
                 let ln = self.line(corners[0], x);
-                let es: Vec<(usize, bool)> =
-                    (0..4).map(|k| (self.edge(vs[k], vs[(k + 1) % 4], ln), true)).collect();
+                let es: Vec<(usize, bool)> = (0..4)
+                    .map(|k| (self.edge(vs[k], vs[(k + 1) % 4], ln), true))
+                    .collect();
                 let bd = self.bound(&es);
                 faces.push(self.face(&[bd], plane));
             }
@@ -118,12 +120,12 @@ impl Step {
         self.shell(&faces)
     }
 
-    fn import(&self) -> StepImportResult {
+    fn import(&self) -> StepNurbsImport {
         let text = format!(
             "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21;\n",
             self.body
         );
-        import_step_ap242(&text).expect("synthetic STEP parses")
+        import_step_nurbs(&text).expect("synthetic STEP parses")
     }
 }
 
@@ -132,22 +134,25 @@ const Y: [f64; 3] = [0.0, 1.0, 0.0];
 const Z: [f64; 3] = [0.0, 0.0, 1.0];
 const O: [f64; 3] = [0.0; 3];
 
-fn mesh(imp: &StepImportResult) -> kernel_brep::TrimmedFaceMesh {
-    let solid = TrimmedSolid {
-        faces: imp.trimmed_faces.clone(),
-        oracle: SolidOracle::Box {
-            min: DVec3::ZERO,
-            max: DVec3::splat(1.0),
-        },
-    };
-    tessellate_trimmed_solid(&imp.trimmed_brep, &solid, 48, 48)
+fn mesh(imp: &StepNurbsImport) -> SurfaceMesh {
+    assert!(
+        imp.warnings.is_empty() && imp.skipped_faces.is_empty(),
+        "{:?}",
+        imp.warnings
+    );
+    tessellate_faces(&imp.bodies.concat(), 48, 48)
 }
 
-fn volume(imp: &StepImportResult) -> f64 {
-    mesh_signed_volume(&mesh(imp))
+fn volume(imp: &StepNurbsImport) -> f64 {
+    let m = mesh(imp);
+    let corners = m
+        .triangles
+        .iter()
+        .map(|t| t.map(|i| m.positions[i as usize]));
+    corners.map(|[a, b, c]| a.dot(b.cross(c)) / 6.0).sum()
 }
 
-fn area(imp: &StepImportResult) -> f64 {
+fn area(imp: &StepNurbsImport) -> f64 {
     let m = mesh(imp);
     m.triangles
         .iter()
@@ -158,7 +163,7 @@ fn area(imp: &StepImportResult) -> f64 {
         .sum()
 }
 
-fn bounds(imp: &StepImportResult) -> (DVec3, DVec3) {
+fn bounds(imp: &StepNurbsImport) -> (DVec3, DVec3) {
     mesh(imp).positions.iter().fold(
         (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
         |(lo, hi), &p| (lo.min(p), hi.max(p)),
@@ -167,7 +172,10 @@ fn bounds(imp: &StepImportResult) -> (DVec3, DVec3) {
 
 #[track_caller]
 fn assert_rel(got: f64, want: f64, tol: f64) {
-    assert!((got - want).abs() <= tol * want.abs(), "got {got:.5}, expected {want:.5}");
+    assert!(
+        (got - want).abs() <= tol * want.abs(),
+        "got {got:.5}, expected {want:.5}"
+    );
 }
 
 /// SolidWorks/NX/CATIA place a part's SHAPE_REPRESENTATION and link the geometry to it
@@ -180,11 +188,15 @@ fn assembly_placement_follows_plain_shape_representation_relationship() {
         let solid = s.add(&format!("MANIFOLD_SOLID_BREP('',#{sh})"));
         let from = s.axis(O, Z, X);
         let to = s.axis([10.0, 0.0, 0.0], Z, X);
-        let absr = s.add(&format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid}),$)"));
+        let absr = s.add(&format!(
+            "ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid}),$)"
+        ));
         let part = s.add(&format!("SHAPE_REPRESENTATION('',(#{from}),$)"));
         let top = s.add(&format!("SHAPE_REPRESENTATION('',(#{from},#{to}),$)"));
         let (a, b) = if swapped { (absr, part) } else { (part, absr) };
-        s.add(&format!("SHAPE_REPRESENTATION_RELATIONSHIP('','',#{a},#{b})"));
+        s.add(&format!(
+            "SHAPE_REPRESENTATION_RELATIONSHIP('','',#{a},#{b})"
+        ));
         let idt = s.add(&format!("ITEM_DEFINED_TRANSFORMATION('','',#{from},#{to})"));
         s.add(&format!(
             "( REPRESENTATION_RELATIONSHIP('','',#{part},#{top}) \
@@ -192,9 +204,12 @@ fn assembly_placement_follows_plain_shape_representation_relationship() {
              SHAPE_REPRESENTATION_RELATIONSHIP() )"
         ));
         let imp = s.import();
-        assert_eq!(imp.solids.len(), 1);
+        assert_eq!(imp.bodies.len(), 1);
         let (lo, hi) = bounds(&imp);
-        assert!((lo.x - 10.0).abs() < 1e-9 && (hi.x - 11.0).abs() < 1e-9, "{lo:?} {hi:?}");
+        assert!(
+            (lo.x - 10.0).abs() < 1e-9 && (hi.x - 11.0).abs() < 1e-9,
+            "{lo:?} {hi:?}"
+        );
     }
 }
 
@@ -207,7 +222,6 @@ fn oriented_void_shell_subtracts_from_volume() {
     s.add(&format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
     let imp = s.import();
     assert_rel(volume(&imp), 56.0, 1e-9);
-    assert_rel(imp.brep.solid_volume(imp.solids[0]), 56.0, 1e-9);
 }
 
 /// The extrusion VECTOR only gives a direction; the face bounds give the height.
@@ -219,9 +233,17 @@ fn linear_extrusion_covers_face_bounds_beyond_unit_vector() {
     let d = s.dir(Z);
     let v = s.add(&format!("VECTOR('',#{d},1.)"));
     let surf = s.add(&format!("SURFACE_OF_LINEAR_EXTRUSION('',#{prof},#{v})"));
-    let p = [[2.0, 0.0, -3.0], [-2.0, 0.0, -3.0], [-2.0, 0.0, 7.0], [2.0, 0.0, 7.0]];
+    let p = [
+        [2.0, 0.0, -3.0],
+        [-2.0, 0.0, -3.0],
+        [-2.0, 0.0, 7.0],
+        [2.0, 0.0, 7.0],
+    ];
     let vs = p.map(|q| s.vertex(q));
-    let (c0, c1) = (s.circle([0.0, 0.0, -3.0], Z, X, 2.0), s.circle([0.0, 0.0, 7.0], Z, X, 2.0));
+    let (c0, c1) = (
+        s.circle([0.0, 0.0, -3.0], Z, X, 2.0),
+        s.circle([0.0, 0.0, 7.0], Z, X, 2.0),
+    );
     let ln = s.line(p[0], Z);
     let es = [
         (s.edge(vs[0], vs[1], c0), true),
@@ -234,7 +256,10 @@ fn linear_extrusion_covers_face_bounds_beyond_unit_vector() {
     s.solid(&[f]);
     let imp = s.import();
     let (lo, hi) = bounds(&imp);
-    assert!((lo.z + 3.0).abs() < 1e-6 && (hi.z - 7.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    assert!(
+        (lo.z + 3.0).abs() < 1e-6 && (hi.z - 7.0).abs() < 1e-6,
+        "{lo:?} {hi:?}"
+    );
     assert_rel(area(&imp), PI * 2.0 * 10.0, 0.01);
 }
 
@@ -246,10 +271,17 @@ fn linear_extrusion_of_line_is_unbounded() {
     let d = s.dir(Z);
     let v = s.add(&format!("VECTOR('',#{d},1.)"));
     let surf = s.add(&format!("SURFACE_OF_LINEAR_EXTRUSION('',#{prof},#{v})"));
-    let p = [[-5.0, 0.0, -2.0], [5.0, 0.0, -2.0], [5.0, 0.0, 6.0], [-5.0, 0.0, 6.0]];
+    let p = [
+        [-5.0, 0.0, -2.0],
+        [5.0, 0.0, -2.0],
+        [5.0, 0.0, 6.0],
+        [-5.0, 0.0, 6.0],
+    ];
     let vs = p.map(|q| s.vertex(q));
     let ln = s.line(O, X);
-    let es: Vec<_> = (0..4).map(|k| (s.edge(vs[k], vs[(k + 1) % 4], ln), true)).collect();
+    let es: Vec<_> = (0..4)
+        .map(|k| (s.edge(vs[k], vs[(k + 1) % 4], ln), true))
+        .collect();
     let b = s.bound(&es);
     let f = s.face(&[b], surf);
     s.solid(&[f]);
@@ -279,7 +311,11 @@ fn revolution_of_line_covers_face_bounds() {
         let b = s.bound(&es);
         let f = s.face(&[b], surf);
         s.solid(&[f]);
-        let want = if flat { PI * (49.0 - 9.0) / 4.0 } else { PI / 2.0 * 3.0 * 8.0 };
+        let want = if flat {
+            PI * (49.0 - 9.0) / 4.0
+        } else {
+            PI / 2.0 * 3.0 * 8.0
+        };
         assert_rel(area(&s.import()), want, 0.01);
     }
 }
@@ -348,8 +384,14 @@ fn spherical_octant_touching_pole_has_correct_area() {
     let mut s = Step::default();
     let surf = sphere_surface(&mut s, 2.0);
     let vs = [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]].map(|p| s.vertex(p));
-    let c = [s.circle(O, Z, X, 2.0), s.circle(O, X, Y, 2.0), s.circle(O, Y, Z, 2.0)];
-    let es: Vec<_> = (0..3).map(|k| (s.edge(vs[k], vs[(k + 1) % 3], c[k]), true)).collect();
+    let c = [
+        s.circle(O, Z, X, 2.0),
+        s.circle(O, X, Y, 2.0),
+        s.circle(O, Y, Z, 2.0),
+    ];
+    let es: Vec<_> = (0..3)
+        .map(|k| (s.edge(vs[k], vs[(k + 1) % 3], c[k]), true))
+        .collect();
     let b = s.bound(&es);
     let f = s.face(&[b], surf);
     s.solid(&[f]);
@@ -362,7 +404,10 @@ fn cone_reaching_apex_imports() {
     for seam in [false, true] {
         let mut s = Step::default();
         let ax = s.axis(O, [0.0, 0.0, -1.0], X);
-        let surf = s.add(&format!("CONICAL_SURFACE('',#{ax},3.,{:?})", (3.0_f64 / 4.0).atan()));
+        let surf = s.add(&format!(
+            "CONICAL_SURFACE('',#{ax},3.,{:?})",
+            (3.0_f64 / 4.0).atan()
+        ));
         let c = s.circle(O, Z, X, 3.0);
         let (v, apex) = (s.vertex([3.0, 0.0, 0.0]), s.vertex([0.0, 0.0, 4.0]));
         let e = s.edge(v, v, c);
@@ -397,7 +442,10 @@ fn hole_straddling_seamless_cylinder_seam_is_cut_once() {
         let at = |a: f64, z: f64| [r * a.cos(), r * a.sin(), z];
         let (a, b) = (centre - half, centre + half);
         let w = [at(a, 4.0), at(a, 6.0), at(b, 6.0), at(b, 4.0)].map(|p| s.vertex(p));
-        let (h0, h1) = (s.circle([0.0, 0.0, 4.0], Z, X, r), s.circle([0.0, 0.0, 6.0], Z, X, r));
+        let (h0, h1) = (
+            s.circle([0.0, 0.0, 4.0], Z, X, r),
+            s.circle([0.0, 0.0, 6.0], Z, X, r),
+        );
         let ln = s.line(O, Z);
         let es = [
             (s.edge(w[0], w[1], ln), true),
@@ -408,7 +456,11 @@ fn hole_straddling_seamless_cylinder_seam_is_cut_once() {
         let b2 = s.bound(&es);
         let f = s.face(&[b0, b1, b2], surf);
         s.solid(&[f]);
-        assert_rel(area(&s.import()), 2.0 * PI * r * h - 2.0 * half * r * 2.0, 0.01);
+        assert_rel(
+            area(&s.import()),
+            2.0 * PI * r * h - 2.0 * half * r * 2.0,
+            0.01,
+        );
     }
 }
 
@@ -421,7 +473,10 @@ fn seamless_torus_band_imports() {
     let surf = s.add(&format!("TOROIDAL_SURFACE('',#{ax},{big:?},{r:?})"));
     let q = std::f64::consts::FRAC_PI_4;
     let (rr, z) = (big + r * q.cos(), r * q.sin());
-    let (c0, c1) = (s.circle([0.0, 0.0, -z], Z, X, rr), s.circle([0.0, 0.0, z], Z, X, rr));
+    let (c0, c1) = (
+        s.circle([0.0, 0.0, -z], Z, X, rr),
+        s.circle([0.0, 0.0, z], Z, X, rr),
+    );
     let (v0, v1) = (s.vertex([rr, 0.0, -z]), s.vertex([rr, 0.0, z]));
     let (e0, e1) = (s.edge(v0, v0, c0), s.edge(v1, v1, c1));
     let (b0, b1) = (s.bound(&[(e0, true)]), s.bound(&[(e1, false)]));
@@ -433,9 +488,13 @@ fn seamless_torus_band_imports() {
 
 #[test]
 fn exported_sphere_round_trips() {
-    let mut t = TrimmedBRep::new();
-    let sph = create_trimmed_sphere(&mut t, DVec3::new(1.0, 2.0, 3.0), 2.0, FeatureId(1));
-    let imp = import_step_ap242(&export_trimmed_solid_step("s", &t, &sph)).unwrap();
+    let sphere = BasicSurface::Sphere(Sphere::new(DVec3::new(1.0, 2.0, 3.0), 2.0).unwrap());
+    let face = sphere.trimmed(&[], &[], true).unwrap();
+    let model = NurbsModelRef {
+        trimmed: &[&face],
+        ..NurbsModelRef::default()
+    };
+    let imp = import_step_nurbs(&export_nurbs_model_step("s", &model)).unwrap();
     assert_rel(volume(&imp), 4.0 / 3.0 * PI * 8.0, 0.01);
 }
 
@@ -448,7 +507,7 @@ fn unreadable_bound_is_counted_as_dropped_face() {
     let f = s.face(&[b], surf);
     s.solid(&[f]);
     let imp = s.import();
-    assert_eq!((imp.trimmed_faces.len(), imp.dropped_faces), (0, 1));
+    assert_eq!((imp.bodies.len(), imp.warnings.len()), (0, 1));
 }
 
 #[test]
@@ -459,7 +518,6 @@ fn trimmed_faces_are_grouped_per_solid() {
         s.add(&format!("MANIFOLD_SOLID_BREP('',#{sh})"));
     }
     let imp = s.import();
-    assert_eq!(imp.trimmed_bodies.iter().map(Vec::len).collect::<Vec<_>>(), [6, 6]);
-    assert_eq!(imp.trimmed_bodies.concat(), imp.trimmed_faces);
-    assert_eq!(imp.dropped_faces, 0);
+    assert_eq!(imp.bodies.iter().map(Vec::len).collect::<Vec<_>>(), [6, 6]);
+    assert!(imp.warnings.is_empty());
 }

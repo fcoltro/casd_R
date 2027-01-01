@@ -96,7 +96,10 @@ fn certified_enclosures_strictly_contain_points_and_normals() {
         let sub_u = Interval::new(u0 + 0.15 * (u1 - u0), u0 + 0.65 * (u1 - u0));
         let sub_v = Interval::new(v0 + 0.2 * (v1 - v0), v0 + 0.75 * (v1 - v0));
         let bounds = surf.sub_bounds(sub_u, sub_v);
-        assert!(bounds.is_certified, "surface #{idx} must report certified bounds");
+        assert!(
+            bounds.is_certified,
+            "surface #{idx} must report certified bounds"
+        );
         for iu in 0..=12 {
             let u = sub_u.min + sub_u.width() * (iu as f64) / 12.0;
             for iv in 0..=12 {
@@ -170,10 +173,16 @@ fn exact_rational_conic_arc_circle_degree_elevation_and_knot_removal() {
 
     // 4. Knot insertion followed by Piegl & Tiller A5.8 knot removal recovers exact geometry
     let inserted = elev3.insert_knot(0.125).unwrap();
-    assert_eq!(inserted.control_points_hom().len(), elev3.control_points_hom().len() + 1);
+    assert_eq!(
+        inserted.control_points_hom().len(),
+        elev3.control_points_hom().len() + 1
+    );
     let (cleaned, removed) = inserted.remove_knot(0.125, 1, 1e-10).unwrap();
     assert_eq!(removed, 1);
-    assert_eq!(cleaned.control_points_hom().len(), elev3.control_points_hom().len());
+    assert_eq!(
+        cleaned.control_points_hom().len(),
+        elev3.control_points_hom().len()
+    );
     for k in 0..=32 {
         let t = (k as f64) / 32.0;
         assert!((cleaned.evaluate(t).point - circle.evaluate(t).point).length() < 1e-10);
@@ -254,7 +263,10 @@ fn alias_ep_curve_and_g0_g1_g2_g3_blend_curves() {
     let (ka, ta) = curvature_rate_ds(ea.d1, ea.d2, ea.d3);
     let (kb0, tb0) = curvature_rate_ds(eb0.d1, eb0.d2, eb0.d3);
     assert!((ka - kb0).abs() < 1e-10);
-    assert!((ta - tb0).abs() < 1e-8, "G3 start torsion mismatch: {ta} vs {tb0}");
+    assert!(
+        (ta - tb0).abs() < 1e-8,
+        "G3 start torsion mismatch: {ta} vs {tb0}"
+    );
 
     let eb = cb.evaluate(0.0);
     let eb1 = bridge.evaluate(1.0);
@@ -269,7 +281,10 @@ fn alias_ep_curve_and_g0_g1_g2_g3_blend_curves() {
     );
     let (_, tb) = curvature_rate_ds(eb.d1, eb.d2, eb.d3);
     let (_, tb1) = curvature_rate_ds(eb1.d1, eb1.d2, eb1.d3);
-    assert!((tb - tb1).abs() < 1e-8, "G3 end torsion mismatch: {tb} vs {tb1}");
+    assert!(
+        (tb - tb1).abs() < 1e-8,
+        "G3 end torsion mismatch: {tb} vs {tb1}"
+    );
 }
 
 #[test]
@@ -296,7 +311,10 @@ fn alias_curve_fillet_extend_rebuild_attach_offset_and_directed_cos() {
     // G2 fillet into straight lines must have zero curvature at both ends!
     let k0 = curvature_vec(f_g2.fillet.evaluate(0.0).d1, f_g2.fillet.evaluate(0.0).d2).length();
     let k1 = curvature_vec(f_g2.fillet.evaluate(1.0).d1, f_g2.fillet.evaluate(1.0).d2).length();
-    assert!(k0 < 1e-9 && k1 < 1e-9, "G2 curve fillet end curvature = {k0}, {k1}");
+    assert!(
+        k0 < 1e-9 && k1 < 1e-9,
+        "G2 curve fillet end curvature = {k0}, {k1}"
+    );
 
     // 2. Curve Extend: Circular extension of a quarter circle extends into a half circle!
     let qarc = NurbsCurve::arc(Axis3::world(DVec3::ZERO), 2.0, 0.0, FRAC_PI_2).unwrap();
@@ -357,7 +375,8 @@ fn alias_curve_fillet_extend_rebuild_attach_offset_and_directed_cos() {
 
     // 6. Directed Curve-on-Surface Projection along -Z onto a sphere dome
     let sphere = Sphere::new(DVec3::ZERO, 3.0).unwrap();
-    let sky_line = NurbsCurve::line(DVec3::new(-1.0, -0.5, 5.0), DVec3::new(1.0, 0.8, 5.0)).unwrap();
+    let sky_line =
+        NurbsCurve::line(DVec3::new(-1.0, -0.5, 5.0), DVec3::new(1.0, 0.8, 5.0)).unwrap();
     let cos = project_curve_onto_surface_directed(
         &sky_line,
         &sphere,
@@ -365,7 +384,11 @@ fn alias_curve_fillet_extend_rebuild_attach_offset_and_directed_cos() {
         24,
     )
     .unwrap();
-    assert!(cos.max_distance < 1e-9, "ray projection err = {}", cos.max_distance);
+    assert!(
+        cos.max_distance < 1e-9,
+        "ray projection err = {}",
+        cos.max_distance
+    );
     for (k, &pt) in cos.points_3d.iter().enumerate() {
         let t = (k as f64) / 23.0;
         let orig = sky_line.evaluate(t).point;

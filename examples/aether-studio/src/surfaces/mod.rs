@@ -1,0 +1,8 @@
+//! The shapes behind the surface tools.
+
+pub mod blends;
+pub mod edges;
+pub mod fill;
+pub mod from_curves;
+pub mod thicken;
+pub mod tools;

@@ -5,43 +5,52 @@
 //! - Class-A surface constructors: Loft/Skinning, 1-Rail & 2-Rail Sweep (Bishop RMF),
 //!   Coons & Gordon curve networks, and 3D Curve-on-Surface (CoS) projection
 
-pub mod analytic;
-pub mod bezier;
-pub mod construct;
-pub mod curve_tools;
-pub mod features;
-pub mod nurbs;
-pub mod surface_tools;
+pub mod curves;
+pub mod fitting;
+pub mod frame;
+pub mod mesh;
+pub mod numeric;
+pub mod surfaces;
 pub mod traits;
-pub mod trimmed_nurbs;
 
-pub use analytic::{Axis3, Cone, Cylinder, Plane, Sphere, Torus};
-pub use bezier::{BezierCurve, BezierSurface, CurveEnd, EdgeSide};
-pub use construct::{
-    BishopFrame, CurveOnSurface, compute_bishop_frames, coons_patch, extrude_curve_to_nurbs,
-    gordon_surface, interpolate_surface_grid, join_nurbs_curves, loft_curves,
-    project_curve_onto_surface, sweep_one_rail, sweep_one_rail_positioned, sweep_two_rails,
+pub use curves::attach::{AttachMode, attach_curves};
+pub use curves::bezier::{BezierCurve, CurveEnd};
+pub use curves::blend::{BlendCurveConfig, CurveContinuity, blend_curves};
+pub use curves::extend::{CurveExtendMode, extend_curve};
+pub use curves::fillet::{CurveFilletMode, CurveFilletResult, fillet_curves};
+pub use curves::interpolate::{Parameterization, compute_curve_params, interpolate_ep_curve};
+pub use curves::join::{join_exact, join_nurbs_curves};
+pub use curves::nurbs::NurbsCurve;
+pub use curves::offset::{OffsetCurveResult, offset_curve_nurbs};
+pub use curves::project::{
+    CurveOnSurface, ProjectMode, project_curve_onto_surface, project_curve_onto_surface_directed,
 };
-pub use curve_tools::{
-    AttachMode, BlendCurveConfig, CurveContinuity, CurveExtendMode, CurveFilletMode,
-    CurveFilletResult, OffsetCurveResult, Parameterization, ProjectMode, RebuildCurveResult,
-    attach_curves, blend_curves, compute_curve_params, extend_curve, fillet_curves,
-    interpolate_ep_curve, offset_curve_nurbs, project_curve_onto_surface_directed, rebuild_curve,
+pub use curves::rebuild::{RebuildCurveResult, rebuild_curve};
+pub use curves::shapes::HelixSpec;
+pub use fitting::{SurfaceExplicitControl, interpolate_surface_grid};
+pub use frame::Axis3;
+pub use mesh::tessellate::{SurfaceMesh, tessellate_faces};
+pub use mesh::triangulate::{CdtMesh2D, constrained_delaunay_2d, point_in_polygon_2d};
+pub use surfaces::analytic::{Cone, Cylinder, Plane, Sphere, Torus};
+pub use surfaces::basic::BasicSurface;
+pub use surfaces::bezier::{BezierSurface, EdgeSide};
+pub use surfaces::curvature::{min_principal_radius, principal_curvatures};
+pub use surfaces::draft::{FlangeEdge, draft_surface, flange_surface};
+pub use surfaces::extend::{SurfaceExtendMode, extend_surface};
+pub use surfaces::extrude::extrude_curve_to_nurbs;
+pub use surfaces::faces::{box_faces, extrude_faces, flat_face, revolve_faces};
+pub use surfaces::loft::loft_curves;
+pub use surfaces::network::{coons_patch, gordon_surface};
+pub use surfaces::nurbs::NurbsSurface;
+pub use surfaces::offset::{OffsetSurfaceResult, offset_surface_nurbs};
+pub use surfaces::rebuild::{RebuildSurfaceResult, rebuild_surface};
+pub use surfaces::square::{
+    BoundaryContinuity, CrossBoundarySource, SquareEdgeConstraint, SquareSurfaceResult,
+    square_surface,
 };
-pub use features::{
-    HelixSpec, LoftEndConstraint, create_helix_curve, create_helical_spring_surface,
-    create_helical_thread_surface, eval_helix_point, loft_curves_g1_g2, sweep_variable_profile,
-};
-pub use nurbs::{NurbsCurve, NurbsSurface};
-pub use surface_tools::{
-    BoundaryContinuity, CrossBoundarySource, FlangeEdge, OffsetSurfaceResult, RebuildSurfaceResult,
-    SquareEdgeConstraint, SquareSurfaceResult, SurfaceExplicitControl, SurfaceExtendMode,
-    draft_surface, extend_surface, flange_surface, min_principal_radius, offset_surface_nurbs,
-    principal_curvatures, rebuild_surface, square_surface,
-};
+pub use surfaces::sweep::{BishopFrame, compute_bishop_frames, sweep_one_rail, sweep_two_rails};
+pub use surfaces::trim_convert::{TrimConvertResult, trim_convert_four_sided};
+pub use surfaces::trimmed::{TrimLoop2D, TrimmedNurbsSurface};
 pub use traits::{
     CertifiedPatchBounds, CurveEval, GeomError, ParametricCurve, ParametricSurface, SurfaceEval,
-};
-pub use trimmed_nurbs::{
-    TrimConvertResult, TrimLoop2D, TrimmedNurbsSurface, trim_convert_four_sided,
 };

@@ -13,7 +13,10 @@ pub struct EvalFace<'a> {
 
 impl<'a> From<&'a NurbsSurface> for EvalFace<'a> {
     fn from(surface: &'a NurbsSurface) -> Self {
-        Self { surface, trim: None }
+        Self {
+            surface,
+            trim: None,
+        }
     }
 }
 
@@ -95,7 +98,9 @@ impl EvalFace<'_> {
         let s = self.surface;
         let us = stations(s.knots_u(), s.domain_u(), n);
         let vs = stations(s.knots_v(), s.domain_v(), n);
-        let grid = us.iter().flat_map(|&u| vs.iter().map(move |&v| DVec2::new(u, v)));
+        let grid = us
+            .iter()
+            .flat_map(|&u| vs.iter().map(move |&v| DVec2::new(u, v)));
         let mut out: Vec<DVec2> = grid.filter(|&p| self.contains(p)).collect();
         if self.trim.is_some() {
             let (du, dv) = (s.domain_u(), s.domain_v());
@@ -149,7 +154,16 @@ impl EvalFace<'_> {
             let mut h = step;
             while h.x > precision * step.x {
                 let mut moved = false;
-                for (x, y) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                for (x, y) in [
+                    (1, 0),
+                    (-1, 0),
+                    (0, 1),
+                    (0, -1),
+                    (1, 1),
+                    (1, -1),
+                    (-1, 1),
+                    (-1, -1),
+                ] {
                     let q = p + DVec2::new(f64::from(x) * h.x, f64::from(y) * h.y);
                     let ((u0, u1), (v0, v1)) = (s.domain_u(), s.domain_v());
                     let q = DVec2::new(q.x.clamp(u0, u1), q.y.clamp(v0, v1));
@@ -165,6 +179,9 @@ impl EvalFace<'_> {
             }
             (p, best)
         };
-        starts.into_iter().map(climb).max_by(|a, b| a.1.total_cmp(&b.1))
+        starts
+            .into_iter()
+            .map(climb)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 }

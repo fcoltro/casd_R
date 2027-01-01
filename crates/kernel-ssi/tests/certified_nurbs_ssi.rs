@@ -7,13 +7,9 @@
 //! 3. Pure rational NURBS vs NURBS surface intersection & fitted CoS NURBS curve accuracy
 //! 4. Alias Cross Sections across a multi-surface network
 
-use kernel_geom::{
-    Axis3, BezierSurface, Cylinder, NurbsSurface, ParametricCurve, Plane, Sphere,
-};
+use kernel_geom::{Axis3, BezierSurface, Cylinder, NurbsSurface, ParametricCurve, Plane, Sphere};
 use kernel_math::DVec3;
-use kernel_ssi::{
-    SingularKind, SsiConfig, intersect_surfaces, section_surfaces_with_planes,
-};
+use kernel_ssi::{SingularKind, SsiConfig, intersect_surfaces, section_surfaces_with_planes};
 
 #[test]
 fn small_closed_loop_isolated_and_traced_accurately() {

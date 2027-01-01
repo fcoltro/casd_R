@@ -6,10 +6,13 @@ use kernel_geom::{EdgeSide, NurbsSurface, ParametricCurve, ParametricSurface, Su
 use kernel_math::{DVec2, DVec3};
 use kernel_variational::FillBoundary;
 
-use crate::rail::{
-    ArcLength, BlendRail, BlendTolerances, Host, Joint, Section, Takeoff, fit_blend, polynomial_section, reject,
-};
-use crate::rolling_ball::FilletError;
+use crate::error::FilletError;
+use crate::rail::arc_length::ArcLength;
+use crate::rail::fit::{Section, fit_blend, reject};
+use crate::rail::host::Host;
+use crate::rail::takeoff::{Takeoff, polynomial_section};
+use crate::rail::tolerances::BlendTolerances;
+use crate::rail::trim::{BlendRail, Joint};
 
 /// One side of a freeform blend.
 #[derive(Debug, Clone)]
@@ -202,7 +205,11 @@ impl<'a> Rail<'a> {
 
     /// The boundary at blend parameter `v`.
     fn at(&self, v: f64) -> Result<RailPoint, FilletError> {
-        let f = if self.reversed { self.start - v } else { self.start + v };
+        let f = if self.reversed {
+            self.start - v
+        } else {
+            self.start + v
+        };
         let f = if self.closed && !(0.0..=1.0).contains(&f) {
             f.rem_euclid(1.0)
         } else {
@@ -219,7 +226,9 @@ impl<'a> Rail<'a> {
             let e = host.evaluate(q.x, q.y);
             e.normal()
                 .map(|n| (e, n))
-                .ok_or(FilletError::InvalidParameter("a side has no surface normal"))
+                .ok_or(FilletError::InvalidParameter(
+                    "a side has no surface normal",
+                ))
         };
         match (&self.spec.boundary, &self.host) {
             (FillBoundary::SurfaceEdge { surface, edge, .. }, Some(host)) => {
@@ -261,7 +270,8 @@ impl<'a> Rail<'a> {
                     into: reject(n.cross(tangent), tangent) * self.sign,
                 })
             }
-            (FillBoundary::Curve(curve), _) | (FillBoundary::CurveOnSurface { curve, .. }, None) => {
+            (FillBoundary::Curve(curve), _)
+            | (FillBoundary::CurveOnSurface { curve, .. }, None) => {
                 let c = curve.evaluate(t);
                 Ok(RailPoint {
                     point: c.point,
@@ -271,9 +281,9 @@ impl<'a> Rail<'a> {
                     into: DVec3::ZERO,
                 })
             }
-            (FillBoundary::SurfaceEdge { .. }, None) => {
-                Err(FilletError::InvalidParameter("surface edge without surface"))
-            }
+            (FillBoundary::SurfaceEdge { .. }, None) => Err(FilletError::InvalidParameter(
+                "surface edge without surface",
+            )),
         }
     }
 
@@ -321,7 +331,11 @@ fn align(a: &Rail, b: &mut Rail, flip: bool) -> Result<(), FilletError> {
         }
         let f = 0.5 * (lo + hi);
         // Keep an exact seam where the two are already aligned.
-        b.start = if away(f)? < best.1 * (1.0 - 1e-9) { f.rem_euclid(1.0) } else { best.0 };
+        b.start = if away(f)? < best.1 * (1.0 - 1e-9) {
+            f.rem_euclid(1.0)
+        } else {
+            best.0
+        };
         b.reversed = b.at_fraction(b.start)?.tangent.dot(start.tangent) < 0.0;
     } else {
         let end = a.at(1.0)?;

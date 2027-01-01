@@ -91,7 +91,9 @@ fn align_nurbs_curve_multi_span_rational_g0_to_g3_param_and_position_influence()
     // Degree-4, 4-span non-uniform rational source curve (8 CVs)
     let source = NurbsCurve::new(
         4,
-        vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.22, 0.5, 0.78, 1.0, 1.0, 1.0, 1.0, 1.0],
+        vec![
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.22, 0.5, 0.78, 1.0, 1.0, 1.0, 1.0, 1.0,
+        ],
         &[
             DVec3::new(8.4, -0.3, 0.3),
             DVec3::new(9.6, -0.9, -0.1),
@@ -107,7 +109,12 @@ fn align_nurbs_curve_multi_span_rational_g0_to_g3_param_and_position_influence()
     .unwrap();
 
     // 1. Exact G0, G1, G2, G3 alignment preserving exact knots & rational weights
-    for level in [Continuity::G0, Continuity::G1, Continuity::G2, Continuity::G3] {
+    for level in [
+        Continuity::G0,
+        Continuity::G1,
+        Continuity::G2,
+        Continuity::G3,
+    ] {
         let opts = NurbsCurveAlignOptions {
             continuity: level,
             source_end: CurveEnd::Start,
@@ -129,8 +136,7 @@ fn align_nurbs_curve_multi_span_rational_g0_to_g3_param_and_position_influence()
             "curve align report failed {level:?}: {:?}",
             res.report
         );
-        let indep =
-            measure_curve_continuity(&target, CurveEnd::End, &res.curve, CurveEnd::Start);
+        let indep = measure_curve_continuity(&target, CurveEnd::End, &res.curve, CurveEnd::Start);
         assert!(
             indep.satisfies(level),
             "independent measure_curve_continuity failed {level:?}: {indep:?}"
@@ -281,7 +287,12 @@ fn align_nurbs_surface_multi_span_rational_g0_to_g3_partial_and_influence() {
     );
 
     // 1. Exact G0, G1, G2, G3 edge-to-edge alignment on multi-span rational NURBS
-    for level in [Continuity::G0, Continuity::G1, Continuity::G2, Continuity::G3] {
+    for level in [
+        Continuity::G0,
+        Continuity::G1,
+        Continuity::G2,
+        Continuity::G3,
+    ] {
         let opts = NurbsSurfaceAlignOptions {
             continuity: level,
             source_edge: EdgeSide::U0,
@@ -351,8 +362,14 @@ fn align_nurbs_surface_multi_span_rational_g0_to_g3_partial_and_influence() {
         },
     )
     .unwrap();
-    let seam_flip =
-        measure_parametric_seam(&target_v, EdgeSide::V1, &res_flip.surface, EdgeSide::V0, true, 33);
+    let seam_flip = measure_parametric_seam(
+        &target_v,
+        EdgeSide::V1,
+        &res_flip.surface,
+        EdgeSide::V0,
+        true,
+        33,
+    );
     assert!(
         seam_flip.summary.satisfies(Continuity::G2),
         "flipped V1->V0 G2 failed: {:?}",
@@ -629,13 +646,7 @@ fn align_surface_to_cos_g0_g1_g2_on_cylinder_and_sphere() {
             sphere.evaluate(u, v).point
         })
         .collect();
-    let cos_sph = NurbsCurve::new(
-        3,
-        uniform_clamped_knots(3, 4),
-        &cos_pts,
-        &[1.0; 7],
-    )
-    .unwrap();
+    let cos_sph = NurbsCurve::new(3, uniform_clamped_knots(3, 4), &cos_pts, &[1.0; 7]).unwrap();
     let mut sph_src_pts = Vec::new();
     // The projected CoS has curvature-rate jumps at its own knots, so the cubic edge needs 32 spans
     // (35 CVs) to follow it to the tolerances below. Curvature is the limiting one; 16 spans are
@@ -673,9 +684,16 @@ fn align_surface_to_cos_g0_g1_g2_on_cylinder_and_sphere() {
         },
     )
     .unwrap();
-    let rep_sph =
-        measure_cos_seam(&res_sph.surface, EdgeSide::U0, &sphere, &cos_sph, None, true, 33)
-            .unwrap();
+    let rep_sph = measure_cos_seam(
+        &res_sph.surface,
+        EdgeSide::U0,
+        &sphere,
+        &cos_sph,
+        None,
+        true,
+        33,
+    )
+    .unwrap();
     assert!(
         rep_sph.max_position_gap < 5e-4,
         "sphere CoS G2 gap: {:e}",
@@ -751,7 +769,12 @@ fn align_surface_symmetry_g0_to_g3_rational_centerline_and_oblique_plane() {
     .unwrap();
 
     // 1. Verify G0, G1, G2, G3 across automotive Y = 0 centerline
-    for level in [Continuity::G0, Continuity::G1, Continuity::G2, Continuity::G3] {
+    for level in [
+        Continuity::G0,
+        Continuity::G1,
+        Continuity::G2,
+        Continuity::G3,
+    ] {
         let opts = SurfaceSymmetryOptions {
             continuity: level,
             edge: EdgeSide::U0,
@@ -785,8 +808,14 @@ fn align_surface_symmetry_g0_to_g3_rational_centerline_and_oblique_plane() {
             "rational hood symmetry failed {level:?}: {sym_rep:?}"
         );
         let mirrored = mirror_nurbs_surface(&res.surface, SymmetryPlane::xz()).unwrap();
-        let seam =
-            measure_parametric_seam(&mirrored, EdgeSide::U0, &res.surface, EdgeSide::U0, false, 33);
+        let seam = measure_parametric_seam(
+            &mirrored,
+            EdgeSide::U0,
+            &res.surface,
+            EdgeSide::U0,
+            false,
+            33,
+        );
         assert!(
             seam.summary.satisfies(level),
             "mirrored parametric seam failed {level:?}: {:?}",
@@ -795,11 +824,8 @@ fn align_surface_symmetry_g0_to_g3_rational_centerline_and_oblique_plane() {
     }
 
     // 2. Oblique symmetry plane on EdgeSide::V1 at G3!
-    let oblique = SymmetryPlane::new(
-        DVec3::new(1.0, -2.0, 0.5),
-        DVec3::new(1.0, 2.0, -1.0),
-    )
-    .unwrap();
+    let oblique =
+        SymmetryPlane::new(DVec3::new(1.0, -2.0, 0.5), DVec3::new(1.0, 2.0, -1.0)).unwrap();
     let wu_v = [1.0, 1.15, 0.9, 1.2, 1.0];
     let wv_v = [1.0, 0.85, 1.2, 0.95, 1.1, 1.0];
     let patch_v = make_multi_span_rational_surface(

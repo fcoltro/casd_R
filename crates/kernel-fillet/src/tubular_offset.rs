@@ -6,11 +6,13 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
 use kernel_geom::{NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface};
 use kernel_math::{DVec2, DVec3};
 
-use crate::rail::{
-    ArcLength, BlendRail, BlendTolerances, Host, RailSpace, fit_curve, fit_rows, lift, reject, tangent_coords,
-    valid_range,
-};
-use crate::rolling_ball::FilletError;
+use crate::error::FilletError;
+use crate::rail::arc_length::ArcLength;
+use crate::rail::fit::{fit_rows, reject, valid_range};
+use crate::rail::host::{Host, tangent_coords};
+use crate::rail::space::{RailSpace, fit_curve, lift};
+use crate::rail::tolerances::BlendTolerances;
+use crate::rail::trim::BlendRail;
 
 #[derive(Debug, Clone)]
 pub struct TubeRail {
@@ -199,7 +201,9 @@ pub fn tubular_offset(
     };
     let mut best: Option<(NurbsSurface, f64)> = None;
     for space in RailSpace::candidates(closed, tolerances.max_spans) {
-        let knots_u = [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0];
+        let knots_u = [
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
         let Some(s) = fit_rows(space, &rows, 2, knots_u.to_vec())? else {
             continue;
         };

@@ -1,0 +1,420 @@
+//! The options of the surface tools.
+
+use eframe::egui::{self, Color32, Key, RichText};
+
+use crate::app::options::CreateTool;
+use crate::app::state::StudioApp;
+use crate::document::json::{json_bool, json_f64, json_str};
+use crate::objects::kind::BodyKind;
+use crate::surfaces::blends::faces_between;
+use crate::tools::param::{Kind, Param, Spec};
+use crate::ui::theme::{GOLD, StudioTheme, TEAL, prop_row, toggle_button};
+
+#[derive(Debug, Clone)]
+pub struct SurfaceToolParams {
+    /// The result follows the surfaces when they change later.
+    pub live: bool,
+    /// The surfaces a fillet goes between, each by its object and its place in there. Empty for
+    /// the first two that fit.
+    pub between: Vec<(u64, usize)>,
+    section: &'static str,
+    r_start: f64,
+    r_end: f64,
+    variable: bool,
+    form: f64,
+    /// 0 picks the side by itself.
+    side: usize,
+    trim: bool,
+    cont_a: &'static str,
+    cont_b: &'static str,
+    edge_a: &'static str,
+    edge_b: &'static str,
+    shape: f64,
+    crown: f64,
+    flip: bool,
+    tube_r: f64,
+    tube_trim: bool,
+    keep_tube: bool,
+    corner_cont: &'static str,
+    setback: f64,
+    fill_cont: &'static str,
+    bubble: f64,
+    tension: f64,
+    fill_loop: usize,
+    patches: bool,
+    tolerance: f64,
+}
+
+impl Default for SurfaceToolParams {
+    fn default() -> Self {
+        Self {
+            live: true,
+            between: Vec::new(),
+            section: "g2",
+            r_start: 0.5,
+            r_end: 0.5,
+            variable: false,
+            form: 1.0,
+            side: 0,
+            trim: true,
+            cont_a: "G2",
+            cont_b: "G2",
+            edge_a: "auto",
+            edge_b: "auto",
+            shape: 1.0,
+            crown: 0.0,
+            flip: false,
+            tube_r: 0.3,
+            tube_trim: false,
+            keep_tube: false,
+            corner_cont: "G1",
+            setback: 0.0,
+            fill_cont: "G2",
+            bubble: 0.0,
+            tension: 0.0,
+            fill_loop: 0,
+            patches: false,
+            tolerance: 1e-3,
+        }
+    }
+}
+
+const LEVELS: &[&str] = &["G0", "G1", "G2", "G3"];
+
+const LEVELS_FROM_G1: [&str; 3] = ["G1", "G2", "G3"];
+
+const SECTIONS: [&str; 6] = ["linear", "circular", "chordal", "g1", "g2", "g3"];
+
+const EDGES: [&str; 5] = ["auto", "u0", "u1", "v0", "v1"];
+
+/// Place of `value` among the values of a choice.
+fn place(values: &[&str], value: &str) -> f64 {
+    values.iter().position(|v| *v == value).unwrap_or(0) as f64
+}
+
+impl SurfaceToolParams {
+    /// The dialog of `tool`, or `None` if it is not one of the surface tools.
+    pub fn spec(&self, tool: CreateTool) -> Option<Spec> {
+        use Kind::{Choice, Count, Length, Number};
+        let edge_names = Choice(&["Nearest", "U start", "U end", "V start", "V end"]);
+        let level = |id, label, key, value: &str| {
+            Param::new(id, label, key, Choice(LEVELS), place(LEVELS, value))
+        };
+        let (tool, title, hint, apply, mut params) = match tool {
+            CreateTool::SurfaceFillet => {
+                let chordal = self.section == "chordal";
+                let mut params = vec![
+                    Param::new("size", if chordal { "Width" } else { "Radius" }, Key::D, Length, self.r_start)
+                        .range(0.001, 1000.0)
+                        .quick(&[0.1, 0.25, 0.5, 1.0, 2.0]),
+                    Param::new("section", "Section", Key::S, Choice(&["Linear", "Arc", "Chord", "G1", "G2", "G3"]), place(&SECTIONS, self.section))
+                        .help("Linear is flat, Arc is round like a rolling ball, Chord keeps its width, G1 to G3 flow into the surfaces"),
+                    Param::toggle("variable", "Two sizes", Key::V, self.variable),
+                ];
+                if self.variable {
+                    params.push(Param::new("end", "End size", Key::E, Length, self.r_end).range(0.001, 1000.0));
+                }
+                if matches!(self.section, "g1" | "g2" | "g3") {
+                    params.push(
+                        Param::new("form", "Form", Key::F, Number, self.form)
+                            .range(0.1, 2.0)
+                            .help("How full the section is"),
+                    );
+                }
+                params.extend([
+                    Param::new("side", "Corner side", Key::C, Choice(&["First that fits", "Side 1", "Side 2", "Side 3", "Side 4"]), self.side as f64),
+                    Param::toggle("trim", "Trim", Key::T, self.trim).help("Cuts the surfaces back to the fillet"),
+                ]);
+                (
+                    "surface_fillet",
+                    "Surface Fillet",
+                    "Click the two surfaces. A click on a picked one lets it go.",
+                    "Create Fillet",
+                    params,
+                )
+            }
+            CreateTool::FreeformBlend => (
+                "freeform_blend",
+                "Freeform Blend",
+                "Select two surfaces, or a surface and a curve. Nearest takes the two closest edges.",
+                "Create Blend",
+                vec![
+                    Param::new("shape", "Shape", Key::D, Number, self.shape)
+                        .range(0.2, 3.0)
+                        .help("How far the blend follows the surfaces before it turns"),
+                    Param::new("crown", "Crown", Key::C, Number, self.crown).range(-1.0, 1.0).help(
+                        "Fuller or flatter middle. Shows most where the sides meet at an angle, and hardly at all \
+                         between level surfaces",
+                    ),
+                    level("cont_a", "First side", Key::A, self.cont_a),
+                    level("cont_b", "Second side", Key::B, self.cont_b),
+                    Param::new("edge_a", "First edge", Key::E, edge_names, place(&EDGES, self.edge_a)),
+                    Param::new("edge_b", "Second edge", Key::R, edge_names, place(&EDGES, self.edge_b)),
+                    Param::toggle("flip", "Untwist", Key::F, self.flip).help("Runs the second edge backwards"),
+                ],
+            ),
+            CreateTool::TubeOffset => (
+                "tube_offset",
+                "Tubular Offset",
+                "Select one surface and a curve that lies on it.",
+                "Create Rails",
+                vec![
+                    Param::new("radius", "Radius", Key::D, Length, self.tube_r)
+                        .range(0.001, 1000.0)
+                        .quick(&[0.1, 0.2, 0.3, 0.5, 1.0]),
+                    Param::toggle("trim", "Cut strip", Key::T, self.tube_trim)
+                        .help("Cuts the strip under the tube out of the surface"),
+                    Param::toggle("keep", "Keep tube", Key::K, self.keep_tube),
+                ],
+            ),
+            CreateTool::CornerBlend => (
+                "corner_blend",
+                "Corner Blend",
+                "Select the fillets in order around the corner, then the same number of surfaces between them.",
+                "Close Corner",
+                vec![
+                    Param::new("setback", "Setback", Key::D, Length, self.setback)
+                        .range(0.0, 1000.0)
+                        .quick(&[0.0, 0.1, 0.25, 0.5])
+                        .help("How far the fillets are cut back from the corner"),
+                    Param::new("continuity", "Continuity", Key::C, Choice(&LEVELS_FROM_G1), place(&LEVELS_FROM_G1, self.corner_cont)),
+                ],
+            ),
+            CreateTool::FillSurface => (
+                "fill_surface",
+                "Fill Surface",
+                "Select the surfaces or curves around the opening, in any order.",
+                "Fill Opening",
+                vec![
+                    Param::new("bulge", "Bulge", Key::D, Length, self.bubble)
+                        .range(-1000.0, 1000.0)
+                        .quick(&[-0.5, 0.0, 0.5, 1.0]),
+                    level("continuity", "To surfaces", Key::C, self.fill_cont),
+                    Param::new("tension", "Tension", Key::T, Number, self.tension).range(0.0, 10.0),
+                    Param::toggle("patches", "Four-sided", Key::P, self.patches)
+                        .help("Four-sided patches instead of one trimmed surface"),
+                    Param::new("loop", "Opening", Key::O, Count, self.fill_loop as f64 + 1.0)
+                        .range(1.0, 16.0)
+                        .help("If the surfaces have several openings, the shortest comes first"),
+                    Param::new("tolerance", "Gap allowed", Key::G, Length, self.tolerance).range(1e-6, 0.1),
+                ],
+            ),
+            _ => return None,
+        };
+        params.push(Param::toggle("live", "Live", Key::L, self.live).help(
+            "Follows the surfaces when they are moved or reshaped later. Off keeps it as it is",
+        ));
+        Some(Spec {
+            tool,
+            title: title.into(),
+            hint,
+            apply,
+            params,
+        })
+    }
+
+    /// Sets an option of [`Self::spec`].
+    pub fn set(&mut self, tool: CreateTool, id: &str, v: f64) {
+        let on = v > 0.5;
+        let at = v.max(0.0) as usize;
+        let pick = |values: &[&'static str]| values[at.min(values.len() - 1)];
+        match (tool, id) {
+            (_, "live") => self.live = on,
+            (CreateTool::SurfaceFillet, "size") => self.r_start = v,
+            (CreateTool::SurfaceFillet, "section") => self.section = pick(&SECTIONS),
+            (CreateTool::SurfaceFillet, "variable") => {
+                if on && !self.variable {
+                    self.r_end = self.r_start;
+                }
+                self.variable = on;
+            }
+            (CreateTool::SurfaceFillet, "end") => self.r_end = v,
+            (CreateTool::SurfaceFillet, "form") => self.form = v,
+            (CreateTool::SurfaceFillet, "side") => self.side = at,
+            (CreateTool::SurfaceFillet, "trim") => self.trim = on,
+            (CreateTool::FreeformBlend, "shape") => self.shape = v,
+            (CreateTool::FreeformBlend, "crown") => self.crown = v,
+            (CreateTool::FreeformBlend, "cont_a") => self.cont_a = pick(LEVELS),
+            (CreateTool::FreeformBlend, "cont_b") => self.cont_b = pick(LEVELS),
+            (CreateTool::FreeformBlend, "edge_a") => self.edge_a = pick(&EDGES),
+            (CreateTool::FreeformBlend, "edge_b") => self.edge_b = pick(&EDGES),
+            (CreateTool::FreeformBlend, "flip") => self.flip = on,
+            (CreateTool::TubeOffset, "radius") => self.tube_r = v,
+            (CreateTool::TubeOffset, "trim") => self.tube_trim = on,
+            (CreateTool::TubeOffset, "keep") => self.keep_tube = on,
+            (CreateTool::CornerBlend, "setback") => self.setback = v,
+            (CreateTool::CornerBlend, "continuity") => self.corner_cont = pick(&LEVELS_FROM_G1),
+            (CreateTool::FillSurface, "bulge") => self.bubble = v,
+            (CreateTool::FillSurface, "continuity") => self.fill_cont = pick(LEVELS),
+            (CreateTool::FillSurface, "tension") => self.tension = v,
+            (CreateTool::FillSurface, "patches") => self.patches = on,
+            (CreateTool::FillSurface, "loop") => self.fill_loop = at.max(1) - 1,
+            (CreateTool::FillSurface, "tolerance") => self.tolerance = v,
+            _ => {}
+        }
+    }
+
+    /// Takes over the values of a command made by [`Self::json`].
+    pub fn read(&mut self, tool: CreateTool, json: &str) {
+        let num = |key: &str, now: f64| json_f64(json, key, now);
+        let on = |key: &str, now: bool| json_bool(json, key, now);
+        let name = |key: &str, values: &[&'static str], now: &'static str| {
+            let v = json_str(json, key, now);
+            values.iter().find(|x| **x == v).copied().unwrap_or(now)
+        };
+        self.live = on("live", false);
+        match tool {
+            CreateTool::SurfaceFillet => {
+                self.section = name("section", &SECTIONS, self.section);
+                self.r_start = num("r_start", self.r_start);
+                self.r_end = num("r_end", self.r_start);
+                self.variable = (self.r_end - self.r_start).abs() > 1e-9;
+                self.form = num("form", self.form);
+                self.side = num("side", 0.0) as usize;
+                self.trim = on("trim", self.trim);
+                self.between = faces_between(json);
+            }
+            CreateTool::FreeformBlend => {
+                self.cont_a = name("cont_a", LEVELS, self.cont_a);
+                self.cont_b = name("cont_b", LEVELS, self.cont_b);
+                self.edge_a = name("edge_a", &EDGES, self.edge_a);
+                self.edge_b = name("edge_b", &EDGES, self.edge_b);
+                self.shape = num("shape", self.shape);
+                self.crown = num("crown", self.crown);
+                self.flip = on("flip", self.flip);
+            }
+            CreateTool::TubeOffset => {
+                self.tube_r = num("radius", self.tube_r);
+                self.tube_trim = on("trim", self.tube_trim);
+                self.keep_tube = on("keep_tube", self.keep_tube);
+            }
+            CreateTool::CornerBlend => {
+                self.corner_cont = name("continuity", LEVELS, self.corner_cont);
+                self.setback = num("setback", self.setback);
+            }
+            CreateTool::FillSurface => {
+                self.fill_cont = name("continuity", LEVELS, self.fill_cont);
+                self.bubble = num("bubble", self.bubble);
+                self.tension = num("tension", self.tension);
+                self.tolerance = num("tolerance", self.tolerance);
+                self.fill_loop = num("loop", 0.0) as usize;
+                self.patches = on("patches", self.patches);
+            }
+            _ => {}
+        }
+    }
+
+    /// The document command of `tool` for the bodies `ids` (a JSON list).
+    pub fn json(&self, tool: CreateTool, ids: &str) -> Option<String> {
+        let p = self;
+        let (op, options) = match tool {
+            CreateTool::SurfaceFillet => {
+                let end = if p.variable { p.r_end } else { p.r_start };
+                let mut options = format!(
+                    r#""section":"{}","r_start":{:.6},"r_end":{end:.6},"form":{:.4},"side":{},"trim":{}"#,
+                    p.section, p.r_start, p.form, p.side, p.trim
+                );
+                if !p.between.is_empty() {
+                    let flat: Vec<u64> = p.between.iter().flat_map(|f| [f.0, f.1 as u64]).collect();
+                    options += &format!(r#","between":{flat:?}"#);
+                }
+                ("surface_fillet", options)
+            }
+            CreateTool::FreeformBlend => {
+                let options = format!(
+                    r#""cont_a":"{}","cont_b":"{}","edge_a":"{}","edge_b":"{}","shape":{:.4},"crown":{:.4},"flip":{}"#,
+                    p.cont_a, p.cont_b, p.edge_a, p.edge_b, p.shape, p.crown, p.flip
+                );
+                ("freeform_blend", options)
+            }
+            CreateTool::TubeOffset => {
+                let options = format!(
+                    r#""radius":{:.6},"trim":{},"keep_tube":{}"#,
+                    p.tube_r, p.tube_trim, p.keep_tube
+                );
+                ("tube_offset", options)
+            }
+            CreateTool::CornerBlend => (
+                "corner_blend",
+                format!(
+                    r#""continuity":"{}","setback":{:.6}"#,
+                    p.corner_cont, p.setback
+                ),
+            ),
+            CreateTool::FillSurface => {
+                let options = format!(
+                    r#""continuity":"{}","bubble":{:.6},"tension":{:.4},"tolerance":{:.8},"loop":{},"patches":{}"#,
+                    p.fill_cont, p.bubble, p.tension, p.tolerance, p.fill_loop, p.patches
+                );
+                ("fill_surface", options)
+            }
+            _ => return None,
+        };
+        Some(format!(
+            r#"{{"op":"{op}","ids":{ids},{options},"live":{}}}"#,
+            p.live
+        ))
+    }
+}
+
+/// A row of buttons of which one is on.
+pub(crate) fn choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    theme: &StudioTheme,
+    label: &str,
+    options: &[(T, &str)],
+    value: &mut T,
+    color: Color32,
+) {
+    prop_row(ui, theme, label, |ui| {
+        ui.columns(options.len(), |c| {
+            for (c, &(v, text)) in c.iter_mut().zip(options) {
+                if toggle_button(c, theme, text, *value == v, color).clicked() {
+                    *value = v;
+                }
+            }
+        });
+    });
+}
+
+impl StudioApp {
+    pub fn selection_line(&self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        let (mut surfaces, mut curves, mut other) = (0, 0, 0);
+        for b in self
+            .doc
+            .bodies
+            .iter()
+            .filter(|b| self.selected_ids.contains(&b.id))
+        {
+            match &b.kind {
+                BodyKind::Surfaces { faces } => surfaces += faces.len(),
+                BodyKind::BezierGroup { patches, .. } => surfaces += patches.len(),
+                BodyKind::Curve3D { .. } => curves += 1,
+                _ => other += 1,
+            }
+        }
+        let between = match self.params.surf.between.as_slice() {
+            _ if self.create_tool != Some(CreateTool::SurfaceFillet) => None,
+            [] => None,
+            [_] => Some("One surface picked, click the second one"),
+            _ => Some("Two surfaces picked"),
+        };
+        let mut text = between.map_or_else(
+            || format!("Selected: {surfaces} surface(s), {curves} curve(s)"),
+            str::to_owned,
+        );
+        if other > 0 {
+            text += &format!(", {other} unsuitable");
+        }
+        let color = if surfaces + curves == 0 || other > 0 {
+            GOLD
+        } else {
+            TEAL
+        };
+        ui.label(
+            RichText::new(text)
+                .size(9.8)
+                .color(theme.readable_accent(color)),
+        );
+    }
+}

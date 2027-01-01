@@ -5,14 +5,12 @@
 //! then filled by [`fill_surface`].
 
 use kernel_class_a::Continuity;
-use kernel_geom::{
-    EdgeSide, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface,
-};
-use kernel_math::{DVec2, DVec3};
+use kernel_geom::{EdgeSide, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface};
+use kernel_math::{DVec2, DVec3, solve_dense};
 use kernel_variational::{FillOptions, FillResult, FillSide, fill_surface};
 
-use crate::rail::{Host, solve_dense};
-use crate::rolling_ball::FilletError;
+use crate::error::FilletError;
+use crate::rail::host::Host;
 
 /// A fillet running into the corner, with `u` across and `v` along it, as [`surface_fillet()`]
 /// makes them.
@@ -106,8 +104,12 @@ fn crossing(a: &Arm, b: &Arm, tol: f64) -> Option<DVec2> {
         let (p, q) = x.surface.domain_v();
         p + (q - p) * i as f64 / N as f64
     };
-    let pa: Vec<DVec3> = (0..=N).map(|i| a.surface.evaluate(ua, lerp(a, i)).point).collect();
-    let pb: Vec<DVec3> = (0..=N).map(|i| b.surface.evaluate(ub, lerp(b, i)).point).collect();
+    let pa: Vec<DVec3> = (0..=N)
+        .map(|i| a.surface.evaluate(ua, lerp(a, i)).point)
+        .collect();
+    let pb: Vec<DVec3> = (0..=N)
+        .map(|i| b.surface.evaluate(ub, lerp(b, i)).point)
+        .collect();
     let (mut i, mut j, mut d) = (0, 0, f64::INFINITY);
     for (k, p) in pa.iter().enumerate() {
         for (l, q) in pb.iter().enumerate() {
@@ -156,7 +158,7 @@ fn common_sphere(points: &[DVec3], tol: f64) -> Option<(DVec3, f64)> {
             b[i] += row[i] * d.length_squared();
         }
     }
-    if !solve_dense(4, &mut a, &mut b, 1) {
+    if !solve_dense(4, &mut a, &mut b, 1, 1e-300) {
         return None;
     }
     let c = DVec3::new(b[0], b[1], b[2]);
@@ -176,12 +178,7 @@ fn face_curve(
     to: (DVec3, DVec3),
 ) -> Result<NurbsCurve, FilletError> {
     let handle = 0.4 * (to.0 - from.0).length();
-    let ctrl = [
-        from.0,
-        from.0 + from.1 * handle,
-        to.0 - to.1 * handle,
-        to.0,
-    ];
+    let ctrl = [from.0, from.0 + from.1 * handle, to.0 - to.1 * handle, to.0];
     let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
     let free = NurbsCurve::new(3, knots, &ctrl, &[1.0; 4])?;
     let (u, v, _, _) = face.surface.closest_point(from.0);
@@ -190,7 +187,7 @@ fn face_curve(
         let q = face.foot_or_search(free.evaluate(t).point, start);
         Ok(face.evaluate(q.x, q.y).point)
     };
-    Ok(crate::rail::fit_curve(&on_face, false, 1e-7, 32)?.0)
+    Ok(crate::rail::space::fit_curve(&on_face, false, 1e-7, 32)?.0)
 }
 
 /// Blends the corner where `fillets` meet. They are given in order around the corner, and
@@ -221,7 +218,9 @@ pub fn corner_blend(
             ));
         }
         if !(f.setback.is_finite() && f.setback >= 0.0) {
-            return Err(FilletError::InvalidParameter("setback must not be negative"));
+            return Err(FilletError::InvalidParameter(
+                "setback must not be negative",
+            ));
         }
         let (u, v) = (f.surface.domain_u(), f.surface.domain_v());
         let distance = |u: f64, face: &NurbsSurface| {
@@ -234,7 +233,11 @@ pub fn corner_blend(
         arms.push(Arm {
             surface: &f.surface,
             at_start: f.end == EdgeSide::V0,
-            u: if straight <= crossed { [u.0, u.1] } else { [u.1, u.0] },
+            u: if straight <= crossed {
+                [u.0, u.1]
+            } else {
+                [u.1, u.0]
+            },
         });
     }
 

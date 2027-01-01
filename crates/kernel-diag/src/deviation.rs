@@ -3,7 +3,7 @@
 use kernel_geom::{NurbsCurve, ParametricCurve};
 use kernel_math::DVec3;
 
-use crate::continuity::{Side, nearest_on_boundary, sides};
+use crate::continuity::surfaces::{Side, nearest_on_boundary, sides};
 use crate::face::{EvalFace, stations};
 
 #[derive(Debug, Clone, Copy)]
@@ -52,8 +52,15 @@ fn sample(point: DVec3, reference: DVec3, tangents: &[DVec3]) -> Measured {
     let distance = d.length();
     // At an inner nearest point the offset is perpendicular to the reference.
     let slides = |t: &DVec3| d.dot(*t).abs() > 1e-4 * distance * t.length();
-    let found = DeviationSample { distance, point, reference };
-    (found, distance > 1e-9 * point.length().max(1.0) && tangents.iter().any(slides))
+    let found = DeviationSample {
+        distance,
+        point,
+        reference,
+    };
+    (
+        found,
+        distance > 1e-9 * point.length().max(1.0) && tangents.iter().any(slides),
+    )
 }
 
 fn to_curve(c: &NurbsCurve, p: DVec3) -> Measured {

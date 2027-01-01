@@ -8,7 +8,7 @@ use std::f64::consts::TAU;
 use kernel_geom::{ParametricSurface, SurfaceEval};
 use kernel_math::{DVec2, DVec3};
 
-use crate::differential::ZebraConfig;
+use crate::differential::surfaces::ZebraConfig;
 use crate::face::EvalFace;
 
 #[derive(Debug, Clone, Copy)]
@@ -54,7 +54,12 @@ pub fn shade_point(e: &SurfaceEval, mode: &ShadingMode) -> Option<ShadeValue> {
             let reflected = n * (2.0 * v.dot(n)) - v;
             c.frequency * angle(reflected, c.stripe_axis) / TAU
         }
-        ShadingMode::Highlight { origin, plane_normal, line, spacing } => {
+        ShadingMode::Highlight {
+            origin,
+            plane_normal,
+            line,
+            spacing,
+        } => {
             let d = plane_normal.normalize();
             let across = d.cross(line).normalize();
             let slope = n.dot(d);
@@ -67,7 +72,9 @@ pub fn shade_point(e: &SurfaceEval, mode: &ShadingMode) -> Option<ShadeValue> {
         ShadingMode::Isophote { light, step_deg } => angle(n, light).to_degrees() / step_deg,
     };
     let intensity = (TAU * stripe).cos();
-    stripe.is_finite().then_some(ShadeValue { stripe, intensity })
+    stripe
+        .is_finite()
+        .then_some(ShadeValue { stripe, intensity })
 }
 
 /// Shades a face on a regular grid of `nu × nv` points, `v` running fastest. Points off the face
@@ -82,6 +89,10 @@ pub fn shade_face(
     let at = |(a, b): (f64, f64), i: usize, n: usize| a + (b - a) * (i as f64 / (n - 1) as f64);
     let (du, dv) = (face.surface.domain_u(), face.surface.domain_v());
     let point = |i: usize| DVec2::new(at(du, i / nv, nu), at(dv, i % nv, nv));
-    let shade = |p: DVec2| face.contains(p).then(|| shade_point(&face.eval(p), mode)).flatten();
+    let shade = |p: DVec2| {
+        face.contains(p)
+            .then(|| shade_point(&face.eval(p), mode))
+            .flatten()
+    };
     (0..nu * nv).map(|i| shade(point(i))).collect()
 }
