@@ -69,7 +69,7 @@ It opens directly as a native desktop window (Vulkan / DX12 / Metal) with zero b
 | `crates/kernel-math` | Exact Shewchuk predicates, Bernstein/B-spline basis, dense/sparse CSR + Skyline Cholesky + `IC(0)`-PCG solvers, dual-tree `Bvh3`, `LocalFrame` |
 | `crates/kernel-geom` | Class-A Bézier (`deg 1..11`), rational NURBS, analytic primitives (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`), Loft, Bishop RMF 1/2-Rail Sweep, Coons/Gordon networks |
 | `crates/kernel-class-a` | Exact `G0`/`G1`/`G2`/`G3` curve & surface seam alignment + variational thin-plate interior fairing |
-| `crates/kernel-diag` | Analytical first/second fundamental forms ($K, H, \kappa_1, \kappa_2$), curvature combs, Zebra tessellation |
+| `crates/kernel-diag` | Analytical first/second fundamental forms ($K, H, \kappa_1, \kappa_2$), curvature combs, Zebra tessellation; Alias *Evaluate* tools on trimmed and untrimmed NURBS: continuity locator (G0–G3), deviation, combs with inflections, draft angle and undercuts, minimum radius, zebra / highlight / isophote shading |
 | `crates/kernel-variational` | Adaptive multi-span variational NURBS (`G0`+`G1`+`G2`, Dörfler $h$-refinement, sparse Skyline solver) & $N$-sided Várady/Salvi ribbon patches |
 | `crates/kernel-subd` | Arbitrary-valence Catmull-Clark SubD, Loop & Schaefer exact `G1` Gregory patches, pure polynomial Deg-5×5 STEP caps |
 | `crates/kernel-ssi` | Certified marching + Newton-corrected Surface-Surface Intersection (SSI) |
@@ -80,7 +80,7 @@ It opens directly as a native desktop window (Vulkan / DX12 / Metal) with zero b
 | `crates/kernel-assembly` | Rigid `SE(3)` assembly constraint solver, revolute/slider kinematic mates, BVH interference detection, exploded view & GD&T tolerance stacks |
 | `crates/kernel-sheetmetal` | Parametric sheet metal flanges, hems, reliefs, DIN 6935 K-factor bend allowance, flat-pattern unfolding, 2D nesting, DXF/SVG/CSV export |
 | `crates/kernel-mesh` | Exact triangle-mesh mass properties, manifold diagnostics, QEM decimation, Botsch-Kobbelt isotropic remeshing, hole-filling mesh repair |
-| `crates/kernel-io` | Hardened ISO 10303-21 STEP AP242 importer & exporter (units, PMI, curved trimmed B-Rep, assemblies), IGES 5.3, binary `.glb`, `.3mf`, binary `.stl`, `.obj`, `.ply` |
+| `crates/kernel-io` | Exact NURBS curves, surfaces and trimmed surfaces through IGES 5.3 (126, 128, 142, 144) and STEP with no B-Rep crate; optional (`brep`, `mesh`): Hardened ISO 10303-21 STEP AP242 importer & exporter (units, PMI, curved trimmed B-Rep, assemblies), binary `.glb`, `.3mf`, binary `.stl`, `.obj`, `.ply` |
 | `crates/kernel-sdk` | `AetherSession` JSON-RPC bridge, C-ABI header (`include/aether_kernel.h`), binary `.aetherb` codec, exact mesh section slicer & distance queries |
 | `crates/kernel-cli` | 28-benchmark suite + adversarial torture test suite (`tests/torture_suite.rs`) |
 | `examples/aether-studio` | Native `wgpu` + `egui` + `rfd` pure-CAD desktop app (4× MSAA Cook-Torrance PBR WGSL shaders, 2D GCS sketcher, parametric feature tree, hole wizard, variable fillets, draggable section caps, STEP/IGES/DXF/SVG/3MF/GLB/STL/OBJ/PLY I/O) |
