@@ -14,6 +14,9 @@ use crate::document::json::{
 use crate::tools::param::{Kind, Param, Spec};
 use crate::ui::theme::{GOLD, StudioTheme, TEAL};
 
+/// How something goes on beyond its end.
+const SHAPES: &[&str] = &["natural", "line", "arc"];
+
 const XYZ: &[&str] = &["x", "y", "z"];
 
 const PLANES: &[&str] = &["yz", "xz", "xy"];
@@ -26,6 +29,10 @@ const CURVES: &[&str] = &[
 const TINY: f64 = 1e-3;
 
 const HUGE: f64 = 1e4;
+
+const SIDES: &[&str] = &["auto", "u0", "u1", "v0", "v1"];
+
+const GROWING_SIDES: &[&str] = &["u0", "u1", "v0", "v1", "all"];
 
 const LEVELS: &[&str] = &["RAW", "G0", "G1", "G2", "G3"];
 
@@ -75,12 +82,25 @@ impl CreateTool {
 
     /// Whether the tool changes or copies bodies, so that it does nothing without one.
     pub fn needs_body(self) -> bool {
-        matches!(self, Self::Mirror | Self::Array | Self::Thicken) || self.changes_curves()
+        matches!(self, Self::Mirror | Self::Array | Self::Thicken)
+            || self.changes_surface()
+            || self.changes_curves()
+    }
+
+    /// Whether the tool changes a surface of one object.
+    pub(crate) fn changes_surface(self) -> bool {
+        matches!(
+            self,
+            Self::ExtendSurface | Self::RebuildSurface | Self::Symmetry
+        )
     }
 
     /// Whether the tool needs curves to work on.
     fn changes_curves(self) -> bool {
-        matches!(self, Self::Revolve | Self::ExtendCurve | Self::RoundCurves)
+        matches!(
+            self,
+            Self::Revolve | Self::ExtendCurve | Self::RoundCurves | Self::Network
+        )
     }
 
     /// Whether the tool runs through the selected curves, or shows an example without them.
@@ -108,6 +128,10 @@ impl CreateTool {
             "sweep" => Self::Sweep,
             "square_patch" => Self::Square,
             "xnurbs_patch" => Self::Xnurbs,
+            "network_surface" => Self::Network,
+            "extend_surface" => Self::ExtendSurface,
+            "rebuild_surface" => Self::RebuildSurface,
+            "align_symmetry" => Self::Symmetry,
             "revolve_curve" => Self::Revolve,
             "extend_curve" => Self::ExtendCurve,
             "round_curves" => Self::RoundCurves,
@@ -163,6 +187,19 @@ impl ToolParams {
             (T::Xnurbs, "continuity") => Word(&mut self.xnurbs_cont, &LEVELS[1..4]),
             (T::Xnurbs, "bubble") => Number(&mut self.xnurbs_bubble),
             (T::Xnurbs, "tension") => Number(&mut self.xnurbs_tension),
+            (T::ExtendSurface | T::RebuildSurface | T::Symmetry, "face") => Count(&mut self.face),
+            (T::ExtendSurface, "edge") => Word(&mut self.side, GROWING_SIDES),
+            (T::ExtendSurface, "length") => Number(&mut self.grow_len),
+            (T::ExtendSurface, "shape") => Word(&mut self.grow_shape, SHAPES),
+            (T::RebuildSurface, "deg_u") => Count(&mut self.fit_deg[0]),
+            (T::RebuildSurface, "deg_v") => Count(&mut self.fit_deg[1]),
+            (T::RebuildSurface, "spans_u") => Count(&mut self.fit_spans[0]),
+            (T::RebuildSurface, "spans_v") => Count(&mut self.fit_spans[1]),
+            (T::Symmetry, "edge") => Word(&mut self.side, SIDES),
+            (T::Symmetry, "plane") => Word(&mut self.mirror_plane, PLANES),
+            (T::Symmetry, "continuity") => Word(&mut self.sym_cont, &LEVELS[1..]),
+            (T::Symmetry, "reach") => Number(&mut self.sym_reach),
+            (T::Symmetry, "copy") => Switch(&mut self.sym_copy),
             (T::ClassA, "crown_a") => Number(&mut self.ca_crown_a),
             (T::ClassA, "crown_b") => Number(&mut self.ca_crown_b),
             (T::ClassA, "continuity") => Word(&mut self.ca_cont, LEVELS),
@@ -183,7 +220,7 @@ impl ToolParams {
             (T::Revolve, "py") => Number(&mut self.rev_at[1]),
             (T::Revolve, "pz") => Number(&mut self.rev_at[2]),
             (T::ExtendCurve, "length") => Number(&mut self.ext_len),
-            (T::ExtendCurve, "shape") => Word(&mut self.ext_shape, &["natural", "line", "arc"]),
+            (T::ExtendCurve, "shape") => Word(&mut self.ext_shape, SHAPES),
             (T::ExtendCurve, "end") => Word(&mut self.ext_end, &["end", "start", "both"]),
             (T::RoundCurves, "radius") => Number(&mut self.round_r),
             (T::RoundCurves, "section") => Word(&mut self.round_section, &["arc", "g2"]),
@@ -214,12 +251,14 @@ impl StudioApp {
             return target_ids_from_json(&json);
         }
         match tool {
-            CreateTool::Thicken => self.selected_ids.first().copied().into_iter().collect(),
+            _ if tool == CreateTool::Thicken || tool.changes_surface() => {
+                self.selected_ids.first().copied().into_iter().collect()
+            }
             CreateTool::Revolve | CreateTool::ExtendCurve => {
                 self.selected_curve_ids().into_iter().take(1).collect()
             }
             CreateTool::RoundCurves => self.selected_curve_ids().into_iter().take(2).collect(),
-            _ if tool.uses_curves() => self.selected_curve_ids(),
+            _ if tool.uses_curves() || tool == CreateTool::Network => self.selected_curve_ids(),
             _ if tool.needs_body() => self.selected_ids.clone(),
             _ => Vec::new(),
         }
@@ -243,6 +282,14 @@ impl StudioApp {
             "Drawn flat on the floor."
         };
         let by_points = self.is_by_points();
+        // How many surfaces the object has that the tool changes one of.
+        let faces = if tool.changes_surface() {
+            let id = self.create_ids(tool).first().copied();
+            let body = self.doc.bodies.iter().find(|b| Some(b.id) == id);
+            body.map_or(0, |b| b.kind.faces().len())
+        } else {
+            0
+        };
         let (name, title, hint, apply, mut params) = match tool {
             T::CurveSpline if by_points => {
                 let mut params = vec![
@@ -467,6 +514,103 @@ impl StudioApp {
                     params,
                 )
             }
+            T::Network => (
+                "network",
+                "Curve Network",
+                "Select curves that run in two directions and cross each other, in any order.",
+                "Create Surface",
+                vec![],
+            ),
+            T::ExtendSurface => {
+                let mut params = vec![
+                    len("length", "Length", Key::D, TINY, HUGE).quick(&[0.5, 1.0, 2.0, 5.0]),
+                    p(
+                        "shape",
+                        "Shape",
+                        Key::S,
+                        Choice(&["Natural", "Line", "Arc"]),
+                    )
+                    .help("How it goes on"),
+                    p(
+                        "edge",
+                        "Edge",
+                        Key::E,
+                        Choice(&["U start", "U end", "V start", "V end", "All"]),
+                    )
+                    .help("Or click it in the view"),
+                ];
+                if faces > 1 {
+                    params.push(p("face", "Surface", Key::F, Count).range(1.0, faces as f64));
+                }
+                (
+                    "extend_surface",
+                    "Extend Surface",
+                    "Click the edge where the surface goes on.",
+                    "Extend",
+                    params,
+                )
+            }
+            T::RebuildSurface => {
+                let degree = |id, label, key| p(id, label, key, Count).range(1.0, 9.0);
+                let spans = |id, label, key| p(id, label, key, Count).range(1.0, 64.0);
+                let mut params = vec![
+                    spans("spans_u", "Spans U", Key::U).quick(&[1.0, 2.0, 4.0, 8.0]),
+                    spans("spans_v", "Spans V", Key::V).quick(&[1.0, 2.0, 4.0, 8.0]),
+                    degree("deg_u", "Degree U", Key::D).quick(&[3.0, 5.0, 7.0]),
+                    degree("deg_v", "Degree V", Key::E).quick(&[3.0, 5.0, 7.0]),
+                ];
+                if faces > 1 {
+                    params.push(
+                        p("face", "Surface", Key::F, Count)
+                            .range(0.0, faces as f64)
+                            .help("0 is all of them"),
+                    );
+                }
+                (
+                    "rebuild_surface",
+                    "Rebuild Surface",
+                    "Gives a surface new, evenly spread control points. Trims stay.",
+                    "Rebuild",
+                    params,
+                )
+            }
+            T::Symmetry => {
+                let mut params = vec![
+                    p("plane", "Plane", Key::P, Choice(&["YZ", "XZ", "XY"]))
+                        .help("Through the origin"),
+                    p(
+                        "continuity",
+                        "Continuity",
+                        Key::C,
+                        Choice(&["G0", "G1", "G2", "G3"]),
+                    ),
+                    p(
+                        "edge",
+                        "Edge",
+                        Key::E,
+                        Choice(&["Nearest", "U start", "U end", "V start", "V end"]),
+                    )
+                    .help("Or click it in the view"),
+                    p("reach", "Reach", Key::R, Number)
+                        .range(0.0, 1.0)
+                        .help("How far the change runs into the surface"),
+                    p("copy", "Other half", Key::K, Toggle).help("Also makes the mirror image"),
+                ];
+                if faces > 1 {
+                    params.push(
+                        p("face", "Surface", Key::F, Count)
+                            .range(0.0, faces as f64)
+                            .help("0 is the nearest"),
+                    );
+                }
+                (
+                    "symmetry",
+                    "Symmetry",
+                    "Puts an edge on a plane, so that the surface runs smoothly into its mirror image.",
+                    "Align",
+                    params,
+                )
+            }
             T::TrimCurve => (
                 "trim",
                 "Trim",
@@ -684,6 +828,10 @@ impl StudioApp {
             CreateTool::Sweep => "sweep",
             CreateTool::Square => "square_patch",
             CreateTool::Xnurbs => "xnurbs_patch",
+            CreateTool::Network => "network_surface",
+            CreateTool::ExtendSurface => "extend_surface",
+            CreateTool::RebuildSurface => "rebuild_surface",
+            CreateTool::Symmetry => "align_symmetry",
             CreateTool::Revolve => "revolve_curve",
             CreateTool::ClassA => "create_class_a",
             CreateTool::Mirror => "mirror",
@@ -737,6 +885,7 @@ impl StudioApp {
                 CreateTool::Thicken | CreateTool::Revolve | CreateTool::ExtendCurve => {
                     add("id", ids[0].to_string())
                 }
+                _ if tool.changes_surface() => add("id", ids[0].to_string()),
                 _ if tool.needs_body() || tool.uses_curves() => add("ids", Self::ids_json(&ids)),
                 _ => {}
             }
@@ -819,7 +968,10 @@ impl StudioApp {
             CreateTool::Mirror | CreateTool::Array => {
                 many(ids.len(), "body").replace("bodys", "bodies")
             }
-            CreateTool::Thicken => format!("On body #{}", ids[0]),
+            _ if tool == CreateTool::Thicken || tool.changes_surface() => {
+                let body = self.doc.bodies.iter().find(|b| b.id == ids[0]);
+                format!("On {}", body.map_or("", |b| b.name.as_str()))
+            }
             _ => return,
         };
         let color = if ids.is_empty() { GOLD } else { TEAL };
@@ -840,7 +992,7 @@ mod tests {
 
     use eframe::egui::{Event, PointerButton};
 
-    const TOOLS: [CreateTool; 17] = [
+    const TOOLS: [CreateTool; 21] = [
         CreateTool::CurveSpline,
         CreateTool::CurveCircle,
         CreateTool::CurveSlot,
@@ -852,6 +1004,10 @@ mod tests {
         CreateTool::Sweep,
         CreateTool::Square,
         CreateTool::Xnurbs,
+        CreateTool::Network,
+        CreateTool::ExtendSurface,
+        CreateTool::RebuildSurface,
+        CreateTool::Symmetry,
         CreateTool::ClassA,
         CreateTool::Mirror,
         CreateTool::Array,
@@ -895,7 +1051,9 @@ mod tests {
                 line(a, b),
                 r#"{"op":"create_curve","kind":"circle","r":0.3}"#.to_owned(),
             ],
-            CreateTool::Square => vec![line(a, b), line(d, c), line(a, d), line(b, c)],
+            CreateTool::Square | CreateTool::Network => {
+                vec![line(a, b), line(d, c), line(a, d), line(b, c)]
+            }
             CreateTool::Revolve => vec![line([1.0, 0.0, 0.0], [2.0, 0.0, 3.0])],
             CreateTool::ExtendCurve => vec![line(a, b)],
             CreateTool::RoundCurves => {

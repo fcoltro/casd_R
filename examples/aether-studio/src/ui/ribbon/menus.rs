@@ -268,6 +268,15 @@ impl StudioApp {
                             if dropdown_cmd_row(
                                 ui,
                                 theme,
+                                StudioIcon::CurveNetwork,
+                                "Surface Through a Curve Network",
+                                "",
+                            ) {
+                                *pending_tool = Some(CreateTool::Network);
+                            }
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
                                 StudioIcon::Xnurbs,
                                 "xNURBS Multi-Sided (3–6)",
                                 "",
@@ -331,6 +340,35 @@ impl StudioApp {
                                 *pending_tool = Some(CreateTool::FillSurface);
                             }
                         }
+                        "Reshape" => {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::SurfaceExtend,
+                                "Extend Surface",
+                                "",
+                            ) {
+                                *pending_tool = Some(CreateTool::ExtendSurface);
+                            }
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::SurfaceRebuild,
+                                "Rebuild Surface",
+                                "",
+                            ) {
+                                *pending_tool = Some(CreateTool::RebuildSurface);
+                            }
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::Thicken,
+                                "Thicken Surface",
+                                "",
+                            ) {
+                                *pending_tool = Some(CreateTool::Thicken);
+                            }
+                        }
                         "ClassA" => {
                             if dropdown_cmd_row(
                                 ui,
@@ -344,11 +382,11 @@ impl StudioApp {
                             if dropdown_cmd_row(
                                 ui,
                                 theme,
-                                StudioIcon::Thicken,
-                                "Thicken Surface",
+                                StudioIcon::SurfaceSymmetry,
+                                "Align to Symmetry Plane (G0–G3)",
                                 "",
                             ) {
-                                *pending_tool = Some(CreateTool::Thicken);
+                                *pending_tool = Some(CreateTool::Symmetry);
                             }
                         }
                         "Analyze" => {

@@ -133,23 +133,23 @@ impl StudioApp {
                                 ui.separator();
                                 ui.label(RichText::new("IMPORT CAD / MESH").size(9.4).color(theme.muted));
                                 if ui.button("Import ISO STEP AP242 (.step)").clicked() {
-                                    self.import_step_dialog();
+                                    self.import_dialog("step");
                                     ui.close();
                                 }
                                 if ui.button("Import IGES 5.3 NURBS (.igs)").clicked() {
-                                    self.import_iges_dialog();
+                                    self.import_dialog("iges");
                                     ui.close();
                                 }
                                 if ui.button("Import Drawing (.dxf, .svg)").clicked() {
-                                    self.import_drawing_dialog();
+                                    self.import_dialog("drawing");
                                     ui.close();
                                 }
                                 if ui.button("Import Wavefront OBJ (.obj)").clicked() {
-                                    self.import_obj_dialog();
+                                    self.import_dialog("obj");
                                     ui.close();
                                 }
                                 if ui.button("Import Stanford PLY (.ply)").clicked() {
-                                    self.import_ply_dialog();
+                                    self.import_dialog("ply");
                                     ui.close();
                                 }
                                 ui.separator();

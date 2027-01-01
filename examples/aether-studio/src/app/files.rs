@@ -6,143 +6,23 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Frame, Margin, RichText,
 
 use crate::app::state::StudioApp;
 use crate::io::project::{decode_project, encode_project};
-use crate::render::uploads::build_doc_uploads;
 use crate::ui::ribbon::tabs::RibbonTab;
 use crate::ui::theme::StudioTheme;
 
 impl StudioApp {
-    pub fn import_step_dialog(&mut self) {
+    /// Asks for a file of this kind, such as "step", and puts what is in it into the scene.
+    pub fn import_dialog(&mut self, kind: &str) {
         self.open_popover = None;
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("ISO STEP AP242", &["step", "stp"])
-            .pick_file()
-        {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let fname = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("imported.step");
-                    let mut working = self.doc.clone();
-                    match working.import_step(fname, &text) {
-                        Ok(msg) => {
-                            self.doc = working;
-                            self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
-                            self.cached_uploads = Some(build_doc_uploads(
-                                &self.doc,
-                                self.cached_uploads.as_deref().map_or(&[], |u| u),
-                            ));
-                            self.reconcile_selection();
-                            self.cam.frame_scene(&self.doc, &[]);
-                            self.set_toast(msg, false);
-                        }
-                        Err(e) => self.set_toast(e, true),
-                    }
-                }
-                Err(e) => self.set_toast(format!("Failed reading STEP file: {e}"), true),
-            }
-        }
-    }
-
-    pub fn import_iges_dialog(&mut self) {
-        self.open_popover = None;
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("IGES 5.3 NURBS", &["igs", "iges"])
-            .pick_file()
-        {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let fname = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("iges_part");
-                    match self.doc.import_iges_text(fname, &text) {
-                        Ok(msg) => {
-                            self.sync_doc_changed();
-                            self.cam.frame_scene(&self.doc, &[]);
-                            self.set_toast(msg, false);
-                        }
-                        Err(e) => self.set_toast(e, true),
-                    }
-                }
-                Err(e) => self.set_toast(format!("Failed reading IGES file: {e}"), true),
-            }
-        }
-    }
-
-    pub fn import_drawing_dialog(&mut self) {
-        self.open_popover = None;
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("2D drawing", &["dxf", "svg"])
-            .pick_file()
-        else {
-            return;
+        let (name, endings): (_, &[&str]) = match kind {
+            "step" => ("ISO STEP AP242", &["step", "stp"]),
+            "iges" => ("IGES 5.3", &["igs", "iges"]),
+            "drawing" => ("2D drawing", &["dxf", "svg"]),
+            "obj" => ("Wavefront OBJ", &["obj"]),
+            _ => ("Stanford PLY", &["ply"]),
         };
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("drawing")
-            .to_owned();
-        let svg = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-        let text = std::fs::read(&path).map_err(|e| format!("The drawing cannot be read: {e}"));
-        match text.and_then(|t| {
-            self.doc
-                .import_drawing(&name, &String::from_utf8_lossy(&t), svg)
-        }) {
-            Ok(msg) => {
-                self.sync_doc_changed();
-                self.cam.frame_scene(&self.doc, &[]);
-                self.set_toast(msg, false);
-            }
-            Err(e) => self.set_toast(e, true),
-        }
-    }
-
-    pub fn import_obj_dialog(&mut self) {
-        self.open_popover = None;
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Wavefront OBJ", &["obj"])
-            .pick_file()
-        {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
-                    match self.doc.import_obj_text(fname, &text) {
-                        Ok(msg) => {
-                            self.sync_doc_changed();
-                            self.cam.frame_scene(&self.doc, &[]);
-                            self.set_toast(msg, false);
-                        }
-                        Err(e) => self.set_toast(e, true),
-                    }
-                }
-                Err(e) => self.set_toast(format!("Failed reading OBJ file: {e}"), true),
-            }
-        }
-    }
-
-    pub fn import_ply_dialog(&mut self) {
-        self.open_popover = None;
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Stanford PLY", &["ply"])
-            .pick_file()
-        {
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let fname = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mesh");
-                    match self.doc.import_ply_bytes(fname, &bytes) {
-                        Ok(msg) => {
-                            self.sync_doc_changed();
-                            self.cam.frame_scene(&self.doc, &[]);
-                            self.set_toast(msg, false);
-                        }
-                        Err(e) => self.set_toast(e, true),
-                    }
-                }
-                Err(e) => self.set_toast(format!("Failed reading PLY file: {e}"), true),
-            }
+        let asked = rfd::FileDialog::new().add_filter(name, endings);
+        if let Some(path) = asked.pick_file() {
+            self.import_file_by_path(&path);
         }
     }
 
@@ -333,6 +213,7 @@ impl StudioApp {
             }
         }
 
+        let before: Vec<u64> = self.doc.bodies.iter().map(|b| b.id).collect();
         let res: Result<String, String> = match ext.as_str() {
             "step" | "stp" => std::fs::read_to_string(path)
                 .map_err(|e| format!("Failed reading STEP: {e}"))
@@ -346,17 +227,27 @@ impl StudioApp {
             "ply" => std::fs::read(path)
                 .map_err(|e| format!("Failed reading PLY: {e}"))
                 .and_then(|b| self.doc.import_ply_bytes(stem, &b)),
+            "dxf" | "svg" => std::fs::read(path)
+                .map_err(|e| format!("The drawing cannot be read: {e}"))
+                .and_then(|b| {
+                    let text = String::from_utf8_lossy(&b);
+                    self.doc.import_drawing(stem, &text, ext == "svg")
+                }),
             _ => Err(format!(
-                "Unsupported drop format '.{ext}' (supported: .aetherproj, .step, .igs, .obj, .ply)"
+                "Files ending in '.{ext}' cannot be opened. These can: .aetherproj, .step, .igs, .dxf, .svg, .obj, .ply"
             )),
         };
 
         match res {
             Ok(msg) => {
                 self.sync_doc_changed();
-                self.cam.frame_scene_animated(&self.doc, &[]);
-                self.active_tab_title = stem.to_string();
-                self.active_file_path = Some(path_str.clone());
+                // What came in is selected and in view. The project keeps its name and file.
+                let new = self.doc.bodies.iter().map(|b| b.id);
+                self.selected_ids = new.filter(|id| !before.contains(id)).collect();
+                self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
+                if before.is_empty() && self.active_file_path.is_none() {
+                    self.active_tab_title = stem.to_string();
+                }
                 self.prefs.record_recent(&path_str);
                 self.persist_prefs();
                 self.set_toast(msg, false);

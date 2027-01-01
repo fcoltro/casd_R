@@ -304,6 +304,17 @@ impl StudioApp {
                 }
             }
 
+            // The edge that a tool changes a surface at
+            if let Some(edge) = self.edge_to_change(b) {
+                dyn_lines.push(DynamicLineBatch {
+                    segments: edge.points.windows(2).map(|w| [w[0], w[1]]).collect(),
+                    model,
+                    color: [1.0, 0.56, 0.16, 1.0],
+                    width_px: 3.4,
+                    depth_test: false,
+                });
+            }
+
             // The surfaces a fillet goes between
             if self.create_tool == Some(CreateTool::SurfaceFillet) {
                 for &(_, face) in self.params.surf.between.iter().filter(|f| f.0 == b.id) {

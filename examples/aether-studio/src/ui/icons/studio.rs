@@ -54,6 +54,10 @@ pub enum StudioIcon {
     Array,
     // Surfacing, Class-A & Polygon
     CoonsSquare,
+    CurveNetwork,
+    SurfaceExtend,
+    SurfaceRebuild,
+    SurfaceSymmetry,
     Xnurbs,
     G2Fillet,
     SurfFillet,
@@ -100,7 +104,7 @@ pub enum StudioIcon {
 impl StudioIcon {
     /// All 94 original vector icons in the catalog (useful for prewarm/validation).
     #[cfg(test)]
-    pub const ALL: [Self; 67] = [
+    pub const ALL: [Self; 71] = [
         Self::AetherMark,
         Self::WorkspaceDesign,
         Self::Spline,
@@ -129,6 +133,10 @@ impl StudioIcon {
         Self::Mirror,
         Self::Array,
         Self::CoonsSquare,
+        Self::CurveNetwork,
+        Self::SurfaceExtend,
+        Self::SurfaceRebuild,
+        Self::SurfaceSymmetry,
         Self::Xnurbs,
         Self::G2Fillet,
         Self::SurfFillet,
@@ -190,6 +198,10 @@ impl StudioIcon {
             Self::Loft
             | Self::Sweep
             | Self::CoonsSquare
+            | Self::CurveNetwork
+            | Self::SurfaceExtend
+            | Self::SurfaceRebuild
+            | Self::SurfaceSymmetry
             | Self::Xnurbs
             | Self::G2Fillet
             | Self::SurfFillet

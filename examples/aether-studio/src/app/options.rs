@@ -13,6 +13,10 @@ pub enum CreateTool {
     Sweep,
     Square,
     Xnurbs,
+    Network,
+    ExtendSurface,
+    RebuildSurface,
+    Symmetry,
     Revolve,
     ClassA,
     Mirror,
@@ -44,6 +48,10 @@ impl CreateTool {
                 | Self::Sweep
                 | Self::Square
                 | Self::Xnurbs
+                | Self::Network
+                | Self::ExtendSurface
+                | Self::RebuildSurface
+                | Self::Symmetry
                 | Self::Mirror
                 | Self::Array
                 | Self::Thicken
@@ -115,6 +123,16 @@ pub struct ToolParams {
     pub ext_len: f64,
     pub ext_shape: String,
     pub ext_end: String,
+    /// The surface of an object that a tool changes, counted from 1. 0 leaves it to the tool.
+    pub face: usize,
+    pub side: String,
+    pub grow_len: f64,
+    pub grow_shape: String,
+    pub fit_deg: [usize; 2],
+    pub fit_spans: [usize; 2],
+    pub sym_cont: String,
+    pub sym_reach: f64,
+    pub sym_copy: bool,
     pub round_r: f64,
     pub round_section: String,
     pub round_join: bool,
@@ -183,6 +201,15 @@ impl Default for ToolParams {
             ext_len: 1.0,
             ext_shape: "natural".into(),
             ext_end: "end".into(),
+            face: 0,
+            side: "auto".into(),
+            grow_len: 1.0,
+            grow_shape: "natural".into(),
+            fit_deg: [3; 2],
+            fit_spans: [4; 2],
+            sym_cont: "G2".into(),
+            sym_reach: 1.0,
+            sym_copy: true,
             round_r: 0.3,
             round_section: "arc".into(),
             round_join: true,

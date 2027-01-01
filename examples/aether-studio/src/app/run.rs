@@ -144,6 +144,7 @@ impl StudioApp {
         } else {
             Vec::new()
         };
+        self.start_changing_surface(tool);
         if tool.picks_bodies() {
             self.set_select_mode(SelectMode::Body);
             self.select_picked_faces();
