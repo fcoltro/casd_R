@@ -12,6 +12,7 @@ mod live_preview;
 mod measure;
 mod menubar;
 mod edit_object;
+mod exact_surface;
 mod inside;
 mod nodes;
 mod panels;

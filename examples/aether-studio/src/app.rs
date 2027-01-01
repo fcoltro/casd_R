@@ -477,6 +477,7 @@ impl Default for ToolParams {
 pub struct StudioApp {
     pub doc: StudioDoc,
     pub doc_rev: u64,
+    section_meshes: crate::workbenches::SectionMeshes,
     pub live_preview: crate::live_preview::LivePreview,
     pub live: crate::live_command::LiveCommand,
     /// The step of the history that the surface tool in `create_tool` is changing.
@@ -619,11 +620,12 @@ impl StudioApp {
         let doc = StudioDoc::new();
         let mut cam = Camera::default();
         cam.frame_scene(&doc, &[]);
-        let uploads = build_doc_uploads(&doc);
+        let uploads = build_doc_uploads(&doc, &[]);
         let msg = doc.last_message.clone();
         Self {
             doc,
             doc_rev: 1,
+            section_meshes: Default::default(),
             cached_uploads: Some(uploads),
             cam,
             last_vp: MAT4_IDENTITY,
@@ -729,7 +731,7 @@ impl StudioApp {
     /// Refreshes GPU uploads and reconciles selection after a direct `StudioDoc` mutation.
     pub fn sync_doc_changed(&mut self) {
         self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
-        self.cached_uploads = Some(build_doc_uploads(&self.doc));
+        self.cached_uploads = Some(build_doc_uploads(&self.doc, self.cached_uploads.as_deref().map_or(&[], |u| u)));
         self.reconcile_selection();
     }
 
@@ -1031,7 +1033,7 @@ impl StudioApp {
                     self.doc.editing = None;
                 }
                 self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
-                self.cached_uploads = Some(build_doc_uploads(&self.doc));
+                self.cached_uploads = Some(build_doc_uploads(&self.doc, self.cached_uploads.as_deref().map_or(&[], |u| u)));
                 self.fail_flash = None;
                 self.set_toast(msg, false);
                 self.reconcile_selection();
@@ -1736,7 +1738,7 @@ impl StudioApp {
                         Ok(msg) => {
                             self.doc = working;
                             self.doc_rev = self.doc_rev.wrapping_add(1).max(1);
-                            self.cached_uploads = Some(build_doc_uploads(&self.doc));
+                            self.cached_uploads = Some(build_doc_uploads(&self.doc, self.cached_uploads.as_deref().map_or(&[], |u| u)));
                             self.reconcile_selection();
                             self.cam.frame_scene(&self.doc, &[]);
                             self.set_toast(msg, false);
@@ -2948,6 +2950,7 @@ impl StudioApp {
         if self.section_axis != 0 {
             let sec = crate::workbenches::compute_live_section_data(
                 &self.doc,
+                self.section_meshes.at(self.doc_rev),
                 self.section_axis,
                 f64::from(self.section_pos),
                 self.section_sign,
@@ -8645,7 +8648,7 @@ mod tests {
             false,
         ));
 
-        let sec = compute_live_section_data(&app.doc, 3, 2.0, 1.0);
+        let sec = compute_live_section_data(&app.doc, &mut Default::default(), 3, 2.0, 1.0);
         assert!(!sec.contour_segs.is_empty(), "Section must produce contour segments");
         assert!(!sec.cap_tris.is_empty(), "Section must triangulate solid cross-section caps");
         assert!(!sec.hatch_segs.is_empty(), "Section must emit 45° ANSI hatch segments");

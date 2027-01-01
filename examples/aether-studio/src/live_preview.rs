@@ -178,7 +178,7 @@ fn build(mut doc: StudioDoc, formulas: &FormulaSheetState, request: &Request) ->
             None => ghost.added.push((body.id, matches!(body.kind, BodyKind::Curve3D { .. }))),
         }
         let cache = &body.cache;
-        uploads.push(BodyUpload::from_cache(body.id, cache));
+        uploads.push(BodyUpload::of(body, &[]));
         let fresh: Vec<_> = cache
             .edge_lines
             .iter()

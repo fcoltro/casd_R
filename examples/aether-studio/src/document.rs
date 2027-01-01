@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
+use crate::exact_surface::{follow_curve, smooth_trim, tolerance};
 use crate::nodes::StepEffect;
 use crate::features::{
     FeatureRecipe, FeatureStatus, ParametricFeature, TnpResolutionSummary,
@@ -5957,6 +5958,8 @@ fn build_brep_cache(brep: &BRep, solid_id: SolidId) -> DisplayCache {
 fn build_trimmed_cache(tbrep: &TrimmedBRep, solid: &TrimmedSolid) -> DisplayCache {
     let mesh = tessellate_trimmed_solid(tbrep, solid, 22, 22);
     let vol = mesh_signed_volume(&mesh);
+    let (aabb_min, aabb_max) = compute_aabb(&mesh.positions);
+    let tol = tolerance(aabb_min, aabb_max);
     let mut edge_lines = Vec::new();
     for &fid in &solid.faces {
         let Some(face) = tbrep.faces.get(fid) else {
@@ -5972,17 +5975,17 @@ fn build_trimmed_cache(tbrep: &TrimmedBRep, solid: &TrimmedSolid) -> DisplayCach
                 let Some(ce) = tbrep.coedges.get(cid) else {
                     continue;
                 };
-                if ce.pcurve_uv.len() >= 2 {
-                    for w in ce.pcurve_uv.windows(2) {
-                        let pa = eval_surface_geom(&face.surface, w[0].x, w[0].y);
-                        let pb = eval_surface_geom(&face.surface, w[1].x, w[1].y);
-                        edge_lines.push([pa, pb]);
-                    }
+                for w in smooth_trim(&face.surface, &ce.pcurve_uv, tol).windows(2) {
+                    let on = |t: f64| {
+                        let uv = w[0] + (w[1] - w[0]) * t;
+                        eval_surface_geom(&face.surface, uv.x, uv.y)
+                    };
+                    let points = follow_curve(on, &[0.0, 1.0], tol);
+                    edge_lines.extend(points.windows(2).map(|w| [w[0], w[1]]));
                 }
             }
         }
     }
-    let (aabb_min, aabb_max) = compute_aabb(&mesh.positions);
     let curvatures_kh = vec![(0.0, 0.0); mesh.positions.len()];
     let mut tri_face_idx = vec![-1; mesh.triangles.len()];
     // For analytic Cylinders & Boxes, expose deterministic pickable sharp rim edges (with full 360°
@@ -6391,26 +6394,21 @@ fn build_sdf_cache(spec: &SdfBodySpec) -> DisplayCache {
     }
 }
 
+/// The sides of a surface as lines that look smooth from near by.
 fn push_surface_boundary_edges<S: ParametricSurface>(surf: &S, out: &mut Vec<[DVec3; 2]>) {
-    let (u0, u1) = surf.domain_u();
-    let (v0, v1) = surf.domain_v();
-    let steps = 24usize;
+    let ((u0, u1), (v0, v1)) = (surf.domain_u(), surf.domain_v());
+    let corners = [(u0, v0), (u1, v0), (u0, v1), (u1, v1), ((u0 + u1) * 0.5, (v0 + v1) * 0.5)];
+    let (lo, hi) = compute_aabb(&corners.map(|(u, v)| surf.evaluate(u, v).point));
+    let tolerance = tolerance(lo, hi);
+    let steps: Vec<f64> = (0..=24).map(|k| f64::from(k) / 24.0).collect();
     for side in 0..4 {
-        let mut prev = None;
-        for k in 0..=steps {
-            let t = k as f64 / steps as f64;
-            let (u, v) = match side {
-                0 => (u0 + (u1 - u0) * t, v0),
-                1 => (u0 + (u1 - u0) * t, v1),
-                2 => (u0, v0 + (v1 - v0) * t),
-                _ => (u1, v0 + (v1 - v0) * t),
-            };
-            let pt = surf.evaluate(u, v).point;
-            if let Some(p0) = prev {
-                out.push([p0, pt]);
-            }
-            prev = Some(pt);
-        }
+        let at = |t: f64| {
+            let (u, v) = (u0 + (u1 - u0) * t, v0 + (v1 - v0) * t);
+            let (u, v) = [(u, v0), (u, v1), (u0, v), (u1, v)][side];
+            surf.evaluate(u, v).point
+        };
+        let points = follow_curve(at, &steps, tolerance);
+        out.extend(points.windows(2).map(|w| [w[0], w[1]]));
     }
 }
 
@@ -7801,19 +7799,17 @@ fn align_pair_with_opts(
 
 fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
     let (t0, t1) = curve.domain();
-    let samples = 96usize;
-    let mut pts = Vec::with_capacity(samples + 1);
-    let mut edge_lines = Vec::with_capacity(samples);
-    let mut length = 0.0;
-    for k in 0..=samples {
-        let t = t0 + (t1 - t0) * (k as f64 / samples as f64);
-        let p = curve.evaluate(t).point;
-        if let Some(&prev) = pts.last() {
-            edge_lines.push([prev, p]);
-            length += (p - prev).length();
-        }
-        pts.push(p);
-    }
+    let coarse: Vec<f64> = (0..=96).map(|k| t0 + (t1 - t0) * (f64::from(k) / 96.0)).collect();
+    // The knots are where a curve can have corners.
+    let mut stops = coarse.clone();
+    stops.extend(curve.knots().iter().copied().filter(|k| *k > t0 && *k < t1));
+    stops.sort_by(f64::total_cmp);
+    stops.dedup_by(|a, b| (*a - *b).abs() < (t1 - t0) * 1e-9);
+    let at = |t: f64| curve.evaluate(t).point;
+    let (lo, hi) = compute_aabb(&coarse.iter().map(|t| at(*t)).collect::<Vec<_>>());
+    let pts = follow_curve(at, &stops, tolerance(lo, hi));
+    let edge_lines: Vec<[DVec3; 2]> = pts.windows(2).map(|w| [w[0], w[1]]).collect();
+    let length: f64 = edge_lines.iter().map(|[a, b]| (*b - *a).length()).sum();
 
     let cv_points: Vec<DVec3> = curve
         .control_points_hom()
@@ -7875,6 +7871,9 @@ fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
     }
 }
 
+/// Rings of triangles in a patch with many sides. They come after those of its fillets.
+pub const MULTI_SIDED_RINGS: usize = 40;
+
 fn build_multisided_cache(
     patch: &MultiSidedPatch,
     continuity: &str,
@@ -7905,7 +7904,8 @@ fn build_multisided_cache(
     }
 
     // 2. Genuine N-sided transfinite ribbon patch
-    let mesh = tessellate_multi_sided(patch, 14);
+    let mesh = tessellate_multi_sided(patch, MULTI_SIDED_RINGS);
+    debug_assert_eq!(mesh.triangles.len(), patch.ribbons().len() * MULTI_SIDED_RINGS.pow(2));
     let off = positions.len() as u32;
     let n_verts = mesh.positions.len();
     // Estimate per-vertex Gaussian & Mean curvature via local neighbor quadratic Weingarten shape approximation

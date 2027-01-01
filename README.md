@@ -6,7 +6,7 @@ An open-source, **pure-Rust**, **zero-dependency**, `#![forbid(unsafe_code)]` ne
 
 ## Quick Start — Aether Studio (Native `wgpu` + `egui` Desktop CAD App)
 
-Launch the native GPU-accelerated **Aether Studio** pure-CAD desktop workbench (`eframe`/`egui` HUD over a custom `wgpu` 4× MSAA WGSL 3D viewport, while all **17 core `crates/kernel-*` libraries remain 100% zero external dependencies**):
+Launch the native GPU-accelerated **Aether Studio** pure-CAD desktop workbench (`eframe`/`egui` HUD over a custom `wgpu` 4× MSAA WGSL 3D viewport that evaluates the exact surfaces on the GPU, while all **17 core `crates/kernel-*` libraries remain 100% zero external dependencies**):
 
 ```bash
 cargo run --release -p aether-studio
@@ -48,6 +48,7 @@ It opens directly as a native desktop window (Vulkan / DX12 / Metal) with zero b
   - **Inspect:** Mass properties & principal axes, minimum distance caliper, GPU Mold Draft Analysis & Core/Cavity split, feature recognition & defeature, QEM decimation, isotropic remeshing, and mesh repair.
 - **PBR Materials, Diagnostics & Interactive Cutaway:**
   - **12-Preset Per-Body Cook-Torrance GGX PBR Material Library** (Studio Satin, Brushed Aluminum, Anodized Cobalt, Machined Steel, Polished Brass, Satin Copper, Bead Titanium, Matte ABS, Glossy Acrylic, Carbon Composite, Cast Iron, Optical Clear Glass) with dual-lobe studio floor contact shadows and `.aetherproj` persistence.
+  - **Exact Surfaces on the GPU:** The graphics card works out NURBS, Bézier, cylinder, cone, sphere and torus surfaces itself. It refines the outline to a fifth of a pixel as you zoom, and takes the normal, curvature and trims of every pixel from the surface, so there are no facets in shading, zebra or curvature maps. Planar B-Rep solids (also after an edge fillet), SubD, SDF and imported meshes are still triangles. So is everything on graphics cards without storage buffers.
   - **Real-Time GPU Surface Diagnostics:** Rotatable **Zebra Stripes**, **Class-A Isophotes**, **Gaussian $K$ / Mean $H$ / Max $\kappa$ Curvature**, **Mold Draft Angle Map**, **Auto-Scale 3D Curvature Combs**, Rep-Type Colors (`T`), Wireframe (`W`), and X-Ray.
   - **Draggable 3D Section Cutaway Plane (`X`/`Y`/`Z`):** Live on-canvas 3D slider arrow (drag to slice, click to flip), **solid cross-section caps with true even-odd cavity/hole cutouts**, **45° ANSI cross-section hatching**, and exact net cross-section area readout.
 - **Native CAD & Mesh I/O (`rfd` OS Dialogs):**
