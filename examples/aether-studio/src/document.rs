@@ -12,7 +12,7 @@ use crate::workbenches::FormulaSheetState;
 
 use kernel_brep::{
     BRep, BooleanOp, FeatureId, PersistentEdgeRef, PersistentFaceRef, ResolutionMethod, SolidId,
-    SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedSolid, boolean_op, create_trimmed_box,
+    SolidOracle, SurfaceGeom, TrimmedBRep, TrimmedFaceId, TrimmedSolid, boolean_op, create_trimmed_box,
     create_trimmed_cylinder, create_trimmed_cylinder_with_frame, create_trimmed_sphere,
     curved_boolean_op, mesh_signed_volume, tessellate_trimmed_solid,
 };
@@ -29,14 +29,14 @@ use kernel_fillet::{
 };
 use kernel_geom::{
     Axis3, BezierCurve, BezierSurface, Cylinder, EdgeSide, NurbsCurve, NurbsSurface,
-    ParametricCurve, ParametricSurface, Plane, compute_bishop_frames, coons_patch,
+    ParametricCurve, ParametricSurface, Plane, TrimLoop2D, TrimmedNurbsSurface, compute_bishop_frames, coons_patch,
     extrude_curve_to_nurbs, join_nurbs_curves, loft_curves, sweep_one_rail,
     sweep_one_rail_positioned, sweep_two_rails,
 };
 use kernel_io::{
     export_bezier_surfaces_step, export_brep_solid_step, export_mesh_3mf_zip, export_mesh_glb,
     export_mesh_obj, export_mesh_ply_ascii, export_mesh_ply_binary, export_mesh_stl_binary,
-    export_nurbs_iges, export_nurbs_surfaces_step, export_trimmed_brep_step, import_iges_file,
+    NurbsModelRef, export_nurbs_model_iges, export_nurbs_surfaces_step, export_trimmed_brep_step, import_iges_file,
     import_mesh_obj, import_mesh_ply, import_step_ap242,
 };
 use kernel_math::{DVec2, DVec3, DVec4, IntervalBox3};
@@ -4569,13 +4569,7 @@ impl StudioDoc {
                 } else {
                     format!("{name} Solid #{} (STEP Curved)", i + 1)
                 };
-                let source = TrimmedSolid {
-                    faces: faces.clone(),
-                    oracle: SolidOracle::Box {
-                        min: DVec3::ZERO,
-                        max: DVec3::splat(1.0),
-                    },
-                };
+                let source = imported_solid(&imp.trimmed_brep, faces.clone());
                 let mut tbrep = TrimmedBRep::new();
                 let solid =
                     copy_trimmed_solid_into(&imp.trimmed_brep, &source, &mut tbrep, FeatureId(1));
@@ -4959,6 +4953,7 @@ impl StudioDoc {
             .select_export_body(id)
             .ok_or_else(|| "No visible geometry to export as IGES 5.3".to_string())?;
         let stem = sanitize_stem(&body.name);
+        let mut owned_trimmed: Vec<TrimmedNurbsSurface> = Vec::new();
         let mut owned_surfs: Vec<NurbsSurface> = Vec::new();
         let mut owned_curves: Vec<NurbsCurve> = Vec::new();
         match &body.kind {
@@ -5002,18 +4997,27 @@ impl StudioDoc {
                     if let Some(f) = tbrep.faces.get(fid)
                         && let SurfaceGeom::Nurbs(ns) = &f.surface
                     {
-                        owned_surfs.push(ns.clone());
+                        let uv = |l| TrimLoop2D::new(tbrep.loop_uv_polygon(l), true);
+                        let holes = f.inner_loops.iter().map(|&l| uv(l)).collect::<Result<_, _>>();
+                        let trimmed = uv(f.outer_loop).and_then(|outer| {
+                            TrimmedNurbsSurface::with_trim_loops(ns.clone(), outer, holes?)
+                        });
+                        owned_trimmed.push(
+                            trimmed.map_err(|e| format!("IGES export of a trimmed face failed: {e}"))?,
+                        );
                     }
                 }
             }
             _ => {}
         }
-        if owned_surfs.is_empty() && owned_curves.is_empty() {
+        if owned_surfs.is_empty() && owned_trimmed.is_empty() && owned_curves.is_empty() {
             return Err("Select a NURBS, Class-A, SubD, Curve, or B-Rep body to export IGES 5.3".into());
         }
         let s_refs: Vec<&NurbsSurface> = owned_surfs.iter().collect();
+        let t_refs: Vec<&TrimmedNurbsSurface> = owned_trimmed.iter().collect();
         let c_refs: Vec<&NurbsCurve> = owned_curves.iter().collect();
-        Ok((stem.clone(), export_nurbs_iges(&stem, &s_refs, &c_refs)))
+        let model = NurbsModelRef { surfaces: &s_refs, trimmed: &t_refs, curves: &c_refs };
+        Ok((stem.clone(), export_nurbs_model_iges(&stem, &model)))
     }
 
     /// Exports the selected solid to native CRC32-verified binary `.aetherb`.
@@ -5068,8 +5072,8 @@ impl StudioDoc {
     pub fn import_iges_text(&mut self, name: &str, text: &str) -> Result<String, String> {
         let t0 = Instant::now();
         let imp = import_iges_file(text).map_err(|e| format!("IGES import failed: {e}"))?;
-        if imp.surfaces.is_empty() && imp.curves.is_empty() {
-            return Err("IGES file contained no Type 128 NURBS surfaces or Type 126 curves".into());
+        if imp.surfaces.is_empty() && imp.trimmed.is_empty() && imp.curves.is_empty() {
+            return Err("IGES file contained no NURBS surfaces (128, 144) or curves (126)".into());
         }
         self.push_undo();
         let mut added = 0usize;
@@ -5094,8 +5098,31 @@ impl StudioDoc {
             });
             added += 1;
         }
+        if !imp.trimmed.is_empty() {
+            let mut tbrep = TrimmedBRep::new();
+            let mut faces = Vec::new();
+            for t in imp.trimmed {
+                faces.push(tbrep.add_trimmed_face_with_loops(
+                    SurfaceGeom::Nurbs(t.surface),
+                    t.outer_loop.points_uv,
+                    t.inner_loops.into_iter().map(|l| l.points_uv).collect(),
+                    true,
+                    FeatureId(1),
+                    kernel_brep::ProvenanceOp::Created,
+                    Vec::new(),
+                    "iges_trimmed_face",
+                ));
+            }
+            let solid = imported_solid(&tbrep, faces);
+            self.add_body(
+                format!("{name} (IGES Trimmed)"),
+                BodyKind::CurvedTrimmed { tbrep, solid },
+            );
+            added += 1;
+        }
         for (ci, curve) in imp.curves.into_iter().enumerate() {
-            let closed = (curve.evaluate(0.0).point - curve.evaluate(1.0).point).length() < 1e-4;
+            let (t0, t1) = curve.domain();
+            let closed = (curve.evaluate(t0).point - curve.evaluate(t1).point).length() < 1e-4;
             let kind = BodyKind::Curve3D { curve, closed };
             let cache = build_display_cache(&kind);
             let id = self.alloc_id();
@@ -5114,7 +5141,14 @@ impl StudioDoc {
             added += 1;
         }
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let msg = format!("Imported IGES 5.3 '{name}' ({added} body/bodies)");
+        let skipped: usize = imp.skipped.values().sum();
+        let problems = imp.warnings.len() + skipped;
+        let note = if problems > 0 {
+            format!(" · WARNING: {problems} item(s) could not be read fully")
+        } else {
+            String::new()
+        };
+        let msg = format!("Imported IGES 5.3 '{name}' ({added} body/bodies){note}");
         self.last_message = msg.clone();
         Ok(msg)
     }
@@ -6728,6 +6762,25 @@ fn copy_solid_into_brep(src: &BRep, src_solid: SolidId, dst: &mut BRep, feat: Fe
         }
     }
     dst.solids.insert(kernel_brep::Solid { faces: new_faces })
+}
+
+/// Body of faces read from a file. What is inside it follows from its mesh, as the file does not
+/// say which basic shape it is, if any.
+fn imported_solid(tbrep: &TrimmedBRep, faces: Vec<TrimmedFaceId>) -> TrimmedSolid {
+    let empty = SolidOracle::Polyhedron {
+        triangles: Vec::new(),
+        bbox: IntervalBox3::from_points(&[DVec3::ZERO]),
+    };
+    let mut solid = TrimmedSolid { faces, oracle: empty };
+    let mesh = tessellate_trimmed_solid(tbrep, &solid, 24, 24);
+    if !mesh.positions.is_empty() {
+        let corner = |i: u32| mesh.positions[i as usize];
+        solid.oracle = SolidOracle::Polyhedron {
+            triangles: mesh.triangles.iter().map(|t| t.map(corner)).collect(),
+            bbox: IntervalBox3::from_points(&mesh.positions),
+        };
+    }
+    solid
 }
 
 fn copy_trimmed_solid_into(
@@ -10945,6 +10998,48 @@ mod tests {
         assert!(json.contains(r#""assets":["#), "missing assets array in JSON");
         assert!(json.contains(r#""pill":"NURBS · N-SIDE""#), "missing N-sided rep pill");
         assert!(json.contains(r#""pill":"CURVE · 3D""#), "missing 3D curve rep pill");
+    }
+
+    #[test]
+    fn trimmed_iges_opens_and_saves_with_its_trims() {
+        let sheet = NurbsSurface::plane(DVec3::ZERO, DVec3::X, DVec3::Y, (0.0, 10.0), (0.0, 6.0));
+        let hole = TrimLoop2D::rectangle((2.0, 4.0), (1.0, 5.0), false).unwrap();
+        let mut t = TrimmedNurbsSurface::untrimmed(sheet.unwrap());
+        t.add_hole_loop(hole).unwrap();
+        let model = NurbsModelRef { trimmed: &[&t], ..NurbsModelRef::default() };
+        let mut doc = StudioDoc::new();
+        doc.bodies.clear();
+        let text = export_nurbs_model_iges("plate", &model);
+        doc.import_iges_text("plate", &text).expect("import");
+        assert_eq!(doc.bodies.len(), 1);
+        let (_, again) = doc.export_iges(Some(doc.bodies[0].id)).expect("export");
+        let back = import_iges_file(&again).expect("read back");
+        assert_eq!((back.trimmed.len(), back.surfaces.len()), (1, 0));
+        assert_eq!(back.trimmed[0].inner_loops, t.inner_loops);
+        // Converting it must not replace it by some other shape.
+        if let Ok((brep, sid)) = promote_body_to_brep(&doc.bodies[0].kind, FeatureId(2)) {
+            let (lo, hi) = compute_aabb(&build_brep_cache(&brep, sid).positions);
+            assert!((lo - DVec3::ZERO).length() < 1e-9);
+            assert!((hi - DVec3::new(10.0, 6.0, 0.0)).length() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn imported_step_solid_keeps_its_shape_when_converted() {
+        let mut tbrep = TrimmedBRep::new();
+        let solid = create_trimmed_cylinder(&mut tbrep, DVec3::ZERO, 5.0, 20.0, FeatureId(1));
+        let text = export_trimmed_brep_step("rod", &tbrep, &solid.faces);
+        let mut doc = StudioDoc::new();
+        doc.bodies.clear();
+        doc.import_step("rod", &text).expect("import");
+        let (brep, sid) = promote_body_to_brep(&doc.bodies[0].kind, FeatureId(2)).expect("convert");
+        let cache = build_brep_cache(&brep, sid);
+        let corner = |i: u32| cache.positions[i as usize];
+        let cone = |t: &[u32; 3]| corner(t[0]).dot(corner(t[1]).cross(corner(t[2]))) / 6.0;
+        let volume: f64 = cache.triangles.iter().map(cone).sum();
+        // Conversion replaces the circle by a polygon of 16 sides.
+        let exact = 8.0 * (PI / 8.0).sin() * 25.0 * 20.0;
+        assert!((volume - exact).abs() < 0.01 * exact, "{volume}");
     }
 
     #[test]
