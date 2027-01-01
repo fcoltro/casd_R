@@ -16,6 +16,7 @@ use eframe::egui::{
     Stroke, Vec2,
 };
 
+use crate::live_command::{can_reopen, step_title};
 use crate::app::{
     CreateTool, SelectMode, StudioApp, TimelineMode, TopPopover,
 };
@@ -2684,7 +2685,7 @@ impl StudioApp {
         let theme = self.theme();
         let screen = ctx.content_rect();
         let menu_w = 232.0;
-        let menu_h_est = 250.0;
+        let menu_h_est = if self.selected_ids.len() == 1 { 440.0 } else { 250.0 };
         let pos = Pos2::new(
             anchor_pos.x.clamp(screen.left() + 8.0, (screen.right() - menu_w - 8.0).max(8.0)),
             anchor_pos.y.clamp(screen.top() + TOP_CHROME_H + 4.0, (screen.bottom() - menu_h_est - HISTORY_BAR_H).max(40.0)),
@@ -2692,6 +2693,7 @@ impl StudioApp {
 
         let mut act: Option<&'static str> = None;
         let mut rename_id: Option<u64> = None;
+        let mut reopen: Option<u64> = None;
         let mut open_shade = false;
         let mut open_snap = false;
         let mut close_now = false;
@@ -2747,6 +2749,18 @@ impl StudioApp {
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Mirror, "Mirror Across Plane", "Alt+X") { act = Some("tool_mirror"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::PlaneCut, "Plane Cut / Split", "C") { act = Some("tool_cut"); }
                         hairline(ui, &theme);
+                        // The steps that built this body, as far as they have a dialog.
+                        let steps = self.doc.features_of(first_id);
+                        let steps: Vec<_> = steps.into_iter().filter(|f| can_reopen(f)).take(4).collect();
+                        if !steps.is_empty() {
+                            ui.label(RichText::new("REOPEN TOOL").size(9.2).strong().color(theme.readable_accent(TEAL)));
+                            for f in steps {
+                                let step = self.doc.features.iter().position(|x| x.id == f.id).unwrap_or(0) + 1;
+                                let text = format!("Step {step} · {}", step_title(f));
+                                if dropdown_cmd_row(ui, &theme, icon_for_history_op(&f.op), &text, "") { reopen = Some(f.id); }
+                            }
+                            hairline(ui, &theme);
+                        }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::FormulaFx, "Rename Body", "F2") { rename_id = Some(first_id); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Duplicate", "⇧D") { act = Some("duplicate"); }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::FlatDisplay, "Isolate Selected", ".") { act = Some("isolate"); }
@@ -2788,6 +2802,10 @@ impl StudioApp {
             && !area_resp.response.rect.contains(p)
         {
             close_now = true;
+        }
+        if let Some(id) = reopen {
+            self.context_menu_pos = None;
+            self.reopen_feature(id);
         }
         if close_now {
             self.context_menu_pos = None;

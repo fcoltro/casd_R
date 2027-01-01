@@ -12,8 +12,11 @@ use eframe::egui::{
 };
 use kernel_math::DVec3;
 
-use crate::app::{CreateTool, ModalAxis, ModalKind, StudioApp};
-use crate::camera::project_to_screen;
+use crate::app::{CreateTool, ModalAxis, ModalKind, ModalOp, StudioApp};
+use crate::camera::{pick_curve_body, pick_edge, pick_surface, project_to_screen};
+use crate::document::{json_bool, json_f64, json_find_val, json_str, json_u64, json_usize, json_usize_array, target_ids_from_json};
+use crate::features::ParametricFeature;
+use crate::surface_panels::SurfaceToolParams;
 use crate::live_preview::{Request, Status};
 use crate::workbenches::LengthUnit;
 use crate::theme::{
@@ -266,6 +269,8 @@ pub struct LiveCommand {
     armed: Option<Armed>,
     typing: Option<Typing>,
     arranging: bool,
+    /// Only the title is shown.
+    folded: bool,
     rebinding: Option<&'static str>,
     more: bool,
     preset_name: String,
@@ -310,6 +315,82 @@ fn along(axis: ModalAxis, d: f64) -> DVec3 {
         ModalAxis::Yz => DVec3::new(0.0, d, d),
         _ => DVec3::new(d, 0.0, 0.0),
     }
+}
+
+/// The surface tool that makes a command.
+fn surface_tool(json: &str) -> Option<CreateTool> {
+    Some(match json_str(json, "op", "").as_str() {
+        "surface_fillet" => CreateTool::SurfaceFillet,
+        "freeform_blend" => CreateTool::FreeformBlend,
+        "tube_offset" => CreateTool::TubeOffset,
+        "corner_blend" => CreateTool::CornerBlend,
+        "fill_surface" => CreateTool::FillSurface,
+        _ => return None,
+    })
+}
+
+/// The modal that makes a command. `None` also if the modal lacks some of its options.
+fn modal_from_json(json: &str) -> Option<ModalKind> {
+    let body_id = json_u64(json, "id", 0);
+    let face_index = json_usize(json, "face_index", 0);
+    let num = |key: &str| json_f64(json, key, 0.0);
+    Some(match json_str(json, "op", "").as_str() {
+        "fillet_edges" => ModalKind::Bevel {
+            body_id,
+            edges: json_usize_array(json, "edges"),
+            value: num("radius"),
+            end_value: json_find_val(json, "radius_end").map(|_| num("radius_end")),
+            segments: json_usize(json, "segments", 14),
+        },
+        "chamfer_edges" => {
+            let d = json_f64(json, "d1", num("distance"));
+            if (json_f64(json, "d2", d) - d).abs() > 1e-9 {
+                return None;
+            }
+            ModalKind::Bevel { body_id, edges: json_usize_array(json, "edges"), value: -d, end_value: None, segments: 14 }
+        }
+        "push_pull" => ModalKind::PushPull { body_id, face_index, normal: DVec3::Z, value: num("distance") },
+        "shell" => ModalKind::Shell {
+            body_id,
+            face_indices: json_usize_array(json, "face_indices"),
+            thickness: num("thickness"),
+        },
+        "draft_face" => ModalKind::Draft {
+            body_id,
+            face_index,
+            pull_axis: match json_str(json, "axis", "z").as_str() {
+                "x" => ModalAxis::X,
+                "y" => ModalAxis::Y,
+                _ => ModalAxis::Z,
+            },
+            angle_deg: num("angle_deg"),
+        },
+        "extrude_curve" if !json_bool(json, "symmetric", false) => {
+            ModalKind::ExtrudeCurve { body_id, depth: num("depth"), draft_deg: num("draft_deg") }
+        }
+        "offset_curve" => ModalKind::OffsetCurve { body_id, distance: num("distance") },
+        _ => return None,
+    })
+}
+
+/// The name of the tool that made this step.
+pub fn step_title(feature: &ParametricFeature) -> String {
+    let json = feature.recipe.to_command_json().unwrap_or_default();
+    match (modal_from_json(&json), surface_tool(&json)) {
+        (Some(kind), _) => kind.spec().title,
+        (_, Some(tool)) => SurfaceToolParams::default().spec(tool).map_or_else(String::new, |s| s.title),
+        _ => feature.name.clone(),
+    }
+}
+
+/// Whether the tool of this step has a live dialog. Values bound to formulas need the editor.
+pub fn can_reopen(feature: &ParametricFeature) -> bool {
+    !feature.has_fx_bindings()
+        && !feature.suppressed
+        && feature
+            .recipe
+            .to_command_json()
+            .is_some_and(|j| modal_from_json(&j).is_some() || surface_tool(&j).is_some())
 }
 
 impl ModalKind {
@@ -521,8 +602,84 @@ impl StudioApp {
             (None, Some(tool)) => self.params.surf.spec(tool)?,
             _ => return None,
         };
+        if matches!(spec.tool, "rotate" | "scale") {
+            const PIVOTS: &[&str] = &["Middle", "First", "Last", "Origin", "Picked"];
+            let pivot = Param::new("pivot", "Pivot", Key::P, Kind::Choice(PIVOTS), self.pivot_mode as f64)
+                .help("The point that stays in place");
+            spec.params.push(pivot);
+        }
+        if let Some(step) = self.changed_step() {
+            spec.title = format!("{} · step {}", spec.title, step + 1);
+            spec.hint = "Changes this step of the history. The later ones follow.";
+            spec.apply = "Update";
+        }
         self.prefs.commands.arrange(&mut spec);
         Some(spec)
+    }
+
+    /// The feature that the running command changes.
+    fn changed_feature(&self) -> Option<u64> {
+        match &self.modal {
+            Some(m) => m.feature,
+            None => self.create_tool.and(self.tool_feature),
+        }
+    }
+
+    fn changed_step(&self) -> Option<usize> {
+        let id = self.changed_feature()?;
+        self.doc.features.iter().position(|f| f.id == id)
+    }
+
+    /// Opens the tool of a step in the history again, with the values it was made with.
+    pub fn reopen_feature(&mut self, id: u64) {
+        let Some(feature) = self.doc.features.iter().find(|f| f.id == id) else { return };
+        if !can_reopen(feature) {
+            self.open_feature_editor(id);
+            return;
+        }
+        let Some(json) = feature.recipe.to_command_json() else { return };
+        self.cancel_modal(true);
+        self.create_tool = None;
+        self.measure.active = false;
+        self.editing_feature_id = None;
+        self.live.tool = None;
+        if let Some(kind) = modal_from_json(&json) {
+            self.modal = Some(ModalOp { kind, start_pos: self.last_pointer, focus_num: false, feature: Some(id) });
+        } else if let Some(tool) = surface_tool(&json) {
+            self.open_tool(tool);
+            self.params.surf.read(tool, &json);
+            self.tool_feature = Some(id);
+        }
+    }
+
+    /// Gives a step of the history a new command, as one undoable change.
+    pub fn change_feature(&mut self, id: u64, json: &str) -> bool {
+        let mut doc = self.doc.clone();
+        doc.push_feature_edit_undo("feature_edit", "Edit step");
+        match doc.change_feature(id, json, &self.eng.formulas) {
+            Ok(message) => {
+                self.doc = doc;
+                self.sync_doc_changed();
+                self.set_toast(message, false);
+                true
+            }
+            Err(e) => {
+                self.set_toast(e, true);
+                false
+            }
+        }
+    }
+
+    /// The document command of a modal, turning and scaling around the chosen pivot.
+    pub fn command_json(&self, kind: &ModalKind) -> Option<String> {
+        let json = Self::modal_json(kind)?;
+        Some(match kind {
+            ModalKind::Rotate { pivot: p, .. } | ModalKind::Scale { pivot: p, .. } if self.pivot_mode != 0 => {
+                let rest = json.trim_end_matches('}');
+                format!(r#"{rest},"px":{:.6},"py":{:.6},"pz":{:.6}}}"#, p.x, p.y, p.z)
+            }
+            _ => json,
+        })
     }
 
     /// The name of the running command.
@@ -533,6 +690,10 @@ impl StudioApp {
     pub fn set_command_value(&mut self, id: &str, value: f64) {
         let Some(p) = self.live_spec().and_then(|s| s.get(id).cloned()) else { return };
         let value = p.clamp(value);
+        if id == "pivot" {
+            self.set_pivot_mode(value as usize);
+            return;
+        }
         match &mut self.modal {
             Some(m) => m.kind.set(id, value),
             None => {
@@ -549,7 +710,7 @@ impl StudioApp {
         let tool = spec.as_ref().map(|s| s.tool);
         if tool != self.live.tool {
             let old = std::mem::take(&mut self.live);
-            self.live = LiveCommand { tool, last: old.last, pos: old.pos.filter(|p| p.1), ..Default::default() };
+            self.live = LiveCommand { tool, last: old.last, folded: old.folded, pos: old.pos.filter(|p| p.1), ..Default::default() };
             if let Some(spec) = &spec {
                 self.live.opened = spec.params.iter().map(|p| (p.id, p.value)).collect();
                 // Moving, turning and scaling follow the cursor at once. Elsewhere that would
@@ -604,6 +765,8 @@ impl StudioApp {
         if let Some(t) = &mut self.live.typing {
             t.text += text;
             t.error = false;
+        } else if self.axis_digits() && matches!(text, "1" | "2" | "3") {
+            // These lock an axis.
         } else if self.live.rebinding.is_none()
             && text.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-'))
         {
@@ -697,6 +860,14 @@ impl StudioApp {
                 self.start_typing("");
                 return true;
             }
+            Key::Space => {
+                self.live.folded ^= true;
+                return true;
+            }
+            Key::Num1 | Key::Num2 | Key::Num3 if self.axis_digits() => {
+                self.lock_axis(&spec, key as usize - Key::Num1 as usize, mods.shift);
+                return true;
+            }
             _ => {}
         }
         if let Some(p) = spec.params.iter().find(|p| p.key == key) {
@@ -720,6 +891,29 @@ impl StudioApp {
         false
     }
 
+    /// Whether `1`, `2` and `3` stand for the axes.
+    fn axis_digits(&self) -> bool {
+        self.prefs.skeema_keys && self.live_spec().is_some_and(|s| s.get("axis").is_some())
+    }
+
+    /// Locks to an axis, or frees it again. `more` adds or removes it, so that two make a plane.
+    fn lock_axis(&mut self, spec: &Spec, axis: usize, more: bool) {
+        let Some(p) = spec.get("axis") else { return };
+        let Kind::Choice(names) = p.kind else { return };
+        let now = names.get(p.value as usize).copied().unwrap_or("");
+        let letter = ["X", "Y", "Z"][axis];
+        let next: String = match more {
+            true => ["X", "Y", "Z"].into_iter().filter(|l| now.contains(l) != (*l == letter)).collect(),
+            false if now == letter => String::new(),
+            false => letter.into(),
+        };
+        // All three or none leave it free. Turning always needs one.
+        let place = names.iter().position(|n| *n == next).or(names[0].ne("X").then_some(0));
+        if let Some(i) = place {
+            self.set_command_value("axis", i as f64);
+        }
+    }
+
     /// Hands a number to the cursor, or steps a switch.
     fn use_param(&mut self, p: &Param, back: bool) {
         if p.kind.is_number() {
@@ -736,10 +930,17 @@ impl StudioApp {
     /// The command as it would run now. `None` if it would change nothing.
     fn live_json(&self) -> Option<(Vec<u64>, String)> {
         if let Some(m) = &self.modal {
-            return Some((m.kind.bodies(), Self::modal_json(&m.kind)?));
+            return Some((m.kind.bodies(), self.command_json(&m.kind)?));
         }
-        let json = self.params.surf.json(self.create_tool?, &Self::ids_json(&self.selected_ids))?;
-        (!self.selected_ids.is_empty()).then(|| (self.selected_ids.clone(), json))
+        let ids = self.command_ids();
+        let json = self.params.surf.json(self.create_tool?, &Self::ids_json(&ids))?;
+        (!ids.is_empty()).then_some((ids, json))
+    }
+
+    /// The bodies of the running surface tool: the selection, or those of the step it changes.
+    fn command_ids(&self) -> Vec<u64> {
+        let step = self.changed_step().and_then(|i| self.doc.features[i].recipe.to_command_json());
+        step.map_or_else(|| self.selected_ids.clone(), |json| target_ids_from_json(&json))
     }
 
     pub fn confirm_live_command(&mut self) {
@@ -753,10 +954,16 @@ impl StudioApp {
         } else {
             let json = self.params.surf.json(
                 self.create_tool.unwrap_or(CreateTool::SurfaceFillet),
-                &Self::ids_json(&self.selected_ids),
+                &Self::ids_json(&self.command_ids()),
             );
-            let ok = json.is_some_and(|j| self.exec_cmd(&j, false));
-            if ok {
+            let step = self.changed_feature();
+            let ok = json.is_some_and(|j| match step {
+                Some(id) => self.change_feature(id, &j),
+                None => self.exec_cmd(&j, false),
+            });
+            if ok && step.is_some() {
+                self.create_tool = None;
+            } else if ok {
                 self.create_tool = None;
                 if let Some(last) = self.doc.bodies.last() {
                     self.select_body(last.id, false);
@@ -788,6 +995,7 @@ impl StudioApp {
         let Some(spec) = self.sync_live_command() else { return false };
         let modal = self.modal.is_some();
         let mods = ctx.input(|i| i.modifiers);
+        self.snap_switched = mods.ctrl || mods.command;
         let Some(pos) = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())) else { return modal };
         let over_handle = self
             .handle_on_screen(rect)
@@ -823,7 +1031,11 @@ impl StudioApp {
             if resp.dragged_by(egui::PointerButton::Secondary) || mods.shift {
                 self.cam.pan(d.x, d.y);
             } else {
-                self.cam.orbit(d.x, d.y);
+                if mods.alt {
+                    self.cam.orbit_to_views(d.x, d.y);
+                } else {
+                    self.cam.orbit(d.x, d.y);
+                }
             }
             // The value goes on from here.
             let values: Vec<_> = spec.params.iter().map(|p| (p.id, p.value)).collect();
@@ -838,7 +1050,8 @@ impl StudioApp {
             return true;
         }
         if resp.clicked_by(egui::PointerButton::Primary) {
-            if modal && (mods.ctrl || mods.command) {
+            let picks = matches!(spec.tool, "bevel" | "shell") && self.changed_feature().is_none();
+            if picks && (mods.ctrl || mods.command) {
                 self.change_modal_selection(rect, pos);
                 return true;
             }
@@ -852,7 +1065,15 @@ impl StudioApp {
                     true
                 }
                 Some(_) => true,
-                None => modal,
+                // A click on nothing finishes, once there is a result to keep.
+                None if !mods.any()
+                    && matches!(self.live_preview.status(), Some(Status::Ready(_)))
+                    && self.nothing_at(rect, pos) =>
+                {
+                    self.confirm_live_command();
+                    true
+                }
+                None => modal || self.changed_feature().is_some(),
             };
         }
         if self.live.armed.is_some() && self.live.typing.is_none() {
@@ -863,6 +1084,12 @@ impl StudioApp {
             return true;
         }
         modal
+    }
+
+    fn nothing_at(&self, rect: Rect, pos: Pos2) -> bool {
+        pick_surface(&self.doc, &self.cam, rect, pos).is_none()
+            && pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos).is_none()
+            && pick_curve_body(&self.doc, &self.last_vp, rect, pos).is_none()
     }
 
     fn moves_with_pointer(&self) -> bool {
@@ -926,7 +1153,13 @@ impl StudioApp {
             Kind::Number => 0.01,
             _ => 1.0,
         };
-        let step = if fine && p.kind != Kind::Count { step * 0.1 } else { step };
+        let step = match p.kind {
+            Kind::Length if self.snap_switched => self.snap.linear_step.max(0.01),
+            Kind::Angle if self.snap_switched => self.snap.angle_step_deg.max(1.0),
+            Kind::Count => step,
+            _ if fine => step * 0.1,
+            _ => step,
+        };
         self.set_command_value(armed.id, (value / step).round() * step);
     }
 
@@ -967,10 +1200,12 @@ impl StudioApp {
         let unit = |v: DVec3| (v.length() > 1e-9).then(|| v.normalize());
         let h = self.last_viewport_rect.height().max(240.0);
         let free = |tip: DVec3| Some(Handle { foot: None, tip, dir: None });
-        let Some(m) = &self.modal else {
-            let tool = self.live_tool()?;
-            return free(self.live_preview.shown(self.doc_rev, tool)?.1.anchor?);
-        };
+        let shown = || self.live_preview.shown(self.doc_rev, self.live_tool()?).and_then(|s| s.1.anchor);
+        let Some(m) = &self.modal else { return free(shown()?) };
+        if m.feature.is_some() {
+            // The faces and edges it was made on may be gone.
+            return free(shown().or_else(|| middle(*m.kind.bodies().first()?))?);
+        }
         match &m.kind {
             ModalKind::Move { pivot, vec, .. } | ModalKind::MoveCv { pivot, vec, .. } => free(*pivot + *vec),
             ModalKind::Rotate { pivot, .. } | ModalKind::Scale { pivot, .. } => free(*pivot),
@@ -1005,8 +1240,7 @@ impl StudioApp {
                 Some(Handle { foot: Some(foot), tip: foot + dir * (clear + *value), dir: Some(dir) })
             }
             ModalKind::Pipe { body_id, .. } | ModalKind::OffsetCurve { body_id, .. } => {
-                let shown = self.live_preview.shown(self.doc_rev, self.live_tool()?).and_then(|s| s.1.anchor);
-                free(shown.or(middle(*body_id))?)
+                free(shown().or(middle(*body_id))?)
             }
         }
     }
@@ -1114,7 +1348,9 @@ impl StudioApp {
                     ui.set_width(WIDTH);
                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                     self.dialog_header(ui, &theme, &spec, pos);
-                    if self.live.arranging {
+                    if self.live.folded {
+                        self.show_preview_status(ui, &theme);
+                    } else if self.live.arranging {
                         self.dialog_arrange(ui, &theme, &spec);
                     } else {
                         self.dialog_options(ui, &theme, &spec);
@@ -1137,7 +1373,7 @@ impl StudioApp {
             let title = egui::Label::new(RichText::new(&spec.title).strong().size(12.5).color(theme.text))
                 .selectable(false)
                 .sense(Sense::click_and_drag());
-            let r = ui.add_sized(Vec2::new(ui.available_width() - 56.0, 20.0), title);
+            let r = ui.add_sized(Vec2::new(ui.available_width() - 90.0, 20.0), title);
             let r = r.on_hover_text("Drag to move the dialog. Double-click puts it back beside the model.");
             if r.dragged() {
                 self.live.pos = Some((pos + r.drag_delta(), true));
@@ -1160,6 +1396,12 @@ impl StudioApp {
             if gear.clicked() {
                 self.live.arranging ^= true;
                 self.live.rebinding = None;
+            }
+            let fold = ui
+                .selectable_label(false, RichText::new(if self.live.folded { "▸" } else { "▾" }).size(12.0))
+                .on_hover_text("Fold the dialog (Space)");
+            if fold.clicked() {
+                self.live.folded ^= true;
             }
         });
         hairline(ui, theme);
@@ -1199,7 +1441,7 @@ impl StudioApp {
 
     fn dialog_options(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, spec: &Spec) {
         ui.label(RichText::new(spec.hint).size(9.8).color(theme.muted));
-        if self.modal.is_none() {
+        if self.modal.is_none() && self.changed_feature().is_none() {
             self.selection_line(ui, theme);
         }
         self.dialog_presets(ui, theme, spec);
@@ -1429,12 +1671,18 @@ impl StudioApp {
             });
         }
         hairline(ui, theme);
-        ui.horizontal_wrapped(|ui| {
-            for (key, text) in [("Tab", "type"), ("Shift", "fine"), ("Enter", "finish"), ("Esc", "cancel")] {
-                kbd_badge(ui, theme, key, None);
-                note(ui, text);
-            }
-        });
+        let hints = [
+            [("Tab", "type"), ("Shift", "fine"), ("Ctrl", "snap")],
+            [("Space", "fold"), ("Enter", "finish"), ("Esc", "cancel")],
+        ];
+        for row in hints {
+            ui.horizontal(|ui| {
+                for (key, text) in row {
+                    kbd_badge(ui, theme, key, None);
+                    note(ui, text);
+                }
+            });
+        }
         if soft_button(ui, "Done", GREEN).clicked() {
             self.live.arranging = false;
             self.live.rebinding = None;
@@ -1450,8 +1698,8 @@ impl StudioApp {
         let request = self
             .live_json()
             .filter(|_| !matches!(tool, "move" | "rotate" | "scale"))
-            .map(|(ids, json)| Request { doc_rev: self.doc_rev, tool, ids, json });
-        self.live_preview.update(&self.doc, request, ctx);
+            .map(|(ids, json)| Request { doc_rev: self.doc_rev, tool, ids, json, feature: self.changed_feature() });
+        self.live_preview.update(&self.doc, &self.eng.formulas, request, ctx);
     }
 
     fn show_preview_status(&self, ui: &mut egui::Ui, theme: &StudioTheme) {
@@ -1573,6 +1821,112 @@ mod tests {
         };
         let (coarse, fine) = (go(&mut app, false), go(&mut app, true));
         assert!(coarse > 0.1 && fine > 0.0 && fine < 0.2 * coarse, "{coarse} {fine}");
+    }
+
+    #[test]
+    fn a_step_of_the_history_opens_again_and_later_steps_follow() {
+        let (mut app, id) = filleting();
+        app.set_command_value("size", 0.3);
+        app.confirm_live_command();
+        app.exec_cmd(&format!(r#"{{"op":"translate","ids":[{id}],"dx":5.0,"dy":0,"dz":0}}"#), false);
+        let step = app.doc.features.iter().find(|f| f.op == "fillet_edges").unwrap().id;
+        assert!(app.doc.features_of(id).iter().any(|f| f.id == step));
+        let before = app.doc.bodies[0].cache.positions.clone();
+
+        app.reopen_feature(step);
+        assert_eq!(value(&app, "size"), 0.3);
+        assert!(app.live_spec().unwrap().title.contains("step 2"));
+        app.set_command_value("size", 0.8);
+        app.confirm_live_command();
+        assert!(app.modal.is_none() && !app.toast_err, "{}", app.toast);
+        assert_eq!(app.doc.features.len(), 3, "the step is changed, not repeated");
+        assert_ne!(app.doc.bodies[0].cache.positions, before);
+        assert!(app.doc.bodies[0].cache.aabb_min.x > 2.9, "the move after it still applies");
+        app.exec_cmd(r#"{"op":"undo"}"#, false);
+        assert_eq!(app.doc.bodies[0].cache.positions, before);
+
+        // A chamfer in place of the fillet.
+        app.reopen_feature(step);
+        app.set_command_value("type", 1.0);
+        app.confirm_live_command();
+        assert_eq!(app.doc.features[1].op, "chamfer_edges", "{}", app.toast);
+
+        // A new command of the same kind does not change the old step.
+        app.reopen_feature(step);
+        app.picked_edges = Some(PickedEdges { body_id: id, edge_indices: vec![0] });
+        app.start_modal_bevel();
+        assert!(app.changed_feature().is_none());
+    }
+
+    #[test]
+    fn a_surface_step_opens_again_from_the_body_it_made() {
+        let mut app = StudioApp::new_headless();
+        app.exec_cmd(r#"{"op":"preset","preset":"surface_tools"}"#, false);
+        app.open_tool(CreateTool::SurfaceFillet);
+        app.selected_ids = app.doc.bodies.iter().take(2).map(|b| b.id).collect();
+        app.set_command_value("size", 0.5);
+        app.confirm_live_command();
+        let made = app.doc.bodies.last().unwrap();
+        let (made, before) = (made.id, made.cache.positions.clone());
+        let steps = app.doc.features_of(made);
+        assert_eq!(steps.len(), 1);
+        let step = steps[0].id;
+        app.params.surf = Default::default();
+        app.reopen_feature(step);
+        assert_eq!(value(&app, "size"), 0.5);
+        app.set_command_value("size", 0.3);
+        app.confirm_live_command();
+        assert!(!app.toast_err && app.create_tool.is_none(), "{}", app.toast);
+        assert_eq!(app.doc.features.len(), 1);
+        let after = app.doc.bodies.iter().find(|b| b.id == made).expect("it keeps its number");
+        assert_ne!(after.cache.positions, before);
+        // The next fillet is a new one.
+        app.open_tool(CreateTool::SurfaceFillet);
+        assert!(app.changed_feature().is_none());
+    }
+
+    #[test]
+    fn turning_keeps_the_chosen_pivot_in_place() {
+        let (mut app, id) = filleting();
+        app.modal = None;
+        app.picked_edges = None;
+        app.start_modal_rotate();
+        app.pivot_custom = Some(DVec3::new(10.0, 0.0, 0.0));
+        app.pivot_mode = 4;
+        app.start_modal_rotate();
+        app.set_command_value("angle", 180.0);
+        app.confirm_live_command();
+        let b = app.doc.bodies.iter().find(|b| b.id == id).unwrap();
+        let middle = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
+        assert!((middle - DVec3::new(20.0, 0.0, 1.5)).length() < 1e-6, "{middle:?}");
+        // Also when the history is built again.
+        app.rebuild_parametric_features();
+        let b = app.doc.bodies.iter().find(|b| b.id == id).unwrap();
+        assert!((b.cache.aabb_min.x - 18.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn digits_lock_axes_with_skeema_keys() {
+        let (mut app, _) = filleting();
+        app.picked_edges = None;
+        app.prefs.skeema_keys = true;
+        app.start_modal_move();
+        let digit = |app: &mut StudioApp, k: Key, t: &str, modifiers: Modifiers| {
+            let e = Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers };
+            press(app, vec![e, Event::Text(t.into())]);
+            let p = app.live_spec().unwrap().get("axis").unwrap().clone();
+            let Kind::Choice(names) = p.kind else { panic!() };
+            assert!(app.live.typing.is_none());
+            names[p.value as usize]
+        };
+        assert_eq!(digit(&mut app, Key::Num1, "1", Modifiers::NONE), "X");
+        assert_eq!(digit(&mut app, Key::Num3, "#", Modifiers::SHIFT), "XZ");
+        assert_eq!(digit(&mut app, Key::Num2, "2", Modifiers::NONE), "Y");
+        assert_eq!(digit(&mut app, Key::Num2, "2", Modifiers::NONE), "Free");
+        press(&mut app, vec![key(Key::Tab)]);
+        typed(&mut app, "3");
+        press(&mut app, vec![key(Key::Enter)]);
+        assert_eq!(value(&app, "distance"), 3.0);
     }
 
     #[test]

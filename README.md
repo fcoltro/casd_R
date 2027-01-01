@@ -34,6 +34,9 @@ It opens directly as a native desktop window (Vulkan / DX12 / Metal) with zero b
     - **Change a value:** drag the yellow dot, press the option's letter and move the cursor (**`Shift`** for fine steps), type a number or formula (**`Tab`**), turn the wheel over it, or click a common value.
     - **Change the selection without leaving:** **`Ctrl`+click** adds or removes edges, faces or surfaces. **`Enter`** or right-click finishes, **`Esc`** cancels. A command that fails stays open.
     - **Make it yours (⚙):** hide and reorder options, change their letters, and store sets of values under a name. It is remembered between sessions.
+    - **Reopen a step:** right-click a body, or double-click a step under *Features*, to open its tool again with its values. The steps after it follow, also in the preview.
+  - **Pie menus on held keys:** hold, point, let go. **`A`** curves, **`S`** surfaces, **`D`** edit, **`Z`** shading, **`V`** visibility, **`T`** what a click picks, **`C`** pivot, **`` ` ``** camera. Shading and views are shown while you point at them. A short tap keeps the key's usual meaning.
+  - **Small gestures:** **`Ctrl`** switches snapping over while held, **`Space`** folds the command dialog, a click on empty space finishes, and **`Alt`** while orbiting holds the camera at straight views. *Skeema keys* in the `F1` window put move, turn and scale on **`Q W E`** and the axes on **`1 2 3`**.
   - **Evaluate:** Measures where surfaces and curves meet (`G0`–`G3`), deviation, curve combs with inflections, smallest radius, draft and undercuts, and highlight lines.
 - **Sheet Metal, Assembly & Inspect Workbenches:**
   - **Sheet Metal:** Parametric base tabs, multi-edge flanges, hems, cutouts, DIN 6935 K-factor bend tables, exact flat-pattern unfolding, 2D sheet nesting, and `.dxf`/`.svg`/`.csv` export.

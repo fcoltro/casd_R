@@ -40,6 +40,8 @@ pub struct Camera {
     pub target: DVec3,
     pub ortho: bool,
     anim: Option<CameraAnim>,
+    /// Where the mouse has turned the camera to while it is held at a view.
+    free: Option<(f64, f64)>,
 }
 
 impl Default for Camera {
@@ -51,6 +53,7 @@ impl Default for Camera {
             target: DVec3::new(0.0, 0.0, 1.1),
             ortho: false,
             anim: None,
+            free: None,
         }
     }
 }
@@ -267,8 +270,30 @@ impl Camera {
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.anim = None;
+        self.free = None;
         self.yaw -= f64::from(dx) * 0.0068;
         self.pitch = (self.pitch + f64::from(dy) * 0.0068).clamp(-1.53, 1.53);
+    }
+
+    /// Like [`Self::orbit`], but stays at a view along an axis while within 26 degrees of it.
+    pub fn orbit_to_views(&mut self, dx: f32, dy: f32) {
+        (self.yaw, self.pitch) = self.free.unwrap_or((self.yaw, self.pitch));
+        self.orbit(dx, dy);
+        let free = (self.yaw, self.pitch);
+        let dir = |(yaw, pitch): (f64, f64)| {
+            DVec3::new(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin())
+        };
+        let view = ["top", "bot", "front", "back", "left", "right"]
+            .iter()
+            .filter_map(|v| Self::preset_angles(v))
+            .map(|v| (dir(v).dot(dir(free)), v))
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((dot, view)) = view
+            && dot > 26f64.to_radians().cos()
+        {
+            (self.yaw, self.pitch) = view;
+        }
+        self.free = Some(free);
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
@@ -833,6 +858,15 @@ pub fn pick_curve_body(doc: &StudioDoc, vp: &Mat4, rect: Rect, pos: Pos2) -> Opt
 
 /// Exact Möller–Trumbore ray pick returning `(body_id, tri_face_index)`.
 pub fn pick_surface(doc: &StudioDoc, cam: &Camera, rect: Rect, pos: Pos2) -> Option<(u64, i32)> {
+    pick_surface_hit(doc, cam, rect, pos).map(|(_, body, face)| (body, face))
+}
+
+/// The point of the nearest surface under the cursor.
+pub fn pick_surface_point(doc: &StudioDoc, cam: &Camera, rect: Rect, pos: Pos2) -> Option<DVec3> {
+    pick_surface_hit(doc, cam, rect, pos).map(|(p, _, _)| p)
+}
+
+fn pick_surface_hit(doc: &StudioDoc, cam: &Camera, rect: Rect, pos: Pos2) -> Option<(DVec3, u64, i32)> {
     let ndc_x = f64::from(((pos.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0);
     let ndc_y = f64::from(1.0 - ((pos.y - rect.top()) / rect.height().max(1.0)) * 2.0);
     let aspect = f64::from(rect.width() / rect.height().max(1.0));
@@ -871,7 +905,7 @@ pub fn pick_surface(doc: &StudioDoc, cam: &Camera, rect: Rect, pos: Pos2) -> Opt
             }
         }
     }
-    best.map(|(_, bid, fidx)| (bid, fidx))
+    best.map(|(t, bid, fidx)| (orig + dir * t, bid, fidx))
 }
 
 fn ray_tri(orig: DVec3, dir: DVec3, v0: DVec3, v1: DVec3, v2: DVec3) -> Option<f64> {

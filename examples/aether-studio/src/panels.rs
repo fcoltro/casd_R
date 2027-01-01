@@ -4,6 +4,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, RichText, Stroke
 use kernel_class_a::Continuity;
 use kernel_math::DVec3;
 
+use crate::live_command::can_reopen;
 use crate::app::{
     CreateTool, OutlinerTab, RepFilter, SelectMode, StudioApp, TopPopover,
 };
@@ -168,6 +169,8 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd { cat: "Material", name: "PBR Material: Cast Iron", kbd: "", action: "mat_cast_iron" },
     PaletteCmd { cat: "Material", name: "PBR Material: Optical Clear Glass", kbd: "", action: "mat_clear_glass" },
     PaletteCmd { cat: "Material", name: "PBR Material: Reset to Studio Satin", kbd: "", action: "mat_default" },
+    PaletteCmd { cat: "Help", name: "Switch Keys: Skeema Style (Q W E / 1 2 3) or Standard (G R S)", kbd: "", action: "skeema_keys" },
+    PaletteCmd { cat: "View", name: "Invert Visibility", kbd: "", action: "invert_visibility" },
     PaletteCmd { cat: "Help", name: "Show Keyboard Shortcuts Cheat-Sheet", kbd: "F1", action: "show_shortcuts" },
     PaletteCmd { cat: "Edit", name: "Undo", kbd: "^Z", action: "undo" },
     PaletteCmd { cat: "Edit", name: "Redo", kbd: "^Y", action: "redo" },
@@ -177,6 +180,9 @@ const PALETTE_CMDS: &[PaletteCmd] = &[
 impl StudioApp {
     /// Dispatches a named command action from the Command Palette or Radial Pie Menu.
     pub fn run_action(&mut self, action: &str) {
+        if self.run_pie_action(action) {
+            return;
+        }
         match action {
             "move" => self.start_modal_move(),
             "rotate" => self.start_modal_rotate(),
@@ -1473,6 +1479,7 @@ impl StudioApp {
         let mut do_rebuild = false;
         let mut open_edit: Option<u64> = None;
         let mut open_edit_sketch: Option<u64> = None;
+        let mut reopen: Option<u64> = None;
         let mut toggle_sup: Option<u64> = None;
         let mut del_feat: Option<u64> = None;
         let mut set_rollback: Option<Option<usize>> = None;
@@ -1672,12 +1679,14 @@ impl StudioApp {
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(format!(
-                                        "{}\n{}\nClick to Edit Feature",
+                                        "{}\n{}\nClick to Edit Feature · Double-click to reopen its tool",
                                         feat.recipe.title(),
                                         feat.summary_text()
                                     ));
                                 if lbl_r.double_clicked() && feat.recipe.has_editable_sketch() {
                                     open_edit_sketch = Some(feat.id);
+                                } else if lbl_r.double_clicked() && can_reopen(feat) {
+                                    reopen = Some(feat.id);
                                 } else if lbl_r.clicked() {
                                     open_edit = Some(feat.id);
                                 }
@@ -1802,7 +1811,9 @@ impl StudioApp {
         } else if do_rebuild {
             self.rebuild_parametric_features();
         }
-        if let Some(fid) = open_edit_sketch {
+        if let Some(fid) = reopen {
+            self.reopen_feature(fid);
+        } else if let Some(fid) = open_edit_sketch {
             self.edit_sketch_feature(fid);
         } else if let Some(fid) = open_edit {
             self.open_feature_editor(fid);
@@ -2562,6 +2573,13 @@ impl StudioApp {
                     ui.label(RichText::new(format!("⚠ {err}")).size(10.0).color(RED));
                 });
             ui.add_space(4.0);
+        }
+
+        if can_reopen(&draft)
+            && accent_button(ui, "Reopen Tool with Live Preview", theme.accent, theme.accent_ink).clicked()
+        {
+            self.reopen_feature(feat_id);
+            return;
         }
 
         let mut dirty_meta = false;

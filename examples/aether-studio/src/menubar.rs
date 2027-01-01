@@ -70,6 +70,8 @@ impl StudioApp {
                             ("[  /  ]", "Toggle Browser / Inspector"),
                             ("F / Ctrl+K", "Fuzzy Command Palette"),
                             ("Shift+Q / RMB", "Pie Menu / Context Menu"),
+                            ("Hold `  Z  V", "Camera / Shading / Visibility Pie"),
+                            ("Alt+MMB Drag", "Orbit, Holding at Straight Views"),
                             ("Esc", "Step-Back Cancel / Clear Selection"),
                         ] {
                             c[0].horizontal(|ui| {
@@ -89,6 +91,8 @@ impl StudioApp {
                             ("1 / 2 / 3 / 4 / 5", "CV / Edge / Face / Body / All"),
                             ("K", "2D Parametric Sketch / On Face"),
                             ("G / R / S", "Modal Move / Rotate / Scale"),
+                            ("Hold A  S  D", "Curve / Surface / Edit Tools Pie"),
+                            ("Hold T  C", "What a Click Picks / Pivot Pie"),
                             ("B / E / O", "Fillet / Push-Pull / Shell"),
                             ("Q / C / L / ⇧P", "Boolean Cut / Split / Loft / Sweep"),
                             ("T / W", "Rep Colors / Wireframe Overlay"),
@@ -105,6 +109,10 @@ impl StudioApp {
                         }
                     });
                     hairline(ui, &theme);
+                    let mut keys = self.prefs.skeema_keys;
+                    if ui.checkbox(&mut keys, "Skeema keys: Q W E move, turn and scale · 1 2 3 lock X Y Z").changed() {
+                        self.run_action("skeema_keys");
+                    }
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Tip: Press F or Ctrl+K anytime to search all CAD commands · Press Esc to close.")

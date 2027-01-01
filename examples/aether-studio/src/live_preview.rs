@@ -15,6 +15,7 @@ use kernel_math::DVec3;
 
 use crate::document::{BodyKind, StudioDoc};
 use crate::viewport::BodyUpload;
+use crate::workbenches::FormulaSheetState;
 
 /// What a preview was made from.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,12 +26,17 @@ pub struct Request {
     pub ids: Vec<u64>,
     /// The whole command.
     pub json: String,
+    /// The step of the history that gets this command, instead of running it now.
+    pub feature: Option<u64>,
 }
 
 impl Request {
     /// Whether the other one differs at most in the values set in the dialog.
     fn same_job(&self, other: &Self) -> bool {
-        self.doc_rev == other.doc_rev && self.tool == other.tool && self.ids == other.ids
+        self.doc_rev == other.doc_rev
+            && self.tool == other.tool
+            && self.ids == other.ids
+            && self.feature == other.feature
     }
 }
 
@@ -79,7 +85,13 @@ pub enum Status<'a> {
 
 impl LivePreview {
     /// Asks for the preview of `request`; `None` shows nothing. To be called in every frame.
-    pub fn update(&mut self, doc: &StudioDoc, request: Option<Request>, ctx: &egui::Context) {
+    pub fn update(
+        &mut self,
+        doc: &StudioDoc,
+        formulas: &FormulaSheetState,
+        request: Option<Request>,
+        ctx: &egui::Context,
+    ) {
         self.wanted = request.filter(|r| self.on && !r.ids.is_empty());
         if let Some((_, result)) = &self.running {
             let outcome = match result.try_recv() {
@@ -94,10 +106,14 @@ impl LivePreview {
         if self.done.as_ref().is_some_and(|(r, _)| r == wanted) {
             return;
         }
-        let copy = doc.with_only(&wanted.ids);
+        let copy = match wanted.feature {
+            Some(_) => doc.without_history(),
+            None => doc.with_only(&wanted.ids),
+        };
+        let formulas = formulas.clone();
         let (job, ctx, (send, receive)) = (wanted.clone(), ctx.clone(), channel());
         std::thread::spawn(move || {
-            let outcome = catch_unwind(AssertUnwindSafe(|| build(copy, &job)))
+            let outcome = catch_unwind(AssertUnwindSafe(|| build(copy, &formulas, &job)))
                 .unwrap_or_else(|_| Err("These values are beyond what the tool can do".into()));
             // Nobody listens any more if the window has closed.
             let _ = send.send(outcome);
@@ -131,9 +147,12 @@ fn edge_key(e: &[DVec3; 2]) -> [[i64; 3]; 2] {
     if p[0] <= p[1] { p } else { [p[1], p[0]] }
 }
 
-fn build(mut doc: StudioDoc, request: &Request) -> Outcome {
+fn build(mut doc: StudioDoc, formulas: &FormulaSheetState, request: &Request) -> Outcome {
     let before = doc.bodies.clone();
-    let message = doc.execute_command(&request.json)?;
+    let message = match request.feature {
+        Some(id) => doc.change_feature(id, &request.json, formulas)?,
+        None => doc.execute_command(&request.json)?,
+    };
     let old_edges: HashSet<_> = before
         .iter()
         .flat_map(|b| b.cache.edge_lines.iter().chain(&b.cache.tangent_edge_lines))
@@ -199,14 +218,14 @@ mod tests {
 
     fn fillet(ids: &[u64], radius: f64) -> Request {
         let json = format!(r#"{{"op":"surface_fillet","ids":{ids:?},"r_start":{radius}}}"#);
-        Request { doc_rev: 1, tool: "surface_fillet", ids: ids.to_vec(), json }
+        Request { doc_rev: 1, tool: "surface_fillet", ids: ids.to_vec(), json, feature: None }
     }
 
     /// Updates until the preview of `r` has ended.
     fn settle(p: &mut LivePreview, doc: &StudioDoc, r: &Request) {
         let start = Instant::now();
         loop {
-            p.update(doc, Some(r.clone()), &egui::Context::default());
+            p.update(doc, &FormulaSheetState::default(), Some(r.clone()), &egui::Context::default());
             if p.status() != Some(Status::Working) {
                 return;
             }
@@ -248,18 +267,18 @@ mod tests {
         let mut p = LivePreview::default();
         settle(&mut p, &doc, &fillet(&ids, 0.5));
         let ctx = egui::Context::default();
-        p.update(&doc, Some(fillet(&ids, 0.6)), &ctx);
+        p.update(&doc, &FormulaSheetState::default(), Some(fillet(&ids, 0.6)), &ctx);
         assert_eq!(p.status(), Some(Status::Working));
         assert!(drawn(&p, 1).0 > 0);
         // Only the values of the moment matter, not those passed on the way.
         for k in 0..20 {
-            p.update(&doc, Some(fillet(&ids, 0.6 + 0.001 * f64::from(k))), &ctx);
+            p.update(&doc, &FormulaSheetState::default(), Some(fillet(&ids, 0.6 + 0.001 * f64::from(k))), &ctx);
         }
         settle(&mut p, &doc, &fillet(&ids, 0.7));
         assert!(matches!(p.status(), Some(Status::Ready(m)) if m.contains("0.700")));
-        p.update(&doc, Some(fillet(&ids[..1], 0.7)), &ctx);
+        p.update(&doc, &FormulaSheetState::default(), Some(fillet(&ids[..1], 0.7)), &ctx);
         assert_eq!(drawn(&p, 1), (0, 0));
-        p.update(&doc, None, &ctx);
+        p.update(&doc, &FormulaSheetState::default(), None, &ctx);
         assert_eq!((p.status(), drawn(&p, 1)), (None, (0, 0)));
     }
 
@@ -271,7 +290,7 @@ mod tests {
         assert!(matches!(p.status(), Some(Status::Failed(m)) if !m.is_empty()));
         assert_eq!(drawn(&p, 1), (0, 0));
         p.on = false;
-        p.update(&doc, Some(fillet(&ids, 0.5)), &egui::Context::default());
+        p.update(&doc, &FormulaSheetState::default(), Some(fillet(&ids, 0.5)), &egui::Context::default());
         assert_eq!(p.status(), None);
     }
 

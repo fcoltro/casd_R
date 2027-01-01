@@ -477,6 +477,12 @@ pub struct PieItem {
     pub action: &'static str,
 }
 
+/// What the cursor does in a pie.
+pub struct PieOutcome {
+    pub hovered: Option<&'static str>,
+    pub clicked: bool,
+}
+
 /// Renders an interactive 8-wedge Radial Pie Menu centered near `center`.
 /// Returns `Some(action_id)` if clicked, or `Some("__close")` if cancelled.
 pub fn show_radial_pie_menu(
@@ -485,7 +491,20 @@ pub fn show_radial_pie_menu(
     items: &[PieItem],
     theme: &StudioTheme,
 ) -> Option<&'static str> {
-    let mut chosen: Option<&'static str> = None;
+    let out = radial_pie(ctx, center, items, theme, None);
+    out.clicked.then(|| out.hovered.unwrap_or("__close"))
+}
+
+/// Draws a pie. With `held` as its title it belongs to a held key: then the direction from
+/// `center` chooses, however far away the cursor is.
+pub fn radial_pie(
+    ctx: &egui::Context,
+    center: Pos2,
+    items: &[PieItem],
+    theme: &StudioTheme,
+    held: Option<&str>,
+) -> PieOutcome {
+    let mut out = PieOutcome { hovered: None, clicked: false };
     let screen = ctx.content_rect();
     let r_in = 34.0_f32;
     let r_out = 122.0_f32;
@@ -503,16 +522,20 @@ pub fn show_radial_pie_menu(
                 ThemeMode::Dark => Color32::from_black_alpha(64),
                 ThemeMode::Light => Color32::from_rgba_unmultiplied(15, 23, 42, 34),
             };
-            painter.rect_filled(rect, CornerRadius::ZERO, scrim);
+            // A held pie may show a preview in the viewport.
+            if held.is_none() {
+                painter.rect_filled(rect, CornerRadius::ZERO, scrim);
+            }
 
             let ptr = ui.ctx().pointer_hover_pos();
             let n = items.len().max(1);
             let step = TAU / (n as f32);
 
             let hovered_idx = ptr.and_then(|p| {
-                let d = p - c;
+                let d = p - if held.is_some() { center } else { c };
                 let dist = d.length();
-                if dist < r_in || dist > r_out + 6.0 {
+                let range = if held.is_some() { crate::pies::DEAD_RADIUS..=f32::INFINITY } else { r_in..=r_out + 6.0 };
+                if !range.contains(&dist) {
                     return None;
                 }
                 let mut ang = d.y.atan2(d.x) + FRAC_PI_2 + step * 0.5;
@@ -594,18 +617,15 @@ pub fn show_radial_pie_menu(
                 theme.panel_header,
                 Stroke::new(1.5, theme.border_hi),
             );
-            painter.text(c, Align2::CENTER_CENTER, "ESC", FontId::monospace(9.5), theme.muted);
-
-            if resp.clicked() {
-                if let Some(i) = hovered_idx {
-                    chosen = Some(items[i].action);
-                } else {
-                    chosen = Some("__close");
-                }
-            }
+            match held {
+                None => painter.text(c, Align2::CENTER_CENTER, "ESC", FontId::monospace(9.5), theme.muted),
+                Some(title) => painter.text(c, Align2::CENTER_CENTER, title, FontId::proportional(9.5), theme.text),
+            };
+            out.hovered = hovered_idx.map(|i| items[i].action);
+            out.clicked = resp.clicked();
         });
 
-    chosen
+    out
 }
 
 /// Renders an architectural CAD dynamic metric scale bar in the bottom-left viewport corner

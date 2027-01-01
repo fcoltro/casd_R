@@ -277,6 +277,8 @@ pub struct ModalOp {
     pub kind: ModalKind,
     pub start_pos: Pos2,
     pub focus_num: bool,
+    /// The step of the history that is being changed.
+    pub feature: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -434,6 +436,15 @@ pub struct StudioApp {
     pub doc_rev: u64,
     pub live_preview: crate::live_preview::LivePreview,
     pub live: crate::live_command::LiveCommand,
+    /// The step of the history that the surface tool in `create_tool` is changing.
+    pub tool_feature: Option<u64>,
+    pub held_pie: Option<crate::pies::HeldPie>,
+    /// Middle, first, last, world origin or placed by hand.
+    pub pivot_mode: usize,
+    pub pivot_custom: Option<DVec3>,
+    pub pivot_picking: bool,
+    /// `Ctrl` switches snapping over while it is held.
+    pub snap_switched: bool,
     pub cached_uploads: Option<Arc<Vec<BodyUpload>>>,
     pub cam: Camera,
     pub last_vp: Mat4,
@@ -657,6 +668,12 @@ impl StudioApp {
             eng: EngineeringState::default(),
             live_preview: Default::default(),
             live: Default::default(),
+            tool_feature: None,
+            held_pie: None,
+            pivot_mode: 0,
+            pivot_custom: None,
+            pivot_picking: false,
+            snap_switched: false,
         }
     }
 
@@ -1234,6 +1251,7 @@ impl StudioApp {
     pub fn open_tool(&mut self, tool: CreateTool) {
         self.modal = None;
         self.create_tool = Some(tool);
+        self.tool_feature = None;
         self.insp_collapsed = false;
         if tool.picks_bodies() {
             self.set_select_mode(SelectMode::Body);
@@ -1327,6 +1345,7 @@ impl StudioApp {
                 },
                 start_pos: self.last_pointer,
                 focus_num: false,
+                feature: None,
             });
             return;
         }
@@ -1342,6 +1361,7 @@ impl StudioApp {
             kind: ModalKind::Move { ids, pivot, axis: ModalAxis::Free, vec: DVec3::ZERO, value: 0.0 },
             start_pos: self.last_pointer,
             focus_num: false,
+            feature: None,
         });
     }
 
@@ -1353,11 +1373,12 @@ impl StudioApp {
         self.create_tool = None;
         self.insp_collapsed = false;
         let ids = self.selected_ids.clone();
-        let pivot = self.compute_selection_pivot(&ids);
+        let pivot = self.pivot_point(&ids);
         self.modal = Some(ModalOp {
             kind: ModalKind::Rotate { ids, pivot, axis: ModalAxis::Z, deg: 0.0 },
             start_pos: self.last_pointer,
             focus_num: false,
+            feature: None,
         });
     }
 
@@ -1369,11 +1390,12 @@ impl StudioApp {
         self.create_tool = None;
         self.insp_collapsed = false;
         let ids = self.selected_ids.clone();
-        let pivot = self.compute_selection_pivot(&ids);
+        let pivot = self.pivot_point(&ids);
         self.modal = Some(ModalOp {
             kind: ModalKind::Scale { ids, pivot, axis: ModalAxis::Xyz, factor: 1.0 },
             start_pos: self.last_pointer,
             focus_num: false,
+            feature: None,
         });
     }
 
@@ -1397,6 +1419,7 @@ impl StudioApp {
             },
             start_pos: self.last_pointer,
             focus_num: false,
+            feature: None,
         });
     }
 
@@ -1426,6 +1449,7 @@ impl StudioApp {
             },
             start_pos: self.last_pointer,
             focus_num: false,
+            feature: None,
         });
     }
 
@@ -1444,6 +1468,7 @@ impl StudioApp {
             },
             start_pos: self.last_pointer,
             focus_num: false,
+            feature: None,
         });
     }
 
@@ -1477,6 +1502,7 @@ impl StudioApp {
             },
             start_pos: self.last_pointer,
             focus_num: false,
+            feature: None,
         });
     }
 
@@ -1487,6 +1513,7 @@ impl StudioApp {
             kind: ModalKind::ExtrudeCurve { body_id, depth: 2.0, draft_deg: 0.0 },
             start_pos: self.last_pointer,
             focus_num: false,
+            feature: None,
         });
     }
 
@@ -1497,6 +1524,7 @@ impl StudioApp {
             kind: ModalKind::Pipe { body_id, radius: 0.35 },
             start_pos: self.last_pointer,
             focus_num: false,
+            feature: None,
         });
     }
 
@@ -1507,6 +1535,7 @@ impl StudioApp {
             kind: ModalKind::OffsetCurve { body_id, distance: 0.40 },
             start_pos: self.last_pointer,
             focus_num: false,
+            feature: None,
         });
     }
 
@@ -1523,14 +1552,19 @@ impl StudioApp {
         let Some(m) = self.modal.take() else {
             return;
         };
-        let Some(json) = Self::modal_json(&m.kind) else {
+        let Some(json) = self.command_json(&m.kind) else {
             return;
         };
-        if !self.exec_cmd(&json, false) {
+        let done = match m.feature {
+            Some(id) => self.change_feature(id, &json),
+            None => self.exec_cmd(&json, false),
+        };
+        if !done {
             self.modal = Some(m);
             return;
         }
         match m.kind {
+            _ if m.feature.is_some() => {}
             ModalKind::Bevel { .. } => self.picked_edges = None,
             ModalKind::PushPull { .. } | ModalKind::Shell { .. } | ModalKind::Draft { .. } => self.picked_face = None,
             ModalKind::ExtrudeCurve { .. } | ModalKind::Pipe { .. } | ModalKind::OffsetCurve { .. } => {
@@ -3301,6 +3335,7 @@ impl StudioApp {
         // Prevent clicks, drags, or scroll wheels from leaking into the 3D scene behind modal overlays
         if self.palette_open
             || self.pie_open
+            || self.held_pie.is_some()
             || self.eng.shortcuts_open
             || self.eng.about_open
             || self.pending_close_tab.is_some()
@@ -3341,6 +3376,12 @@ impl StudioApp {
             return;
         }
 
+        if self.pivot_picking && resp.clicked_by(egui::PointerButton::Primary) {
+            if let Some(pos) = ptr_pos {
+                self.pick_pivot(rect, pos);
+            }
+            return;
+        }
         if self.live_command_pointer(ctx, rect, resp) {
             return;
         }
@@ -3914,7 +3955,11 @@ impl StudioApp {
                 || (resp.dragged_by(egui::PointerButton::Primary) && mods.alt)
             {
                 self.context_menu_pos = None;
-                self.cam.orbit(d.x, d.y);
+                if mods.alt && resp.dragged_by(egui::PointerButton::Middle) {
+                    self.cam.orbit_to_views(d.x, d.y);
+                } else {
+                    self.cam.orbit(d.x, d.y);
+                }
             }
         }
 
@@ -4227,7 +4272,8 @@ impl StudioApp {
     pub(crate) fn drive_modal_with_pointer(&mut self, pos: Pos2, fine: bool) {
         let basis = self.cam.basis();
         let dist = self.cam.dist;
-        let snap_cfg = self.snap.clone();
+        let mut snap_cfg = self.snap.clone();
+        snap_cfg.enabled ^= self.snap_switched;
         // Check 3D object snap when moving body(s) in Modal Move
         let move_exclude = match self.modal.as_ref().map(|m| &m.kind) {
             Some(ModalKind::Move { ids, .. }) if ids.len() == 1 => Some(ids[0]),
@@ -4614,11 +4660,16 @@ impl StudioApp {
         if self.palette_open || self.sketch.open || ctx.egui_wants_keyboard_input() {
             return;
         }
+        if self.held_pie_keys(ctx) {
+            return;
+        }
         let mods = ctx.input(|i| i.modifiers);
         for key in self.live_command_keys(ctx) {
             if self.modal.is_some() {
-                if key == egui::Key::Escape {
-                    self.cancel_modal(false);
+                match key {
+                    egui::Key::Escape => self.cancel_modal(false),
+                    egui::Key::Backtick | egui::Key::Z if self.hold_pie(key, mods) => return,
+                    _ => {}
                 }
                 continue;
             }
@@ -4716,146 +4767,153 @@ impl StudioApp {
                 continue;
             }
 
-            // Single-key CAD direct-modeling hotkeys
-            match key {
-                egui::Key::Escape => {
-                    self.handle_escape_cascade();
-                }
-                egui::Key::M => {
-                    self.create_tool = None;
-                    self.modal = None;
-                    self.box_select_mode = false;
-                    self.measure.toggle();
-                    self.set_toast(
-                        if self.measure.active {
-                            "3D Caliper Measure ON (M) — Click 2 points to measure · Esc exits"
-                        } else {
-                            "3D Caliper Measure OFF"
-                        },
-                        false,
-                    );
-                }
-                egui::Key::N => {
-                    self.snap.enabled = !self.snap.enabled;
-                    self.active_snap_pt = None;
-                    let u = self.eng.unit;
-                    self.set_toast(
-                        if self.snap.enabled {
-                            format!(
-                                "3D Object & Grid Snapping ON ({:.2} {} / {:.0}°)",
-                                self.snap.linear_step * u.factor(),
-                                u.suffix(),
-                                self.snap.angle_step_deg
-                            )
-                        } else {
-                            "3D Snapping OFF (Free precision)".into()
-                        },
-                        false,
-                    );
-                }
-                egui::Key::V => {
-                    self.measure.active = false;
-                    self.box_select_mode = !self.box_select_mode;
-                    self.set_toast(
-                        if self.box_select_mode {
-                            "Box Select Lock ON (V) — LMB Drag ignores gizmos (L→R Window / R→L Crossing)"
-                        } else {
-                            "Box Select Lock OFF (LMB Drag still box-selects off gizmos · MMB orbits)"
-                        },
-                        false,
-                    );
-                }
-                egui::Key::Num1 => self.set_select_mode(SelectMode::Cv),
-                egui::Key::Num2 => self.set_select_mode(SelectMode::Edge),
-                egui::Key::Num3 => self.set_select_mode(SelectMode::Face),
-                egui::Key::Num4 => self.set_select_mode(SelectMode::Body),
-                egui::Key::Num5 => self.set_select_mode(SelectMode::All),
-                egui::Key::Space => self.toggle_construction_plane(),
-                egui::Key::OpenBracket => self.ol_collapsed = !self.ol_collapsed,
-                egui::Key::CloseBracket => {
-                    if self.inspector_visible() {
-                        self.inspector_pinned = false;
-                        self.insp_collapsed = true;
-                    } else {
-                        self.inspector_pinned = true;
-                        self.insp_collapsed = false;
-                    }
-                }
-                egui::Key::F => {
-                    if mods.shift {
-                        self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
-                    } else {
-                        self.pie_open = false;
-                        self.open_popover = None;
-                        self.open_ribbon_group = None;
-                        self.context_menu_pos = None;
-                        self.palette_open = true;
-                        self.popover_opened_this_frame = true;
-                        self.palette_query.clear();
-                        self.palette_sel = 0;
-                    }
-                }
-                egui::Key::Home => {
-                    self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
-                }
-                egui::Key::G => self.start_modal_move(),
-                egui::Key::R => {
-                    if !self.selected_ids.is_empty() { self.start_modal_rotate(); }
-                    else { self.cam.frame_scene(&self.doc, &self.selected_ids); }
-                }
-                egui::Key::S if !self.selected_ids.is_empty() => self.start_modal_scale(),
-                egui::Key::B if self.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty()) => {
-                    self.start_modal_bevel();
-                }
-                egui::Key::E => {
-                    if self.picked_face.is_some() {
-                        self.start_modal_push_pull();
-                    } else if let Some(&cid) = self.selected_curve_ids().first() {
-                        self.start_modal_extrude_curve(cid);
-                    }
-                }
-                egui::Key::O => {
-                    if self.picked_face.is_some() {
-                        self.start_modal_shell();
-                    } else if let Some(&cid) = self.selected_curve_ids().first() {
-                        self.start_modal_offset_curve(cid);
-                    }
-                }
-                egui::Key::P => {
-                    if let Some(&cid) = self.selected_curve_ids().first() {
-                        self.start_modal_pipe(cid);
-                    } else {
-                        self.set_toast("Select a 3D Curve for Pipe (P)", true);
-                    }
-                }
-                egui::Key::L => {
-                    if self.selected_curve_ids().len() >= 2 {
-                        self.exec_cmd(&format!(r#"{{"op":"loft","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
-                    } else {
-                        self.open_tool(CreateTool::Loft);
-                    }
-                }
-                egui::Key::C if self.selected_ids.len() == 1 => self.open_tool(CreateTool::PlaneCut),
-                egui::Key::K => self.open_sketch_context(),
-                egui::Key::Q if self.selected_ids.len() == 2 => self.do_boolean("difference"),
-                egui::Key::H if !self.selected_ids.is_empty() => {
-                    self.exec_cmd(&format!(r#"{{"op":"hide_selected","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
-                }
-                egui::Key::Period => {
-                    if self.selected_ids.is_empty() {
-                        self.exec_cmd(r#"{"op":"show_all"}"#, false);
-                    } else {
-                        self.exec_cmd(&format!(r#"{{"op":"isolate","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
-                    }
-                }
-                egui::Key::Slash => self.cam.frame_scene_animated(&self.doc, &self.selected_ids),
-                egui::Key::T => self.shader_mode = if self.shader_mode == 6 { 0 } else { 6 },
-                egui::Key::W => self.show_wire = !self.show_wire,
-                egui::Key::X | egui::Key::Delete if !self.selected_ids.is_empty() => {
-                    self.exec_cmd(&format!(r#"{{"op":"delete","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
-                }
-                _ => {}
+            if self.hold_pie(key, mods) {
+                return;
             }
+            self.tap_key(self.standard_key(key, mods), mods);
+        }
+    }
+
+    /// Single-key CAD direct-modeling hotkeys
+    pub fn tap_key(&mut self, key: egui::Key, mods: egui::Modifiers) {
+        match key {
+            egui::Key::Escape => {
+                self.handle_escape_cascade();
+            }
+            egui::Key::M => {
+                self.create_tool = None;
+                self.modal = None;
+                self.box_select_mode = false;
+                self.measure.toggle();
+                self.set_toast(
+                    if self.measure.active {
+                        "3D Caliper Measure ON (M) — Click 2 points to measure · Esc exits"
+                    } else {
+                        "3D Caliper Measure OFF"
+                    },
+                    false,
+                );
+            }
+            egui::Key::N => {
+                self.snap.enabled = !self.snap.enabled;
+                self.active_snap_pt = None;
+                let u = self.eng.unit;
+                self.set_toast(
+                    if self.snap.enabled {
+                        format!(
+                            "3D Object & Grid Snapping ON ({:.2} {} / {:.0}°)",
+                            self.snap.linear_step * u.factor(),
+                            u.suffix(),
+                            self.snap.angle_step_deg
+                        )
+                    } else {
+                        "3D Snapping OFF (Free precision)".into()
+                    },
+                    false,
+                );
+            }
+            egui::Key::V => {
+                self.measure.active = false;
+                self.box_select_mode = !self.box_select_mode;
+                self.set_toast(
+                    if self.box_select_mode {
+                        "Box Select Lock ON (V) — LMB Drag ignores gizmos (L→R Window / R→L Crossing)"
+                    } else {
+                        "Box Select Lock OFF (LMB Drag still box-selects off gizmos · MMB orbits)"
+                    },
+                    false,
+                );
+            }
+            egui::Key::Num1 => self.set_select_mode(SelectMode::Cv),
+            egui::Key::Num2 => self.set_select_mode(SelectMode::Edge),
+            egui::Key::Num3 => self.set_select_mode(SelectMode::Face),
+            egui::Key::Num4 => self.set_select_mode(SelectMode::Body),
+            egui::Key::Num5 => self.set_select_mode(SelectMode::All),
+            egui::Key::Space => self.toggle_construction_plane(),
+            egui::Key::OpenBracket => self.ol_collapsed = !self.ol_collapsed,
+            egui::Key::CloseBracket => {
+                if self.inspector_visible() {
+                    self.inspector_pinned = false;
+                    self.insp_collapsed = true;
+                } else {
+                    self.inspector_pinned = true;
+                    self.insp_collapsed = false;
+                }
+            }
+            egui::Key::F => {
+                if mods.shift {
+                    self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
+                } else {
+                    self.pie_open = false;
+                    self.open_popover = None;
+                    self.open_ribbon_group = None;
+                    self.context_menu_pos = None;
+                    self.palette_open = true;
+                    self.popover_opened_this_frame = true;
+                    self.palette_query.clear();
+                    self.palette_sel = 0;
+                }
+            }
+            egui::Key::Home => {
+                self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
+            }
+            egui::Key::G => self.start_modal_move(),
+            egui::Key::R => {
+                if !self.selected_ids.is_empty() { self.start_modal_rotate(); }
+                else { self.cam.frame_scene(&self.doc, &self.selected_ids); }
+            }
+            egui::Key::S if !self.selected_ids.is_empty() => self.start_modal_scale(),
+            egui::Key::B if self.picked_edges.as_ref().is_some_and(|p| !p.edge_indices.is_empty()) => {
+                self.start_modal_bevel();
+            }
+            egui::Key::E => {
+                if self.picked_face.is_some() {
+                    self.start_modal_push_pull();
+                } else if let Some(&cid) = self.selected_curve_ids().first() {
+                    self.start_modal_extrude_curve(cid);
+                }
+            }
+            egui::Key::O => {
+                if self.picked_face.is_some() {
+                    self.start_modal_shell();
+                } else if let Some(&cid) = self.selected_curve_ids().first() {
+                    self.start_modal_offset_curve(cid);
+                }
+            }
+            egui::Key::P => {
+                if let Some(&cid) = self.selected_curve_ids().first() {
+                    self.start_modal_pipe(cid);
+                } else {
+                    self.set_toast("Select a 3D Curve for Pipe (P)", true);
+                }
+            }
+            egui::Key::L => {
+                if self.selected_curve_ids().len() >= 2 {
+                    self.exec_cmd(&format!(r#"{{"op":"loft","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                } else {
+                    self.open_tool(CreateTool::Loft);
+                }
+            }
+            egui::Key::C if self.selected_ids.len() == 1 => self.open_tool(CreateTool::PlaneCut),
+            egui::Key::K => self.open_sketch_context(),
+            egui::Key::Q if self.selected_ids.len() == 2 => self.do_boolean("difference"),
+            egui::Key::H if !self.selected_ids.is_empty() => {
+                self.exec_cmd(&format!(r#"{{"op":"hide_selected","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+            }
+            egui::Key::Period => {
+                if self.selected_ids.is_empty() {
+                    self.exec_cmd(r#"{"op":"show_all"}"#, false);
+                } else {
+                    self.exec_cmd(&format!(r#"{{"op":"isolate","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+                }
+            }
+            egui::Key::Slash => self.cam.frame_scene_animated(&self.doc, &self.selected_ids),
+            egui::Key::T => self.shader_mode = if self.shader_mode == 6 { 0 } else { 6 },
+            egui::Key::W => self.show_wire = !self.show_wire,
+            egui::Key::X | egui::Key::Delete if !self.selected_ids.is_empty() => {
+                self.exec_cmd(&format!(r#"{{"op":"delete","ids":{}}}"#, Self::ids_json(&self.selected_ids)), false);
+            }
+            _ => {}
         }
     }
 
@@ -5376,6 +5434,7 @@ impl eframe::App for StudioApp {
             self.show_viewport_context_menu(&ctx);
             self.show_command_palette(&ctx);
             self.show_pie_menu(&ctx);
+            self.show_held_pie(&ctx);
             self.show_engineering_windows(&ctx);
         }
         self.handle_file_drops(&ctx);

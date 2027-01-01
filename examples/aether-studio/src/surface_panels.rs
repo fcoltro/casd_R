@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, Key, RichText};
 use kernel_class_a::Continuity;
 
 use crate::app::{CreateTool, StudioApp};
-use crate::document::BodyKind;
+use crate::document::{BodyKind, json_bool, json_f64, json_str};
 use crate::live_command::{Kind, Param, Spec};
 use crate::surface_evaluate::{Measurement, evaluate};
 use crate::theme::{
@@ -230,6 +230,54 @@ impl SurfaceToolParams {
             (CreateTool::FillSurface, "patches") => self.patches = on,
             (CreateTool::FillSurface, "loop") => self.fill_loop = at.max(1) - 1,
             (CreateTool::FillSurface, "tolerance") => self.tolerance = v,
+            _ => {}
+        }
+    }
+
+    /// Takes over the values of a command made by [`Self::json`].
+    pub fn read(&mut self, tool: CreateTool, json: &str) {
+        let num = |key: &str, now: f64| json_f64(json, key, now);
+        let on = |key: &str, now: bool| json_bool(json, key, now);
+        let name = |key: &str, values: &[&'static str], now: &'static str| {
+            let v = json_str(json, key, now);
+            values.iter().find(|x| **x == v).copied().unwrap_or(now)
+        };
+        match tool {
+            CreateTool::SurfaceFillet => {
+                self.section = name("section", &SECTIONS, self.section);
+                self.r_start = num("r_start", self.r_start);
+                self.r_end = num("r_end", self.r_start);
+                self.variable = (self.r_end - self.r_start).abs() > 1e-9;
+                self.form = num("form", self.form);
+                self.side = num("side", 0.0) as usize;
+                self.trim = on("trim", self.trim);
+            }
+            CreateTool::FreeformBlend => {
+                self.cont_a = name("cont_a", LEVELS, self.cont_a);
+                self.cont_b = name("cont_b", LEVELS, self.cont_b);
+                self.edge_a = name("edge_a", &EDGES, self.edge_a);
+                self.edge_b = name("edge_b", &EDGES, self.edge_b);
+                self.shape = num("shape", self.shape);
+                self.crown = num("crown", self.crown);
+                self.flip = on("flip", self.flip);
+            }
+            CreateTool::TubeOffset => {
+                self.tube_r = num("radius", self.tube_r);
+                self.tube_trim = on("trim", self.tube_trim);
+                self.keep_tube = on("keep_tube", self.keep_tube);
+            }
+            CreateTool::CornerBlend => {
+                self.corner_cont = name("continuity", LEVELS, self.corner_cont);
+                self.setback = num("setback", self.setback);
+            }
+            CreateTool::FillSurface => {
+                self.fill_cont = name("continuity", LEVELS, self.fill_cont);
+                self.bubble = num("bubble", self.bubble);
+                self.tension = num("tension", self.tension);
+                self.tolerance = num("tolerance", self.tolerance);
+                self.fill_loop = num("loop", 0.0) as usize;
+                self.patches = on("patches", self.patches);
+            }
             _ => {}
         }
     }

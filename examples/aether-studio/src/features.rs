@@ -680,12 +680,12 @@ impl FeatureRecipe {
                 dy: json_f64(json, "dy", 0.0),
                 dz: json_f64(json, "dz", 0.0),
             },
-            "rotate" => Self::Rotate {
+            "rotate" if json_find_val(json, "px").is_none() => Self::Rotate {
                 ids: target_ids_from_json(json),
                 axis: json_str(json, "axis", "z"),
                 deg: json_f64(json, "deg", 90.0).clamp(-360.0, 360.0),
             },
-            "scale" => Self::Scale {
+            "scale" if json_find_val(json, "px").is_none() => Self::Scale {
                 ids: target_ids_from_json(json),
                 sx: json_f64(json, "sx", 1.0).clamp(0.05, 20.0),
                 sy: json_f64(json, "sy", 1.0).clamp(0.05, 20.0),

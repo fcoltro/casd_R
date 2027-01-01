@@ -11,6 +11,7 @@ mod live_preview;
 mod measure;
 mod menubar;
 mod panels;
+mod pies;
 mod project_io;
 mod ribbon;
 mod sketch_import;
