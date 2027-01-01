@@ -543,10 +543,6 @@ pub enum GizmoKind {
     EdgeBevel { edge_indices: Vec<usize> },
     /// Direct 3D Curve Extrude normal drag arrow (pull to extrude curve into solid/sheet).
     ExtrudeCurve,
-    /// Interactive Hole Wizard depth drag arrow pointing inward along drill direction.
-    HoleDepth,
-    /// Interactive Hole Wizard radial bore diameter drag handle.
-    HoleDiameter,
     /// Interactive draggable 3D Section Cutaway Plane frame & directional slider arrow.
     SectionPlane {
         axis: i32,
@@ -661,8 +657,6 @@ pub fn pick_gizmo(handles: &[GizmoHandle], vp: &Mat4, rect: Rect, pos: Pos2) -> 
             | GizmoKind::PushPullFace
             | GizmoKind::EdgeBevel { .. }
             | GizmoKind::ExtrudeCurve
-            | GizmoKind::HoleDepth
-            | GizmoKind::HoleDiameter
             | GizmoKind::SectionPlane { .. } => {
                 if let (Some((pa, _)), Some((pb, _))) = (
                     project_to_screen(h.origin, vp, rect),
