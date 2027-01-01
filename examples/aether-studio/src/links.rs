@@ -732,4 +732,21 @@ mod tests {
         run(&mut again.doc, &shift(&[a], [0.0, 0.1, 0.1]));
         same_bodies(&again.doc, &want);
     }
+
+    #[test]
+    fn a_later_change_keeps_what_followed_before() {
+        let (mut doc, [a, b, c]) = walls();
+        let (first, second) = (fillet(a, c, ""), fillet(a, b, ""));
+        run(&mut doc, &first);
+        run(&mut doc, &second);
+        // The first fillet does not reach across any more, and the floor is whole again there.
+        let changes = [
+            format!(r#"{{"op":"scale","ids":[{c}],"sx":1.05,"sy":1,"sz":1,"px":0,"py":0,"pz":0}}"#),
+            shift(&[b], [0.05, 0.0, 0.0]),
+        ];
+        for json in &changes {
+            run(&mut doc, json);
+        }
+        same_bodies(&doc, &expected(&changes, &[first, second]));
+    }
 }

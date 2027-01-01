@@ -1246,6 +1246,9 @@ impl StudioDoc {
         // has changed something for it.
         let mut before = crate::links::Before::new();
         let mut outdated: Option<(usize, usize)> = None;
+        // The bodies kept for later steps do not have what followed since, so that running again
+        // always starts at the first one that ever had to.
+        let mut first = usize::MAX;
         for idx in 0..total {
             if idx >= active_limit {
                 self.features[idx].status = FeatureStatus::RolledBack;
@@ -1268,7 +1271,8 @@ impl StudioDoc {
             if matches!(self.features[idx].status, FeatureStatus::Ok)
                 && let Some(from) = self.outdated_by(idx, formulas)
             {
-                outdated = Some(outdated.map_or((from, idx), |(f, since)| (f.min(from), since)));
+                first = first.min(from);
+                outdated = Some((first, outdated.map_or(idx, |(_, since)| since)));
             }
         }
         if let Some(change) = outdated {

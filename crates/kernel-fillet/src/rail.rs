@@ -929,6 +929,9 @@ pub(crate) fn fit_blend(
 /// Longest run of parameters in `[0, 1]` where `ok` holds, with its ends located by bisection, or
 /// `None` if it holds nowhere. A closed rail comes back whole or, when interrupted, as the longest
 /// piece that does not cross the start.
+///
+/// The ends found by bisection are drawn in a little: right at the limit, rounding alone decides
+/// whether `ok` holds when the same place is worked out again.
 pub(crate) fn valid_range(ok: &dyn Fn(f64) -> bool) -> Option<(f64, f64)> {
     const N: usize = 64;
     let at = |i: usize| i as f64 / N as f64;
@@ -961,6 +964,8 @@ pub(crate) fn valid_range(ok: &dyn Fn(f64) -> bool) -> Option<(f64, f64)> {
     };
     let lo = if a == 0 { 0.0 } else { edge(at(a), at(a - 1)) };
     let hi = if b == N { 1.0 } else { edge(at(b), at(b + 1)) };
+    let inset = 1e-10 * (hi - lo);
+    let (lo, hi) = (if a == 0 { lo } else { lo + inset }, if b == N { hi } else { hi - inset });
     (hi > lo).then_some((lo, hi))
 }
 
@@ -1065,7 +1070,9 @@ mod tests {
     fn valid_range_finds_the_ends_of_the_longest_run() {
         let ok = |t: f64| (0.1..0.2).contains(&t) || (0.43..0.9).contains(&t);
         let (a, b) = valid_range(&ok).unwrap();
-        assert!((a - 0.43).abs() < 1e-12 && (b - 0.9).abs() < 1e-12);
+        assert!((a - 0.43).abs() < 1e-9 && (b - 0.9).abs() < 1e-9);
+        // Off the limit by more than rounding, so that the ends hold when worked out again.
+        assert!(a - 0.43 > 1e-12 && 0.9 - b > 1e-12);
         assert_eq!(valid_range(&|_| true), Some((0.0, 1.0)));
         assert_eq!(valid_range(&|_| false), None);
     }
