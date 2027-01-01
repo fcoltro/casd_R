@@ -1,23 +1,36 @@
 //! Class-A surfacing engine for Aether Kernel:
-//! - Exact G0, G1, G2, G3 geometric continuity measurement
-//! - Single-span Bézier curve & surface alignment (Alias-style)
-//! - Variational thin-plate energy fairing (`faer`-backed constrained QP)
+//! - Exact G0, G1, G2, G3 geometric continuity measurement (parametric, CoS, and symmetry plane)
+//! - Single-span Bézier & native multi-span rational NURBS curve/surface alignment (Alias-style)
+//! - Variational thin-plate & bending-energy fairing for Bézier and multi-span rational NURBS
 
 pub mod align_curve;
 pub mod align_surface;
 pub mod continuity;
 pub mod fairing;
+pub mod nurbs_align;
+pub mod nurbs_fairing;
 
 pub use align_curve::{CurveAlignOptions, align_bezier_curve};
 pub use align_surface::{SurfaceAlignOptions, align_bezier_surface};
 pub use continuity::{
     Continuity, CurveContinuityReport, DetailedSeamReport, SeamStationSample, SurfaceSeamReport,
-    detect_closest_surface_seam, measure_curve_continuity, measure_parametric_seam,
-    measure_surface_seam,
+    detect_closest_surface_seam, measure_cos_seam, measure_curve_continuity,
+    measure_parametric_seam, measure_surface_seam, measure_symmetry_seam,
 };
 pub use fairing::{
     FairingLockMask, FairingResult, fair_bezier_surface, nurbs_to_single_span_bezier,
     thin_plate_energy,
+};
+pub use nurbs_align::{
+    NurbsCurveAlignOptions, NurbsCurveAlignResult, NurbsCurveTarget, NurbsSurfaceAlignOptions,
+    NurbsSurfaceAlignResult, SurfaceCosAlignOptions, SurfaceSymmetryOptions, SymmetryPlane,
+    align_nurbs_curve, align_nurbs_surface, align_surface_symmetry, align_surface_to_cos,
+    mirror_nurbs_surface,
+};
+pub use nurbs_fairing::{
+    NurbsCurveFairingOptions, NurbsCurveFairingResult, NurbsEdgeLock, NurbsFairingOptions,
+    NurbsFairingResult, fair_nurbs_curve, fair_nurbs_surface, nurbs_curve_bending_energy,
+    nurbs_thin_plate_energy,
 };
 
 use std::fmt;

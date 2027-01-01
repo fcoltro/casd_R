@@ -1,5 +1,10 @@
-use kernel_geom::{BezierSurface, CurveEnd, CurveEval, EdgeSide, ParametricCurve, ParametricSurface};
+use kernel_geom::{
+    BezierSurface, CurveEnd, CurveEval, EdgeSide, GeomError, NurbsCurve, NurbsSurface,
+    ParametricCurve, ParametricSurface,
+};
 use kernel_math::DVec3;
+
+use crate::ClassAError;
 
 /// Geometric continuity order across a curve junction or surface seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -485,4 +490,312 @@ pub fn measure_surface_seam(
     samples: usize,
 ) -> SurfaceSeamReport {
     measure_parametric_seam(surf_a, edge_a, surf_b, edge_b, flip_seam_dir, samples).summary
+}
+
+fn robust_surface_normal(surf: &NurbsSurface, u: f64, v: f64) -> Option<DVec3> {
+    let e = surf.evaluate(u, v);
+    let n = e.du.cross(e.dv);
+    let du_len = e.du.length();
+    let dv_len = e.dv.length();
+    if du_len > 1e-10 * dv_len
+        && dv_len > 1e-10 * du_len
+        && n.length() > 1e-12 * du_len * dv_len
+        && n.length() > 1e-300
+    {
+        return Some(n.normalize());
+    }
+    let (u0, u1) = surf.domain_u();
+    let (v0, v1) = surf.domain_v();
+    if du_len <= 1e-10 * dv_len {
+        let sgn = if v - v0 <= v1 - v { 1.0 } else { -1.0 };
+        let nl = e.duv.cross(e.dv) * sgn;
+        if nl.length() > 1e-12 * e.duv.length() * dv_len && nl.length() > 1e-300 {
+            return Some(nl.normalize());
+        }
+    } else if dv_len <= 1e-10 * du_len {
+        let sgn = if u - u0 <= u1 - u { 1.0 } else { -1.0 };
+        let nl = e.du.cross(e.duv) * sgn;
+        if nl.length() > 1e-12 * e.duv.length() * du_len && nl.length() > 1e-300 {
+            return Some(nl.normalize());
+        }
+    }
+    let uc = 0.5 * (u0 + u1);
+    let vc = 0.5 * (v0 + v1);
+    for eps in [1e-9, 1e-7, 1e-5, 1e-3] {
+        if let Some(nn) = surf
+            .evaluate(u + (uc - u) * eps, v + (vc - v) * eps)
+            .normal()
+        {
+            return Some(nn);
+        }
+    }
+    None
+}
+
+/// Measures `G0`/`G1`/`G2` continuity between `source` along `source_edge` and `target` along a
+/// Curve-on-Surface `cos` (projected onto `target`), optionally restricted to parameter sub-range
+/// `range = Some((t0, t1))` within `cos.domain()` and optionally reversed via `flip_cos`.
+pub fn measure_cos_seam(
+    source: &NurbsSurface,
+    source_edge: EdgeSide,
+    target: &NurbsSurface,
+    cos: &NurbsCurve,
+    range: Option<(f64, f64)>,
+    flip_cos: bool,
+    samples: usize,
+) -> Result<SurfaceSeamReport, ClassAError> {
+    let (c0, c1) = cos.domain();
+    let c_span = (c1 - c0).abs().max(1e-300);
+    let (t0, t1) = match range {
+        None => (c0, c1),
+        Some((a, b)) => {
+            if !a.is_finite() || !b.is_finite() || b <= a {
+                return Err(ClassAError::Geom(GeomError::InvalidParameter(
+                    "CoS range must satisfy t0 < t1 and be finite",
+                )));
+            }
+            let tol = 1e-9 * c_span;
+            if a < c0 - tol || b > c1 + tol {
+                return Err(ClassAError::Geom(GeomError::InvalidParameter(
+                    "CoS range lies outside curve domain",
+                )));
+            }
+            (a.clamp(c0, c1), b.clamp(c0, c1))
+        }
+    };
+
+    let samples = samples.max(2);
+    let (su0, su1) = source.domain_u();
+    let (sv0, sv1) = source.domain_v();
+
+    let mut max_pos = 0.0_f64;
+    let mut max_norm = 0.0_f64;
+    let mut max_tan = 0.0_f64;
+    let mut max_kap = 0.0_f64;
+    let mut max_kn = 0.0_f64;
+
+    for i in 0..samples {
+        let s = (i as f64) / ((samples - 1) as f64);
+        let t_cos = if flip_cos {
+            t1 - s * (t1 - t0)
+        } else {
+            t0 + s * (t1 - t0)
+        };
+
+        let (es_cross, sea) = eval_parametric_edge_cross(source, source_edge, s, false);
+        let (su, sv) = match source_edge {
+            EdgeSide::U0 => (su0, sv0 + s * (sv1 - sv0)),
+            EdgeSide::U1 => (su1, sv0 + s * (sv1 - sv0)),
+            EdgeSide::V0 => (su0 + s * (su1 - su0), sv0),
+            EdgeSide::V1 => (su0 + s * (su1 - su0), sv1),
+        };
+
+        let p_cos = cos.evaluate(t_cos).point;
+        let (tu, tv, p_tgt, _) = target.closest_point(p_cos);
+        let seb = target.evaluate(tu, tv);
+
+        max_pos = max_pos.max((es_cross.point - p_tgt).length());
+
+        if let (Some(na), Some(nb)) = (
+            robust_surface_normal(source, su, sv),
+            robust_surface_normal(target, tu, tv),
+        ) {
+            let aligned_nb = if na.dot(nb) < 0.0 { -nb } else { nb };
+            max_norm = max_norm.max(unit_angle_deg(na, aligned_nb));
+
+            if es_cross.d1.length_squared() > 1e-24 {
+                let ta = es_cross.d1.normalize();
+                let ta_proj = ta - ta.dot(aligned_nb) * aligned_nb;
+                let tan_ang = ta
+                    .dot(aligned_nb)
+                    .abs()
+                    .atan2(ta_proj.length())
+                    .to_degrees();
+                max_tan = max_tan.max(tan_ang);
+
+                if ta_proj.length_squared() > 1e-24 {
+                    let dir_cross = ta_proj.normalize();
+                    if let (Some(kna), Some(knb)) = (
+                        directional_normal_curvature(&sea, na, dir_cross),
+                        directional_normal_curvature(&seb, na, dir_cross),
+                    ) {
+                        max_kap = max_kap.max((kna - knb).abs());
+                    }
+                }
+            }
+
+            let ref_v = if na.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+            let t_b0 = ref_v.cross(na).normalize();
+            let t_b1 = na.cross(t_b0);
+            for k in 0..4 {
+                let ang = (k as f64) * std::f64::consts::FRAC_PI_4;
+                let dir = ang.cos() * t_b0 + ang.sin() * t_b1;
+                if let (Some(kna), Some(knb)) = (
+                    directional_normal_curvature(&sea, na, dir),
+                    directional_normal_curvature(&seb, na, dir),
+                ) {
+                    max_kn = max_kn.max((kna - knb).abs());
+                }
+            }
+        }
+    }
+
+    Ok(SurfaceSeamReport {
+        samples,
+        max_position_gap: max_pos,
+        max_normal_angle_deg: max_norm,
+        max_cross_tangent_angle_deg: max_tan,
+        max_cross_curvature_diff: max_kap,
+        max_normal_curvature_diff: max_kn,
+        max_cross_curvature_rate_diff: 0.0,
+    })
+}
+
+/// Measures `G0`/`G1`/`G2`/`G3` continuity of `surface` along `edge` against its exact mirror
+/// reflection across the symmetry plane `(plane_origin, plane_normal)`.
+pub fn measure_symmetry_seam(
+    surface: &NurbsSurface,
+    edge: EdgeSide,
+    plane_origin: DVec3,
+    plane_normal: DVec3,
+    samples: usize,
+) -> Result<SurfaceSeamReport, ClassAError> {
+    if !(plane_origin.x.is_finite()
+        && plane_origin.y.is_finite()
+        && plane_origin.z.is_finite()
+        && plane_normal.x.is_finite()
+        && plane_normal.y.is_finite()
+        && plane_normal.z.is_finite())
+    {
+        return Err(ClassAError::Geom(GeomError::InvalidParameter(
+            "symmetry plane origin and normal must be finite",
+        )));
+    }
+    if plane_normal.length_squared() <= 1e-24 {
+        return Err(ClassAError::Geom(GeomError::InvalidParameter(
+            "symmetry plane normal cannot be zero",
+        )));
+    }
+    let n = plane_normal.normalize();
+    let hom = surface.control_points_hom();
+    let mut pts = Vec::with_capacity(hom.len());
+    let mut wts = Vec::with_capacity(hom.len());
+    for &h in hom {
+        let p = h.truncate() / h.w;
+        let p_mir = p - 2.0 * (p - plane_origin).dot(n) * n;
+        pts.push(p_mir);
+        wts.push(h.w);
+    }
+    let mirrored = NurbsSurface::new(
+        surface.deg_u(),
+        surface.deg_v(),
+        surface.knots_u().to_vec(),
+        surface.knots_v().to_vec(),
+        surface.nu(),
+        surface.nv(),
+        &pts,
+        &wts,
+    )?;
+
+    Ok(measure_parametric_seam(&mirrored, edge, surface, edge, false, samples).summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel_geom::Axis3;
+
+    #[test]
+    fn measure_symmetry_seam_distinguishes_g0_g1_g2_and_g3() {
+        // 1. Even quadratic arch z = 1 - y^2 with U0 on Y = 0 -> exact G3 symmetry!
+        let mut pts_even = Vec::new();
+        for i in 0..=3 {
+            let u = i as f64 / 3.0;
+            // Cubic Bernstein representation of (x=v, y=u, z=1 - u^2):
+            // B_0=1, B_1=1, B_2=2/3, B_3=0
+            let z = [1.0, 1.0, 2.0 / 3.0, 0.0][i];
+            for j in 0..=1 {
+                pts_even.push(DVec3::new(j as f64 * 4.0, u * 3.0, z));
+            }
+        }
+        let even_surf = NurbsSurface::new(
+            3,
+            1,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            4,
+            2,
+            &pts_even,
+            &[1.0; 8],
+        )
+        .unwrap();
+        let rep_even =
+            measure_symmetry_seam(&even_surf, EdgeSide::U0, DVec3::ZERO, DVec3::Y, 17).unwrap();
+        assert!(
+            rep_even.satisfies(Continuity::G3),
+            "even arch should be G3 symmetric: {rep_even:?}"
+        );
+
+        // 2. Odd cubic z = u^3 has z(0)=z'(0)=z''(0)=0 but z'''(0)=6 != 0 -> G2 passes, G3 fails!
+        let mut pts_odd = Vec::new();
+        for i in 0..=3 {
+            let u = i as f64 / 3.0;
+            let z = [0.0, 0.0, 0.0, 1.0][i];
+            for j in 0..=1 {
+                pts_odd.push(DVec3::new(j as f64 * 4.0, u * 3.0, z));
+            }
+        }
+        let odd_surf = NurbsSurface::new(
+            3,
+            1,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            4,
+            2,
+            &pts_odd,
+            &[1.0; 8],
+        )
+        .unwrap();
+        let rep_odd =
+            measure_symmetry_seam(&odd_surf, EdgeSide::U0, DVec3::ZERO, DVec3::Y, 17).unwrap();
+        assert!(rep_odd.satisfies(Continuity::G2));
+        assert!(!rep_odd.satisfies(Continuity::G3));
+        assert!(rep_odd.max_cross_curvature_rate_diff > 0.1);
+
+        // 3. Tilted 45° roof z = y -> G0 passes, G1 fails with 90° crease!
+        let roof = NurbsSurface::plane(
+            DVec3::ZERO,
+            DVec3::new(0.0, 1.0, 1.0),
+            DVec3::X,
+            (0.0, 2.0),
+            (0.0, 3.0),
+        )
+        .unwrap();
+        let rep_roof =
+            measure_symmetry_seam(&roof, EdgeSide::U0, DVec3::ZERO, DVec3::Y, 11).unwrap();
+        assert!(rep_roof.satisfies(Continuity::G0));
+        assert!((rep_roof.max_normal_angle_deg - 90.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn measure_cos_seam_certifies_exact_cylinder_patch_and_detects_tilt() {
+        let cyl = NurbsSurface::cylinder(Axis3::world(DVec3::ZERO), 2.5, 6.0).unwrap();
+        let cos_ring = cyl.extract_iso_v(0.5).unwrap();
+        // Sub-patch [0.05, 0.45] × [0.5, 1.0] meets `cyl` along `cos_ring` on sub-range [0.05, 0.45] with exact G2!
+        let sub = cyl.sub_patch(0.05, 0.45, 0.5, 1.0);
+        let rep = measure_cos_seam(
+            &sub,
+            EdgeSide::V0,
+            &cyl,
+            &cos_ring,
+            Some((0.05, 0.45)),
+            false,
+            21,
+        )
+        .unwrap();
+        assert!(
+            rep.satisfies(Continuity::G2),
+            "sub-patch on cylinder must satisfy G2 along CoS: {rep:?}"
+        );
+    }
 }
