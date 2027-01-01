@@ -14,8 +14,8 @@ pub use align_curve::{CurveAlignOptions, align_bezier_curve};
 pub use align_surface::{SurfaceAlignOptions, align_bezier_surface};
 pub use continuity::{
     Continuity, CurveContinuityReport, DetailedSeamReport, SeamStationSample, SurfaceSeamReport,
-    detect_closest_surface_seam, measure_cos_seam, measure_curve_continuity,
-    measure_parametric_seam, measure_surface_seam, measure_symmetry_seam,
+    detect_closest_surface_seam, directional_normal_curvature, measure_cos_seam,
+    measure_curve_continuity, measure_parametric_seam, measure_surface_seam, measure_symmetry_seam,
 };
 pub use fairing::{
     FairingLockMask, FairingResult, fair_bezier_surface, nurbs_to_single_span_bezier,

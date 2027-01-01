@@ -200,7 +200,11 @@ impl SurfaceSeamReport {
 
 /// Evaluates normal curvature `κ_n(dir)` of a surface along unit tangent vector `dir`
 /// using the exact First & Second Fundamental Forms (relative to unit normal `n_ref`).
-fn directional_normal_curvature(e: &kernel_geom::SurfaceEval, n_ref: DVec3, dir: DVec3) -> Option<f64> {
+pub fn directional_normal_curvature(
+    e: &kernel_geom::SurfaceEval,
+    n_ref: DVec3,
+    dir: DVec3,
+) -> Option<f64> {
     let e1 = e.du.dot(e.du);
     let f1 = e.du.dot(e.dv);
     let g1 = e.dv.dot(e.dv);
