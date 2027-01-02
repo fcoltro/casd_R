@@ -51,7 +51,9 @@ pub use surfaces::square::{
     BoundaryContinuity, CrossBoundarySource, SquareEdgeConstraint, SquareSurfaceResult,
     square_surface,
 };
-pub use surfaces::sweep::{BishopFrame, compute_bishop_frames, sweep_one_rail, sweep_two_rails};
+pub use surfaces::sweep::{
+    SweepOptions, SweepSeat, SweepTurn, Swept, frames_along, sweep_one_rail, sweep_two_rails,
+};
 pub use surfaces::trim_convert::{TrimConvertResult, trim_convert_four_sided};
 pub use surfaces::trimmed::{TrimLoop2D, TrimmedNurbsSurface};
 pub use traits::{

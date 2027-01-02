@@ -1,8 +1,8 @@
 //! Surfaces from curves, and joining surfaces.
 
 use kernel_geom::{
-    GeomError, NurbsCurve, ParametricCurve, ParametricSurface, TrimmedNurbsSurface, coons_patch,
-    network_surface, revolve_faces, sweep_two_rails,
+    GeomError, NurbsCurve, ParametricCurve, ParametricSurface, SweepTurn, coons_patch,
+    network_surface, revolve_faces,
 };
 use kernel_math::DVec3;
 
@@ -196,27 +196,49 @@ impl StudioDoc {
 
     pub(crate) fn run_sweep(&mut self, json: &str) -> Result<String, String> {
         let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
-        let faces = match curves.as_slice() {
-            [rail, profile] => from_curves::sweep(rail, profile),
-            [a, b, profile, ..] => {
-                let along = from_curves::steps_along(a).max(from_curves::steps_along(b));
-                sweep_two_rails(a, b, profile, from_curves::steps_along(profile), along)
-                    .map(|s| vec![TrimmedNurbsSurface::untrimmed(s)])
-                    .map_err(|e| e.to_string())
+        let tolerance = json_f64(json, "tolerance", 1e-3).clamp(1e-7, 1.0);
+        let swept = match curves.as_slice() {
+            [rail, profile] => {
+                // Commands from before there was a choice put the profile on the path.
+                let drawn = match json_str(json, "seat", "path").as_str() {
+                    "auto" => None,
+                    "drawn" => Some(true),
+                    _ => Some(false),
+                };
+                let turn = match json_str(json, "turn", "follow").as_str() {
+                    "upright" => SweepTurn::Upright(DVec3::Z),
+                    "parallel" => SweepTurn::Parallel,
+                    _ => SweepTurn::Follow,
+                };
+                let wishes = from_curves::SweepWishes {
+                    drawn,
+                    turn,
+                    twist: json_f64(json, "twist", 0.0).to_radians(),
+                    end_size: json_f64(json, "end_size", 1.0).clamp(0.001, 1e3),
+                    tolerance,
+                    ends: json_bool(json, "solid", false),
+                };
+                from_curves::sweep(rail, profile, &wishes)
             }
+            [a, b, profile, ..] => from_curves::sweep_between([a, b], profile, tolerance),
             _ => {
                 return Err(
                     "Select a path and a profile, or two rails and then the profile".into(),
                 );
             }
         };
-        let faces = faces.map_err(|e| format!("Sweep failed: {e}"))?;
+        let (faces, off) = swept.map_err(|e| format!("No sweep: {e}"))?;
+        let note = if off > tolerance {
+            format!(" · WARNING: off by {off:.4}, as the path bends too sharply")
+        } else {
+            String::new()
+        };
         self.push_undo();
         let id = self.add_body(
             format!("Sweep #{}", self.next_id),
             BodyKind::Surfaces { faces },
         );
-        Ok(format!("Created Sweep #{id}"))
+        Ok(format!("Created Sweep #{id}{note}"))
     }
 
     pub(crate) fn run_network_surface(&mut self, json: &str) -> Result<String, String> {
@@ -275,11 +297,8 @@ impl StudioDoc {
             ));
         }
         let [a, b, c, d] = [&ring[0], &ring[2].reverse(), &ring[3].reverse(), &ring[1]];
-        let surface = {
-            let steps = |p, q| from_curves::steps_along(p).max(from_curves::steps_along(q));
-            coons_patch(a, b, c, d, steps(a, b), steps(c, d))
-        }
-        .map_err(|e| format!("Patch failed: {e}"))?;
+        let surface =
+            coons_patch(a, b, c, d, 1e-6 * size).map_err(|e| format!("Patch failed: {e}"))?;
         self.push_undo();
         let id = self.add_body(
             format!("Patch #{}", self.next_id),

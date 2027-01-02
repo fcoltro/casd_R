@@ -5,53 +5,67 @@ use kernel_math::DVec3;
 use crate::curves::nurbs::NurbsCurve;
 use crate::fitting::interpolate_surface_grid;
 use crate::numeric::linspace;
+use crate::surfaces::loft::made_compatible;
 use crate::surfaces::nurbs::NurbsSurface;
+use crate::surfaces::sweep::without_weights;
 use crate::traits::{GeomError, ParametricCurve, ParametricSurface};
 
-/// Exact **Bilinear Coons Patch** (Boolean Sum `L_u + L_v - B`) interpolating 4 compatible
-/// boundary curves `c_v0(u)` (`v=0`), `c_v1(u)` (`v=1`), `d_u0(v)` (`u=0`), `d_u1(v)` (`u=1`)
-/// into a smooth `NurbsSurface`.
-pub fn coons_patch<C: ParametricCurve>(
-    c_v0: &C,
-    c_v1: &C,
-    d_u0: &C,
-    d_u1: &C,
-    samples_u: usize,
-    samples_v: usize,
+/// The even mix of four curves around a patch (Coons): `c_v0` and `c_v1` run along `u`, `d_u0` and
+/// `d_u1` along `v`. It goes exactly through them, with no more control points than they have.
+/// Rational ones are followed within `tolerance`.
+pub fn coons_patch(
+    c_v0: &NurbsCurve,
+    c_v1: &NurbsCurve,
+    d_u0: &NurbsCurve,
+    d_u1: &NurbsCurve,
+    tolerance: f64,
 ) -> Result<NurbsSurface, GeomError> {
-    let nu = samples_u.max(5);
-    let nv = samples_v.max(5);
-    let params_u: Vec<f64> = (0..nu).map(|i| i as f64 / (nu - 1) as f64).collect();
-    let params_v: Vec<f64> = (0..nv).map(|j| j as f64 / (nv - 1) as f64).collect();
-
-    let eval_norm = |c: &C, s: f64| -> DVec3 {
-        let (t0, t1) = c.domain();
-        c.evaluate(t0 + s * (t1 - t0)).point
+    let alike = |a: &NurbsCurve, b: &NurbsCurve| {
+        made_compatible(vec![
+            without_weights(a, tolerance)?,
+            without_weights(b, tolerance)?,
+        ])
     };
-
-    let p00 = (eval_norm(c_v0, 0.0) + eval_norm(d_u0, 0.0)) * 0.5;
-    let p10 = (eval_norm(c_v0, 1.0) + eval_norm(d_u1, 0.0)) * 0.5;
-    let p01 = (eval_norm(c_v1, 0.0) + eval_norm(d_u0, 1.0)) * 0.5;
-    let p11 = (eval_norm(c_v1, 1.0) + eval_norm(d_u1, 1.0)) * 0.5;
-
-    let mut grid = vec![DVec3::ZERO; nu * nv];
-    for (i, &u) in params_u.iter().enumerate() {
-        let cu0 = eval_norm(c_v0, u);
-        let cu1 = eval_norm(c_v1, u);
-        for (j, &v) in params_v.iter().enumerate() {
-            let dv0 = eval_norm(d_u0, v);
-            let dv1 = eval_norm(d_u1, v);
-            let lu = (1.0 - v) * cu0 + v * cu1;
-            let lv = (1.0 - u) * dv0 + u * dv1;
-            let bilin = (1.0 - u) * (1.0 - v) * p00
-                + u * (1.0 - v) * p10
-                + (1.0 - u) * v * p01
-                + u * v * p11;
-            grid[i * nv + j] = lu + lv - bilin;
+    let (along_u, along_v) = (alike(c_v0, c_v1)?, alike(d_u0, d_u1)?);
+    let points = |c: &NurbsCurve| -> Vec<DVec3> {
+        let h = c.control_points_hom().iter();
+        h.map(|h| h.truncate() / h.w).collect()
+    };
+    // Where the control points of a function that only grows evenly are.
+    let even = |c: &NurbsCurve| -> Vec<f64> {
+        let (p, k) = (c.degree(), c.knots());
+        (0..c.control_points_hom().len())
+            .map(|i| k[i + 1..=i + p].iter().sum::<f64>() / p as f64)
+            .collect()
+    };
+    let [c0, c1] = [0, 1].map(|k| points(&along_u[k]));
+    let [d0, d1] = [0, 1].map(|k| points(&along_v[k]));
+    let (at_u, at_v) = (even(&along_u[0]), even(&along_v[0]));
+    let (nu, nv) = (c0.len(), d0.len());
+    let corner = |a: DVec3, b: DVec3| (a + b) * 0.5;
+    let p00 = corner(c0[0], d0[0]);
+    let p10 = corner(c0[nu - 1], d1[0]);
+    let p01 = corner(c1[0], d0[nv - 1]);
+    let p11 = corner(c1[nu - 1], d1[nv - 1]);
+    let mut net = Vec::with_capacity(nu * nv);
+    for (i, &u) in at_u.iter().enumerate() {
+        for (j, &v) in at_v.iter().enumerate() {
+            let across_v = c0[i] * (1.0 - v) + c1[i] * v;
+            let across_u = d0[j] * (1.0 - u) + d1[j] * u;
+            let flat = (p00 * (1.0 - u) + p10 * u) * (1.0 - v) + (p01 * (1.0 - u) + p11 * u) * v;
+            net.push(across_v + across_u - flat);
         }
     }
-
-    interpolate_surface_grid(nu, nv, 3, 3, &params_u, &params_v, &grid)
+    NurbsSurface::new(
+        along_u[0].degree(),
+        along_v[0].degree(),
+        along_u[0].knots().to_vec(),
+        along_v[0].knots().to_vec(),
+        nu,
+        nv,
+        &net,
+        &vec![1.0; nu * nv],
+    )
 }
 
 /// What [`network_surface`] gives.
@@ -406,7 +420,14 @@ mod tests {
         ])
         .unwrap();
 
-        let sw2 = sweep_two_rails(&rail_a, &rail_b, &prof, 9, 9).unwrap();
+        let sw2 = sweep_two_rails(
+            &NurbsCurve::from_bezier(&rail_a),
+            &NurbsCurve::from_bezier(&rail_b),
+            &NurbsCurve::from_bezier(&prof),
+            1e-6,
+        )
+        .unwrap();
+        let sw2 = &sw2.surfaces[0];
         // Check u=0 matches rail_a and u=1 matches rail_b at endpoints
         assert!((sw2.evaluate(0.0, 0.0).point - rail_a.evaluate(0.0).point).length() < 1e-10);
         assert!((sw2.evaluate(1.0, 1.0).point - rail_b.evaluate(1.0).point).length() < 1e-10);
@@ -424,7 +445,11 @@ mod tests {
             DVec3::new(4.0, 5.0, 0.0),
         ])
         .unwrap();
-        let coons = coons_patch(&c_v0, &c_v1, &rail_a, &rail_b, 9, 9).unwrap();
+        let coons = {
+            let [a, b, c, d] = [&c_v0, &c_v1, &rail_a, &rail_b].map(NurbsCurve::from_bezier);
+            coons_patch(&a, &b, &c, &d, 1e-6).unwrap()
+        };
+        assert_eq!((coons.nu(), coons.nv()), (3, 3));
         for k in 0..=8 {
             let s = k as f64 / 8.0;
             assert!((coons.evaluate(s, 0.0).point - c_v0.evaluate(s).point).length() < 1e-10);
@@ -442,6 +467,23 @@ mod tests {
     fn through(f: impl Fn(f64) -> DVec3) -> NurbsCurve {
         let points: Vec<DVec3> = (0..=24).map(|i| f(f64::from(i) / 24.0)).collect();
         interpolate_ep_curve(&points, 3, Parameterization::ChordLength).unwrap()
+    }
+
+    #[test]
+    fn a_patch_between_lines_and_an_arc_is_light() {
+        let v = DVec3::new;
+        let line = |a, b| NurbsCurve::line(a, b).unwrap();
+        let [a, b, c, d] = [v(1., 0., 0.), v(0., 1., 0.), v(1., 0., 2.), v(0., 1., 2.)];
+        let plain = coons_patch(&line(a, b), &line(c, d), &line(a, c), &line(b, d), 1e-6).unwrap();
+        assert_eq!((plain.nu(), plain.nv()), (2, 2));
+        let frame = crate::frame::Axis3::world(DVec3::ZERO);
+        let arc = NurbsCurve::arc(frame, 1.0, 0.0, std::f64::consts::FRAC_PI_2).unwrap();
+        let s = coons_patch(&arc, &line(c, d), &line(a, c), &line(b, d), 1e-5).unwrap();
+        assert!(s.nu() <= 8 && s.nv() == 2, "{}", s.nu());
+        for k in 0..=20 {
+            let p = s.evaluate(f64::from(k) / 20.0, 0.0).point;
+            assert!((p.length() - 1.0).abs() < 1e-5 && p.z.abs() < 1e-12);
+        }
     }
 
     #[test]

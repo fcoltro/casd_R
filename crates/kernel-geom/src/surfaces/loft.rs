@@ -62,7 +62,7 @@ fn aligned_sections(sections: &[&NurbsCurve]) -> Result<Vec<NurbsCurve>, GeomErr
 }
 
 /// Gives curves over `0..1` the same degree and the same knots, without changing their shape.
-fn made_compatible(mut curves: Vec<NurbsCurve>) -> Result<Vec<NurbsCurve>, GeomError> {
+pub(crate) fn made_compatible(mut curves: Vec<NurbsCurve>) -> Result<Vec<NurbsCurve>, GeomError> {
     const SAME: f64 = 1e-9;
     let degree = curves.iter().map(NurbsCurve::degree).max().unwrap_or(1);
     let inner = |c: &NurbsCurve| -> Vec<(f64, usize)> {

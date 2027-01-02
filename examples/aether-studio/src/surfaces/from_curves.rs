@@ -1,8 +1,9 @@
 //! Surfaces from curves: lofts, sweeps, pipes and tapered extrusions.
 
 use kernel_geom::{
-    Axis3, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, TrimmedNurbsSurface,
-    extrude_faces, flat_face, interpolate_surface_grid, loft_curves, sweep_one_rail,
+    Axis3, GeomError, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, SweepOptions,
+    SweepSeat, SweepTurn, Swept, TrimmedNurbsSurface, extrude_faces, flat_face,
+    interpolate_surface_grid, loft_curves, sweep_one_rail, sweep_two_rails,
 };
 use kernel_math::DVec3;
 
@@ -11,6 +12,14 @@ use crate::curves::shape::{circle_of, ends, is_closed, mapped, normal_of, plane_
 
 fn failed(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+/// What is wrong, without what kind of error it is.
+fn said(e: GeomError) -> String {
+    match e {
+        GeomError::InvalidParameter(why) => why.into(),
+        e => e.to_string(),
+    }
 }
 
 fn middle(curve: &NurbsCurve) -> DVec3 {
@@ -80,7 +89,7 @@ pub fn loft(curves: &[NurbsCurve], ends: bool) -> Result<Vec<TrimmedNurbsSurface
 }
 
 /// Steps along a curve that are enough for a surface to follow its bends.
-pub fn steps_along(curve: &NurbsCurve) -> usize {
+fn steps_along(curve: &NurbsCurve) -> usize {
     let n = 8 * curve.control_points_hom().len().max(32);
     let (a, b) = curve.domain();
     let ways: Vec<DVec3> = (0..=n)
@@ -94,29 +103,101 @@ pub fn steps_along(curve: &NurbsCurve) -> usize {
     ((turn.to_degrees() / 12.0) as usize).clamp(24, 400)
 }
 
-/// A profile where its middle is the origin and its plane that of x and y.
-fn at_origin(profile: &NurbsCurve) -> Result<NurbsCurve, String> {
-    let frame =
-        Axis3::from_origin_z(middle(profile), plane_normal(&profile.outline())).map_err(failed)?;
-    Ok(mapped(profile, |p| {
-        let d = p - frame.origin;
-        DVec3::new(
-            d.dot(frame.x_axis),
-            d.dot(frame.y_axis),
-            d.dot(frame.z_axis),
-        )
-    }))
+/// The plane of a profile, which is put on the start of a path.
+fn plane_of(profile: &NurbsCurve) -> Result<Axis3, String> {
+    Axis3::from_origin_z(middle(profile), plane_normal(&profile.outline())).map_err(failed)
+}
+
+/// Whether a profile lies at the path and across it, so that it can stay where it was drawn.
+fn lies_across(rail: &NurbsCurve, profile: &NurbsCurve) -> bool {
+    let points = profile.outline();
+    let size = profile.bounding_box().diagonal_len();
+    let at = rail.outline().into_iter().map(|p| {
+        let far = points.iter().map(|q| (*q - p).length());
+        (far.fold(f64::INFINITY, f64::min), p)
+    });
+    let Some((gap, at)) = at.min_by(|a, b| a.0.total_cmp(&b.0)) else {
+        return false;
+    };
+    let way = rail.evaluate(rail.closest_point(at).0).d1.normalize();
+    let across = if is_closed(profile) {
+        plane_normal(&points).dot(way).abs()
+    } else {
+        let flat = points.iter().map(|p| {
+            let d = *p - points[0];
+            (d - way * d.dot(way)).length()
+        });
+        flat.fold(0.0, f64::max) / size.max(1e-300)
+    };
+    gap <= size && across > 0.3
+}
+
+/// What a sweep is to look like.
+pub struct SweepWishes {
+    /// Whether the profile stays where it was drawn. `None` if it does where that makes sense.
+    pub drawn: Option<bool>,
+    pub turn: SweepTurn,
+    pub twist: f64,
+    pub end_size: f64,
+    pub tolerance: f64,
+    /// Flat ends for a closed profile.
+    pub ends: bool,
+}
+
+/// The faces of a sweep and how far they are off at most.
+fn with_flat_ends(
+    swept: Swept,
+    closed: [bool; 2],
+    ends: bool,
+    ways: [DVec3; 2],
+) -> Result<(Vec<TrimmedNurbsSurface>, f64), String> {
+    let faces: Vec<_> = (swept.surfaces.into_iter())
+        .map(TrimmedNurbsSurface::untrimmed)
+        .collect();
+    let faces = match (ends, closed) {
+        (false, _) | (_, [_, true]) => faces,
+        (true, [false, _]) => return Err("Closed ends need a closed profile".into()),
+        (true, _) => with_ends(faces, [&swept.ends[0], &swept.ends[1]], ways)?,
+    };
+    Ok((faces, swept.deviation))
+}
+
+fn ways_out(rail: &NurbsCurve) -> [DVec3; 2] {
+    let (t0, t1) = rail.domain();
+    [-rail.evaluate(t0).d1, rail.evaluate(t1).d1]
 }
 
 /// Takes a profile along a curve, one face for each of its smooth pieces.
-pub fn sweep(rail: &NurbsCurve, profile: &NurbsCurve) -> Result<Vec<TrimmedNurbsSurface>, String> {
-    let pieces = at_origin(profile)?.smooth_pieces();
-    let face = |p| {
-        sweep_one_rail(rail, p, steps_along(p), steps_along(rail))
-            .map(TrimmedNurbsSurface::untrimmed)
-            .map_err(failed)
+pub fn sweep(
+    rail: &NurbsCurve,
+    profile: &NurbsCurve,
+    wishes: &SweepWishes,
+) -> Result<(Vec<TrimmedNurbsSurface>, f64), String> {
+    let drawn = wishes.drawn.unwrap_or_else(|| lies_across(rail, profile));
+    let options = SweepOptions {
+        turn: wishes.turn,
+        seat: if drawn {
+            SweepSeat::Drawn
+        } else {
+            SweepSeat::Start(plane_of(profile)?)
+        },
+        twist: wishes.twist,
+        end_size: wishes.end_size,
+        tolerance: wishes.tolerance,
     };
-    pieces.iter().map(face).collect()
+    let swept = sweep_one_rail(rail, profile, &options).map_err(said)?;
+    let closed = [is_closed(profile), is_closed(rail)];
+    with_flat_ends(swept, closed, wishes.ends, ways_out(rail))
+}
+
+/// The same along two curves, from one to the other.
+pub fn sweep_between(
+    rails: [&NurbsCurve; 2],
+    profile: &NurbsCurve,
+    tolerance: f64,
+) -> Result<(Vec<TrimmedNurbsSurface>, f64), String> {
+    let swept = sweep_two_rails(rails[0], rails[1], profile, tolerance).map_err(said)?;
+    with_flat_ends(swept, [false; 2], false, ways_out(rails[0]))
 }
 
 /// A round tube along a curve. With `ends` the ends of an open one are closed.
@@ -125,23 +206,17 @@ pub fn pipe(
     radius: f64,
     ends: bool,
 ) -> Result<Vec<TrimmedNurbsSurface>, String> {
-    let circle = NurbsCurve::circle(Axis3::world(DVec3::ZERO), radius).map_err(failed)?;
-    let tube = sweep_one_rail(rail, &circle, 24, steps_along(rail)).map_err(failed)?;
-    if !ends || is_closed(rail) {
-        return Ok(vec![TrimmedNurbsSurface::untrimmed(tube)]);
-    }
-    let (v0, v1) = tube.domain_v();
-    let rims = [v0, v1].map(|v| tube.extract_iso_v(v));
-    let [Ok(first), Ok(last)] = rims else {
-        return Err("The ends of the pipe have no outline".into());
+    let frame = Axis3::world(DVec3::ZERO);
+    let circle = NurbsCurve::circle(frame, radius).map_err(failed)?;
+    let options = SweepOptions {
+        turn: SweepTurn::Follow,
+        seat: SweepSeat::Start(frame),
+        twist: 0.0,
+        end_size: 1.0,
+        tolerance: 1e-3 * radius,
     };
-    let (t0, t1) = rail.domain();
-    let ways = [-rail.evaluate(t0).d1, rail.evaluate(t1).d1];
-    with_ends(
-        vec![TrimmedNurbsSurface::untrimmed(tube)],
-        [&first, &last],
-        ways,
-    )
+    let swept = sweep_one_rail(rail, &circle, &options).map_err(said)?;
+    with_flat_ends(swept, [true, is_closed(rail)], ends, ways_out(rail)).map(|f| f.0)
 }
 
 /// A wall from a bent curve straight up and inwards, so that it leans equally everywhere. `None` if

@@ -3,6 +3,7 @@
 pub mod analytic;
 pub mod basic;
 pub mod bezier;
+pub(crate) mod carry;
 pub mod curvature;
 pub mod divide;
 pub mod draft;

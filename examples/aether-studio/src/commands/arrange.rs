@@ -2,7 +2,7 @@
 
 use std::f64::consts::PI;
 
-use kernel_geom::compute_bishop_frames;
+use kernel_geom::frames_along;
 use kernel_math::DVec3;
 
 use crate::document::json::{
@@ -336,7 +336,7 @@ impl StudioDoc {
             return Err("Select an object and a curve".into());
         };
         let frames =
-            compute_bishop_frames(curve, count).map_err(|e| format!("Curve frame error: {e:?}"))?;
+            frames_along(curve, count).map_err(|e| format!("No pattern along this curve: {e}"))?;
         let src = self.bodies[b_idx].clone();
         let src_center = (src.cache.aabb_min + src.cache.aabb_max) * 0.5;
         let f0 = frames[0];
@@ -349,7 +349,7 @@ impl StudioDoc {
             c.name = format!("{} Path[{}]", src.name, k + 1);
             c.color = self.next_color();
             if let Some((rot_axis, rot_angle)) = axis_angle_between_frames(
-                f0.r_axis, f0.s_axis, f0.tangent, fr.r_axis, fr.s_axis, fr.tangent,
+                f0.x_axis, f0.y_axis, f0.z_axis, fr.x_axis, fr.y_axis, fr.z_axis,
             ) {
                 c.kind.rotate(src_center, rot_axis, rot_angle);
             }
@@ -363,7 +363,7 @@ impl StudioDoc {
 }
 
 /// Computes exact axis-angle `(axis, angle_rad)` rotating right-handed frame `[r0, s0, t0]`
-/// onto `[r1, s1, t1]`, used by Bishop-RMF curve path arraying.
+/// onto `[r1, s1, t1]`, for copies along a curve.
 fn axis_angle_between_frames(
     r0: DVec3,
     s0: DVec3,

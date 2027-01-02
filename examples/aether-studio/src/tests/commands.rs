@@ -140,7 +140,7 @@ fn curves_cv_drag_mirror_arrays_pipe_assets_and_svg() {
         .cv_points[2];
     assert!((after_cv.z - (before_cv.z + 0.75)).abs() < 1e-6);
 
-    // Pipe (`P`) along 3D Spline -> exact Bishop-RMF NURBS Tube!
+    // Pipe (`P`) along 3D Spline -> a tube
     doc.execute_command(&format!(
         r#"{{"op":"pipe","curve_id":{sp_a},"radius":0.32}}"#
     ))
@@ -415,7 +415,7 @@ fn curve_commands_arrays_mirrors_patches_and_measures() {
     let volume = doc.measure_selection(&[ring.id], None).volume.unwrap();
     assert!((volume - 2.0 * 2.0 * PI * 2.0).abs() < 0.1, "{volume}");
 
-    // 6. Bishop-Frame Array Curve must ROTATE instances along a 90° curved arc!
+    // 6. Copies along a curved arc turn with it
     doc.execute_command(r#"{"op":"create_box","w":1.6,"d":0.3,"h":0.3,"x":0.0,"y":0.0,"z":0.0}"#)
         .unwrap();
     let bar_id = doc.bodies.last().unwrap().id;
@@ -425,15 +425,15 @@ fn curve_commands_arrays_mirrors_patches_and_measures() {
     doc.execute_command(&format!(
         r#"{{"op":"array_curve","ids":[{bar_id},{path_arc_id}],"count":3}}"#
     ))
-    .expect("Bishop-frame curve array succeeds");
+    .expect("pattern along a curve");
     let inst0 = &doc.bodies[doc.bodies.len() - 3];
     let inst_last = doc.bodies.last().unwrap();
     let dim0 = inst0.cache.aabb_max - inst0.cache.aabb_min;
     let dim_last = inst_last.cache.aabb_max - inst_last.cache.aabb_min;
-    // Over a 90° turn, X and Y extents of the elongated bar swap (proving real Bishop rotation!)
+    // Over a 90° turn, X and Y extents of the elongated bar swap
     assert!(
         (dim0.x - dim_last.x).abs() > 0.8 && (dim0.y - dim_last.y).abs() > 0.8,
-        "Curve Array must rotate instances into Bishop frame! dim0={dim0:?}, dim_last={dim_last:?}"
+        "the copies must turn: dim0={dim0:?}, dim_last={dim_last:?}"
     );
 
     use kernel_geom::ParametricSurface as _;

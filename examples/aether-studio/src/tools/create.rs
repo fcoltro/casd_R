@@ -188,6 +188,12 @@ impl ToolParams {
             (T::Cylinder, "h") => Number(&mut self.cyl_h),
             (T::Sphere, "r") => Number(&mut self.sph_r),
             (T::Loft, "solid") => Switch(&mut self.loft_solid),
+            (T::Sweep, "seat") => Word(&mut self.sweep_seat, &["auto", "drawn", "path"]),
+            (T::Sweep, "turn") => Word(&mut self.sweep_turn, &["follow", "upright", "parallel"]),
+            (T::Sweep, "twist") => Number(&mut self.sweep_twist),
+            (T::Sweep, "end_size") => Number(&mut self.sweep_end),
+            (T::Sweep, "tolerance") => Number(&mut self.sweep_gap),
+            (T::Sweep, "solid") => Switch(&mut self.sweep_solid),
             (T::Square, "energy") => Switch(&mut self.square_energy),
             (T::ExtendSurface | T::RebuildSurface | T::Symmetry | T::Smooth, "face") => {
                 Count(&mut self.face)
@@ -474,13 +480,49 @@ impl StudioApp {
                 "Create Loft",
                 vec![p("solid", "Close ends", Key::E, Toggle).help("Closed curves only")],
             ),
-            T::Sweep => (
-                "sweep",
-                "Sweep",
-                "Click the path and then the profile, or two rails and then the profile. Without them it shows an example.",
-                "Create Sweep",
-                vec![],
-            ),
+            T::Sweep => {
+                let gap = len("tolerance", "Gap allowed", Key::G, 1e-6, 0.1)
+                    .help("A larger one needs fewer control points along the path");
+                // Between two rails the profile has no choice.
+                let params = if self.create_ids(tool).len() > 2 {
+                    vec![gap]
+                } else {
+                    vec![
+                        p("twist", "Twist", Key::D, Angle)
+                            .range(-3600.0, 3600.0)
+                            .quick(&[0.0, 90.0, 180.0, 360.0])
+                            .help("How far it turns around the path by the other end"),
+                        p("end_size", "End size", Key::S, Number)
+                            .range(0.01, 10.0)
+                            .quick(&[0.25, 0.5, 1.0, 2.0])
+                            .help("The size at the other end, 1 is that of the profile"),
+                        p("seat", "Profile", Key::P, Choice(&["Auto", "As drawn", "On path"]))
+                            .help(
+                                "Stays where it was drawn, or goes with its middle to the start of \
+                                 the path. Auto leaves it if it lies across the path",
+                            ),
+                        p(
+                            "turn",
+                            "Turning",
+                            Key::T,
+                            Choice(&["Follow", "Upright", "Parallel"]),
+                        )
+                        .help(
+                            "Follow turns with the path, Upright as well but keeps its top up, \
+                             Parallel does not turn",
+                        ),
+                        gap,
+                        p("solid", "Close ends", Key::E, Toggle).help("Closed profiles only"),
+                    ]
+                };
+                (
+                    "sweep",
+                    "Sweep",
+                    "Click the path and then the profile, or two rails and then the profile. Without them it shows an example.",
+                    "Create Sweep",
+                    params,
+                )
+            }
             T::Square => (
                 "square",
                 "Four-Sided Patch",
@@ -998,6 +1040,8 @@ impl StudioApp {
     pub fn read_create(&mut self, tool: CreateTool, json: &str) {
         self.place_on_canvas = false;
         let (mut standard, op) = (ToolParams::default(), json_str(json, "op", ""));
+        // There was no choice before.
+        standard.sweep_seat = "path".into();
         let from = &mut self.params;
         from.array_radial = op == "array_radial";
         from.edge_at = json_vec2_array(json, "edge_at").first().map(|p| [p.x, p.y]);
@@ -1207,6 +1251,12 @@ mod tests {
             CreateTool::Mirror => each("keep_original", 2),
             CreateTool::Loft => each("solid", 2),
             CreateTool::Square => each("energy", 2),
+            CreateTool::Sweep => {
+                let mut all: Vec<_> = each("turn", 3);
+                all.extend(each("seat", 3));
+                all.extend(each("solid", 2));
+                all
+            }
             _ => vec![vec![]],
         }
     }
