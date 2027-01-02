@@ -92,7 +92,7 @@ impl StudioDoc {
                     off(rep.max_cross_curvature_diff)
                 )
             } else {
-                return Err("Selected object is not a Class-A patch pair".into());
+                return Err("Select two surfaces that were made as a pair".into());
             },
         )
     }
@@ -121,7 +121,7 @@ impl StudioDoc {
                         Err(e) => {
                             self.undo_stack.pop();
                             self.undo_ops.pop();
-                            return Err(format!("Thin-plate fairing failed: {e}"));
+                            return Err(format!("Could not be smoothed: {e}"));
                         }
                     }
                 }
@@ -133,14 +133,12 @@ impl StudioDoc {
                     0.0
                 };
                 format!(
-                    "Faired Class-A #{id} (lock={lock_rows} rows, {total_free} free CVs · E: {e_before:.3} -> {e_after:.3}, -{drop_pct:.1}%)"
+                    "Smoothed #{id}: {drop_pct:.0}% less bending, {lock_rows} rows at the edges held, {total_free} points free"
                 )
             } else {
                 self.undo_stack.pop();
                 self.undo_ops.pop();
-                return Err(
-                    "Select a Class-A Bézier surface (or Promote NURBS -> Class-A first)".into(),
-                );
+                return Err("Select a surface with a single span, or rebuild it with one".into());
             },
         )
     }
@@ -178,17 +176,17 @@ impl StudioDoc {
                         Err(e) => {
                             self.undo_stack.pop();
                             self.undo_ops.pop();
-                            return Err(format!("Degree elevation failed: {e}"));
+                            return Err(format!("The degree could not be raised: {e}"));
                         }
                     }
                 }
                 *patches = out;
                 self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                format!("Elevated Class-A #{id} -> single-span Deg {final_du}×{final_dv}")
+                format!("#{id} has degree {final_du} × {final_dv} now")
             } else {
                 self.undo_stack.pop();
                 self.undo_ops.pop();
-                return Err("Select a Class-A Bézier surface to elevate degree".into());
+                return Err("Select a surface with a single span to raise its degree".into());
             },
         )
     }
@@ -204,17 +202,17 @@ impl StudioDoc {
                 .iter()
                 .map(|f| {
                     nurbs_to_single_span_bezier(&f.surface, deg_u, deg_v)
-                        .map_err(|e| format!("Promotion failed: {e}"))
+                        .map_err(|e| format!("Could not be made with a single span: {e}"))
                 })
                 .collect(),
             BodyKind::BezierGroup { patches, .. } => patches
                 .iter()
                 .map(|p| {
                     p.elevate_to(deg_u.max(p.deg_u()), deg_v.max(p.deg_v()))
-                        .map_err(|e| format!("Elevation failed: {e}"))
+                        .map_err(|e| format!("The degree could not be raised: {e}"))
                 })
                 .collect(),
-            _ => Err("Select a NURBS or Class-A surface sheet to promote".into()),
+            _ => Err("Select a surface".into()),
         };
         Ok(match promoted {
             Ok(patches) => {
@@ -226,9 +224,7 @@ impl StudioDoc {
                     continuity: "G2".into(),
                 };
                 self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-                format!(
-                    "Promoted #{id} -> Class-A Single-Span Bézier ({np} patch(es), Deg {du}×{dv})"
-                )
+                format!("#{id} has a single span now, {np} surface(s) of degree {du} × {dv}")
             }
             Err(e) => {
                 self.undo_stack.pop();
@@ -318,7 +314,7 @@ impl StudioDoc {
         };
         let aligned =
             align_bezier_surface(&target_patches[pi], ea, &slave_patches[pj], eb, level, opts)
-                .map_err(|e| format!("Surface match failed: {e}"))?;
+                .map_err(|e| format!("These edges could not be matched: {e}"))?;
         let rep = measure_parametric_seam(&target_patches[pi], ea, &aligned, eb, flip, 36);
 
         self.push_undo();
@@ -329,10 +325,10 @@ impl StudioDoc {
         };
         self.bodies[si].cache = build_display_cache(&self.bodies[si].kind);
         Ok(format!(
-            "Matched #{slave_id} ({eb:?}) -> #{target_id} ({ea:?}) at {cont_str}: gap={:.2e}, G1={:.2e}°, G2={:.2e}",
-            rep.summary.max_position_gap,
-            rep.summary.max_normal_angle_deg,
-            rep.summary.max_normal_curvature_diff
+            "Matched #{slave_id} to #{target_id} at {cont_str}: gap {}, angle {}°, bend off by {}",
+            off(rep.summary.max_position_gap),
+            off(rep.summary.max_normal_angle_deg),
+            off(rep.summary.max_normal_curvature_diff)
         ))
     }
 }

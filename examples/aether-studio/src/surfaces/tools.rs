@@ -427,7 +427,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            msg.contains("2 rail(s)") && !msg.contains("WARNING"),
+            msg.contains("2 edge curve(s)") && !msg.contains("WARNING"),
             "{msg}"
         );
         assert_eq!(doc.bodies.len(), 5);

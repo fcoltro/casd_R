@@ -1265,6 +1265,7 @@ impl StudioApp {
         };
         let text = match tool {
             CreateTool::TrimSurface if !note.is_empty() => note,
+            _ if tool.needs_body() && ids.is_empty() => "Nothing picked yet".into(),
             _ if tool.uses_curves() => {
                 let of = many(ids.len(), "curve");
                 match (tool, ids.len()) {
@@ -1295,7 +1296,6 @@ impl StudioApp {
                 }
             }
             _ if tool.changes_curves() => many(ids.len(), "curve"),
-            _ if tool.needs_body() && ids.is_empty() => "Nothing picked yet".into(),
             CreateTool::Mirror | CreateTool::Array => many(ids.len(), "object"),
             _ if tool.needs_body() => {
                 let body = self.doc.bodies.iter().find(|b| b.id == ids[0]);

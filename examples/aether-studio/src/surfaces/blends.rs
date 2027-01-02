@@ -308,7 +308,7 @@ pub(crate) fn run_tube_offset(
         doc.add_body("Offset Tube", BodyKind::surface(r.tube));
     }
     Ok(format!(
-        "Tubular Offset R={radius:.3}: {} rail(s){note}",
+        "Tube with radius {radius:.3} and {} edge curve(s){note}",
         rails.len()
     ))
 }

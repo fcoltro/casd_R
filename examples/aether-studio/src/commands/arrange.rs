@@ -266,7 +266,7 @@ impl StudioDoc {
             }
         }
         Ok(format!(
-            "Rectangular Array: created {created} instance(s) ({count} total, step {:.2},{:.2},{:.2})",
+            "Created {created} more, {count} in all, {:.2}, {:.2}, {:.2} apart",
             step.x, step.y, step.z
         ))
     }
@@ -312,7 +312,7 @@ impl StudioDoc {
             }
         }
         Ok(format!(
-            "Radial Array: created {created} copy(s) ({count} total around {} axis)",
+            "Created {created} more around the {} axis, {count} in all",
             axis_str.to_uppercase()
         ))
     }

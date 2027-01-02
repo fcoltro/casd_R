@@ -889,7 +889,8 @@ impl StudioApp {
                     TEAL
                 };
                 (
-                    with_names(message, &[&self.doc]),
+                    // Nothing is there yet.
+                    with_names(&message.replacen("Created ", "Makes ", 1), &[&self.doc]),
                     theme.readable_accent(color),
                 )
             }

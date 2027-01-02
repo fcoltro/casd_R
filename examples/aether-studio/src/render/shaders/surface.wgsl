@@ -203,6 +203,10 @@ fn shade(w_pos: vec3<f32>, w_nrm: vec3<f32>, kh: vec2<f32>, is_front: bool) -> v
         }
         // Subtle soft-shoulder filmic compression so high-metallic highlights remain crisp
         col = col / (col + vec3<f32>(0.42)) * 1.38;
+        // Bright places keep their shape: the shoulder nears white and never reaches it.
+        let knee = vec3<f32>(0.66);
+        let room = vec3<f32>(0.32);
+        col = min(col, knee) + room * (1.0 - exp(-max(col - knee, vec3<f32>(0.0)) / room));
         let eff_alpha = select(alpha, clamp(alpha + fres * 0.42, alpha, 0.92), alpha < 0.98);
         return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), eff_alpha);
     } else if (mode == 1) {

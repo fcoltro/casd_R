@@ -315,7 +315,7 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::FormulaFx, Some(IconAccent::Teal), "fx Sheet", self.eng.formulas.open, "Named numbers and formulas").clicked() {
                                                         pending_action = Some("toggle_formulas");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::BomTable, Some(IconAccent::Blue), "Configs", self.eng.configs.open, "Variants of the design in a table").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::BomTable, Some(IconAccent::Blue), "Variants", self.eng.configs.open, "Variants of the design in a table").clicked() {
                                                         pending_action = Some("toggle_configs");
                                                     }
                                                 });

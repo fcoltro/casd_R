@@ -72,43 +72,46 @@ impl StudioApp {
         let cfg_count = self.eng.configs.configs.len();
         let active_cfg_name = self.eng.configs.active_name().to_string();
         let active_cfg_id = self.eng.configs.active_id;
-        theme.metric_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Config:")
-                        .size(font::SMALL)
-                        .strong()
-                        .color(theme.muted),
-                );
-                egui::ComboBox::from_id_salt("aether_browser_cfg_combo")
-                    .selected_text(
-                        RichText::new(&active_cfg_name)
+        // With a single variant there is nothing to choose.
+        if cfg_count > 1 {
+            theme.metric_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Variant")
                             .size(font::SMALL)
                             .strong()
-                            .color(theme.readable_accent(ACCENT)),
-                    )
-                    .width(106.0)
-                    .show_ui(ui, |ui| {
-                        for cfg in &self.eng.configs.configs {
-                            if ui
-                                .selectable_label(cfg.id == active_cfg_id, &cfg.name)
-                                .clicked()
-                                && cfg.id != active_cfg_id
-                            {
-                                switch_cfg_id = Some(cfg.id);
+                            .color(theme.muted),
+                    );
+                    egui::ComboBox::from_id_salt("aether_browser_cfg_combo")
+                        .selected_text(
+                            RichText::new(&active_cfg_name)
+                                .size(font::SMALL)
+                                .strong()
+                                .color(theme.readable_accent(ACCENT)),
+                        )
+                        .width(106.0)
+                        .show_ui(ui, |ui| {
+                            for cfg in &self.eng.configs.configs {
+                                if ui
+                                    .selectable_label(cfg.id == active_cfg_id, &cfg.name)
+                                    .clicked()
+                                    && cfg.id != active_cfg_id
+                                {
+                                    switch_cfg_id = Some(cfg.id);
+                                }
                             }
+                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if soft_button(ui, &format!("Table ({cfg_count})"))
+                            .on_hover_text("Variants of the design in a table")
+                            .clicked()
+                        {
+                            self.eng.configs.open = true;
                         }
                     });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if soft_button(ui, &format!("Table ({cfg_count})"))
-                        .on_hover_text("Variants of the design in a table")
-                        .clicked()
-                    {
-                        self.eng.configs.open = true;
-                    }
                 });
             });
-        });
+        }
 
         // Base Seed Scene node (rollback step 0)
         if nodes.is_none() {
@@ -337,11 +340,11 @@ impl StudioApp {
                                 ui.label(RichText::new(format!("⚠ {err}")).size(font::SMALL).color(RED));
                             } else {
                                 ui.add(egui::Label::new(
-                                    RichText::new(feat.summary_text())
+                                    RichText::new(crate::app::run::summary(feat, &self.doc))
                                         .monospace()
                                         .size(font::SMALL)
                                         .color(theme.muted),
-                                ).selectable(false));
+                                ).truncate().selectable(false));
                             }
                         });
                     });

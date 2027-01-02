@@ -317,8 +317,8 @@ impl StudioApp {
 
                         let mid = 0.5 * (info.min_val + info.max_val);
                         let fmt_v = |v: f64| {
-                            if v.abs() > 0.0 && v.abs() < 1e-2 {
-                                format!("{v:.2e}")
+                            if v.abs() < 1e-2 {
+                                crate::surfaces::tools::off(v)
                             } else {
                                 format!("{v:.2}")
                             }

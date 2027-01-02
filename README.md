@@ -28,7 +28,6 @@ Each curve is an object of its own, drawn straight into the view. There is no sk
 - **Flat:** a flat surface inside of closed curves, or of curves that close together. Curves inside of others make holes.
 - **Curves from surfaces:** click a place for the lines along U or V, a second surface for where the two cross, or a curve to put it onto the surface. They can stay linked and follow later changes.
 - **Split:** cut a surface along U or V at the clicked place, or only give it more control points there. **Offset** and **Thicken** go to the side you choose, **Untrim** brings the whole surface back, and **Turn Over** swaps front and back.
-- **Smooth:** takes out small waves and keeps the large shape, or straightens all bends.
 - **More blends:** freeform blend between two edges or curves, tubular offset along a curve, and corner blend between three or more fillets.
 - **Reshape:** trim surfaces with curves and with each other by pointing at the piece to cut off, keep or split; extend a surface at any edge, also where a trim has cut it, rebuild it with other degrees and spans, give it a thickness.
 - **Control points:** drag one, or pick several or a whole row, and move them freely, out of the surface or along it; the rows around them follow softly, the edges hold up to `G2` and closed shapes stay closed.

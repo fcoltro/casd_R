@@ -345,7 +345,7 @@ impl StudioApp {
                                     "{}. {} · {}\n{}{}\nClick to see its values · Right-click for more",
                                     idx + 1,
                                     step_title(feat),
-                                    feat.summary_text(),
+                                    crate::app::run::summary(feat, &self.doc),
                                     status_line,
                                     fx_line,
                                 );

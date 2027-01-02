@@ -152,8 +152,8 @@ fn continuity_is_measured_matched_and_faired() {
         false
     ));
     assert!(
-        app.doc.last_message.contains("Faired Class-A")
-            && app.doc.last_message.contains("free CVs")
+        app.doc.last_message.starts_with("Smoothed")
+            && app.doc.last_message.contains("points free")
     );
     assert!(
         level(&mut app) >= Some(Continuity::G2),

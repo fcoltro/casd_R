@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
+use crate::document::features::ParametricFeature;
 use crate::document::state::StudioDoc;
 use crate::render::uploads::build_doc_uploads;
 use crate::selection::state::SelectMode;
@@ -50,7 +51,47 @@ pub(crate) fn with_names(message: &str, docs: &[&StudioDoc]) -> String {
         }
         out += rest;
     }
+    counted(&out)
+}
+
+/// "1 object(s)" and "3 object(s)" as one would say it.
+fn counted(message: &str) -> String {
+    let mut parts = message.split("(s)");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        // The last number before it, a few words back at most.
+        let number = (out.rsplit(' ').take(5)).find_map(|w| w.parse::<f64>().ok());
+        if number != Some(1.0) {
+            out.push('s');
+        }
+        out += part;
+    }
     out
+}
+
+/// What a step was done with, with the names of its objects as they are now.
+pub(crate) fn summary(step: &ParametricFeature, doc: &StudioDoc) -> String {
+    let text = with_names(&step.summary_text(), &[doc]);
+    let text = text.replace(['“', '”'], "");
+    // Objects that are gone leave nothing between the signs.
+    let of = |t: &str| {
+        let names: Vec<&str> = (t.split('+').map(str::trim))
+            .filter(|n| !n.is_empty())
+            .collect();
+        names.join(" + ")
+    };
+    match text.split_once(" · ") {
+        Some((names, rest)) => {
+            let names = of(names);
+            if names.is_empty() {
+                rest.to_owned()
+            } else {
+                format!("{names} · {rest}")
+            }
+        }
+        None if step.summary_text().starts_with('#') => of(&text),
+        None => text,
+    }
 }
 
 impl StudioApp {
@@ -244,5 +285,14 @@ mod tests {
         assert_eq!(app.toast, "Deleted “Roof”");
         let said = with_names("Loft #77 through 3 curves", &[&app.doc]);
         assert_eq!(said, "Loft through 3 curves");
+        let say = |m: &str| with_names(m, &[]);
+        assert_eq!(
+            say("Joined 1 object(s), 3 other face(s)"),
+            "Joined 1 object, 3 other faces"
+        );
+        let roof = app.doc.bodies[0].id;
+        let split = format!(r#"{{"op":"flip_surface","ids":[{roof}]}}"#);
+        app.exec_cmd(&split, false);
+        assert_eq!(summary(app.doc.features.last().unwrap(), &app.doc), "Box 2");
     }
 }

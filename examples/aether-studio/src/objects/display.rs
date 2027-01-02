@@ -15,6 +15,7 @@ use kernel_mesh::compute_mass_properties;
 use crate::objects::combs::{compute_curve_combs, compute_surface_combs, control_net};
 use crate::objects::kind::BodyKind;
 use crate::render::exact::{follow_curve, smooth_trim, tolerance};
+use crate::surfaces::tools::off;
 
 /// A face that can be picked.
 #[derive(Debug, Clone)]
@@ -473,13 +474,11 @@ pub(crate) fn build_display_cache(kind: &BodyKind) -> Arc<DisplayCache> {
             if let [a, b, ..] = patches.as_slice() {
                 let rep = measure_surface_seam(a, EdgeSide::U1, b, EdgeSide::U0, false, 36);
                 c.metrics.push((
-                    "G1 Angle".into(),
-                    format!("{:.2e}°", rep.max_normal_angle_deg),
+                    "Angle where they meet".into(),
+                    format!("{}°", off(rep.max_normal_angle_deg)),
                 ));
-                c.metrics.push((
-                    "G2 Curv Δ".into(),
-                    format!("{:.2e}", rep.max_cross_curvature_diff),
-                ));
+                c.metrics
+                    .push(("Bend off by".into(), off(rep.max_cross_curvature_diff)));
             }
             c
         }
@@ -597,7 +596,6 @@ fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
     let (lo, hi) = compute_aabb(&coarse.iter().map(|t| at(*t)).collect::<Vec<_>>());
     let pts = follow_curve(at, &stops, tolerance(lo, hi));
     let edge_lines: Vec<[DVec3; 2]> = pts.windows(2).map(|w| [w[0], w[1]]).collect();
-    let length: f64 = edge_lines.iter().map(|[a, b]| (*b - *a).length()).sum();
 
     let cv_points: Vec<DVec3> = curve
         .control_points_hom()
@@ -647,17 +645,9 @@ fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
     let curvatures_kh = vec![(0.0, 0.0); positions.len()];
     let tri_face_idx = vec![-1; triangles.len()];
     let metrics = vec![
-        (
-            "Curve Type".into(),
-            if closed {
-                "Closed Region".into()
-            } else {
-                "Open 3D NURBS".into()
-            },
-        ),
-        ("Degree".into(), format!("Deg-{}", curve.degree())),
-        ("Control Pts".into(), format!("{} CVs", cv_points.len())),
-        ("Arc Length".into(), format!("{length:.3}")),
+        ("Ends".into(), if closed { "Closed" } else { "Open" }.into()),
+        ("Degree".into(), curve.degree().to_string()),
+        ("Control points".into(), cv_points.len().to_string()),
     ];
     DisplayCache {
         positions,

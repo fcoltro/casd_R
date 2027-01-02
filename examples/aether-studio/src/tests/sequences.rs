@@ -54,6 +54,32 @@ fn difference(a: &StudioDoc, b: &StudioDoc) -> Option<String> {
     })
 }
 
+/// Linked steps between objects that do touch, which random picks seldom make.
+fn with_links(app: &mut StudioApp, round: usize) {
+    let id = |app: &StudioApp, name: &str| {
+        let found = app.doc.bodies.iter().find(|b| b.name == name);
+        found.unwrap_or_else(|| panic!("no {name}")).id
+    };
+    let [wall, floor] = ["Corner Wall 1", "Corner Floor"].map(|n| id(app, n));
+    let [panel, curve] = ["Panel A", "Curve on Panel A"].map(|n| id(app, n));
+    let fillet = format!(
+        r#"{{"op":"surface_fillet","ids":[{wall},{floor}],"section":"g2","r_start":0.3,"live":true}}"#
+    );
+    let lines = format!(r#"{{"op":"surface_curves","ids":[{panel},{curve}],"live":true}}"#);
+    let trim = format!(
+        r#"{{"op":"trim_surface","id":{panel},"face":1,"by":[{curve}],"uv":[0.2,0.2],"live":true}}"#
+    );
+    let steps = [
+        vec![],
+        vec![fillet.clone()],
+        vec![lines],
+        vec![trim, fillet],
+    ];
+    for json in &steps[round % 4] {
+        assert!(app.exec_cmd(json, false), "{json}: {}", app.toast);
+    }
+}
+
 /// One thing somebody does, as a command.
 fn something(app: &mut StudioApp, dice: &mut Dice) -> Option<String> {
     let ids: Vec<u64> = (app.doc.bodies.iter())
@@ -63,7 +89,7 @@ fn something(app: &mut StudioApp, dice: &mut Dice) -> Option<String> {
     let id = *ids.get(dice.below(ids.len()))?;
     let other = ids[dice.below(ids.len())];
     let (x, y, z) = (dice.length(), dice.length(), dice.length());
-    Some(match dice.below(22) {
+    Some(match dice.below(24) {
         0 | 1 => format!(r#"{{"op":"translate","id":{id},"dx":{x},"dy":{y},"dz":{z}}}"#),
         2 => format!(
             r#"{{"op":"rotate","ids":[{id},{other}],"axis":"z","angle":{}}}"#,
@@ -91,6 +117,8 @@ fn something(app: &mut StudioApp, dice: &mut Dice) -> Option<String> {
         10 => format!(r#"{{"op":"create_box","w":1,"h":1,"d":1,"x":{x},"y":{y},"z":{z}}}"#),
         11 => format!(r#"{{"op":"join_bodies","ids":[{id},{other}]}}"#),
         12 => format!(r#"{{"op":"unjoin_body","id":{id}}}"#),
+        14 => format!(r#"{{"op":"flip_surface","ids":[{id}]}}"#),
+        15 => format!(r#"{{"op":"untrim","ids":[{id},{other}]}}"#),
         13 => format!(r#"{{"op":"group","ids":[{id},{other}]}}"#),
         _ => {
             const TOOLS: [CreateTool; 14] = [
@@ -113,7 +141,11 @@ fn something(app: &mut StudioApp, dice: &mut Dice) -> Option<String> {
             if other != id {
                 app.selected_ids.push(other);
             }
+            app.params.line_way = ["u", "v", "both"][dice.below(3)].into();
+            app.params.divide_do = ["split", "points"][dice.below(2)].into();
+            app.params.lines_live = dice.below(2) == 0;
             app.open_tool(TOOLS[dice.below(TOOLS.len())]);
+            app.params.line_at = [dice.next(), dice.next()];
             let json = app.live_command_json().map(|c| c.1);
             app.create_tool = None;
             json?
@@ -130,6 +162,7 @@ fn long_sessions_can_be_undone_saved_and_run_again() {
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15 ^ (round as u64 + 1) << 21);
         let mut app = StudioApp::new_headless();
         app.exec_cmd(r#"{"op":"preset","preset":"surface_tools"}"#, false);
+        with_links(&mut app, round + 2);
         let mut states = vec![state(&app)];
         let mut done: Vec<String> = Vec::new();
         for _ in 0..24 {

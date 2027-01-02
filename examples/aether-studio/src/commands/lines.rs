@@ -216,13 +216,17 @@ impl StudioDoc {
         );
         self.push_undo();
         let id = self.add_body("Flat Surface", BodyKind::Surfaces { faces });
-        let many = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
-        Ok(match (n, holes) {
-            (1, 0) => format!("Created #{id}"),
-            (1, h) => format!("Created #{id} with {}", many(h, "hole")),
-            (n, 0) => format!("Created #{id} of {n} pieces"),
-            (n, h) => format!("Created #{id} of {n} pieces with {}", many(h, "hole")),
-        })
+        let pieces = if n > 1 {
+            format!(" of {n} pieces")
+        } else {
+            String::new()
+        };
+        let with = if holes > 0 {
+            format!(" with {holes} hole(s)")
+        } else {
+            String::new()
+        };
+        Ok(format!("Created Flat Surface #{id}{pieces}{with}"))
     }
 
     /// The curves that [`Self::run_surface_curves`] makes, how far they are off, and their name.
@@ -500,7 +504,7 @@ mod tests {
             &mut doc,
             &format!(r#"{{"op":"flat_surface","ids":{ids:?}}}"#),
         );
-        assert!(said.contains("2 pieces with 1 hole"), "{said}");
+        assert!(said.contains("2 pieces with 1 hole(s)"), "{said}");
         let id = last(&doc);
         assert!((area(&doc, id) - (100.0 - 9.0 * PI + PI)).abs() < 0.05);
         // The curves went into it.
