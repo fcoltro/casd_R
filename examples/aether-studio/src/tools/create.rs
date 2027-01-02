@@ -9,7 +9,8 @@ use kernel_math::DVec3;
 use crate::app::options::{CreateTool, ToolParams};
 use crate::app::state::StudioApp;
 use crate::document::json::{
-    json_bool, json_f64, json_fields, json_find_val, json_str, target_ids_from_json,
+    json_bool, json_f64, json_fields, json_find_val, json_str, json_vec2_array,
+    target_ids_from_json,
 };
 use crate::surfaces::trimming::WAYS;
 use crate::tools::param::{Kind, Param, Spec};
@@ -33,7 +34,7 @@ const HUGE: f64 = 1e4;
 
 const SIDES: &[&str] = &["auto", "u0", "u1", "v0", "v1"];
 
-const GROWING_SIDES: &[&str] = &["u0", "u1", "v0", "v1", "all"];
+const GROWING_SIDES: &[&str] = &["u0", "u1", "v0", "v1", "all", "click"];
 
 const LEVELS: &[&str] = &["RAW", "G0", "G1", "G2", "G3"];
 
@@ -548,9 +549,9 @@ impl StudioApp {
                         "edge",
                         "Edge",
                         Key::E,
-                        Choice(&["U start", "U end", "V start", "V end", "All"]),
+                        Choice(&["U start", "U end", "V start", "V end", "All", "Clicked"]),
                     )
-                    .help("Or click it in the view"),
+                    .help("Or click any edge in the view, also one that a trim has cut"),
                 ];
                 if faces > 1 {
                     params.push(p("face", "Surface", Key::F, Count).range(1.0, faces as f64));
@@ -898,6 +899,12 @@ impl StudioApp {
             };
             add(o.id, value);
         }
+        if let Some(at) = p
+            .edge_at
+            .filter(|_| tool == CreateTool::ExtendSurface && p.side == "click")
+        {
+            add("edge_at", format!("{at:?}"));
+        }
         if let Some(points) = self.drawn_points_json() {
             add("points3", points);
         } else if self.is_drawing() && !self.is_by_points() {
@@ -966,6 +973,7 @@ impl StudioApp {
         let (mut standard, op) = (ToolParams::default(), json_str(json, "op", ""));
         let from = &mut self.params;
         from.array_radial = op == "array_radial";
+        from.edge_at = json_vec2_array(json, "edge_at").first().map(|p| [p.x, p.y]);
         // Twice, because some options only exist once others are set.
         for _ in 0..2 {
             for o in self.create_spec(tool).into_iter().flat_map(|s| s.params) {

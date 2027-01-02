@@ -9,6 +9,7 @@ pub mod draft;
 pub mod extend;
 pub mod extrude;
 pub mod faces;
+pub mod grow;
 pub mod knots;
 pub mod loft;
 pub mod network;

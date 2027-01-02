@@ -2,7 +2,7 @@
 
 use eframe::egui::{Pos2, Rect};
 use kernel_geom::EdgeSide;
-use kernel_math::DVec3;
+use kernel_math::{DVec2, DVec3};
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
@@ -113,6 +113,7 @@ impl StudioApp {
         let extends = tool == CreateTool::ExtendSurface;
         self.params.face = usize::from(extends);
         self.params.side = if extends { "u1" } else { "auto" }.into();
+        self.params.edge_at = None;
         if let Some(f) = self.picked_face.clone() {
             self.params.face = f.face_index + 1;
             self.selected_ids = vec![f.body_id];
@@ -121,24 +122,37 @@ impl StudioApp {
         {
             self.change_at_edge(e.body_id, *index);
         }
+        // Trims may have cut that side off.
+        if extends
+            && let Some(&id) = self.selected_ids.first()
+            && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id)
+            && self.edge_to_change(body).is_none()
+            && let Some(edge) =
+                (body.cache.edges_meta.iter()).find(|e| e.face_index + 1 == self.params.face)
+        {
+            self.change_at_edge(id, edge.edge_index);
+        }
     }
 
-    /// Puts the running tool at an edge, if it is a whole side of a surface.
+    /// Puts the running tool at an edge. Only Extend goes on from one that a trim has cut.
     fn change_at_edge(&mut self, id: u64, index: usize) -> bool {
         let body = self.doc.bodies.iter().find(|b| b.id == id);
         let edge = body.and_then(|b| b.cache.edges_meta.iter().find(|e| e.edge_index == index));
-        let Some((face, side)) = edge.and_then(|e| Some((e.face_index, e.side?))) else {
+        let Some((face, side, at)) = edge.map(|e| (e.face_index, e.side, e.at)) else {
             return false;
+        };
+        let name = match side {
+            Some(EdgeSide::U0) => "u0",
+            Some(EdgeSide::U1) => "u1",
+            Some(EdgeSide::V0) => "v0",
+            Some(EdgeSide::V1) => "v1",
+            None if self.create_tool == Some(CreateTool::ExtendSurface) => "click",
+            None => return false,
         };
         self.selected_ids = vec![id];
         self.params.face = face + 1;
-        self.params.side = match side {
-            EdgeSide::U0 => "u0",
-            EdgeSide::U1 => "u1",
-            EdgeSide::V0 => "v0",
-            EdgeSide::V1 => "v1",
-        }
-        .into();
+        self.params.side = name.into();
+        self.params.edge_at = side.is_none().then_some([at.x, at.y]);
         true
     }
 
@@ -167,13 +181,28 @@ impl StudioApp {
         if !self.is_at_edge() || self.command_ids().first() != Some(&body.id) {
             return None;
         }
-        let side = parse_side(&self.params.side)?;
         let face = self.params.face.checked_sub(1)?;
-        let edges = body.cache.edges_meta.iter();
-        edges
-            .into_iter()
-            .find(|e| e.face_index == face && e.side == Some(side))
+        let edges = (body.cache.edges_meta.iter()).filter(|e| e.face_index == face);
+        if self.params.side == "click" {
+            let [x, y] = self.params.edge_at?;
+            let far = |e: &EdgeMeta| (e.at.x - x).hypot(e.at.y - y);
+            return edges.min_by(|a, b| far(a).total_cmp(&far(b)));
+        }
+        let side = parse_side(&self.params.side)?;
+        let is_on = |e: &&EdgeMeta| e.side.map_or_else(|| lies_on(e.at, side), |s| s == side);
+        edges.into_iter().find(is_on)
     }
+}
+
+/// Whether a place, given as shares of the parameters, is on a side of the surface.
+fn lies_on(at: DVec2, side: EdgeSide) -> bool {
+    let far = match side {
+        EdgeSide::U0 => at.x,
+        EdgeSide::U1 => 1.0 - at.x,
+        EdgeSide::V0 => at.y,
+        EdgeSide::V1 => 1.0 - at.y,
+    };
+    far.abs() < 1e-9
 }
 
 fn parse_side(name: &str) -> Option<EdgeSide> {
@@ -302,6 +331,91 @@ mod tests {
         app.doc.execute_command(&json).unwrap();
         let cache = &app.doc.bodies[0].cache;
         assert!((cache.aabb_max - cache.aabb_min).length() > 48.0_f64.sqrt() + 0.1);
+    }
+
+    #[test]
+    fn a_click_on_a_cut_edge_extends_the_surface_there() {
+        let mut app = StudioApp::new_headless();
+        app.doc.load_preset("empty").unwrap();
+        for c in [
+            r#"{"op":"create_box","w":4,"d":4,"h":1,"z":0}"#,
+            r#"{"op":"create_curve","kind":"circle","r":1,"oz":1}"#,
+        ] {
+            app.doc.execute_command(c).unwrap();
+        }
+        let (id, ring) = (app.doc.bodies[0].id, app.doc.bodies[1].id);
+        let top = (app.doc.bodies[0].cache.faces_meta.iter())
+            .find(|f| f.normal.z.abs() > 0.9 && f.centroid.z > 0.9)
+            .unwrap()
+            .face_index;
+        let trim = format!(
+            r#"{{"op":"trim_surface","id":{id},"face":{},"by":[{ring}],"at":[0,0,1],"live":true}}"#,
+            top + 1
+        );
+        app.doc.run(&trim, &app.eng.formulas).unwrap();
+        app.doc_rev += 1;
+        app.doc
+            .bodies
+            .iter_mut()
+            .find(|b| b.id == ring)
+            .unwrap()
+            .visible = false;
+        app.selected_ids = vec![id];
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        app.build_viewport_frame(rect);
+        app.open_tool(CreateTool::ExtendSurface);
+        let pos = project_to_screen(DVec3::new(0.0, 1.0, 1.0), &app.last_vp, rect);
+        assert!(app.pick_edge_to_change(rect, pos.unwrap().0));
+        assert_eq!(
+            (app.params.face, app.params.side.as_str()),
+            (top + 1, "click")
+        );
+        let body = app.doc.bodies.iter().find(|b| b.id == id).unwrap();
+        assert!(app.edge_to_change(body).unwrap().length > 6.0);
+        // The dot goes from the edge into the hole.
+        let dot = &app.create_handles(CreateTool::ExtendSurface)[0];
+        let foot = dot.foot.unwrap();
+        assert!((foot.x.hypot(foot.y) - 1.0).abs() < 1e-3);
+        app.set_command_value("length", 0.5);
+        let (_, json) = app.create_json(CreateTool::ExtendSurface).unwrap();
+        app.doc.run(&json, &app.eng.formulas).unwrap();
+        let hole = |doc: &crate::document::state::StudioDoc| -> [DVec3; 2] {
+            let body = doc.bodies.iter().find(|b| b.id == id).unwrap();
+            let f = &body.kind.faces()[top];
+            let points = f.inner_loops[0].points_uv.iter();
+            let points = points
+                .map(|p| kernel_geom::ParametricSurface::evaluate(&f.surface, p.x, p.y).point);
+            points.fold(
+                [DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)],
+                |[l, h], p| [l.min(p), h.max(p)],
+            )
+        };
+        let [low, high] = hole(&app.doc);
+        assert!((high.x - 0.5).abs() < 5e-3 && (low.x + 0.5).abs() < 5e-3);
+        // It still follows the curve that made the hole.
+        let step = format!(r#"{{"op":"translate","ids":[{ring}],"dx":0.5}}"#);
+        app.doc.run(&step, &app.eng.formulas).unwrap();
+        assert!(app.doc.features.iter().all(|f| !f.status.is_error()));
+        let [low, high] = hole(&app.doc);
+        assert!(
+            (high.x - 1.0).abs() < 5e-3 && low.x.abs() < 5e-3,
+            "{low:?} {high:?}"
+        );
+        // Reopened it knows its edge.
+        let step = app
+            .doc
+            .features
+            .iter()
+            .find(|f| f.op == "extend_surface")
+            .unwrap()
+            .id;
+        app.reopen_feature(step);
+        assert!(app.params.side == "click" && app.params.edge_at.is_some());
+        app.set_command_value("length", 0.25);
+        app.confirm_live_command();
+        assert!(!app.toast_err, "{}", app.toast);
+        let [low, high] = hole(&app.doc);
+        assert!((high.x - low.x - 1.5).abs() < 1e-2);
     }
 
     #[test]

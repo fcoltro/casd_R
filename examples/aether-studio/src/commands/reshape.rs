@@ -2,12 +2,14 @@
 
 use kernel_class_a::{Continuity, SurfaceSymmetryOptions, SymmetryPlane, align_surface_symmetry};
 use kernel_geom::{
-    EdgeSide, NurbsSurface, ParametricSurface, SurfaceExplicitControl, SurfaceExtendMode,
-    TrimmedNurbsSurface, extend_surface, rebuild_surface,
+    EdgeSide, GrowAt, NurbsSurface, ParametricSurface, SurfaceExplicitControl, SurfaceExtendMode,
+    TrimmedNurbsSurface, rebuild_surface,
 };
-use kernel_math::DVec3;
+use kernel_math::{DVec2, DVec3};
 
-use crate::document::json::{json_bool, json_f64, json_str, json_usize, target_ids_from_json};
+use crate::document::json::{
+    json_bool, json_f64, json_str, json_usize, json_vec2_array, target_ids_from_json,
+};
 use crate::document::state::StudioDoc;
 use crate::objects::display::build_display_cache;
 use crate::objects::kind::BodyKind;
@@ -107,20 +109,20 @@ impl StudioDoc {
         let face = faces
             .get_mut(at - 1)
             .ok_or_else(|| format!("There is no surface {at} in this object"))?;
-        if !face.is_whole() {
-            return Err("This surface is trimmed. Extend it before trimming".into());
-        }
-        let sides = if json_str(json, "edge", "u1") == "all" {
-            SIDES.to_vec()
-        } else {
-            vec![parse_edge(json, "edge")?.unwrap_or(EdgeSide::U1)]
+        let (u, v) = (face.surface.domain_u(), face.surface.domain_v());
+        let share = |d: (f64, f64), x: f64| d.0 + (d.1 - d.0) * x;
+        let edge = match json_str(json, "edge", "u1").as_str() {
+            "all" => GrowAt::All,
+            "click" => {
+                let at = json_vec2_array(json, "edge_at");
+                let at = at
+                    .first()
+                    .ok_or("Click the edge where the surface goes on")?;
+                GrowAt::Near(DVec2::new(share(u, at.x), share(v, at.y)))
+            }
+            _ => GrowAt::Side(parse_edge(json, "edge")?.unwrap_or(EdgeSide::U1)),
         };
-        let mut longer = face.surface.clone();
-        for side in sides {
-            longer = extend_surface(&longer, side, length, mode)
-                .map_err(|e| format!("Extend failed: {e}"))?;
-        }
-        *face = TrimmedNurbsSurface::untrimmed(longer);
+        *face = (face.grown(edge, length, mode)).map_err(|e| format!("Extend failed: {e}"))?;
         self.push_undo();
         self.set_faces(idx, faces);
         Ok(format!("Extended {} by {length:.2}", self.bodies[idx].name))
@@ -360,7 +362,11 @@ mod tests {
             faces: vec![trimmed],
         };
         let mut fails = |json: &str| doc.execute_command(json).unwrap_err();
-        assert!(fails(&format!(r#"{{"op":"extend_surface","id":{id}}}"#)).contains("trimmed"));
+        assert!(
+            fails(&format!(r#"{{"op":"extend_surface","id":{id}}}"#)).contains("cuts this edge")
+        );
+        let nowhere = format!(r#"{{"op":"extend_surface","id":{id},"edge":"click"}}"#);
+        assert!(fails(&nowhere).contains("Click the edge"));
         let cut = format!(r#"{{"op":"align_symmetry","id":{id},"edge":"u1"}}"#);
         assert!(fails(&cut).contains("trim"));
         let missing = format!(r#"{{"op":"rebuild_surface","id":{id},"face":3}}"#);

@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, CursorIcon, Modifiers, Pos2, Rect};
 use kernel_geom::{EdgeSide, NurbsSurface, ParametricCurve, ParametricSurface};
-use kernel_math::DVec3;
+use kernel_math::{DVec2, DVec3};
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
@@ -123,7 +123,15 @@ impl StudioApp {
                 let handle = body.and_then(|b| {
                     let edge = self.edge_to_change(b)?;
                     let faces = b.kind.faces();
-                    let (at, way) = way_out(&faces.get(edge.face_index)?.surface, edge.side?)?;
+                    let face = faces.get(edge.face_index)?;
+                    let (u, v) = (face.surface.domain_u(), face.surface.domain_v());
+                    let (at, way) = match edge.side {
+                        Some(side) => way_out(&face.surface, side)?,
+                        None => face.way_out(DVec2::new(
+                            u.0 + (u.1 - u.0) * edge.at.x,
+                            v.0 + (v.1 - v.0) * edge.at.y,
+                        ))?,
+                    };
                     Some(Handle {
                         foot: Some(at),
                         ..out("length", at + way * p.grow_len, way)
