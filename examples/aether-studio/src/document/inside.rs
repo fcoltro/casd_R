@@ -129,6 +129,11 @@ impl StudioDoc {
         self.shown(b) && !b.locked && self.in_edit(b)
     }
 
+    /// How many objects there are, without the curves inside them.
+    pub(crate) fn object_count(&self) -> usize {
+        self.bodies.iter().filter(|b| b.inside.is_none()).count()
+    }
+
     /// These objects with the curves inside that move with them.
     pub(crate) fn with_inside(&self, mut indices: Vec<usize>) -> Vec<usize> {
         indices.retain(|i| !self.held.contains(&self.bodies[*i].id));

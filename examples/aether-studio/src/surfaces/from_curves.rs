@@ -2,8 +2,8 @@
 
 use kernel_geom::{
     Axis3, GeomError, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, SweepOptions,
-    SweepSeat, SweepTurn, Swept, TrimmedNurbsSurface, extrude_faces, flat_face,
-    interpolate_surface_grid, loft_curves, loft_loop, loft_strips, sweep_one_rail, sweep_two_rails,
+    SweepSeat, SweepTurn, Swept, TrimmedNurbsSurface, extrude_faces, flat_face, loft_curves,
+    loft_loop, loft_strips, ruled_beside, sweep_one_rail, sweep_two_rails,
 };
 use kernel_math::DVec3;
 
@@ -112,21 +112,6 @@ pub fn loft(curves: &[NurbsCurve], wishes: LoftWishes) -> Result<Vec<TrimmedNurb
     let m: Vec<DVec3> = curves.iter().map(middle).collect();
     let ways = [m[0] - m[1], m[m.len() - 1] - m[m.len() - 2]];
     with_ends(faces, [first, last], ways)
-}
-
-/// Steps along a curve that are enough for a surface to follow its bends.
-fn steps_along(curve: &NurbsCurve) -> usize {
-    let n = 8 * curve.control_points_hom().len().max(32);
-    let (a, b) = curve.domain();
-    let ways: Vec<DVec3> = (0..=n)
-        .map(|k| curve.evaluate(a + (b - a) * k as f64 / n as f64).d1)
-        .filter(|d| d.length() > 1e-12)
-        .map(|d| d.normalize())
-        .collect();
-    let turn: f64 = (ways.windows(2))
-        .map(|w| w[0].cross(w[1]).length().atan2(w[0].dot(w[1])))
-        .sum();
-    ((turn.to_degrees() / 12.0) as usize).clamp(24, 400)
 }
 
 /// The plane of a profile, which is put on the start of a path.
@@ -266,13 +251,14 @@ fn leaning_wall(
     {
         return Ok(None);
     }
-    let n = 4 * steps_along(low);
-    let at: Vec<f64> = (0..=n).map(|k| k as f64 / n as f64).collect();
-    let points: Vec<DVec3> = (at.iter())
-        .map(|t| a + (b - a) * t)
-        .flat_map(|t| [low.evaluate(t).point, high(t) + way])
-        .collect();
-    interpolate_surface_grid(n + 1, 2, 3, 1, &at, &[0.0, 1.0], &points)
+    let size = low.bounding_box().diagonal_len();
+    let place = |t: f64| {
+        let e = low.evaluate(t);
+        let along = e.d1.normalize();
+        let turn = (e.d2 - along * e.d2.dot(along)) / e.d1.length();
+        (high(t) + way, e.d1 - turn.cross(out))
+    };
+    ruled_beside(low, &place, 1e-4 * size)
         .map(Some)
         .map_err(failed)
 }

@@ -6,7 +6,7 @@ use kernel_math::DVec3;
 
 use crate::error::FilletError;
 use crate::rail::fit::{Section, fit_blend, reject, valid_range};
-use crate::rail::host::Host;
+use crate::rail::host::{Host, breaks_along};
 use crate::rail::space::lift;
 use crate::rail::takeoff::{Takeoff, polynomial_section};
 use crate::rail::trim::Joint;
@@ -94,17 +94,29 @@ pub fn surface_fillet(
     };
     let (g0, g1) = valid_range(&|g| contact(g).is_some()).ok_or(FilletError::DoesNotFit)?;
     let closed = guide.closed && g0 == 0.0 && g1 == 1.0;
+    let density = guide.density(&path);
+    let steps = density.as_ref().map(|d| d.steps((g0, g1)));
     let section = |v: f64| {
-        let c = contact(g0 + v * (g1 - g0)).ok_or(FilletError::DoesNotFit)?;
+        let g = match &steps {
+            Some(s) => s.param(v),
+            None => g0 + v * (g1 - g0),
+        };
+        let c = contact(g).ok_or(FilletError::DoesNotFit)?;
         fillet_section(&roller, &c, options.section)
     };
+    let touching = |v: f64| section(v).ok().map(|s| s.uv);
+    let breaks = breaks_along(
+        &touching,
+        [&roller.a, &roller.b],
+        options.tolerances.position,
+    );
     let fit = fit_blend(
         &section,
         [&roller.a, &roller.b].map(|h| Joint {
             host: Some(*h),
             continuity,
         }),
-        closed,
+        (closed, &breaks),
         guide.radius,
         &options.tolerances,
     )?;

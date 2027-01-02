@@ -198,7 +198,7 @@ fn fs_exact(in: ExactOut, @builtin(front_facing) front: bool) -> ExactPixel {
     let facing = dot(nrm, normalize(to_eye));
     let is_front = select(facing > 0.0, front, abs(facing) < 0.05);
     var out: ExactPixel;
-    out.color = shade(w_pos, nrm, kh, is_front);
+    out.color = dithered(shade(w_pos, nrm, kh, is_front), in.clip_pos.xy);
     out.samples = 15u;
     if (c.trims.y > 0u) {
         out.samples = 0u;

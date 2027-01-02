@@ -26,7 +26,7 @@ impl Default for BlendTolerances {
             angle_deg: 0.05,
             curvature: 1e-2,
             curvature_rate: 5e-2,
-            max_spans: 64,
+            max_spans: 128,
         }
     }
 }

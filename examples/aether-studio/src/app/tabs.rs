@@ -52,7 +52,7 @@ impl StudioApp {
                         id,
                         title: self.active_tab_title.clone(),
                         dirty: self.modified.1,
-                        body_count: self.doc.bodies.len(),
+                        body_count: self.doc.object_count(),
                         active: true,
                     })
                 } else {
@@ -63,7 +63,7 @@ impl StudioApp {
                             id: t.id,
                             title: t.title.clone(),
                             dirty: t.modified,
-                            body_count: t.doc.bodies.len(),
+                            body_count: t.doc.object_count(),
                             active: false,
                         })
                 }
@@ -165,6 +165,31 @@ impl StudioApp {
         };
         self.restore_tab(fresh);
         self.set_toast(format!("Opened new tab '{}'", self.active_tab_title), false);
+    }
+
+    /// Opens a sample scene, in place of a scene that nothing has been done with, or else in a tab
+    /// of its own: saving afterwards must not write it over the file of someone's work.
+    pub fn open_sample(&mut self, preset: &str) {
+        self.cancel_modal(true);
+        let (id, untouched) = (
+            self.active_tab_id,
+            self.active_file_path.is_none() && !self.check_modified(),
+        );
+        self.new_document_tab(preset);
+        self.active_tab_title = match preset {
+            "surfacing" => "Studio Surfacing",
+            "class_a" => "Class-A G3 Fender",
+            "surface_tools" => "Surface Tools",
+            "mouse" => "Computer Mouse",
+            "empty" => "Untitled Part",
+            _ => "Starter Scene",
+        }
+        .into();
+        self.rep_filter = crate::app::state::RepFilter::All;
+        if untouched {
+            self.close_tab(id);
+        }
+        self.set_toast(self.doc.last_message.clone(), false);
     }
 
     /// Switches cleanly to an existing open document tab by ID.

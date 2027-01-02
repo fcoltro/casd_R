@@ -1,6 +1,7 @@
 //! Curves: what they are, how they are made, and the tools that change them.
 
 pub mod attach;
+pub mod beside;
 pub mod bezier;
 pub mod blend;
 pub mod extend;

@@ -204,7 +204,7 @@ pub fn tubular_offset(
         let knots_u = [
             0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
         ];
-        let Some(s) = fit_rows(space, &rows, 2, knots_u.to_vec())? else {
+        let Some(s) = fit_rows(&space, &rows, 2, knots_u.to_vec())? else {
             continue;
         };
         let mut err = 0.0_f64;

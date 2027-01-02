@@ -61,7 +61,7 @@ pub(crate) struct BlendFit {
 /// Surface through the rows of homogeneous control points that `rows` gives at any rail parameter,
 /// or `None` if this space cannot represent them.
 pub(crate) fn fit_rows(
-    space: RailSpace,
+    space: &RailSpace,
     rows: &dyn Fn(f64) -> Result<Vec<DVec4>, FilletError>,
     deg_u: usize,
     knots_u: Vec<f64>,
@@ -91,11 +91,12 @@ pub(crate) fn fit_rows(
 }
 
 /// Interpolates `section`, defined on `[0, 1]`, by a surface with `u` across and `v` along the
-/// blend, adding spans until every tolerance is met between the interpolated sections too.
+/// blend, adding spans until every tolerance is met between the interpolated sections too. It can
+/// be less smooth at `breaks`, where the surfaces are.
 pub(crate) fn fit_blend(
     section: &dyn Fn(f64) -> Result<Section, FilletError>,
     joints: [Joint; 2],
-    closed: bool,
+    (closed, breaks): (bool, &[f64]),
     size: f64,
     tol: &BlendTolerances,
 ) -> Result<BlendFit, FilletError> {
@@ -103,9 +104,9 @@ pub(crate) fn fit_blend(
     let mut knots_u = vec![0.0; deg_u + 1];
     knots_u.extend(std::iter::repeat_n(1.0, deg_u + 1));
     let mut best: Option<(BlendFit, f64)> = None;
-    for space in RailSpace::candidates(closed, tol.max_spans) {
+    for space in RailSpace::with_breaks(closed, tol.max_spans, breaks) {
         let Some(surface) = fit_rows(
-            space,
+            &space,
             &|t| section(t).map(|s| s.rows),
             deg_u,
             knots_u.clone(),
@@ -122,8 +123,11 @@ pub(crate) fn fit_blend(
             let s = section(v)?;
             for k in 0..=4 {
                 let u = f64::from(k) / 4.0;
-                let d = (surface.evaluate(u, v).point - s.point(u)).length();
-                deviation = deviation.max(d);
+                // Only off the surface: along it, the same shape can have other parameters.
+                let f = surface.evaluate(u, v);
+                let d = f.point - s.point(u);
+                let off = f.normal().map_or(d.length(), |n| d.dot(n).abs());
+                deviation = deviation.max(off);
             }
             for (i, joint) in joints.iter().enumerate() {
                 let Some(host) = joint.host else { continue };

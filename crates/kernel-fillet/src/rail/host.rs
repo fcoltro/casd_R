@@ -19,7 +19,7 @@ impl<'a> Host<'a> {
         let joins = |a: SurfaceEval, b: SurfaceEval| {
             (a.point - b.point).length() < 1e-9 * size
                 && match (a.normal(), b.normal()) {
-                    (Some(m), Some(n)) => m.dot(n) > 1.0 - 1e-12,
+                    (Some(m), Some(n)) => m.dot(n) > 1.0 - 1e-8,
                     _ => true,
                 }
         };
@@ -152,4 +152,99 @@ pub(crate) fn tangent_coords(e: &SurfaceEval, x: DVec3) -> DVec2 {
     let (a, b, c) = (e.du.dot(e.du), e.du.dot(e.dv), e.dv.dot(e.dv));
     let (p, q) = (e.du.dot(x), e.dv.dot(x));
     DVec2::new(c * p - b * q, a * q - b * p) / (a * c - b * b)
+}
+
+/// The places on a rail over `[0, 1]` where one of the surfaces that it runs along changes its
+/// shape so abruptly that a smooth rail would be off by more than `tolerance`. `touching` gives
+/// the place on each surface.
+pub(crate) fn breaks_along(
+    touching: &dyn Fn(f64) -> Option<[DVec2; 2]>,
+    hosts: [&Host; 2],
+    tolerance: f64,
+) -> Vec<f64> {
+    const STEPS: u32 = 256;
+    /// The length of a span that is fine, and how far a cubic bend on it is off.
+    const SPAN: f64 = 1.0 / 48.0;
+    const MOST: usize = 48;
+    let at: Vec<Option<[DVec2; 2]>> = (0..=STEPS)
+        .map(|k| touching(f64::from(k) / f64::from(STEPS)))
+        .collect();
+    let mut found: Vec<(f64, f64)> = Vec::new();
+    for (side, host) in hosts.into_iter().enumerate() {
+        for dir in 0..2 {
+            let s = host.surface;
+            let (degree, knots, domain) = match dir {
+                0 => (s.deg_u(), s.knots_u(), s.domain_u()),
+                _ => (s.deg_v(), s.knots_v(), s.domain_v()),
+            };
+            if degree < 2 {
+                continue;
+            }
+            let of = |q: DVec2| if dir == 0 { q.x } else { q.y };
+            let width = domain.1 - domain.0;
+            let mut stops = knots.to_vec();
+            stops.retain(|k| *k > domain.0 + 1e-9 * width && *k < domain.1 - 1e-9 * width);
+            stops.dedup_by(|a, b| (*a - *b).abs() < 1e-9 * width);
+            for (k, w) in at.windows(2).enumerate() {
+                let (Some(a), Some(b)) = (w[0], w[1]) else {
+                    continue;
+                };
+                let (a, b) = (a[side], host.nearest_copy(a[side], b[side]));
+                let (x, y) = (of(a), of(b));
+                let step = (y - x) * f64::from(STEPS);
+                for &stop in &stops {
+                    let Some(stop) = [stop - width, stop, stop + width]
+                        .into_iter()
+                        .find(|s| (x <= *s && *s < y) || (y < *s && *s <= x))
+                    else {
+                        continue;
+                    };
+                    // How much the shape changes there.
+                    let h = 1e-7 * width;
+                    let share = (stop - x) / (y - x);
+                    let q = a + (b - a) * share;
+                    let (before, after) = match dir {
+                        0 => (host.evaluate(stop - h, q.y), host.evaluate(stop + h, q.y)),
+                        _ => (host.evaluate(q.x, stop - h), host.evaluate(q.x, stop + h)),
+                    };
+                    let bend = |e: &SurfaceEval| match dir {
+                        0 => (e.duu, e.duuu),
+                        _ => (e.dvv, e.dvvv),
+                    };
+                    let ((a2, a3), (b2, b3)) = (bend(&before), bend(&after));
+                    let second = (a2 - b2).length() * step * step * SPAN * SPAN / 8.0;
+                    let third = (a3 - b3).length() * step.abs().powi(3) * SPAN.powi(3) / 192.0;
+                    let off = second.max(third);
+                    if off <= tolerance {
+                        continue;
+                    }
+                    // Exactly there.
+                    let ahead = |v: f64| {
+                        let q = touching(v).map(|q| host.nearest_copy(a, q[side]));
+                        q.is_some_and(|q| (of(q) >= stop) == (y >= x))
+                    };
+                    let (mut lo, mut hi) = (k as f64, k as f64 + 1.0);
+                    for _ in 0..40 {
+                        let m = 0.5 * (lo + hi);
+                        if ahead(m / f64::from(STEPS)) {
+                            hi = m;
+                        } else {
+                            lo = m;
+                        }
+                    }
+                    found.push((0.5 * (lo + hi) / f64::from(STEPS), off));
+                }
+            }
+        }
+    }
+    found.retain(|f| f.0 > 1e-4 && f.0 < 1.0 - 1e-4);
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut breaks: Vec<f64> = Vec::new();
+    for (v, _) in found {
+        if breaks.len() < MOST && breaks.iter().all(|b| (b - v).abs() > 1e-4) {
+            breaks.push(v);
+        }
+    }
+    breaks.sort_by(f64::total_cmp);
+    breaks
 }

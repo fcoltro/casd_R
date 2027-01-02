@@ -14,6 +14,7 @@ pub mod surfaces;
 pub mod traits;
 
 pub use curves::attach::{AttachMode, attach_curves};
+pub use curves::beside::ruled_beside;
 pub use curves::bezier::{BezierCurve, CurveEnd};
 pub use curves::blend::{BlendCurveConfig, CurveContinuity, blend_curves};
 pub use curves::extend::{CurveExtendMode, extend_curve};

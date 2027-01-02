@@ -38,6 +38,10 @@ impl<'a> ArcLength<'a> {
         map
     }
 
+    pub fn length_of_all(&self) -> f64 {
+        self.nodes[self.nodes.len() - 1].1
+    }
+
     fn length(&self, a: f64, b: f64) -> f64 {
         let (m, h) = (0.5 * (a + b), 0.5 * (b - a));
         GAUSS
@@ -82,6 +86,59 @@ impl<'a> ArcLength<'a> {
             .iter()
             .any(|k| *k > a + h && *k < b - h && kink(k - h, *k, k + h))
             || closed && kink(b - h, a, a + h)
+    }
+}
+
+/// How closely the spans of a rail are to lie along it: a smooth function on `[0, 1]`, so that the
+/// blend stays as smooth as it is.
+pub(crate) struct Density {
+    parts: Vec<f64>,
+    closed: bool,
+}
+
+impl Density {
+    pub const PARTS: usize = 32;
+
+    /// From values at even distances, a multiple of `PARTS` of them.
+    pub fn new(turns: &[f64], closed: bool) -> Option<Self> {
+        let parts: Vec<f64> = (turns.chunks(turns.len() / Self::PARTS))
+            .map(|c| c.iter().map(|t| t.hypot(1.0).powf(0.75)).sum::<f64>() / c.len() as f64)
+            .collect();
+        let (low, high) =
+            (parts.iter()).fold((f64::INFINITY, 0.0_f64), |(a, b), x| (a.min(*x), b.max(*x)));
+        (high > 1.5 * low).then_some(Self { parts, closed })
+    }
+
+    fn at(&self, g: f64) -> f64 {
+        // A uniform spline of degree three over the parts.
+        let n = self.parts.len() as isize;
+        let x = g * n as f64 - 0.5;
+        let (i, f) = (x.floor() as isize, x - x.floor());
+        let weights = [
+            (1.0 - f).powi(3),
+            3.0 * f.powi(3) - 6.0 * f * f + 4.0,
+            -3.0 * f.powi(3) + 3.0 * f * f + 3.0 * f + 1.0,
+            f.powi(3),
+        ];
+        let part = |k: isize| {
+            let k = if self.closed {
+                k.rem_euclid(n)
+            } else {
+                k.clamp(0, n - 1)
+            };
+            self.parts[k as usize]
+        };
+        (weights.iter().enumerate())
+            .map(|(k, w)| w * part(i - 1 + k as isize) / 6.0)
+            .sum()
+    }
+
+    /// The map from even steps to the fractions in `range` that they lead to.
+    pub fn steps(&self, range: (f64, f64)) -> ArcLength<'_> {
+        let knots: Vec<f64> = (0..Self::PARTS)
+            .map(|k| (k as f64 + 0.5) / Self::PARTS as f64)
+            .collect();
+        ArcLength::new(|g| self.at(g), &knots, range)
     }
 }
 

@@ -1,6 +1,7 @@
 //! Conforming Delaunay triangulation of a region with holes in the plane.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use kernel_math::{DVec2, incircle_2d, orient_2d};
 
@@ -39,6 +40,28 @@ fn point_strictly_on_segment(p: DVec2, a: DVec2, b: DVec2) -> bool {
         && p.y <= max_y
         && (p - a).length_squared() > 0.0
         && (p - b).length_squared() > 0.0
+}
+
+/// A quick hash for pairs of indices, which nobody chooses to be slow.
+#[derive(Default)]
+struct IndexHasher(u64);
+
+type Quick = BuildHasherDefault<IndexHasher>;
+
+impl Hasher for IndexHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_usize(usize::from(*b));
+        }
+    }
+
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(26) ^ i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
 }
 
 #[inline]
@@ -87,9 +110,9 @@ struct Triangulation {
     /// Active CCW triangles (entries set to `None` when removed).
     tris: Vec<Option<[usize; 3]>>,
     /// Directed half-edge `(u, v) -> tri_idx` containing `(u -> v)` in CCW order.
-    he_to_tri: HashMap<(usize, usize), usize>,
+    he_to_tri: HashMap<(usize, usize), usize, Quick>,
     /// Undirected constrained edges that must never be flipped.
-    constrained: HashSet<(usize, usize)>,
+    constrained: HashSet<(usize, usize), Quick>,
 }
 
 impl Triangulation {
@@ -97,8 +120,8 @@ impl Triangulation {
         let mut t = Self {
             pts: vec![super_pts[0], super_pts[1], super_pts[2]],
             tris: Vec::new(),
-            he_to_tri: HashMap::new(),
-            constrained: HashSet::new(),
+            he_to_tri: HashMap::default(),
+            constrained: HashSet::default(),
         };
         t.add_tri([0, 1, 2]);
         t
@@ -260,6 +283,24 @@ impl Triangulation {
     }
 
     /// Inserts a new point `p` into the Delaunay triangulation, returning its vertex index.
+    /// Inserts the corners of a loop and gives their indices. One after another along the loop each
+    /// would turn many edges again, so they are taken from all around it.
+    fn insert_loop(&mut self, corners: &[DVec2]) -> Vec<usize> {
+        let n = corners.len();
+        let mut ids = vec![0; n];
+        let mut step = n.next_power_of_two();
+        if n > 0 {
+            ids[0] = self.insert_point(corners[0]);
+        }
+        while step > 1 {
+            for i in (step / 2..n).step_by(step) {
+                ids[i] = self.insert_point(corners[i]);
+            }
+            step /= 2;
+        }
+        ids
+    }
+
     fn insert_point(&mut self, p: DVec2) -> usize {
         // Deduplicate against existing vertices
         for (i, &q) in self.pts.iter().enumerate() {
@@ -465,11 +506,8 @@ pub fn constrained_delaunay_2d(
     let mut dt = Triangulation::new(super_pts);
 
     // 1. Insert outer loop and all inner hole loop vertices
-    let outer_ids: Vec<usize> = outer.iter().map(|&p| dt.insert_point(p)).collect();
-    let hole_ids: Vec<Vec<usize>> = holes
-        .iter()
-        .map(|h| h.iter().map(|&p| dt.insert_point(p)).collect())
-        .collect();
+    let outer_ids: Vec<usize> = dt.insert_loop(&outer);
+    let hole_ids: Vec<Vec<usize>> = holes.iter().map(|h| dt.insert_loop(h)).collect();
 
     // 2. Insert interior Steiner points that are safely inside the domain and away from trim edges
     let clear_sq = min_boundary_clearance.max(0.0).powi(2);

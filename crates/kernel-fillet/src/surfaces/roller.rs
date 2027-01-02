@@ -9,7 +9,7 @@ use kernel_ssi::{IntersectionPoint, SsiConfig, intersect_surfaces};
 
 use crate::error::FilletError;
 use crate::offset::OffsetSurface;
-use crate::rail::arc_length::ArcLength;
+use crate::rail::arc_length::{ArcLength, Density};
 use crate::rail::host::Host;
 
 /// Ball in contact with both surfaces.
@@ -243,6 +243,24 @@ impl Guide {
     pub(super) fn path(&self) -> ArcLength<'_> {
         let speed = |t: f64| self.centre.evaluate(t).d1.length();
         ArcLength::new(speed, self.centre.knots(), self.range)
+    }
+
+    /// How much to be fitted there is at each fraction of the path's length: more where it turns.
+    /// `None` if that is much the same everywhere.
+    pub(super) fn density(&self, path: &ArcLength) -> Option<Density> {
+        const FINE: usize = 8;
+        let n = Density::PARTS * FINE;
+        let length = path.length_of_all();
+        let turns: Vec<f64> = (0..n)
+            .map(|k| {
+                let e = self
+                    .centre
+                    .evaluate(path.param((k as f64 + 0.5) / n as f64));
+                let speed = e.d1.length();
+                e.d1.cross(e.d2).length() / speed.powi(3) * length / std::f64::consts::TAU
+            })
+            .collect();
+        Density::new(&turns, self.closed)
     }
 
     /// Contact at guide fraction `g` for the given size, which may differ from the guide's own.

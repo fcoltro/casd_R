@@ -63,6 +63,11 @@ pub(crate) fn run_surface_fillet(
         SizeLaw::Linear { start: r0, end: r1 }
     };
     let mut options = SurfaceFilletOptions::new(section, size);
+    let size = (faces
+        .iter()
+        .map(|f| f.1.surface.bounding_box().diagonal_len()))
+    .fold(0.0, f64::max);
+    options.tolerances.position = options.tolerances.position.max(5e-6 * size);
     const SIDES: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
     let sides = match json_usize(json, "side", 0) {
         0 => &SIDES[..],

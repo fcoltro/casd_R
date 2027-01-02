@@ -15,16 +15,6 @@ use crate::ui::ribbon::tabs::{
 use crate::ui::theme::font;
 use crate::ui::theme::{GOLD, GREEN, StudioTheme, TEAL, ThemeMode};
 
-fn scene_tab_title(preset: &str) -> &'static str {
-    match preset {
-        "surfacing" => "Studio Surfacing",
-        "class_a" => "Class-A G3 Fender",
-        "surface_tools" => "Surface Tools",
-        "empty" => "Untitled Part",
-        _ => "Starter Scene",
-    }
-}
-
 impl StudioApp {
     /// Renders Tier 1: `34px` Top App Bar (Brand, File menu, Save/Undo/Redo,
     /// Document Tab strip, `fx Params`, Units, theme, Inspector pin & `F1` Help).
@@ -106,14 +96,12 @@ impl StudioApp {
                                         ("surfacing", "Studio Surfacing"),
                                         ("class_a", "Class-A G3 Fender"),
                                         ("surface_tools", "Surface Tools: Blend & Fill"),
+                                        ("mouse", "Computer Mouse, Step by Step"),
                                         ("empty", "Empty Canvas"),
                                     ] {
                                         let mark = if self.preset_name == key { "✓" } else { "" };
                                         if menu_row(ui, &theme, lbl, mark) {
-                                            self.preset_name = key.into();
-                                            self.cancel_modal(true);
-                                            self.rep_filter = crate::app::state::RepFilter::All;
-                                            self.exec_cmd(&format!(r#"{{"op":"preset","preset":"{key}"}}"#), true);
+                                            self.open_sample(key);
                                             ui.close();
                                         }
                                     }
@@ -473,6 +461,5 @@ impl StudioApp {
         if let Some(path) = open_recent {
             self.import_file_by_path(std::path::Path::new(&path));
         }
-        let _ = scene_tab_title;
     }
 }

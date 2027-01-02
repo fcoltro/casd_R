@@ -25,6 +25,7 @@ Each curve is an object of its own, drawn straight into the view. There is no sk
 
 - **From curves:** extrude, revolve, loft, sweep along one or two rails, pipe, a patch inside of four curves, a surface through a **network** of curves that cross each other, and an **Energy Patch** inside of three or more edges or curves: of all surfaces that meet each side as you ask, from G0 to G3, the one that bends the least.
 - **Fillets** are blends between two surfaces. Click the two surfaces, or pick the edge between them first. The section is linear, an arc, a chord, `G1`, `G2` or `G3`, with one size or two, and the surfaces are trimmed back to it.
+- A fillet can run all round a closed shape. **File > Sample Scenes > Computer Mouse** shows a whole product made this way, with every step there to change.
 - **Lofts** go through curves and surface edges. From an edge they run on smoothly, `G1` or `G2`, as strongly as you set.
 - **Sweeps** run on in the same way from the surfaces at their rails, their path or their profile.
 - What is made from surface edges follows when those surfaces are moved or reshaped.

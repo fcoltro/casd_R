@@ -125,7 +125,7 @@ impl StudioDoc {
         self.keep_ids_free();
         self.last_message = format!(
             "Opened project ({} objects, {} steps)",
-            self.bodies.len(),
+            self.object_count(),
             self.features.len()
         );
     }

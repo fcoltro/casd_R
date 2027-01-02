@@ -46,6 +46,7 @@ impl StudioDoc {
                 self.last_message =
                     "Loaded Class-A G3 Fender Pair (switch to Zebra shader!)".into();
             }
+            "mouse" => {}
             "surface_tools" => {
                 for (name, kind) in crate::surfaces::tools::sample_scene() {
                     self.add_body(name, kind);
@@ -116,6 +117,12 @@ impl StudioDoc {
         self.features.clear();
         self.rollback_limit = None;
         self.next_param_feat_id = 1;
+        if preset == "mouse" {
+            self.make_mouse()?;
+            self.last_message =
+                "Loaded a computer mouse. Double-click a step to change it, the rest follows"
+                    .into();
+        }
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(self.last_message.clone())
     }

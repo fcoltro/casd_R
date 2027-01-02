@@ -170,7 +170,7 @@ impl StudioApp {
     /// Applies a decoded `.aetherproj` archive directly to the active document tab.
     pub fn load_project_bytes(&mut self, title: &str, bytes: &[u8]) -> Result<String, String> {
         let proj = decode_project(bytes)?;
-        let (n_bodies, n_steps) = (proj.bodies.len(), proj.features.len());
+        let n_steps = proj.features.len();
         self.doc
             .load_project(proj.bodies, proj.seed, proj.features, proj.rollback_limit);
         let view = proj.view;
@@ -184,6 +184,7 @@ impl StudioApp {
         self.clear_selection();
         self.measure.clear_all();
         self.sync_doc_changed();
+        let n_bodies = self.listed_count();
         Ok(format!(
             "Opened project '{title}' ({n_bodies} objects, {n_steps} steps)"
         ))

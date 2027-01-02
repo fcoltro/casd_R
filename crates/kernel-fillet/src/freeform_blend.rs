@@ -425,7 +425,7 @@ pub fn freeform_blend(
                 continuity: side_b.continuity,
             },
         ],
-        a.closed,
+        (a.closed, &[]),
         size,
         &options.tolerances,
     )?;

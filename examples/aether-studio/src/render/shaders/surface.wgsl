@@ -122,7 +122,13 @@ fn turbo(v: f32) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    return shade(in.w_pos, in.w_nrm, in.kh, is_front);
+    return dithered(shade(in.w_pos, in.w_nrm, in.kh, is_front), in.clip_pos.xy);
+}
+
+// Less than one brightness step of noise, so that gentle shading on a flat shape shows no bands.
+fn dithered(color: vec4<f32>, at: vec2<f32>) -> vec4<f32> {
+    let noise = fract(52.9829189 * fract(dot(at, vec2<f32>(0.06711056, 0.00583715)))) - 0.5;
+    return vec4<f32>(clamp(color.rgb + vec3<f32>(noise / 255.0), vec3<f32>(0.0), vec3<f32>(1.0)), color.a);
 }
 
 fn shade(w_pos: vec3<f32>, w_nrm: vec3<f32>, kh: vec2<f32>, is_front: bool) -> vec4<f32> {

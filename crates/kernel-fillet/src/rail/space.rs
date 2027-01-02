@@ -5,18 +5,61 @@ use kernel_math::{DVec3, DVec4, bspline_basis_derivs_stack, find_knot_span, solv
 
 use crate::error::FilletError;
 
-/// Splines of one degree with uniform spans on `[0, 1]`, optionally periodic.
-#[derive(Debug, Clone, Copy)]
+/// Splines of one degree on `[0, 1]`, optionally periodic. Their spans are uniform, unless they
+/// have `stops`.
+#[derive(Debug, Clone)]
 pub(crate) struct RailSpace {
     pub(super) deg: usize,
     pub(super) spans: usize,
     closed: bool,
+    /// The knots inside, each with how often it is there.
+    stops: Vec<(f64, usize)>,
 }
 
 impl RailSpace {
+    /// Spaces that are only as smooth as surfaces of degree three at `breaks`, in order.
+    pub fn with_breaks(closed: bool, max_spans: usize, breaks: &[f64]) -> Vec<Self> {
+        const DEG: usize = 5;
+        if breaks.is_empty() {
+            return Self::candidates(closed, max_spans);
+        }
+        let mut ends = vec![0.0];
+        ends.extend(breaks);
+        ends.push(1.0);
+        let with = |even: usize| {
+            let mut stops = Vec::new();
+            for w in ends.windows(2) {
+                if w[0] > 0.0 {
+                    stops.push((w[0], DEG - 2));
+                }
+                let parts = ((w[1] - w[0]) * even as f64).ceil().max(1.0);
+                let inner = (1..parts as usize).map(|k| k as f64 / parts);
+                stops.extend(inner.map(|f| (w[0] + (w[1] - w[0]) * f, 1)));
+            }
+            Self {
+                deg: DEG,
+                spans: stops.iter().map(|s| s.1).sum::<usize>() + 1,
+                closed,
+                stops,
+            }
+        };
+        let mut all: Vec<Self> = [6, 12, 24, 48, 64, 96, 128]
+            .into_iter()
+            .filter(|n| *n <= max_spans.max(6))
+            .map(with)
+            .collect();
+        all.dedup_by_key(|s| s.spans);
+        all
+    }
+
     /// Spaces to try in order. Single spans come first, so a blend is no heavier than it has to be.
     pub fn candidates(closed: bool, max_spans: usize) -> Vec<Self> {
-        let space = |deg, spans| Self { deg, spans, closed };
+        let space = |deg, spans| Self {
+            deg,
+            spans,
+            closed,
+            stops: Vec::new(),
+        };
         let (mut out, first) = if closed {
             (Vec::new(), 6)
         } else {
@@ -25,7 +68,12 @@ impl RailSpace {
         let mut spans = first;
         while spans < max_spans {
             out.push(space(5, spans));
-            spans *= 2;
+            // Beyond some size each step is large, so that one in between can save many points.
+            spans = match spans {
+                48 => 64,
+                64 => 96,
+                _ => 2 * spans,
+            };
         }
         if closed || max_spans > 1 {
             out.push(space(5, max_spans.max(first)));
@@ -35,6 +83,16 @@ impl RailSpace {
 
     pub(super) fn knots(&self) -> Vec<f64> {
         let mut k = vec![0.0; self.deg];
+        if !self.stops.is_empty() {
+            k.push(0.0);
+            k.extend(
+                self.stops
+                    .iter()
+                    .flat_map(|(t, n)| std::iter::repeat_n(*t, *n)),
+            );
+            k.extend(vec![1.0; self.deg + 1]);
+            return k;
+        }
         k.extend((0..=self.spans).map(|i| i as f64 / self.spans as f64));
         k.extend(std::iter::repeat_n(1.0, self.deg));
         k
@@ -48,7 +106,7 @@ impl RailSpace {
 
     /// Rail parameters at which the spline is made exact.
     pub(super) fn sites(&self) -> Vec<f64> {
-        if self.closed {
+        if self.closed && self.stops.is_empty() {
             (0..self.spans)
                 .map(|i| i as f64 / self.spans as f64)
                 .collect()
@@ -59,7 +117,7 @@ impl RailSpace {
 
     /// Control points `[row][column]` of the spline through `values[site][row]`.
     pub(super) fn interpolate(&self, values: &[Vec<DVec4>]) -> Option<Vec<Vec<DVec4>>> {
-        if !self.closed {
+        if !self.closed || !self.stops.is_empty() {
             return self.interpolate_open(values);
         }
         // Interpolate with the periodic basis, then express the same piecewise polynomial on the
@@ -107,17 +165,35 @@ impl RailSpace {
         let (n, p, rows) = (self.spans + self.deg, self.deg, values[0].len());
         let knots = self.knots();
         let mut a = vec![0.0; n * n];
-        for (j, t) in self.greville(&knots).into_iter().enumerate() {
+        let mut row = |j: usize, t: f64, order: usize, sign: f64| {
             let s = find_knot_span(n, p, t, &knots);
             let b = bspline_basis_derivs_stack(s, t, p, &knots);
-            for (r, x) in b[0].iter().enumerate().take(p + 1) {
-                a[j * n + s - p + r] = *x;
+            for (r, x) in b[order].iter().enumerate().take(p + 1) {
+                a[j * n + s - p + r] += sign * x;
+            }
+        };
+        // A closed one goes on in the same way instead of keeping to the sites next to its ends.
+        let joined = self.closed && !self.stops.is_empty();
+        let goes_on = |j: usize| match j {
+            1 if joined => Some(1),
+            _ if joined && j + 2 == n => Some(2),
+            _ => None,
+        };
+        for (j, t) in self.greville(&knots).into_iter().enumerate() {
+            match goes_on(j) {
+                Some(order) => {
+                    row(j, 0.0, order, 1.0);
+                    row(j, 1.0, order, -1.0);
+                }
+                None => row(j, t, 0, 1.0),
             }
         }
-        let mut x: Vec<f64> = values
-            .iter()
-            .flatten()
-            .flat_map(|q| [q.x, q.y, q.z, q.w])
+        let mut x: Vec<f64> = (values.iter().enumerate())
+            .flat_map(|(j, v)| {
+                let on = if goes_on(j).is_some() { 0.0 } else { 1.0 };
+                v.iter()
+                    .flat_map(move |q| [q.x, q.y, q.z, q.w].map(|c| c * on))
+            })
             .collect();
         if !solve_dense(n, &mut a, &mut x, 4 * rows, 1e-300) {
             return None;

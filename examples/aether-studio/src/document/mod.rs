@@ -6,6 +6,7 @@ pub mod inside;
 pub mod json;
 pub mod links;
 pub mod material;
+mod mouse;
 pub mod nodes;
 pub mod presets;
 pub mod rebuild;

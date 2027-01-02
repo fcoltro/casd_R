@@ -797,3 +797,20 @@ fn a_row_of_the_browser_takes_clicks_beside_the_name() {
     }
     assert_eq!(picked.len(), app.doc.bodies.len());
 }
+
+#[test]
+fn a_sample_scene_never_takes_the_place_of_work() {
+    let mut app = StudioApp::new_headless();
+    app.open_sample("mouse");
+    assert_eq!(app.tab_summaries().len(), 1);
+    assert_eq!(app.active_tab_title, "Computer Mouse");
+    assert!(!app.check_modified());
+    // An open file, and one with changes, keep their tabs.
+    app.active_file_path = Some("mine.aetherproj".into());
+    app.open_sample("surfacing");
+    assert_eq!(app.tab_summaries().len(), 2);
+    assert!(app.active_file_path.is_none());
+    assert!(app.exec_cmd(r#"{"op":"create_box","w":4,"d":3,"h":2}"#, false));
+    app.open_sample("starter");
+    assert_eq!(app.tab_summaries().len(), 3);
+}

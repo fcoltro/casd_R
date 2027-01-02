@@ -12,6 +12,7 @@ mod cutting;
 mod energy;
 mod joining;
 mod making;
+mod mouse;
 
 use crate::curves::shape::{mapped, through};
 use crate::document::state::StudioDoc;
