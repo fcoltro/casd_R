@@ -23,9 +23,7 @@ use crate::selection::modal::ModalOp;
 use crate::selection::state::{PickedCv, PickedEdges, PickedFace, SelectMode};
 use crate::ui::navigator::NavWidgetMode;
 use crate::ui::ribbon::tabs::RibbonTab;
-use crate::ui::theme::{
-    StudioTheme, ThemeMode, ThemePreset, apply_studio_preset, install_studio_fonts,
-};
+use crate::ui::theme::{StudioTheme, ThemeMode, apply_theme, install_studio_fonts};
 use crate::view::caliper::MeasureToolState;
 use crate::view::camera::Camera;
 use crate::view::matrix::{MAT4_IDENTITY, Mat4};
@@ -97,7 +95,6 @@ pub struct StudioApp {
 
     // UI State
     pub theme_mode: ThemeMode,
-    pub theme_preset: ThemePreset,
     pub theme_dirty: bool,
     pub nav_mode: NavWidgetMode,
     pub ribbon_tab: RibbonTab,
@@ -191,13 +188,12 @@ impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let prefs = StudioPrefs::load_default();
         install_studio_fonts(&cc.egui_ctx);
-        apply_studio_preset(&cc.egui_ctx, prefs.theme_preset);
+        apply_theme(&cc.egui_ctx, prefs.theme);
         if let Some(rs) = &cc.wgpu_render_state {
             init_viewport_renderer(rs);
         }
         let mut app = Self::new_headless();
-        app.theme_preset = prefs.theme_preset;
-        app.theme_mode = prefs.theme_preset.polarity();
+        app.theme_mode = prefs.theme;
         app.nav_mode = prefs.nav_mode;
         app.eng.unit = prefs.unit;
         app.prefs = prefs;
@@ -229,7 +225,6 @@ impl StudioApp {
             picked_face: None,
             picked_edges: None,
             theme_mode: ThemeMode::Dark,
-            theme_preset: ThemePreset::DarkSlate,
             theme_dirty: false,
             nav_mode: NavWidgetMode::Cube,
             ribbon_tab: RibbonTab::Model,
@@ -388,19 +383,13 @@ impl StudioApp {
     }
 
     pub fn theme(&self) -> StudioTheme {
-        if self.theme_preset.polarity() == self.theme_mode {
-            StudioTheme::for_preset(self.theme_preset)
-        } else {
-            StudioTheme::for_mode(self.theme_mode)
-        }
+        StudioTheme::for_mode(self.theme_mode)
     }
 
-    pub fn set_theme_preset(&mut self, preset: ThemePreset) {
-        self.theme_preset = preset;
-        self.theme_mode = preset.polarity();
+    pub fn toggle_theme_mode(&mut self) {
+        self.theme_mode = self.theme_mode.other();
         self.theme_dirty = true;
         self.persist_prefs();
-        self.set_toast(format!("Theme: {}", preset.label()), false);
     }
 
     /// Starts inline renaming for `body_id` inside the left Browser tree (`F2` or double-click).
@@ -425,13 +414,5 @@ impl StudioApp {
                 false,
             );
         }
-    }
-
-    pub fn toggle_theme_mode(&mut self) {
-        let next = match self.theme_mode {
-            ThemeMode::Dark => ThemePreset::DaylightStudio,
-            ThemeMode::Light => ThemePreset::DarkSlate,
-        };
-        self.set_theme_preset(next);
     }
 }

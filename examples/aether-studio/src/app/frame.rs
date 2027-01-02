@@ -7,7 +7,7 @@ use eframe::egui::{self, Sense};
 use crate::app::state::StudioApp;
 use crate::render::callback::viewport_paint_callback;
 use crate::ui::status::show_viewport_scale_bar;
-use crate::ui::theme::apply_studio_preset;
+use crate::ui::theme::apply_theme;
 use crate::view::paint::paint_live_viewport_hud;
 
 impl eframe::App for StudioApp {
@@ -22,7 +22,7 @@ impl eframe::App for StudioApp {
         self.context_menu_opened_this_frame = false;
         self.clear_expired_toast();
         if self.theme_dirty {
-            apply_studio_preset(&ctx, self.theme_preset);
+            apply_theme(&ctx, self.theme_mode);
             self.theme_dirty = false;
         }
         let cam_animating = self.cam.step_animation();

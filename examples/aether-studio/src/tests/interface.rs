@@ -13,9 +13,7 @@ use crate::objects::kind::BodyKind;
 use crate::ui::navigator::NavWidgetMode;
 use crate::ui::ribbon::tabs::RibbonTab;
 use crate::ui::status::show_viewport_scale_bar;
-use crate::ui::theme::{
-    StudioTheme, ThemeMode, ThemePreset, apply_studio_preset, install_studio_fonts,
-};
+use crate::ui::theme::{StudioTheme, ThemeMode, apply_theme, install_studio_fonts};
 
 #[test]
 fn every_theme_draws_the_whole_window() {
@@ -27,11 +25,11 @@ fn every_theme_draws_the_whole_window() {
     let dark_frame = app.build_viewport_frame(vp_rect);
     assert!(
         dark_frame.backdrop_center[0] < 0.35,
-        "dark slate backdrop should be dark ({:?})",
+        "dark backdrop should be dark ({:?})",
         dark_frame.backdrop_center
     );
 
-    // Toggle to Daylight Light theme & 6-Axis View Compass & Turn Around 180°
+    // Toggle to the light theme & 6-Axis View Compass & Turn Around 180°
     let yaw_before = app.cam.yaw;
     app.run_action("toggle_theme");
     app.run_action("toggle_nav_mode");
@@ -44,7 +42,7 @@ fn every_theme_draws_the_whole_window() {
     let light_frame = app.build_viewport_frame(vp_rect);
     assert!(
         light_frame.backdrop_center[0] > 0.85,
-        "daylight light theme backdrop should be bright ({:?})",
+        "light backdrop should be bright ({:?})",
         light_frame.backdrop_center
     );
 
@@ -62,13 +60,7 @@ fn every_theme_draws_the_whole_window() {
     install_studio_fonts(&ctx);
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
         app.theme_mode = mode;
-        crate::ui::theme::apply_studio_preset(
-            &ctx,
-            match mode {
-                ThemeMode::Dark => crate::ui::theme::ThemePreset::DarkSlate,
-                ThemeMode::Light => crate::ui::theme::ThemePreset::DaylightStudio,
-            },
-        );
+        crate::ui::theme::apply_theme(&ctx, mode);
         let input = egui::RawInput {
             screen_rect: Some(vp_rect),
             ..Default::default()
@@ -185,7 +177,7 @@ fn files_inspection_and_both_workbenches() {
     app.eng.about_open = true;
     let ctx = egui::Context::default();
     install_studio_fonts(&ctx);
-    apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+    apply_theme(&ctx, ThemeMode::Dark);
     for wb in ActiveWorkbench::ALL {
         app.set_workbench(wb);
         let input = egui::RawInput {
@@ -259,15 +251,15 @@ fn icons_fonts_and_ribbon_tabs() {
     app.set_workbench(ActiveWorkbench::Modeling);
     assert!(!app.inspector_visible());
 
-    // 3. Render complete The window across all 4 ThemePresets & all 8 RibbonTabs + Dropdowns
+    // 3. Render complete The window across both themes & all 8 RibbonTabs + Dropdowns
     let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 920.0));
     let ctx = egui::Context::default();
     install_studio_fonts(&ctx);
-    for preset in ThemePreset::ALL {
-        app.set_theme_preset(preset);
-        apply_studio_preset(&ctx, preset);
+    for mode in ThemeMode::ALL {
+        app.theme_mode = mode;
+        apply_theme(&ctx, mode);
         let frame = app.build_viewport_frame(vp_rect);
-        if preset == ThemePreset::DaylightStudio {
+        if mode == ThemeMode::Light {
             assert!(frame.backdrop_center[0] > 0.85);
         } else {
             assert!(frame.backdrop_center[0] < 0.35);
@@ -291,7 +283,7 @@ fn icons_fonts_and_ribbon_tabs() {
             });
             assert!(
                 !out.shapes.is_empty(),
-                "The window failed for preset {preset:?} / tab {tab:?}"
+                "The window failed for preset {mode:?} / tab {tab:?}"
             );
             out.textures_delta.clear();
         }
@@ -305,7 +297,7 @@ fn tabs_preferences_camera_names_and_history() {
 
     // 1. Persistent User Preferences round-trip & recent-file deduplication
     let mut prefs = StudioPrefs {
-        theme_preset: ThemePreset::Blueprint,
+        theme: ThemeMode::Light,
         unit: crate::app::workbench::LengthUnit::Inch,
         nav_mode: NavWidgetMode::Compass,
         ..Default::default()
@@ -317,6 +309,16 @@ fn tabs_preferences_camera_names_and_history() {
     assert_eq!(prefs.recent_files[0], "C:\\parts\\gearbox.step");
     let parsed = StudioPrefs::from_text(&prefs.to_text());
     assert_eq!(parsed, prefs);
+    // Names of themes from before there were only two.
+    for (name, mode) in [
+        ("Dark", ThemeMode::Dark),
+        ("DarkSlate", ThemeMode::Dark),
+        ("Graphite", ThemeMode::Dark),
+        ("Blueprint", ThemeMode::Dark),
+        ("DaylightStudio", ThemeMode::Light),
+    ] {
+        assert_eq!(StudioPrefs::from_text(&format!("theme={name}")).theme, mode);
+    }
 
     // 2. Multi-Document Tabs: spawn second tab, create box in Tab 2, switch back to Tab 1 & verify isolation
     let tab1_id = app.active_tab_id;
@@ -390,7 +392,7 @@ fn tabs_preferences_camera_names_and_history() {
     // 6. Headless egui pass for Multi-Tab App Bar, Context Menu, Scale Bar & History Scrubber
     let ctx = egui::Context::default();
     install_studio_fonts(&ctx);
-    apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+    apply_theme(&ctx, ThemeMode::Dark);
     app.context_menu_pos = Some(Pos2::new(500.0, 400.0));
     let input = egui::RawInput {
         screen_rect: Some(vp_rect),
@@ -421,24 +423,24 @@ fn tabs_preferences_camera_names_and_history() {
 fn themes_units_messages_and_dialogs_in_narrow_windows() {
     use crate::app::workbench::LengthUnit;
 
-    // 1. ThemePreset context fidelity: StudioTheme::from_ctx preserves Graphite & Blueprint!
+    // 1. StudioTheme::from_ctx finds the theme in use
     let ctx = egui::Context::default();
     install_studio_fonts(&ctx);
-    for preset in ThemePreset::ALL {
-        apply_studio_preset(&ctx, preset);
-        let expected = StudioTheme::for_preset(preset);
+    for mode in ThemeMode::ALL {
+        apply_theme(&ctx, mode);
+        let expected = StudioTheme::for_mode(mode);
         let resolved = StudioTheme::from_ctx(&ctx);
         assert_eq!(
             resolved.accent, expected.accent,
-            "from_ctx accent mismatch for {preset:?}"
+            "from_ctx accent mismatch for {mode:?}"
         );
         assert_eq!(
             resolved.ribbon_bg, expected.ribbon_bg,
-            "from_ctx ribbon_bg mismatch for {preset:?}"
+            "from_ctx ribbon_bg mismatch for {mode:?}"
         );
         assert_eq!(
             resolved.app_bar_bg, expected.app_bar_bg,
-            "from_ctx app_bar_bg mismatch for {preset:?}"
+            "from_ctx app_bar_bg mismatch for {mode:?}"
         );
     }
 
@@ -460,7 +462,7 @@ fn themes_units_messages_and_dialogs_in_narrow_windows() {
     let _ = std::fs::remove_file(&tmp_proj);
     assert!(crate::io::project::decode_project(&saved_bytes).is_ok());
 
-    // 4. Narrow 1024x720 window stress pass: 6 open tabs, Blueprint & Daylight themes,
+    // 4. Narrow 1024x720 window stress pass: 6 open tabs, both themes,
     //    collapsed/expanded Browser nodes, and ALL 20 2-col CreateTool dialogs!
     for _ in 0..5 {
         app.new_document_tab("empty");
@@ -505,9 +507,9 @@ fn themes_units_messages_and_dialogs_in_narrow_windows() {
         CreateTool::Evaluate,
     ];
     for (idx, tool) in all_tools.into_iter().enumerate() {
-        let preset = ThemePreset::ALL[idx % ThemePreset::ALL.len()];
-        app.set_theme_preset(preset);
-        apply_studio_preset(&ctx, preset);
+        let mode = ThemeMode::ALL[idx % ThemeMode::ALL.len()];
+        app.theme_mode = mode;
+        apply_theme(&ctx, mode);
         app.browser_doc_nodes_open = idx % 2 == 1;
         app.create_tool = Some(tool);
         let input = egui::RawInput {
@@ -581,7 +583,7 @@ fn formulas_selecting_all_and_closing_changed_tabs() {
     let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
     let ctx = egui::Context::default();
     install_studio_fonts(&ctx);
-    apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+    apply_theme(&ctx, ThemeMode::Dark);
 
     let body = app.doc.bodies[0].clone();
     app.select_body(body.id, false);
@@ -609,11 +611,11 @@ fn formulas_selecting_all_and_closing_changed_tabs() {
 #[test]
 fn contrast_ribbon_palette_empty_states_and_escape() {
     use crate::ui::ribbon::tabs::RibbonTab;
-    use crate::ui::theme::{GOLD, GREEN, ORANGE, StudioTheme, TEAL, ThemePreset};
+    use crate::ui::theme::{GOLD, GREEN, ORANGE, StudioTheme, TEAL, ThemeMode};
 
     // 1. Light-Mode WCAG semantic accent readability (`StudioTheme::readable_accent`)
-    let dark = StudioTheme::for_preset(ThemePreset::DarkSlate);
-    let light = StudioTheme::for_preset(ThemePreset::DaylightStudio);
+    let dark = StudioTheme::for_mode(ThemeMode::Dark);
+    let light = StudioTheme::for_mode(ThemeMode::Light);
     let luma = |c: egui::Color32| {
         0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b())
     };
@@ -623,7 +625,7 @@ fn contrast_ribbon_palette_empty_states_and_escape() {
         let darkened = light.readable_accent(bright);
         assert!(
             luma(darkened) < luma(bright) && luma(darkened) <= 122.0,
-            "Daylight readable_accent must darken bright hue {bright:?} -> {darkened:?} (luma {:.1})",
+            "Light readable_accent must darken bright hue {bright:?} -> {darkened:?} (luma {:.1})",
             luma(darkened)
         );
     }
@@ -668,19 +670,19 @@ fn contrast_ribbon_palette_empty_states_and_escape() {
     assert!(app.open_popover.is_none());
     assert!(app.open_ribbon_group.is_none());
 
-    // 4. Headless egui pass across narrow (960x660) & wide (1440x900) windows, all 4 themes,
+    // 4. Headless egui pass across narrow (960x660) & wide (1440x900) windows, both themes,
     //    all 8 RibbonTabs, empty/filtered Outliner states, collapsed Inspector reopen pill,
     //    Command Palette (populated + empty query), wrapped long toast & F1/About modals
     let ctx = egui::Context::default();
     install_studio_fonts(&ctx);
-    for (preset, size) in [
-        (ThemePreset::DarkSlate, Vec2::new(1440.0, 900.0)),
-        (ThemePreset::DaylightStudio, Vec2::new(960.0, 660.0)),
-        (ThemePreset::Graphite, Vec2::new(1100.0, 720.0)),
-        (ThemePreset::Blueprint, Vec2::new(1280.0, 800.0)),
+    for (mode, size) in [
+        (ThemeMode::Dark, Vec2::new(1440.0, 900.0)),
+        (ThemeMode::Light, Vec2::new(960.0, 660.0)),
+        (ThemeMode::Light, Vec2::new(1100.0, 720.0)),
+        (ThemeMode::Dark, Vec2::new(1280.0, 800.0)),
     ] {
-        app.set_theme_preset(preset);
-        apply_studio_preset(&ctx, preset);
+        app.theme_mode = mode;
+        apply_theme(&ctx, mode);
 
         // Empty-filter Outliner + collapsed Inspector reopen pill + populated Command Palette
         app.search_query = "__no_such_body_xyz__".into();
@@ -707,7 +709,7 @@ fn contrast_ribbon_palette_empty_states_and_escape() {
         });
         assert!(
             !out.shapes.is_empty(),
-            "Preset {preset:?} narrow/wide pass must emit shapes"
+            "Preset {mode:?} narrow/wide pass must emit shapes"
         );
         out.textures_delta.clear();
 

@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use crate::app::state::StudioApp;
 use crate::app::workbench::LengthUnit;
 use crate::ui::navigator::NavWidgetMode;
-use crate::ui::theme::ThemePreset;
+use crate::ui::theme::ThemeMode;
 
 /// Persistent desktop user preferences serialized via zero-dependency `key=value` lines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StudioPrefs {
-    pub theme_preset: ThemePreset,
+    pub theme: ThemeMode,
     pub unit: LengthUnit,
     pub nav_mode: NavWidgetMode,
     pub recent_files: Vec<String>,
@@ -23,7 +23,7 @@ pub struct StudioPrefs {
 impl Default for StudioPrefs {
     fn default() -> Self {
         Self {
-            theme_preset: ThemePreset::DarkSlate,
+            theme: ThemeMode::Dark,
             unit: LengthUnit::Mm,
             nav_mode: NavWidgetMode::Cube,
             recent_files: Vec::new(),
@@ -78,12 +78,7 @@ impl StudioPrefs {
     }
 
     pub fn to_text(&self) -> String {
-        let theme_s = match self.theme_preset {
-            ThemePreset::DarkSlate => "DarkSlate",
-            ThemePreset::DaylightStudio => "DaylightStudio",
-            ThemePreset::Graphite => "Graphite",
-            ThemePreset::Blueprint => "Blueprint",
-        };
+        let theme_s = self.theme.label();
         let unit_s = self.unit.suffix();
         let nav_s = match self.nav_mode {
             NavWidgetMode::Cube => "Cube",
@@ -113,11 +108,10 @@ impl StudioPrefs {
             let v = v.trim();
             match k.trim() {
                 "theme" => {
-                    prefs.theme_preset = match v {
-                        "DaylightStudio" => ThemePreset::DaylightStudio,
-                        "Graphite" => ThemePreset::Graphite,
-                        "Blueprint" => ThemePreset::Blueprint,
-                        _ => ThemePreset::DarkSlate,
+                    // The second name is from the time of four themes, of which three were dark.
+                    prefs.theme = match v {
+                        "Light" | "DaylightStudio" => ThemeMode::Light,
+                        _ => ThemeMode::Dark,
                     };
                 }
                 "unit" => {
@@ -153,7 +147,7 @@ impl StudioPrefs {
 impl StudioApp {
     /// Saves current theme, unit, nav mode & recent files to OS user preferences.
     pub fn persist_prefs(&mut self) {
-        self.prefs.theme_preset = self.theme_preset;
+        self.prefs.theme = self.theme_mode;
         self.prefs.unit = self.eng.unit;
         self.prefs.nav_mode = self.nav_mode;
         if self.persist_enabled {

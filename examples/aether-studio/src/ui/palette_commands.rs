@@ -508,7 +508,7 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "View",
-        name: "Toggle Light / Dark CAD Theme",
+        name: "Switch between the Light and Dark Theme",
         kbd: "",
         action: "toggle_theme",
     },

@@ -10,7 +10,7 @@ use crate::selection::gizmo_pick::{GizmoKind, GizmoMode, pick_gizmo};
 use crate::selection::marquee::select_bodies_in_marquee;
 use crate::selection::modal::{ModalAxis, ModalKind};
 use crate::selection::state::SelectMode;
-use crate::ui::theme::{ThemePreset, apply_studio_preset, install_studio_fonts};
+use crate::ui::theme::{ThemeMode, apply_theme, install_studio_fonts};
 use crate::view::camera::project_to_screen;
 use crate::view::paint::paint_live_viewport_hud;
 use crate::view::snap::{SnapSettings, snap_3d_object_point};
@@ -164,7 +164,7 @@ fn measuring_selecting_views_and_saving() {
     app.create_tool = Some(CreateTool::Box);
     let ctx = egui::Context::default();
     install_studio_fonts(&ctx);
-    apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+    apply_theme(&ctx, ThemeMode::Dark);
     let input = egui::RawInput {
         screen_rect: Some(vp_rect),
         ..Default::default()
@@ -388,9 +388,9 @@ fn handles_snapping_and_the_bars_in_the_view() {
     // 6. Headless egui passes covering Contextual Action Bar, Command Assist Strip, Snap Popover & Hover HUD
     let ctx = egui::Context::default();
     install_studio_fonts(&ctx);
-    for preset in [ThemePreset::DarkSlate, ThemePreset::DaylightStudio] {
-        app.set_theme_preset(preset);
-        apply_studio_preset(&ctx, preset);
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        app.theme_mode = mode;
+        apply_theme(&ctx, mode);
 
         // Pass A: Active Gizmo Drag + Command Assist + Live HUD callout
         let input = egui::RawInput {
@@ -479,7 +479,7 @@ fn handles_snapping_and_the_bars_in_the_view() {
             );
             assert!(
                 !out_e.shapes.is_empty(),
-                "Resized side panels ({tab:?}, {preset:?}) must render cleanly"
+                "Resized side panels ({tab:?}, {mode:?}) must render cleanly"
             );
             out_e.textures_delta.clear();
         }

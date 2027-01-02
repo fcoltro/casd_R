@@ -556,7 +556,7 @@ mod tests {
             label: Some("headless_test_enc"),
         });
         renderer.render_offscreen(&device, &queue, &mut enc, 320, 240, &frame);
-        // Also verify Daylight Light theme + GPU Mold Draft Analysis (mode 11) on the same pipelines
+        // Also verify the light theme + GPU Mold Draft Analysis (mode 11) on the same pipelines
         let mut light_frame = frame.clone();
         light_frame.shader_mode = 11;
         light_frame.backdrop_center = [0.945, 0.958, 0.976];

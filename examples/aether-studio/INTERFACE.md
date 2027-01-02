@@ -15,6 +15,8 @@ The rules below come from a study of the window as it was, measured on screensho
 | The last tools of the ribbon were cut off | Groups fold into one button when the window is too narrow |
 | The Design button and the tabs did the same | Only the tabs |
 | The panel of an object listed area and volume twice, and repeated the action bar | One list of sizes; moving and turning are in the action bar |
+| A menu with four themes, three of them dark | A dark and a light one, and a button that switches |
+| The configurations table opened over the objects and cut off formulas | It opens at the bottom, and formulas can be read |
 | The search for commands was darkened together with the view | Only the view is |
 
 ## Where things go

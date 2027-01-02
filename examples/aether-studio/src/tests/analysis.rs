@@ -8,7 +8,7 @@ use crate::document::state::StudioDoc;
 use crate::objects::kind::BodyKind;
 use crate::selection::gizmo_pick::GizmoKind;
 use crate::ui::ribbon::tabs::RibbonTab;
-use crate::ui::theme::{ThemePreset, apply_studio_preset, install_studio_fonts};
+use crate::ui::theme::{ThemeMode, apply_theme, install_studio_fonts};
 
 #[test]
 fn draft_curvature_and_section_areas_are_shown() {
@@ -76,7 +76,7 @@ fn draft_curvature_and_section_areas_are_shown() {
 
     let ctx = egui::Context::default();
     install_studio_fonts(&ctx);
-    apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+    apply_theme(&ctx, ThemeMode::Dark);
     let input = egui::RawInput {
         screen_rect: Some(vp_rect),
         ..Default::default()
@@ -273,7 +273,7 @@ fn continuity_is_measured_matched_and_faired() {
     // 5. Headless egui pass across Surface Ribbon, Cross-Body Match, BezierGroup, Energy Patch & Inspect Cockpit
     let ctx = egui::Context::default();
     install_studio_fonts(&ctx);
-    apply_studio_preset(&ctx, ThemePreset::DarkSlate);
+    apply_theme(&ctx, ThemeMode::Dark);
     app.select_ribbon_tab(RibbonTab::Surface);
     for sel in [vec![loft_a, loft_b], vec![ca_id], vec![xn_id]] {
         app.selected_ids = sel;
@@ -543,9 +543,9 @@ fn formulas_steps_and_design_table() {
     app.eng.configs.open = true;
     let ctx = egui::Context::default();
     install_studio_fonts(&ctx);
-    for preset in [ThemePreset::DarkSlate, ThemePreset::DaylightStudio] {
-        app.set_theme_preset(preset);
-        apply_studio_preset(&ctx, preset);
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        app.theme_mode = mode;
+        apply_theme(&ctx, mode);
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
             ..Default::default()
@@ -559,7 +559,7 @@ fn formulas_steps_and_design_table() {
         });
         assert!(
             !out.shapes.is_empty(),
-            "Milestone 13 UI pass ({preset:?}) must emit shapes cleanly"
+            "Milestone 13 UI pass ({mode:?}) must emit shapes cleanly"
         );
         out.textures_delta.clear();
     }

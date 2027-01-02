@@ -11,6 +11,8 @@ use crate::ui::theme::font;
 /// at any HiDPI scale without font or emoji inconsistencies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CadIcon {
+    Sun,
+    Moon,
     Eye,
     EyeOff,
     Lock,
@@ -106,6 +108,27 @@ pub fn paint_icon(
                 [at(0.42, 0.74), at(0.78, 0.28)],
                 Stroke::new(stroke_w, color),
             );
+        }
+        CadIcon::Sun => {
+            painter.circle_stroke(pt(0.5, 0.5), rect.width() * 0.15, st);
+            for k in 0..8 {
+                let (s, c) = (k as f32 * PI / 4.0).sin_cos();
+                let at = |r: f32| pt(0.5 + r * c, 0.5 + r * s);
+                painter.line_segment([at(0.31), at(0.46)], st);
+            }
+        }
+        CadIcon::Moon => {
+            // The edge of a disk, and back along that of the disk before it.
+            let arc = |x: f32, y: f32, r: f32, from: f32, to: f32| {
+                (0..=16).map(move |k| {
+                    let a = from + (to - from) * k as f32 / 16.0;
+                    (x + r * a.cos(), y + r * a.sin())
+                })
+            };
+            let outer = arc(0.48, 0.52, 0.34, 0.12, 1.5 * PI - 0.12);
+            let inner = arc(0.68, 0.32, 0.27, -PI + 0.50, -1.5 * PI - 0.50);
+            let edge = outer.chain(inner).map(|(x, y)| pt(x, y)).collect();
+            painter.add(egui::Shape::closed_line(edge, st));
         }
         CadIcon::Close => {
             painter.line_segment([pt(0.24, 0.24), pt(0.76, 0.76)], st);

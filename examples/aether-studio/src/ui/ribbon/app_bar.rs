@@ -7,12 +7,13 @@ use eframe::egui::{
 use crate::app::state::StudioApp;
 use crate::app::workbench::LengthUnit;
 use crate::ui::controls::menu_row;
+use crate::ui::icons::simple::{CadIcon, icon_button};
 use crate::ui::icons::studio::{IconAccent, StudioIcon, paint_studio_icon};
 use crate::ui::ribbon::tabs::{
     APP_BAR_H, dark_bar_menu_button, flat_svg_btn, flat_svg_btn_enabled,
 };
 use crate::ui::theme::font;
-use crate::ui::theme::{GOLD, GREEN, StudioTheme, TEAL, ThemePreset};
+use crate::ui::theme::{GOLD, GREEN, StudioTheme, TEAL, ThemeMode};
 
 fn scene_tab_title(preset: &str) -> &'static str {
     match preset {
@@ -26,10 +27,10 @@ fn scene_tab_title(preset: &str) -> &'static str {
 
 impl StudioApp {
     /// Renders Tier 1: `34px` Top App Bar (Brand, File menu, Save/Undo/Redo,
-    /// Document Tab strip, `fx Params`, Units, 4-Theme Preset switcher, Inspector pin & `F1` Help).
+    /// Document Tab strip, `fx Params`, Units, theme, Inspector pin & `F1` Help).
     pub fn show_app_bar(&mut self, ctx: &egui::Context) {
         let theme = self.theme();
-        // App Bar uses a refined dark chrome across ALL 4 presets (including Daylight Studio!)
+        // The bar is dark in both themes.
         let bar_fg = Color32::from_rgb(232, 238, 246);
         let bar_muted = Color32::from_rgb(154, 166, 184);
         let bar_stroke = Color32::from_rgb(52, 60, 74);
@@ -65,7 +66,7 @@ impl StudioApp {
                             Color32::WHITE,
                         );
 
-                        // File Menu (styled cleanly for the dark App Bar across all 4 presets)
+                        // File Menu (styled cleanly for the dark App Bar)
                         dark_bar_menu_button(
                             ui,
                             RichText::new("File ▾").size(font::TEXT).strong().color(bar_fg),
@@ -333,7 +334,7 @@ impl StudioApp {
                             }
                         });
 
-                        // Right-aligned utilities: Help, Theme Preset, Units, fx Params, Inspector Pin
+                        // Right-aligned utilities: Help, theme, Units, fx Params, Inspector Pin
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
 
@@ -369,32 +370,16 @@ impl StudioApp {
                                 }
                             });
 
-                            // 4-Theme Preset Picker (dark-chrome trigger in all 4 presets!)
-                            dark_bar_menu_button(
-                                ui,
-                                RichText::new(format!("{} ▾", self.theme_preset.label()))
-                                    .size(font::TEXT)
-                                    .color(bar_fg),
-                                bar_stroke,
-                                |ui| {
-                                    ui.set_min_width(172.0);
-                                    ui.label(RichText::new("Studio Color Theme").size(font::SMALL).color(theme.muted));
-                                    for preset in ThemePreset::ALL {
-                                        let active = self.theme_preset == preset;
-                                        let pt = StudioTheme::for_preset(preset);
-                                        let lbl = format!("{} {}", if active { "●" } else { "○" }, preset.label());
-                                        if ui
-                                            .button(RichText::new(lbl).color(if active { theme.readable_accent(pt.accent) } else { theme.text }))
-                                            .clicked()
-                                        {
-                                            self.set_theme_preset(preset);
-                                            ui.close();
-                                        }
-                                    }
-                                },
-                            );
+                            let bar = StudioTheme::for_mode(ThemeMode::Dark);
+                            let (icon, tip) = match self.theme_mode {
+                                ThemeMode::Dark => (CadIcon::Sun, "Light theme"),
+                                ThemeMode::Light => (CadIcon::Moon, "Dark theme"),
+                            };
+                            if icon_button(ui, &bar, icon, 24.0, Some(bar_fg), false, tip).clicked() {
+                                self.toggle_theme_mode();
+                            }
 
-                            // Units Menu (dark-chrome trigger across all 4 presets!)
+                            // Units
                             dark_bar_menu_button(
                                 ui,
                                 RichText::new(format!("{} ▾", self.eng.unit.suffix()))
