@@ -127,6 +127,8 @@ pub struct StudioApp {
     pub hover_body_id: Option<u64>,
     pub hover_face: Option<(u64, usize)>,
     pub hover_edge: Option<(u64, usize)>,
+    /// The line that a click would put on the surface under the cursor.
+    pub hover_lines: Vec<[DVec3; 2]>,
     pub context_menu_pos: Option<Pos2>,
     pub renaming_body_id: Option<u64>,
     pub rename_buf: String,
@@ -266,6 +268,7 @@ impl StudioApp {
             hover_body_id: None,
             hover_face: None,
             hover_edge: None,
+            hover_lines: Vec::new(),
             context_menu_pos: None,
             renaming_body_id: None,
             rename_buf: String::new(),

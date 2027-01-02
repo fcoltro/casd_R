@@ -62,7 +62,7 @@ impl Link {
 
 /// Whether steps of this kind can follow other objects.
 fn can_follow(op: &str) -> bool {
-    op == "trim_surface" || OPS.contains(&op)
+    matches!(op, "trim_surface" | "surface_curves") || OPS.contains(&op)
 }
 
 /// The bodies that a step works on, and those that only cut there.

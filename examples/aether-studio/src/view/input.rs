@@ -490,6 +490,7 @@ impl StudioApp {
                 self.hover_body_id = None;
                 self.hover_face = None;
                 self.hover_edge = None;
+                self.hover_lines.clear();
             } else {
                 self.update_viewport_hover(rect, pos);
             }
@@ -498,6 +499,7 @@ impl StudioApp {
             self.hover_body_id = None;
             self.hover_face = None;
             self.hover_edge = None;
+            self.hover_lines.clear();
         }
 
         // Camera Orbit (MMB drag / Alt+LMB fallback) & Pan (RMB drag / Shift+MMB / Alt+Shift+LMB)
@@ -587,6 +589,7 @@ impl StudioApp {
         self.hover_body_id = None;
         self.hover_face = None;
         self.hover_edge = None;
+        self.hover_lines.clear();
         if self.hover_for_tool(rect, pos) {
             return;
         }

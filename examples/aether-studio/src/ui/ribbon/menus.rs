@@ -271,6 +271,60 @@ impl StudioApp {
                             if dropdown_cmd_row(
                                 ui,
                                 theme,
+                                StudioIcon::FlatSurface,
+                                "Flat Surface",
+                                "",
+                            ) {
+                                *pending_action = Some("tool_flat");
+                            }
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::SurfaceCurve,
+                                "Curves from Surfaces",
+                                "",
+                            ) {
+                                *pending_action = Some("tool_surface_curves");
+                            }
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::SurfaceSplit,
+                                "Split Surface",
+                                "",
+                            ) {
+                                *pending_action = Some("tool_split_surface");
+                            }
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::SurfaceRebuild,
+                                "Add Control Points at a Place",
+                                "",
+                            ) {
+                                *pending_action = Some("tool_add_points");
+                            }
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::SurfaceTrim,
+                                "Take Trims Off",
+                                "",
+                            ) {
+                                *pending_action = Some("untrim");
+                            }
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::FlatSurface,
+                                "Turn Over (Front and Back)",
+                                "",
+                            ) {
+                                *pending_action = Some("flip_surface");
+                            }
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
                                 StudioIcon::SurfaceOffset,
                                 "Offset Surface",
                                 "",

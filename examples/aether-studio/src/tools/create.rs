@@ -8,13 +8,26 @@ use kernel_math::DVec3;
 
 use crate::app::options::{CreateTool, ToolParams};
 use crate::app::state::StudioApp;
+use crate::commands::lines::LINES;
 use crate::commands::smooth::HOLDS;
 use crate::document::json::{
     json_bool, json_f64, json_fields, json_find_val, json_str, json_vec2_array,
     target_ids_from_json,
 };
+use crate::objects::kind::BodyKind;
 use crate::surfaces::trimming::WAYS;
 use crate::tools::param::{Kind, Param, Spec};
+
+/// What curves are taken from surfaces for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineSource {
+    /// One surface, for the lines on it.
+    One,
+    /// Surfaces that cross.
+    Two,
+    /// A curve that is put onto surfaces.
+    Curve,
+}
 
 /// How something goes on beyond its end.
 const SHAPES: &[&str] = &["natural", "line", "arc"];
@@ -88,7 +101,7 @@ impl CreateTool {
     pub fn needs_body(self) -> bool {
         matches!(
             self,
-            Self::Mirror | Self::Array | Self::Thicken | Self::OffsetSurface
+            Self::Mirror | Self::Array | Self::Thicken | Self::OffsetSurface | Self::SurfaceCurves
         ) || self.changes_surface()
             || self.changes_curves()
     }
@@ -97,7 +110,11 @@ impl CreateTool {
     pub(crate) fn changes_surface(self) -> bool {
         matches!(
             self,
-            Self::ExtendSurface | Self::RebuildSurface | Self::Symmetry | Self::Smooth
+            Self::ExtendSurface
+                | Self::RebuildSurface
+                | Self::Symmetry
+                | Self::Smooth
+                | Self::DivideSurface
         )
     }
 
@@ -105,7 +122,7 @@ impl CreateTool {
     fn changes_curves(self) -> bool {
         matches!(
             self,
-            Self::Revolve | Self::ExtendCurve | Self::RoundCurves | Self::Network
+            Self::Revolve | Self::ExtendCurve | Self::RoundCurves | Self::Network | Self::Flat
         )
     }
 
@@ -134,6 +151,9 @@ impl CreateTool {
             "sweep" => Self::Sweep,
             "square_patch" => Self::Square,
             "network_surface" => Self::Network,
+            "flat_surface" => Self::Flat,
+            "surface_curves" => Self::SurfaceCurves,
+            "divide_surface" => Self::DivideSurface,
             "extend_surface" => Self::ExtendSurface,
             "rebuild_surface" => Self::RebuildSurface,
             "align_symmetry" => Self::Symmetry,
@@ -200,9 +220,22 @@ impl ToolParams {
             (T::Sweep, "tolerance") => Number(&mut self.sweep_gap),
             (T::Sweep, "solid") => Switch(&mut self.sweep_solid),
             (T::Square, "energy") => Switch(&mut self.square_energy),
-            (T::ExtendSurface | T::RebuildSurface | T::Symmetry | T::Smooth, "face") => {
-                Count(&mut self.face)
-            }
+            (
+                T::ExtendSurface
+                | T::RebuildSurface
+                | T::Symmetry
+                | T::Smooth
+                | T::SurfaceCurves
+                | T::DivideSurface,
+                "face",
+            ) => Count(&mut self.face),
+            (T::SurfaceCurves | T::DivideSurface, "way") => Word(&mut self.line_way, LINES),
+            (T::SurfaceCurves | T::DivideSurface, "at_u") => Number(&mut self.line_at[0]),
+            (T::SurfaceCurves | T::DivideSurface, "at_v") => Number(&mut self.line_at[1]),
+            (T::SurfaceCurves, "along") => Word(&mut self.project_along, WAYS),
+            (T::SurfaceCurves, "live") => Switch(&mut self.lines_live),
+            (T::DivideSurface, "do") => Word(&mut self.divide_do, &["split", "points"]),
+            (T::DivideSurface, "apart") => Switch(&mut self.divide_apart),
             (T::ExtendSurface, "edge") => Word(&mut self.side, GROWING_SIDES),
             (T::ExtendSurface, "length") => Number(&mut self.grow_len),
             (T::ExtendSurface, "shape") => Word(&mut self.grow_shape, SHAPES),
@@ -293,10 +326,57 @@ impl StudioApp {
                 self.selected_curve_ids().into_iter().take(1).collect()
             }
             CreateTool::RoundCurves => self.selected_curve_ids().into_iter().take(2).collect(),
-            _ if tool.uses_curves() || tool == CreateTool::Network => self.selected_curve_ids(),
+            _ if tool.uses_curves() || matches!(tool, CreateTool::Network | CreateTool::Flat) => {
+                self.selected_curve_ids()
+            }
             _ if tool.needs_body() => self.selected_ids.clone(),
             _ => Vec::new(),
         }
+    }
+
+    fn line_source(&self) -> LineSource {
+        let ids = self.create_ids(CreateTool::SurfaceCurves);
+        let is_curve = |id: &&u64| {
+            let kind = self.doc.body(**id).map(|b| &b.kind);
+            matches!(kind, Some(BodyKind::Curve3D { .. }))
+        };
+        let curves = ids.iter().filter(is_curve).count();
+        match (curves, ids.len() - curves) {
+            (1.., 1..) => LineSource::Curve,
+            (0, 2..) => LineSource::Two,
+            _ => LineSource::One,
+        }
+    }
+
+    /// The options for the lines through a place on a surface.
+    fn line_params(
+        &self,
+        p: &impl Fn(&'static str, &'static str, Key, Kind) -> Param,
+        faces: usize,
+    ) -> Vec<Param> {
+        let way = self.params.line_way.as_str();
+        let share = |id, label, key| {
+            p(id, label, key, Kind::Number)
+                .range(0.0, 1.0)
+                .quick(&[0.25, 0.5, 0.75])
+                .help("Or click the place on the surface")
+        };
+        let mut params = vec![p(
+            "way",
+            "Line",
+            Key::W,
+            Kind::Choice(&["Along U", "Along V", "Both"]),
+        )];
+        if way != "v" {
+            params.push(share("at_v", "Place in V", Key::V));
+        }
+        if way != "u" {
+            params.push(share("at_u", "Place in U", Key::U));
+        }
+        if faces > 1 {
+            params.push(p("face", "Surface", Key::F, Kind::Count).range(1.0, faces as f64));
+        }
+        params
     }
 
     /// The dialog of a creation tool.
@@ -318,7 +398,7 @@ impl StudioApp {
         };
         let by_points = self.is_by_points();
         // How many surfaces the object has that the tool changes one of.
-        let faces = if tool.changes_surface() {
+        let faces = if tool.changes_surface() || tool == T::SurfaceCurves {
             let id = self.create_ids(tool).first().copied();
             let body = self.doc.bodies.iter().find(|b| Some(b.id) == id);
             body.map_or(0, |b| b.kind.faces().len())
@@ -604,6 +684,55 @@ impl StudioApp {
                     "Extend Surface",
                     "Click the edge where the surface goes on.",
                     "Extend",
+                    params,
+                )
+            }
+            T::Flat => (
+                "flat_surface",
+                "Flat Surface",
+                "Click closed curves that lie flat, or curves that close together. Those inside of others are holes.",
+                "Create Surface",
+                vec![],
+            ),
+            T::SurfaceCurves => {
+                let mut params = match self.line_source() {
+                    LineSource::Curve => vec![
+                        p("along", "Moved along", Key::D, Choice(&["Auto", "Nearest", "X", "Y", "Z"]))
+                            .help("The way of the curve onto the surface"),
+                    ],
+                    LineSource::Two => vec![],
+                    LineSource::One => self.line_params(&p, faces),
+                };
+                params.push(
+                    p("live", "Keep linked", Key::L, Toggle)
+                        .help("The curves follow when the surface is changed later"),
+                );
+                (
+                    "surface_curves",
+                    "Curves from Surfaces",
+                    "Click a place on a surface for its lines, a second surface for where the two cross, or a curve to put it onto the surface.",
+                    "Create Curves",
+                    params,
+                )
+            }
+            T::DivideSurface => {
+                let splits = now.divide_do == "split";
+                let mut params = vec![
+                    p("do", "Result", Key::R, Choice(&["Split", "More points"]))
+                        .help("More points leaves the shape as it is"),
+                ];
+                params.extend(self.line_params(&p, faces));
+                if splits && faces < 2 {
+                    params.push(
+                        p("apart", "Own objects", Key::O, Toggle)
+                            .help("Each piece becomes an object of its own"),
+                    );
+                }
+                (
+                    "divide_surface",
+                    "Split Surface",
+                    "Click the place on a surface where the line goes through.",
+                    if splits { "Split" } else { "Add Points" },
                     params,
                 )
             }
@@ -973,6 +1102,9 @@ impl StudioApp {
             CreateTool::Sweep => "sweep",
             CreateTool::Square => "square_patch",
             CreateTool::Network => "network_surface",
+            CreateTool::Flat => "flat_surface",
+            CreateTool::SurfaceCurves => "surface_curves",
+            CreateTool::DivideSurface => "divide_surface",
             CreateTool::ExtendSurface => "extend_surface",
             CreateTool::RebuildSurface => "rebuild_surface",
             CreateTool::Symmetry => "align_symmetry",
@@ -1148,6 +1280,20 @@ impl StudioApp {
             CreateTool::Network if (1..4).contains(&ids.len()) => {
                 many(ids.len(), "curve") + ", at least two each way"
             }
+            CreateTool::SurfaceCurves if !ids.is_empty() => {
+                let named = |id: &u64| self.doc.body(*id).map_or("", |b| b.name.as_str());
+                match (self.line_source(), ids.as_slice()) {
+                    (LineSource::One, [id]) if self.selected_curve_ids().contains(id) => {
+                        format!("{}, click the surface for it", named(id))
+                    }
+                    (LineSource::One, [id]) => format!("On {}", named(id)),
+                    (LineSource::Two, [a, b]) => {
+                        format!("Where {} and {} cross", named(a), named(b))
+                    }
+                    (LineSource::Curve, [a, b]) => format!("{} and {}", named(a), named(b)),
+                    _ => many(ids.len(), "object"),
+                }
+            }
             _ if tool.changes_curves() => many(ids.len(), "curve"),
             _ if tool.needs_body() && ids.is_empty() => "Nothing picked yet".into(),
             CreateTool::Mirror | CreateTool::Array => many(ids.len(), "object"),
@@ -1160,6 +1306,8 @@ impl StudioApp {
         let enough = match tool {
             CreateTool::Loft | CreateTool::Sweep => ids.len() >= 2,
             CreateTool::Square | CreateTool::Network => ids.len() >= 4,
+            CreateTool::SurfaceCurves => (ids.iter().filter_map(|id| self.doc.body(*id)))
+                .any(|b| !matches!(b.kind, BodyKind::Curve3D { .. })),
             _ => !ids.is_empty(),
         };
         Some((text, can && enough))
@@ -1175,7 +1323,7 @@ mod tests {
 
     use eframe::egui::{Event, PointerButton};
 
-    const TOOLS: [CreateTool; 21] = [
+    const TOOLS: [CreateTool; 22] = [
         CreateTool::CurveSpline,
         CreateTool::CurveCircle,
         CreateTool::CurveSlot,
@@ -1187,6 +1335,7 @@ mod tests {
         CreateTool::Sweep,
         CreateTool::Square,
         CreateTool::Network,
+        CreateTool::Flat,
         CreateTool::ExtendSurface,
         CreateTool::RebuildSurface,
         CreateTool::Symmetry,
@@ -1253,7 +1402,7 @@ mod tests {
                     r#"{{"op":"create_curve","kind":"spline","points3":{points:?}}}"#
                 )]
             }
-            CreateTool::RoundCurves => {
+            CreateTool::RoundCurves | CreateTool::Flat => {
                 vec![r#"{"op":"create_curve","kind":"rect","w":4,"h":3}"#.to_owned()]
             }
             _ => return app,
@@ -1668,6 +1817,8 @@ mod tests {
             CreateTool::Symmetry,
             CreateTool::Thicken,
             CreateTool::OffsetSurface,
+            CreateTool::SurfaceCurves,
+            CreateTool::DivideSurface,
         ];
         for (at, tool) in TOOLS.into_iter().chain(surface_tools).enumerate() {
             let mut dice = Dice(0x9E37_79B9_7F4A_7C15 ^ (at as u64 + 1) << 17);
@@ -1681,7 +1832,9 @@ mod tests {
                     | CreateTool::RebuildSurface
                     | CreateTool::Symmetry
                     | CreateTool::Thicken
-                    | CreateTool::OffsetSurface => &["Panel A"],
+                    | CreateTool::OffsetSurface
+                    | CreateTool::DivideSurface => &["Panel A"],
+                    CreateTool::SurfaceCurves => &["Panel A", "Curve on Panel A"],
                     CreateTool::EnergyPatch => &["Frame 1", "Frame 2", "Frame 3", "Frame 4"],
                     _ => &["Panel A", "Panel B"],
                 };

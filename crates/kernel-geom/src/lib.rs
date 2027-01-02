@@ -22,6 +22,7 @@ pub use curves::interpolate::{Parameterization, compute_curve_params, interpolat
 pub use curves::join::{join_exact, join_nurbs_curves};
 pub use curves::nurbs::NurbsCurve;
 pub use curves::offset::{OffsetCurveResult, offset_curve_nurbs};
+pub use curves::on_surface::curve_on_surface;
 pub use curves::project::{
     CurveOnSurface, NearestOn, ProjectMode, curve_over_surface, nearest_on_surface,
     project_curve_onto_surface, project_curve_onto_surface_directed,

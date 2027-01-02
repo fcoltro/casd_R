@@ -158,7 +158,8 @@ impl StudioApp {
                 }
                 Some(_) => true,
                 // A click on nothing finishes, once there is a result to keep.
-                None if self.pick_face_to_blend(rect, pos)
+                None if self.pick_place_on_surface(rect, pos)
+                    || self.pick_face_to_blend(rect, pos)
                     || self.pick_edge_to_patch(rect, pos)
                     || self.pick_edge_to_change(rect, pos) =>
                 {

@@ -401,6 +401,21 @@ impl StudioApp {
                         self.run_action("class_a_analyze");
                     }
                 });
+                button_row(ui, 2, |c| {
+                    if soft_button(&mut c[0], "Turn Over")
+                        .on_hover_text("Front and back change places")
+                        .clicked()
+                    {
+                        self.run_action("flip_surface");
+                    }
+                    if faces.iter().any(|f| !f.is_whole())
+                        && soft_button(&mut c[1], "Untrim")
+                            .on_hover_text("The whole surfaces again, without what cuts them")
+                            .clicked()
+                    {
+                        self.run_action("untrim");
+                    }
+                });
                 if faces.len() > 1
                     && soft_button(ui, "Take Apart")
                         .on_hover_text("Each surface becomes an object of its own")

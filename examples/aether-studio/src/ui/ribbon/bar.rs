@@ -328,6 +328,9 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Sweep, Some(IconAccent::Orange), "Sweep", self.create_tool == Some(CreateTool::Sweep), "Lead a curve along one or two others (Shift+P)").clicked() {
                                                         pending_action = Some("sweep");
                                                     }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FlatSurface, Some(IconAccent::Orange), "Flat", self.create_tool == Some(CreateTool::Flat), "A flat surface inside of closed curves, with holes").clicked() {
+                                                        pending_tool = Some(CreateTool::Flat);
+                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::CoonsSquare, Some(IconAccent::Orange), "Square", self.create_tool == Some(CreateTool::Square), "A surface between four curves").clicked() {
                                                         pending_action = Some("square");
                                                     }
@@ -355,8 +358,14 @@ impl StudioApp {
                                                 });
                                                 ribbon_group_divider(ui, &theme);
                                                 ribbon_group(ui, &theme, Some("Reshape"), "Reshape", &mut open_group, &mut open_x, |ui| {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceCurve, Some(IconAccent::Blue), "Curves", self.create_tool == Some(CreateTool::SurfaceCurves), "Curves from surfaces: lines on them, where two cross, or a curve put onto one").clicked() {
+                                                        pending_tool = Some(CreateTool::SurfaceCurves);
+                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceTrim, Some(IconAccent::Teal), "Trim", self.create_tool == Some(CreateTool::TrimSurface), "Cut a piece off a surface where curves or other surfaces cross it").clicked() {
                                                         pending_tool = Some(CreateTool::TrimSurface);
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceSplit, Some(IconAccent::Teal), "Split", self.create_tool == Some(CreateTool::DivideSurface), "Split a surface along U or V, or give it more control points there").clicked() {
+                                                        pending_tool = Some(CreateTool::DivideSurface);
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceExtend, Some(IconAccent::Orange), "Extend", self.create_tool == Some(CreateTool::ExtendSurface), "Make a surface longer at an edge: straight, as an arc, or on in its own shape").clicked() {
                                                         pending_tool = Some(CreateTool::ExtendSurface);
@@ -394,15 +403,6 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::ZebraStripes, Some(IconAccent::Violet), "Zebra", self.shader_mode == 1, "Stripes that mirror in the surfaces and show how they run into each other").clicked() {
                                                         self.shader_mode = if self.shader_mode == 1 { 0 } else { 1 };
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Isophotes, Some(IconAccent::Blue), "Isophotes", self.shader_mode == 12, "Lines of the same brightness: their kinks show where surfaces meet badly").clicked() {
-                                                        pending_action = Some("sh_12");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CurvatureComb, Some(IconAccent::Teal), "Combs", self.show_combs, "Curvature combs on and off").clicked() {
-                                                        pending_action = Some("toggle_combs");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::IsoGrid, Some(IconAccent::Gold), "Iso-Grid", self.eng.class_a.show_iso_grid, "Lines along U and V on and off").clicked() {
-                                                        pending_action = Some("toggle_iso_grid");
-                                                    }
                                                 });
                                             }
                                             RibbonTab::Inspect => {
@@ -415,6 +415,15 @@ impl StudioApp {
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Teal), "Distance", false, "The shortest way between two selected objects").clicked() {
                                                         pending_wb_op = Some("insp_dist");
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Isophotes, Some(IconAccent::Blue), "Isophotes", self.shader_mode == 12, "Lines of the same brightness: their kinks show where surfaces meet badly").clicked() {
+                                                        pending_action = Some("sh_12");
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CurvatureComb, Some(IconAccent::Teal), "Combs", self.show_combs, "Curvature combs on and off").clicked() {
+                                                        pending_action = Some("toggle_combs");
+                                                    }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::IsoGrid, Some(IconAccent::Gold), "Iso-Grid", self.eng.class_a.show_iso_grid, "Lines along U and V on and off").clicked() {
+                                                        pending_action = Some("toggle_iso_grid");
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::DraftMap, Some(IconAccent::Green), "Draft Map", self.shader_mode == 11, "Colors what leans enough to leave a mould upwards").clicked() {
                                                         pending_action = Some("sh_11");

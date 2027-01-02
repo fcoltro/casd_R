@@ -13,6 +13,9 @@ pub enum CreateTool {
     Sweep,
     Square,
     Network,
+    Flat,
+    SurfaceCurves,
+    DivideSurface,
     ExtendSurface,
     RebuildSurface,
     Symmetry,
@@ -49,6 +52,7 @@ impl CreateTool {
                     | Self::Sweep
                     | Self::Square
                     | Self::Network
+                    | Self::Flat
                     | Self::OffsetSurface
             )
     }
@@ -66,6 +70,7 @@ impl CreateTool {
                 | Self::Sweep
                 | Self::Square
                 | Self::Network
+                | Self::Flat
                 | Self::Revolve
                 | Self::ExtendCurve
                 | Self::RoundCurves
@@ -79,6 +84,11 @@ impl CreateTool {
                 self,
                 Self::Revolve | Self::ExtendCurve | Self::Thicken | Self::OffsetSurface
             )
+    }
+
+    /// Whether a click on a surface says where a line on it goes.
+    pub(crate) fn takes_place(self) -> bool {
+        matches!(self, Self::SurfaceCurves | Self::DivideSurface)
     }
 
     /// Whether the tool works on selected bodies, so that selecting one must not close it.
@@ -97,6 +107,9 @@ impl CreateTool {
                 | Self::Sweep
                 | Self::Square
                 | Self::Network
+                | Self::Flat
+                | Self::SurfaceCurves
+                | Self::DivideSurface
                 | Self::ExtendSurface
                 | Self::RebuildSurface
                 | Self::Symmetry
@@ -149,6 +162,16 @@ pub struct ToolParams {
     pub array_radial: bool,
     pub array_count: usize,
     pub array_step: f64,
+    /// The place of a line on a surface, as shares of its parameters, and where the line runs.
+    pub line_at: [f64; 2],
+    pub line_way: String,
+    /// How a curve gets onto a surface.
+    pub project_along: String,
+    /// Whether curves from surfaces follow them.
+    pub lines_live: bool,
+    /// Whether a surface is "split", or gets more "points".
+    pub divide_do: String,
+    pub divide_apart: bool,
     pub thicken_val: f64,
     /// Where the thickness goes: to "both" sides, the "front" or the "back".
     pub thicken_side: String,
@@ -255,6 +278,12 @@ impl Default for ToolParams {
             array_radial: true,
             array_count: 6,
             array_step: 3.8,
+            line_at: [0.5; 2],
+            line_way: "u".into(),
+            project_along: "auto".into(),
+            lines_live: false,
+            divide_do: "split".into(),
+            divide_apart: true,
             thicken_val: 0.25,
             thicken_side: "both".into(),
             thicken_keep: false,

@@ -10,6 +10,7 @@ pub mod join;
 pub mod knots;
 pub mod nurbs;
 pub mod offset;
+pub mod on_surface;
 pub mod pieces;
 pub mod project;
 pub mod rebuild;

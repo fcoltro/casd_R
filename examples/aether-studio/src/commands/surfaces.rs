@@ -14,7 +14,7 @@ use crate::document::state::StudioDoc;
 use crate::objects::display::build_display_cache;
 use crate::objects::kind::BodyKind;
 use crate::surfaces::thicken::{offset, thicken};
-use crate::surfaces::tools::verdict;
+use crate::surfaces::tools::{off, verdict};
 use crate::surfaces::{energy, from_curves};
 
 impl StudioDoc {
@@ -291,10 +291,10 @@ impl StudioDoc {
         self.push_undo();
         let id = self.add_body("Network", BodyKind::surface(net.surface));
         Ok(format!(
-            "Created Network #{id} through {} × {} curves · off by at most {:.5}{}",
+            "Created Network #{id} through {} × {} curves · off by at most {}{}",
             net.counts.0,
             net.counts.1,
-            net.max_deviation,
+            off(net.max_deviation),
             if coarse {
                 " · WARNING: the curves do not quite meet, or have corners"
             } else {

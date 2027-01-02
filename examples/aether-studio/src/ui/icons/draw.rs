@@ -465,6 +465,32 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             }
             c.arrow((33.0, 25.0), (50.0, 16.0), Role::AccentStroke, 3.2, 7.0);
         }
+        StudioIcon::FlatSurface => {
+            let sheet = [(6.0, 36.0), (32.0, 18.0), (58.0, 34.0), (32.0, 54.0)];
+            c.fill_stroke_poly(&sheet, Role::A1, Role::AccentStroke, 3.2);
+            c.circle(
+                32.0,
+                35.5,
+                6.0,
+                Some(Role::P2),
+                Some((Role::AccentStroke, 2.4)),
+            );
+        }
+        StudioIcon::SurfaceCurve => {
+            let sheet = [(6.0, 32.0), (30.0, 12.0), (58.0, 30.0), (34.0, 54.0)];
+            c.fill_stroke_poly(&sheet, Role::P2, Role::Outline, 2.0);
+            let line = [(14.0, 40.0), (26.0, 33.0), (38.0, 31.0), (50.0, 23.0)];
+            for w in line.windows(2) {
+                c.line(w[0], w[1], Role::AccentStroke, 4.0);
+            }
+        }
+        StudioIcon::SurfaceSplit => {
+            let left = [(5.0, 30.0), (24.0, 14.0), (34.0, 32.0), (16.0, 50.0)];
+            c.fill_stroke_poly(&left, Role::A1, Role::Outline, 2.0);
+            let right = [(32.0, 12.0), (52.0, 10.0), (60.0, 30.0), (42.0, 32.0)];
+            c.fill_stroke_poly(&right, Role::P2, Role::Outline, 2.0);
+            c.line((27.0, 6.0), (41.0, 44.0), Role::AccentStroke, 3.0);
+        }
         StudioIcon::SurfaceTrim => {
             let kept = [(10.0, 18.0), (36.0, 12.0), (28.0, 52.0), (10.0, 48.0)];
             c.fill_stroke_poly(&kept, Role::P2, Role::Outline, 2.0);

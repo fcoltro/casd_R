@@ -13,6 +13,16 @@ impl StudioApp {
         if self.modal.is_some() {
             return;
         }
+        if !self.hover_lines.is_empty() {
+            dyn_lines.push(DynamicLineBatch {
+                segments: self.hover_lines.clone(),
+                model: MAT4_IDENTITY,
+                color: [1.0, 0.90, 0.35, 0.92],
+                width_px: 2.6,
+                depth_test: false,
+            });
+            return;
+        }
         if let Some((bid, eidx)) = self.hover_edge
             && let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid)
             && let Some(em) = b.cache.edges_meta.iter().find(|e| e.edge_index == eidx)

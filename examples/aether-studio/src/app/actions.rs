@@ -154,6 +154,20 @@ impl StudioApp {
             "tool_class_a" => self.open_tool(CreateTool::ClassA),
             "tool_mirror" => self.open_tool(CreateTool::Mirror),
             "tool_array" => self.open_tool(CreateTool::Array),
+            "tool_flat" => self.open_tool(CreateTool::Flat),
+            "tool_surface_curves" => self.open_tool(CreateTool::SurfaceCurves),
+            "tool_split_surface" => {
+                self.params.divide_do = "split".into();
+                self.open_tool(CreateTool::DivideSurface);
+            }
+            "tool_add_points" => {
+                self.params.divide_do = "points".into();
+                self.open_tool(CreateTool::DivideSurface);
+            }
+            "untrim" | "flip_surface" => {
+                let ids = Self::ids_json(&self.selected_ids);
+                self.exec_cmd(&format!(r#"{{"op":"{action}","ids":{ids}}}"#), false);
+            }
             "tool_network" => self.open_tool(CreateTool::Network),
             "tool_extend_surface" => self.open_tool(CreateTool::ExtendSurface),
             "tool_rebuild_surface" => self.open_tool(CreateTool::RebuildSurface),

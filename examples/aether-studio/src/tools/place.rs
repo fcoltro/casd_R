@@ -131,6 +131,36 @@ impl StudioApp {
                     wide("h", v * (p.rect_h * 0.5)),
                 ],
             },
+            CreateTool::SurfaceCurves | CreateTool::DivideSurface => {
+                let id = self.create_ids(tool).first().copied();
+                let faces = id.and_then(|id| self.doc.body(id)).map(|b| b.kind.faces());
+                let face = faces.and_then(|f| f.into_iter().nth(p.face.checked_sub(1)?));
+                let Some(s) = face.map(|f| f.surface) else {
+                    return Vec::new();
+                };
+                let ((u0, u1), (v0, v1)) = (s.domain_u(), s.domain_v());
+                let [x, y] = p.line_at;
+                let on = |x: f64, y: f64| s.evaluate(u0 + (u1 - u0) * x, v0 + (v1 - v0) * y);
+                let slide = |id, at: DVec3, way: DVec3| {
+                    Handle::along(id, at, way, 1.0 / way.length().max(1e-9))
+                };
+                // Two lines have their handles beside the place where they cross.
+                let beside = |t: f64| match p.line_way == "both" {
+                    true if t < 0.5 => t + 0.25,
+                    true => t - 0.25,
+                    false => t,
+                };
+                let mut out = Vec::new();
+                if p.line_way != "v" {
+                    let at = on(beside(x), y);
+                    out.push(slide("at_v", at.point, at.dv * (v1 - v0)));
+                }
+                if p.line_way != "u" {
+                    let at = on(x, beside(y));
+                    out.push(slide("at_u", at.point, at.du * (u1 - u0)));
+                }
+                out
+            }
             CreateTool::ExtendSurface => {
                 let body = self.create_ids(tool).first().copied();
                 let body = self.doc.bodies.iter().find(|b| Some(b.id) == body);

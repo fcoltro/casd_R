@@ -4,6 +4,7 @@ pub mod arrange;
 pub mod assets;
 pub mod class_a;
 pub mod curves;
+pub mod lines;
 pub mod matching;
 pub mod organize;
 pub mod reshape;

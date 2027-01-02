@@ -2,11 +2,12 @@
 //! a surface is changed at.
 
 use eframe::egui::{Pos2, Rect};
-use kernel_geom::EdgeSide;
+use kernel_geom::{EdgeSide, ParametricSurface, nearest_on_surface};
 use kernel_math::{DVec2, DVec3};
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
+use crate::commands::lines::lines_in_view;
 use crate::document::state::SceneBody;
 use crate::objects::display::EdgeMeta;
 use crate::selection::pick::{pick_curve_body, pick_edge, pick_face_hit, pick_surface};
@@ -132,6 +133,45 @@ impl StudioApp {
         })
     }
 
+    /// The place on a surface that the line of the running tool goes through after a click: the
+    /// object, the number of its surface from 1, and the shares of the parameters.
+    fn place_under(&self, rect: Rect, pos: Pos2) -> Option<(u64, usize, [f64; 2])> {
+        let tool = self.create_tool.filter(|t| t.takes_place())?;
+        if tool == CreateTool::SurfaceCurves
+            && pick_curve_body(&self.doc, &self.last_vp, rect, pos).is_some()
+        {
+            return None;
+        }
+        let (p, id, face) = pick_face_hit(&self.doc, &self.cam, rect, pos)?;
+        let ids = self.create_ids(tool);
+        // A second surface is for where the two cross, and a step stays at its surface.
+        let free = tool == CreateTool::DivideSurface && self.changed_feature().is_none();
+        if !free && !ids.is_empty() && ids != [id] {
+            return None;
+        }
+        let face = usize::try_from(face).ok()?;
+        let faces = self.doc.body(id)?.kind.faces();
+        let s = &faces.get(face)?.surface;
+        let (uv, _) = nearest_on_surface(s, p);
+        let share = |x: f64, (a, b): (f64, f64)| {
+            (((x - a) / (b - a)).clamp(0.0, 1.0) * 1000.0).round() / 1000.0
+        };
+        let at = [share(uv.x, s.domain_u()), share(uv.y, s.domain_v())];
+        Some((id, face + 1, at))
+    }
+
+    /// A click on a surface puts the line of the running tool there.
+    pub(crate) fn pick_place_on_surface(&mut self, rect: Rect, pos: Pos2) -> bool {
+        let Some((id, face, at)) = self.place_under(rect, pos) else {
+            return false;
+        };
+        if self.changed_feature().is_none() {
+            self.selected_ids = vec![id];
+        }
+        (self.params.face, self.params.line_at) = (face, at);
+        true
+    }
+
     /// The object that a click takes for the running tool.
     fn object_under(&self, tool: CreateTool, rect: Rect, pos: Pos2) -> Option<u64> {
         pick_curve_body(&self.doc, &self.last_vp, rect, pos).or_else(|| {
@@ -171,6 +211,13 @@ impl StudioApp {
 
     /// Lights up what a click takes for the running tool. `false` if that is a whole object.
     pub(crate) fn hover_for_tool(&mut self, rect: Rect, pos: Pos2) -> bool {
+        if let Some((id, face, at)) = self.place_under(rect, pos)
+            && let Some(body) = self.doc.body(id)
+            && let Some(f) = body.kind.faces().get(face - 1)
+        {
+            self.hover_lines = lines_in_view(f, at, &self.params.line_way);
+            return true;
+        }
         if self.changed_feature().is_some() {
             return false;
         }
@@ -414,11 +461,11 @@ impl StudioApp {
 
     /// Starts a tool that changes a surface with what is picked already.
     pub(crate) fn start_changing_surface(&mut self, tool: CreateTool) {
-        if !tool.changes_surface() {
+        if !tool.changes_surface() && !tool.takes_place() {
             return;
         }
         let extends = tool == CreateTool::ExtendSurface;
-        self.params.face = usize::from(extends);
+        self.params.face = usize::from(extends || tool.takes_place());
         self.params.side = if extends { "u1" } else { "auto" }.into();
         self.params.edge_at = None;
         if let Some(f) = self.picked_face.clone() {
@@ -885,6 +932,58 @@ mod tests {
         app.doc.execute_command(&json).unwrap();
         let cache = &app.doc.bodies[0].cache;
         assert!((cache.aabb_max - cache.aabb_min).length() > 48.0_f64.sqrt() + 0.1);
+    }
+
+    #[test]
+    fn a_click_on_a_surface_puts_the_line_there() {
+        let mut app = with_box();
+        let id = app.doc.bodies[0].id;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        app.build_viewport_frame(rect);
+        let (low, high) = (
+            app.doc.bodies[0].cache.aabb_min,
+            app.doc.bodies[0].cache.aabb_max,
+        );
+        let p = DVec3::new(
+            low.x + 0.3 * (high.x - low.x),
+            low.y + 0.6 * (high.y - low.y),
+            high.z,
+        );
+        let pos = project_to_screen(p, &app.last_vp, rect).unwrap().0;
+        app.selected_ids.clear();
+        app.open_tool(CreateTool::SurfaceCurves);
+        app.set_command_value("way", 2.0);
+        assert!(app.hover_for_tool(rect, pos));
+        let near = |lines: &[[DVec3; 2]]| {
+            (lines.iter().flatten())
+                .map(|q| (*q - p).length())
+                .fold(f64::MAX, f64::min)
+        };
+        assert!(
+            near(&app.hover_lines) < 0.1,
+            "the line shows before the click"
+        );
+        assert!(app.pick_place_on_surface(rect, pos));
+        assert_eq!(app.selected_ids, [id]);
+        let n = app.doc.bodies.len();
+        let (_, json) = app.create_json(CreateTool::SurfaceCurves).unwrap();
+        app.doc.execute_command(&json).unwrap();
+        assert_eq!(app.doc.bodies.len(), n + 2);
+        for b in &app.doc.bodies[n..] {
+            let c = &b.cache;
+            let inside = [p - c.aabb_min, c.aabb_max - p]
+                .iter()
+                .all(|d| d.x.min(d.y).min(d.z) > -0.01);
+            assert!(inside, "both lines go through the clicked place");
+        }
+        // The tool to split goes over to the next surface that is clicked.
+        app.open_tool(CreateTool::DivideSurface);
+        assert!(app.pick_place_on_surface(rect, pos));
+        app.confirm_live_command();
+        assert!(!app.toast_err, "{}", app.toast);
+        // The pieces of a joined object stay in it.
+        assert_eq!(app.doc.bodies.len(), n + 2);
+        assert_eq!(app.doc.body(id).unwrap().kind.faces().len(), 9);
     }
 
     #[test]

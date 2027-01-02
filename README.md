@@ -25,6 +25,10 @@ Each curve is an object of its own, drawn straight into the view. There is no sk
 
 - **From curves:** extrude, revolve, loft, sweep along one or two rails, pipe, a patch inside of four curves, a surface through a **network** of curves that cross each other, and an **Energy Patch** inside of three or more edges or curves: of all surfaces that meet each side as you ask, from G0 to G3, the one that bends the least.
 - **Fillets** are blends between two surfaces. Click the two surfaces, or pick the edge between them first. The section is linear, an arc, a chord, `G1`, `G2` or `G3`, with one size or two, and the surfaces are trimmed back to it.
+- **Flat:** a flat surface inside of closed curves, or of curves that close together. Curves inside of others make holes.
+- **Curves from surfaces:** click a place for the lines along U or V, a second surface for where the two cross, or a curve to put it onto the surface. They can stay linked and follow later changes.
+- **Split:** cut a surface along U or V at the clicked place, or only give it more control points there. **Offset** and **Thicken** go to the side you choose, **Untrim** brings the whole surface back, and **Turn Over** swaps front and back.
+- **Smooth:** takes out small waves and keeps the large shape, or straightens all bends.
 - **More blends:** freeform blend between two edges or curves, tubular offset along a curve, and corner blend between three or more fillets.
 - **Reshape:** trim surfaces with curves and with each other by pointing at the piece to cut off, keep or split; extend a surface at any edge, also where a trim has cut it, rebuild it with other degrees and spans, give it a thickness.
 - **Control points:** drag one, or pick several or a whole row, and move them freely, out of the surface or along it; the rows around them follow softly, the edges hold up to `G2` and closed shapes stay closed.

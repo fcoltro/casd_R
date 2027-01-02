@@ -250,6 +250,42 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Surfacing",
+        name: "Flat Surface Inside of Closed Curves",
+        kbd: "",
+        action: "tool_flat",
+    },
+    PaletteCmd {
+        cat: "Surfacing",
+        name: "Curves from Surfaces: Lines, Crossing, Projection",
+        kbd: "",
+        action: "tool_surface_curves",
+    },
+    PaletteCmd {
+        cat: "Surfacing",
+        name: "Split Surface Along U or V",
+        kbd: "",
+        action: "tool_split_surface",
+    },
+    PaletteCmd {
+        cat: "Surfacing",
+        name: "Add Control Points to a Surface",
+        kbd: "",
+        action: "tool_add_points",
+    },
+    PaletteCmd {
+        cat: "Surfacing",
+        name: "Take the Trims Off a Surface",
+        kbd: "",
+        action: "untrim",
+    },
+    PaletteCmd {
+        cat: "Surfacing",
+        name: "Turn Surface Over (Front and Back)",
+        kbd: "",
+        action: "flip_surface",
+    },
+    PaletteCmd {
+        cat: "Surfacing",
         name: "Offset Surface",
         kbd: "",
         action: "tool_offset_surface",

@@ -56,7 +56,7 @@ fn way_of_line(curve: &NurbsCurve, surface: &NurbsSurface) -> Option<DVec3> {
 }
 
 /// The direction along which a curve is moved onto a surface; `None` for the nearest points.
-fn way_onto(curve: &NurbsCurve, surface: &NurbsSurface, along: &str) -> Option<DVec3> {
+pub(crate) fn way_onto(curve: &NurbsCurve, surface: &NurbsSurface, along: &str) -> Option<DVec3> {
     match along {
         "nearest" => None,
         "x" => Some(DVec3::X),
