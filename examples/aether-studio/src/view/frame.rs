@@ -651,11 +651,9 @@ impl StudioApp {
         self.eng
             .emit_3d_overlays(&self.doc, &mut dyn_lines, &mut dyn_points);
 
-        if self.create_tool == Some(CreateTool::Evaluate) {
-            self.eng
-                .evaluate
-                .emit_3d_overlays(self.doc_rev, &mut dyn_lines, &mut dyn_points);
-        }
+        self.eng
+            .evaluate
+            .emit_3d_overlays(self.doc_rev, &mut dyn_lines, &mut dyn_points);
 
         // The live preview takes the place of the bodies its command changes.
         let mut preview = None;

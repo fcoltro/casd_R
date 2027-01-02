@@ -4,6 +4,7 @@ use std::path::Path;
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 
+use crate::app::recovery::write_whole;
 use crate::app::state::StudioApp;
 use crate::io::project::{decode_project, encode_project};
 use crate::ui::ribbon::tabs::RibbonTab;
@@ -33,7 +34,7 @@ impl StudioApp {
             .add_filter(ext.to_uppercase(), &[ext])
             .save_file()
         {
-            match std::fs::write(&path, bytes) {
+            match write_whole(&path, &bytes) {
                 Ok(()) => self.set_toast(format!("Exported {}", path.display()), false),
                 Err(e) => self.set_toast(format!("Save failed: {e}"), true),
             }
@@ -82,13 +83,14 @@ impl StudioApp {
 
 impl StudioApp {
     /// Quick-saves directly to the active `.aetherproj` path (`Ctrl+S`), or prompts Save As if unsaved.
-    pub fn save_project_quick(&mut self) {
+    /// Saves to the file of the project, or asks for one. Returns whether it is saved.
+    pub fn save_project_quick(&mut self) -> bool {
         self.open_popover = None;
         if let Some(path_str) = self.active_file_path.clone()
             && path_str.to_ascii_lowercase().ends_with(".aetherproj")
         {
             let bytes = encode_project(&self.doc, &self.cam, &self.named_views, &self.eng);
-            match std::fs::write(&path_str, &bytes) {
+            match write_whole(Path::new(&path_str), &bytes) {
                 Ok(()) => {
                     let short = Path::new(&path_str)
                         .file_name()
@@ -97,17 +99,19 @@ impl StudioApp {
                     let text = format!("Saved '{short}' ({} KB)", bytes.len().div_ceil(1024));
                     self.prefs.record_recent(&path_str);
                     self.persist_prefs();
+                    self.mark_saved();
                     self.set_toast(text, false);
+                    return true;
                 }
                 Err(e) => self.set_toast(format!("Failed saving project: {e}"), true),
             }
-            return;
+            return false;
         }
-        self.save_project_dialog();
+        self.save_project_dialog()
     }
 
     /// Saves the complete multi-body workspace, formulas, camera & named views to `.aetherproj`.
-    pub fn save_project_dialog(&mut self) {
+    pub fn save_project_dialog(&mut self) -> bool {
         self.open_popover = None;
         let bytes = encode_project(&self.doc, &self.cam, &self.named_views, &self.eng);
         let default_name = format!(
@@ -126,7 +130,7 @@ impl StudioApp {
             .add_filter("Aether Studio Project (.aetherproj)", &["aetherproj"])
             .save_file()
         {
-            match std::fs::write(&path, &bytes) {
+            match write_whole(&path, &bytes) {
                 Ok(()) => {
                     let p_str = path.to_string_lossy().to_string();
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -143,10 +147,13 @@ impl StudioApp {
                         ),
                         false,
                     );
+                    self.mark_saved();
+                    return true;
                 }
                 Err(e) => self.set_toast(format!("Failed saving project: {e}"), true),
             }
         }
+        false
     }
 
     /// Opens a full `.aetherproj` multi-body engineering workspace via OS file dialog.
@@ -196,12 +203,17 @@ impl StudioApp {
         let path_str = path.to_string_lossy().to_string();
 
         if ext == "aetherproj" {
-            match std::fs::read(path)
+            // A project opens in its own tab, unless nothing was done in this one.
+            let read = std::fs::read(path)
                 .map_err(|e| format!("Failed reading .aetherproj: {e}"))
-                .and_then(|b| self.load_project_bytes(stem, &b))
-            {
+                .and_then(|b| decode_project(&b).map(|_| b));
+            if read.is_ok() && !self.is_untouched() {
+                self.new_document_tab("empty");
+            }
+            match read.and_then(|b| self.load_project_bytes(stem, &b)) {
                 Ok(msg) => {
                     self.active_file_path = Some(path_str.clone());
+                    self.mark_saved();
                     self.prefs.record_recent(&path_str);
                     self.persist_prefs();
                     self.set_toast(msg, false);

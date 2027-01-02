@@ -38,6 +38,16 @@ The rules below come from a study of the window as it was, measured on screensho
 - Cancel and the main button. The main one is wider, always at the right, and pale until enough is picked.
 - The result or the reason why there is none. It is below the buttons, so that they do not move.
 
+## Questions that stop the work
+
+- They ask only when work could be lost: closing, and work that was left behind when the program stopped.
+- The safe answer is the main button, at the right. What loses work is red and stands apart at the left. Esc changes nothing.
+- Nothing behind the question takes the mouse or the keys.
+
+## Results that stay
+
+Marks of a measurement stay in the view after its dialog is closed, and follow the model. A badge at the top says what is measured and how it stands in a few words, and its cross takes the marks away. A result that is older than the model says so.
+
 ## Words
 
 Sentence case, no codes: "Group", not "Grp"; "Nothing picked yet", not "0 surface(s)". Keys as they are printed on the keyboard. A tooltip says what happens, the label only names it.

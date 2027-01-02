@@ -424,7 +424,7 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Analysis",
-        name: "Class-A Seam Continuity Analysis (G0–G3)",
+        name: "Check Continuity (G0–G3)",
         kbd: "",
         action: "class_a_analyze",
     },
@@ -562,13 +562,13 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Inspect",
-        name: "3D Point-to-Point Measure / Caliper",
+        name: "Measure between Two Points",
         kbd: "M",
         action: "measure",
     },
     PaletteCmd {
         cat: "Select",
-        name: "Toggle Box / Marquee Select (L->R Window, R->L Crossing)",
+        name: "Box Select On or Off",
         kbd: "V",
         action: "box_select",
     },

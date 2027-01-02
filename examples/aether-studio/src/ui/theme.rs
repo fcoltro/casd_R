@@ -327,7 +327,9 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.text);
     v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
-    v.widgets.inactive.bg_fill = t.control_fill;
+    // Sliders and check boxes, which have no outline of their own.
+    v.slider_trailing_fill = true;
+    v.widgets.inactive.bg_fill = t.control_border;
     v.widgets.inactive.weak_bg_fill = t.control_fill;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, t.control_border);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, t.text);

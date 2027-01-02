@@ -206,7 +206,7 @@ impl StudioApp {
                         if ui
                             .add_sized(Vec2::new(if compact_nav { 36.0 } else { 44.0 }, 24.0), box_btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Lock Marquee Box Select (V) — LMB Drag already box-selects off gizmos (L→R Window / R→L Crossing); MMB Drag orbits")
+                            .on_hover_text("Every drag selects with a box (V)")
                             .clicked()
                         {
                             self.run_action("box_select");
@@ -303,7 +303,7 @@ impl StudioApp {
                             self.measure.active,
                             is_dark,
                             GOLD,
-                            "3D Point-to-Point Caliper Measure (M)",
+                            "Measure between two points (M)",
                         )
                         .clicked()
                         {

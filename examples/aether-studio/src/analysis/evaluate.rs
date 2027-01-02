@@ -113,10 +113,45 @@ pub struct Row {
     pub grade: Option<[f32; 4]>,
 }
 
+/// A reading of a place where two things meet.
+#[derive(Debug, Clone)]
+pub struct Reading {
+    pub label: &'static str,
+    pub text: String,
+    pub good: bool,
+    /// Whether the wanted level needs it.
+    pub needed: bool,
+}
+
+/// A place where two surfaces or curves meet.
+#[derive(Debug, Clone)]
+pub struct Meeting {
+    pub names: [String; 2],
+    pub bodies: [u64; 2],
+    pub surfaces: bool,
+    /// How smoothly they meet. `None` if they do not touch.
+    pub level: Option<Continuity>,
+    /// Whether that is as smooth as wanted.
+    pub good: bool,
+    pub readings: [Reading; 4],
+    /// Where it is worst, first of all in what misses the wanted level.
+    pub worst: DVec3,
+}
+
+impl Evaluation {
+    /// How many places meet as smoothly as wanted, and of how many.
+    pub fn good_of_all(&self) -> (usize, usize) {
+        let good = self.meetings.iter().filter(|m| m.good).count();
+        (good, self.meetings.len())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Evaluation {
     pub kind: Measurement,
     pub rows: Vec<Row>,
+    /// Those to repair come first.
+    pub meetings: Vec<Meeting>,
     lines: Vec<DynamicLineBatch>,
     points: Vec<DynamicPointBatch>,
 }
@@ -126,6 +161,7 @@ impl Evaluation {
         Self {
             kind,
             rows: Vec::new(),
+            meetings: Vec::new(),
             lines: Vec::new(),
             points: Vec::new(),
         }
@@ -169,6 +205,10 @@ impl Evaluation {
 pub struct EvaluateState {
     pub options: EvaluateOptions,
     pub result: Option<(u64, Evaluation)>,
+    /// What the result is about, for measuring it again when the model changes.
+    pub measured: Vec<u64>,
+    /// How long that took.
+    pub took: std::time::Duration,
 }
 
 impl EvaluateState {
@@ -194,6 +234,7 @@ impl EvaluateState {
 }
 
 struct Target {
+    id: u64,
     name: String,
     faces: Vec<TrimmedNurbsSurface>,
     curve: Option<NurbsCurve>,
@@ -213,6 +254,7 @@ fn targets(doc: &StudioDoc, selected: &[u64]) -> Result<Vec<Target>, String> {
     let mut out = Vec::new();
     for b in bodies {
         let t = Target {
+            id: b.id,
             name: b.name.clone(),
             faces: b.kind.faces(),
             curve: match &b.kind {
@@ -252,7 +294,7 @@ pub fn evaluate(
     Ok(out)
 }
 
-fn labelled_faces(targets: &[Target]) -> Vec<(String, EvalFace<'_>)> {
+fn labelled_faces(targets: &[Target]) -> Vec<(String, EvalFace<'_>, u64)> {
     targets
         .iter()
         .flat_map(|t| {
@@ -263,9 +305,22 @@ fn labelled_faces(targets: &[Target]) -> Vec<(String, EvalFace<'_>)> {
                 } else {
                     t.name.clone()
                 };
-                (name, EvalFace::from(f))
+                (name, EvalFace::from(f), t.id)
             })
         })
+        .collect()
+}
+
+/// Lines between neighbouring points, left out where a gap is much wider than usual.
+fn joined(points: &[DVec3]) -> Vec<[DVec3; 2]> {
+    let mut far: Vec<f64> = (points.windows(2))
+        .map(|w| (w[1] - w[0]).length())
+        .collect();
+    far.sort_by(f64::total_cmp);
+    let usual = far.get(far.len() / 2).copied().unwrap_or(0.0);
+    (points.windows(2))
+        .filter(|w| (w[1] - w[0]).length() <= 3.0 * usual)
+        .map(|w| [w[0], w[1]])
         .collect()
 }
 
@@ -284,15 +339,36 @@ fn continuity(
         Some(l) if l >= Continuity::G1 => WARN,
         _ => BAD,
     };
-    let text = |r: &ContinuityReadout, level: Option<Continuity>| {
-        format!(
-            "{} · gap {} · {:.3}° · κ {:.1}% · κ′ {:.1}%",
-            level.map_or("open".into(), |l| format!("{l:?}")),
-            length(r.gap.value),
-            r.angle_deg.value,
-            r.curvature_percent.value,
-            r.rate_percent.value,
-        )
+    let readings = |r: &ContinuityReadout| {
+        let of = |label, text, good, level| Reading {
+            label,
+            text,
+            good,
+            needed: options.target >= level,
+        };
+        let (gap, angle) = (r.gap.value, r.angle_deg.value);
+        let (bend, rate) = (r.curvature_percent.value, r.rate_percent.value);
+        [
+            of("Gap", length(gap), gap <= o.position, Continuity::G0),
+            of(
+                "Angle",
+                format!("{angle:.2}°"),
+                angle <= o.angle_deg,
+                Continuity::G1,
+            ),
+            of(
+                "Curvature",
+                format!("{bend:.1} %"),
+                bend <= o.curvature_percent,
+                Continuity::G2,
+            ),
+            of(
+                "Flow",
+                format!("{rate:.1} %"),
+                rate <= o.rate_percent,
+                Continuity::G3,
+            ),
+        ]
     };
     // The first reading that misses the target, as that is the one to repair.
     let worst = |r: &ContinuityReadout| {
@@ -311,43 +387,43 @@ fn continuity(
     let only: Vec<EvalFace<'_>> = faces.iter().map(|f| f.1).collect();
     for seam in locate_surface_continuity(&only, &o) {
         let color = grade(seam.level);
-        out.row(
-            format!(
-                "{} ↔ {}: {}",
-                faces[seam.a].0,
-                faces[seam.b].0,
-                text(&seam.readout, seam.level)
-            ),
-            Some(color),
-        );
+        out.meetings.push(Meeting {
+            names: [faces[seam.a].0.clone(), faces[seam.b].0.clone()],
+            bodies: [faces[seam.a].2, faces[seam.b].2],
+            surfaces: true,
+            level: seam.level,
+            good: color == GOOD,
+            readings: readings(&seam.readout),
+            worst: worst(&seam.readout),
+        });
+        out.line(joined(&seam.points), color, 4.0, false);
         out.mark(seam.points, color, 6.0);
         if color != GOOD {
             out.mark(vec![worst(&seam.readout)], BAD, 13.0);
         }
     }
-    let curves: Vec<(&str, &NurbsCurve)> = targets
+    let curves: Vec<(&str, &NurbsCurve, u64)> = targets
         .iter()
-        .filter_map(|t| Some((t.name.as_str(), t.curve.as_ref()?)))
+        .filter_map(|t| Some((t.name.as_str(), t.curve.as_ref()?, t.id)))
         .collect();
     let only: Vec<&NurbsCurve> = curves.iter().map(|c| c.1).collect();
     for joint in locate_curve_continuity(&only, &o) {
         let color = grade(joint.level);
-        out.row(
-            format!(
-                "{} ↔ {}: {}",
-                curves[joint.a.0].0,
-                curves[joint.b.0].0,
-                text(&joint.readout, joint.level)
-            ),
-            Some(color),
-        );
+        out.meetings.push(Meeting {
+            names: [joint.a.0, joint.b.0].map(|k| curves[k].0.to_owned()),
+            bodies: [joint.a.0, joint.b.0].map(|k| curves[k].2),
+            surfaces: false,
+            level: joint.level,
+            good: color == GOOD,
+            readings: readings(&joint.readout),
+            worst: joint.readout.gap.point,
+        });
         out.mark(vec![joint.readout.gap.point], color, 12.0);
     }
-    if out.rows.is_empty() {
-        return Err(format!(
-            "No edges or curve ends meet within {}",
-            length(options.search_distance)
-        ));
+    out.meetings.sort_by_key(|m| (m.good, m.level));
+    if out.meetings.is_empty() {
+        let near = length(options.search_distance);
+        out.row(format!("Nothing meets within {near}"), Some(WARN));
     }
     Ok(())
 }
@@ -472,7 +548,7 @@ fn radii(targets: &[Target], length: &impl Fn(f64) -> String, out: &mut Evaluati
             ))
         })
         .collect();
-    found.extend(labelled_faces(targets).into_iter().map(|(name, f)| {
+    found.extend(labelled_faces(targets).into_iter().map(|(name, f, _)| {
         (
             name,
             min_surface_radius(f, 9).min.map(|m| (m.radius, m.point)),
@@ -497,7 +573,7 @@ fn draft(
     let axis = [DVec3::X, DVec3::Y, DVec3::Z][options.pull_axis.min(2)];
     let pull = if options.pull_negative { -axis } else { axis };
     let mut marks: [Vec<DVec3>; 3] = Default::default();
-    for (name, f) in labelled_faces(targets) {
+    for (name, f, _) in labelled_faces(targets) {
         let Some(r) = draft_angle_report(f, pull, options.draft_deg, options.flip_normals, 9)
         else {
             continue;
@@ -554,7 +630,7 @@ fn highlights(
         return Err("Select one or more surfaces for highlight lines".into());
     }
     let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
-    for (_, f) in &faces {
+    for (_, f, _) in &faces {
         let b = f.surface.bounding_box();
         (lo, hi) = (lo.min(b.min()), hi.max(b.max()));
     }
@@ -568,7 +644,7 @@ fn highlights(
         spacing: 2.0 * size / options.highlight_lines.max(1) as f64,
     };
     let mut segments = Vec::new();
-    for (_, f) in &faces {
+    for (_, f, _) in &faces {
         let values = shade_face(*f, &mode, N, N);
         let (u, v) = (f.surface.domain_u(), f.surface.domain_v());
         let at = |d: (f64, f64), k: usize| d.0 + (d.1 - d.0) * k as f64 / (N - 1) as f64;

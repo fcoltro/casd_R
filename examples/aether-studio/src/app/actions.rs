@@ -1,5 +1,6 @@
 //! The actions that buttons, menus and the palette run by name.
 
+use crate::analysis::evaluate::Measurement;
 use crate::app::options::CreateTool;
 use crate::app::state::{OutlinerTab, StudioApp, TopPopover};
 use crate::app::workbench::ActiveWorkbench;
@@ -281,17 +282,8 @@ impl StudioApp {
                 );
             }
             "class_a_analyze" => {
-                match self
-                    .eng
-                    .class_a
-                    .analyze_selection(&self.doc, &self.selected_ids)
-                {
-                    Ok(msg) => {
-                        self.insp_collapsed = false;
-                        self.set_toast(msg, false);
-                    }
-                    Err(e) => self.set_toast(e, true),
-                }
+                self.open_tool(CreateTool::Evaluate);
+                self.run_evaluation(Measurement::Continuity);
             }
             "class_a_fair" => self.open_tool(CreateTool::Smooth),
             "class_a_promote" => {
@@ -354,9 +346,9 @@ impl StudioApp {
                 self.measure.toggle();
                 self.set_toast(
                     if self.measure.active {
-                        "3D Caliper Measure ON (M) — Click 2 points · Esc exits"
+                        "Measure: click two points, Esc ends"
                     } else {
-                        "3D Caliper Measure OFF"
+                        "Measuring ended"
                     },
                     false,
                 );
@@ -374,7 +366,9 @@ impl StudioApp {
                 );
             }
             "open_project" => self.open_project_dialog(),
-            "save_project" => self.save_project_quick(),
+            "save_project" => {
+                self.save_project_quick();
+            }
             "select_all" => self.select_all_bodies(),
             "close_tab" => self.request_close_tab(self.active_tab_id),
             "frame" => self.cam.frame_scene_animated(&self.doc, &self.selected_ids),

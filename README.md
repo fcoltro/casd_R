@@ -30,7 +30,7 @@ Each curve is an object of its own, drawn straight into the view. There is no sk
 - **Control points:** drag one, or pick several or a whole row, and move them freely, out of the surface or along it; the rows around them follow softly, the edges hold up to `G2` and closed shapes stay closed.
 - **Class A:** **match** moves an edge of a surface onto another edge, trimmed ones too, and lets it run on up to `G3`; **smooth** takes the waves out of surfaces and curves and holds their edges; single-span Bézier surfaces; and **symmetry**, which lets a surface run smoothly into its mirror image.
 - **Ready-made:** box, cylinder and sphere, as groups of surfaces.
-- **Evaluate:** continuity (`G0` to `G3`), deviation, curvature combs, smallest radius, draft and highlight lines. The view also shows zebra stripes, isophotes and curvature in colors.
+- **Evaluate:** continuity (`G0` to `G3`) that is measured again while the model changes, with what is missing and a way to repair it, deviation, curvature combs, smallest radius, draft and highlight lines. The view also shows zebra stripes, isophotes and curvature in colors.
 
 ### How objects hang together
 
@@ -56,6 +56,8 @@ Every command shows its real result while you change its options. Drag a yellow 
 | `F1` | All shortcuts |
 
 ### Files
+
+Work that is not saved is also kept aside every few seconds. If the program stops, the next start offers it again, and closing asks first.
 
 | | Open | Save |
 | :--- | :--- | :--- |

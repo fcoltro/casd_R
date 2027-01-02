@@ -201,7 +201,12 @@ impl StudioApp {
         }
 
         hairline(ui, theme);
-        self.show_class_a_seam_diagnostics_card(ui, theme);
+        if soft_button(ui, "Check Continuity")
+            .on_hover_text("How smoothly these surfaces meet, kept up to date")
+            .clicked()
+        {
+            self.run_action("class_a_analyze");
+        }
 
         theme.metric_frame().show(ui, |ui| {
             ui.label(

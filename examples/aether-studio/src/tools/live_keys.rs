@@ -27,16 +27,19 @@ pub(crate) struct Typing {
 
 impl StudioApp {
     /// Handles the keys of this frame for the running command and returns those it does not use.
-    pub fn live_command_keys(&mut self, ctx: &egui::Context) -> Vec<Key> {
+    pub fn live_command_keys(&mut self, ctx: &egui::Context) -> Vec<(Key, Modifiers)> {
         let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
         let mut rest = Vec::new();
         for event in events {
             if self.sync_live_command().is_none() {
                 if let Event::Key {
-                    key, pressed: true, ..
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
                 } = event
                 {
-                    rest.push(key);
+                    rest.push((key, modifiers));
                 }
                 continue;
             }
@@ -51,7 +54,7 @@ impl StudioApp {
                     ..
                 } => {
                     if !self.live_key(key, modifiers) {
-                        rest.push(key);
+                        rest.push((key, modifiers));
                     }
                     if key == Key::Tab {
                         // Keep egui from moving the focus to a button.

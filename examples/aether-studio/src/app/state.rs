@@ -10,11 +10,13 @@ use kernel_math::DVec3;
 use crate::analysis::inspect::EngineeringState;
 use crate::app::options::{CreateTool, ToolParams};
 use crate::app::preferences::StudioPrefs;
+use crate::app::recovery::Recovery;
 use crate::app::run::FailFlash;
 use crate::app::tabs::DocumentTab;
 use crate::app::workbench::ActiveWorkbench;
 use crate::document::state::StudioDoc;
 use crate::io::project::NamedCameraView;
+use crate::io::project::fingerprint;
 use crate::render::callback::init_viewport_renderer;
 use crate::render::uploads::{BodyUpload, build_doc_uploads};
 use crate::selection::gizmo::GizmoDrag;
@@ -113,6 +115,11 @@ pub struct StudioApp {
     pub active_file_path: Option<String>,
     pub next_tab_id: u64,
     pub pending_close_tab: Option<u64>,
+    /// What the file of the open tab holds, and for which revision it is known to differ.
+    pub saved_state: u64,
+    pub modified: (u64, bool),
+    pub(crate) recovery: Recovery,
+    pub(crate) copy_due: bool,
     pub prefs: StudioPrefs,
     pub persist_enabled: bool,
 
@@ -198,6 +205,9 @@ impl StudioApp {
         app.eng.unit = prefs.unit;
         app.prefs = prefs;
         app.persist_enabled = true;
+        if let Some(root) = Recovery::default_root() {
+            app.recovery = Recovery::start(root);
+        }
         app
     }
 
@@ -207,6 +217,7 @@ impl StudioApp {
         cam.frame_scene(&doc, &[]);
         let uploads = build_doc_uploads(&doc, &[]);
         let msg = doc.last_message.clone();
+        let saved_state = fingerprint(&doc, &[], &EngineeringState::default());
         Self {
             doc,
             doc_rev: 1,
@@ -241,6 +252,10 @@ impl StudioApp {
             active_file_path: None,
             next_tab_id: 2,
             pending_close_tab: None,
+            saved_state,
+            modified: (1, false),
+            recovery: Recovery::default(),
+            copy_due: false,
             prefs: StudioPrefs::default(),
             persist_enabled: false,
             hover_body_id: None,
@@ -369,7 +384,6 @@ impl StudioApp {
             || self.picked_face.is_some()
             || self.picked_edges.is_some()
             || self.picked_cv.is_some()
-            || !self.eng.class_a.seam_reports.is_empty()
             || self.eng.workbench != ActiveWorkbench::Modeling
     }
 

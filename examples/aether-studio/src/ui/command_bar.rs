@@ -11,7 +11,7 @@ use crate::ui::icons::studio::{StudioIcon, paint_studio_icon};
 use crate::ui::ribbon::tabs::{HISTORY_BAR_H, TOP_CHROME_H};
 use crate::ui::theme::font;
 use crate::ui::theme::{
-    CONTROL_H, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, VIOLET, kbd_badge,
+    CONTROL_H, GOLD, GREEN, ORANGE, StudioTheme, TEAL, ThemeMode, VIOLET, kbd_badge,
 };
 
 impl StudioApp {
@@ -40,16 +40,10 @@ impl StudioApp {
             || !self.selected_ids.is_empty()
     }
 
-    /// Top-center Interactive Command Guidance & Quick-Preset Bar (`aether_cmd_guide`).
-    /// Gives users multiple effortless ways to control active commands: interactive mouse drag,
-    /// 1-click precision preset chips, axis/plane lock chips, Click-to-Place on canvas, and
-    /// crisp keycap hints (`Drag · Shift Fine · Tab Type · Enter OK · Esc Cancel`).
+    /// Says what the mouse does now, at the top of the view.
     pub fn show_command_assist_bar(&mut self, ctx: &egui::Context) {
         if self.live_tool().is_some()
-            || (self.gizmo_drag.is_none()
-                && self.create_tool.is_none()
-                && !self.measure.active
-                && !self.box_select_mode)
+            || (self.gizmo_drag.is_none() && !self.measure.active && !self.box_select_mode)
         {
             return;
         }
@@ -98,13 +92,13 @@ impl StudioApp {
 
                         if let Some(gd) = &self.gizmo_drag {
                             let label = match &gd.handle.kind {
-                                GizmoKind::TranslateAxis => format!("DRAG MOVE {}", gd.handle.axis_name),
-                                GizmoKind::TranslatePlane { .. } => format!("DRAG PLANE {}", gd.handle.axis_name),
-                                GizmoKind::RotateRing { .. } => format!("DRAG ROTATE {}", gd.handle.axis_name),
-                                GizmoKind::ScaleAxis => format!("DRAG SCALE {}", gd.handle.axis_name),
-                                GizmoKind::ScaleUniform { .. } => "DRAG UNIFORM SCALE".into(),
-                                GizmoKind::ExtrudeCurve => "DRAG EXTRUDE CURVE DEPTH".into(),
-                                GizmoKind::SectionPlane { .. } => "DRAG SECTION CUTAWAY PLANE".into(),
+                                GizmoKind::TranslateAxis => format!("Move {}", gd.handle.axis_name),
+                                GizmoKind::TranslatePlane { .. } => format!("Move in {}", gd.handle.axis_name),
+                                GizmoKind::RotateRing { .. } => format!("Rotate {}", gd.handle.axis_name),
+                                GizmoKind::ScaleAxis => format!("Scale {}", gd.handle.axis_name),
+                                GizmoKind::ScaleUniform { .. } => "Scale".into(),
+                                GizmoKind::ExtrudeCurve => "Extrude".into(),
+                                GizmoKind::SectionPlane { .. } => "Move the section".into(),
                             };
                             ui.label(
                                 RichText::new(label)
@@ -113,57 +107,46 @@ impl StudioApp {
                                     .color(theme.readable_accent(GOLD)),
                             );
                             kbd_badge(ui, &theme, "Shift", Some(GOLD));
-                            ui.label(RichText::new("5× fine step").size(font::SMALL).color(theme.muted));
+                            ui.label(RichText::new("5× finer").size(font::SMALL).color(theme.muted));
                             if self.snap.enabled {
                                 ui.label(
-                                    RichText::new("· 3D Object Snap active")
+                                    RichText::new("· snapping")
                                         .size(font::SMALL)
                                         .color(theme.readable_accent(GREEN)),
                                 );
                             }
-                            ui.label(RichText::new("· Release LMB to commit").size(font::SMALL).color(theme.muted));
-                        } else if self.create_tool.is_some() {
+                                        } else if self.measure.active {
                             ui.label(
-                                RichText::new("Evaluate")
-                                    .size(font::SMALL)
-                                    .strong()
-                                    .color(theme.readable_accent(theme.accent)),
-                            );
-                            if preset_chip(ui, "✕ Esc", false, RED) {
-                                cancel_active = true;
-                            }
-                        } else if self.measure.active {
-                            ui.label(
-                                RichText::new("3D Caliper")
+                                RichText::new("Measure")
                                     .size(font::SMALL)
                                     .strong()
                                     .color(theme.readable_accent(GOLD)),
                             );
                             let prompt = if self.measure.first.is_some() {
-                                "Click Point B to pin dimension (snaps VTX / MID / CTR)"
+                                "Click the second point"
                             } else {
-                                "Click Point A on any vertex, edge midpoint, face center, or surface"
+                                "Click the first point"
                             };
                             ui.label(RichText::new(prompt).size(font::SMALL).color(theme.text));
-                            if !self.measure.pinned.is_empty() && preset_chip(ui, "Clear Pins", false, ORANGE) {
+                            if !self.measure.pinned.is_empty() && preset_chip(ui, "Clear", false, ORANGE) {
                                 clear_measure_pins = true;
                             }
-                            if preset_chip(ui, "Done [Esc]", false, GREEN) {
+                            if preset_chip(ui, "Done (Esc)", false, GREEN) {
                                 cancel_active = true;
                             }
                         } else if self.box_select_mode {
                             ui.label(
-                                RichText::new("Marquee Select")
+                                RichText::new("Box Select")
                                     .size(font::SMALL)
                                     .strong()
                                     .color(theme.readable_accent(GREEN)),
                             );
                             ui.label(
-                                RichText::new("Drag L→R = Window (Enclosed) · R→L = Crossing (Touched) · Shift = Add")
+                                RichText::new("Drag to the right: what is inside · to the left: what is touched too · Shift adds")
                                     .size(font::SMALL)
                                     .color(theme.text),
                             );
-                            if preset_chip(ui, "Done [Esc]", false, GREEN) {
+                            if preset_chip(ui, "Done (Esc)", false, GREEN) {
                                 cancel_active = true;
                             }
                         }

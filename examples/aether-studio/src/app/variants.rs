@@ -46,7 +46,7 @@ impl StudioApp {
             .add_filter("Design Table CSV (.csv)", &["csv"])
             .save_file()
         {
-            match std::fs::write(&path, csv) {
+            match crate::app::recovery::write_whole(&path, csv.as_bytes()) {
                 Ok(()) => self.set_toast(
                     format!("Exported Design Table CSV to {}", path.display()),
                     false,

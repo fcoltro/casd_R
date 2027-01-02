@@ -122,6 +122,28 @@ pub fn encode_project(
     out
 }
 
+/// A number for everything in a project that is worth saving: not the view, nor how it is shown.
+pub fn fingerprint(
+    doc: &StudioDoc,
+    named_views: &[NamedCameraView],
+    eng: &EngineeringState,
+) -> u64 {
+    let mut out = Vec::new();
+    put_all(named_views, &mut out);
+    put_all(&doc.bodies, &mut out);
+    put_all(&doc.feature_seed_bodies, &mut out);
+    put_all(&doc.features, &mut out);
+    doc.rollback_limit.put(&mut out);
+    let set = ProjectSettings {
+        workbench: ActiveWorkbench::default(),
+        unit: LengthUnit::default(),
+        class_a: ClassADiagState::default(),
+        ..ProjectSettings::of(eng)
+    };
+    set.put(&mut out);
+    (out.len() as u64) << 32 | u64::from(crc32(&out))
+}
+
 pub fn decode_project(bytes: &[u8]) -> Result<LoadedProject, String> {
     let mut r = Reader { left: bytes };
     if r.bytes(8) != Ok(&MAGIC[..]) {

@@ -93,6 +93,7 @@ fn draft_curvature_and_section_areas_are_shown() {
 
 #[test]
 fn continuity_is_measured_matched_and_faired() {
+    use crate::analysis::evaluate::Measurement;
     use crate::analysis::seams::SeamCombMetric;
     use crate::app::workbench::ActiveWorkbench;
     use crate::io::project::encode_project;
@@ -110,38 +111,29 @@ fn continuity_is_measured_matched_and_faired() {
     let ca_id = app.doc.bodies.last().unwrap().id;
     app.selected_ids = vec![ca_id];
 
-    let raw_msg = app
-        .eng
-        .class_a
-        .analyze_selection(&app.doc, &app.selected_ids)
-        .expect("RAW seam check");
-    assert_eq!(app.eng.class_a.seam_reports.len(), 1);
-    assert!(
-        !app.eng.class_a.seam_reports[0]
-            .report
-            .meets_engineering_grade(Continuity::G2),
-        "Unaligned RAW pair must fail G2 check: {raw_msg}"
-    );
+    // The worst level of the selection. `None` also if nothing meets.
+    let level = |app: &mut StudioApp| {
+        app.run_evaluation(Measurement::Continuity);
+        let e = app.eng.evaluate.current(app.doc_rev)?;
+        e.meetings.iter().map(|m| m.level).min().flatten()
+    };
+    assert_eq!(level(&mut app), None, "the two patches are apart");
 
     // Align to G3 -> must achieve G3 PASS across all 36 stations!
     assert!(app.exec_cmd(
             &format!(r#"{{"op":"align_class_a","id":{ca_id},"continuity":"G3","mode":"asymmetric","fair":true}}"#),
             false
         ));
-    let g3_msg = app
-        .eng
-        .class_a
-        .analyze_selection(&app.doc, &app.selected_ids)
-        .expect("G3 seam check");
+    // The result follows the model by itself.
+    app.eng.evaluate.took = std::time::Duration::ZERO;
+    app.follow_evaluation(false);
+    let e = app.eng.evaluate.current(app.doc_rev).unwrap();
     assert!(
-        g3_msg.contains("G3 PASS"),
-        "Expected G3 PASS after alignment, got {g3_msg}"
+        e.meetings.len() == 1 && e.meetings[0].level == Some(Continuity::G3) && e.meetings[0].good,
+        "{:?}",
+        e.meetings
     );
-    assert!(
-        app.eng.class_a.seam_reports[0]
-            .report
-            .meets_engineering_grade(Continuity::G3)
-    );
+    assert_eq!(e.good_of_all(), (1, 1));
 
     // Elevate to Deg 7x7, run Thin-Plate Variational Fairing locking G2 boundaries (3 rows)
     assert!(app.exec_cmd(
@@ -163,15 +155,9 @@ fn continuity_is_measured_matched_and_faired() {
         app.doc.last_message.contains("Faired Class-A")
             && app.doc.last_message.contains("free CVs")
     );
-    app.eng
-        .class_a
-        .analyze_selection(&app.doc, &app.selected_ids)
-        .expect("post-fair seam check");
     assert!(
-        app.eng.class_a.seam_reports[0]
-            .report
-            .meets_engineering_grade(Continuity::G2),
-        "Locking 3 boundary rows during fairing must preserve G2 seam continuity"
+        level(&mut app) >= Some(Continuity::G2),
+        "the rows that are held keep G2"
     );
 
     // 2. NURBS -> Class-A Single-Span Promotion + Cross-Body Patch Matching (auto closest-edge detection!)
@@ -198,32 +184,12 @@ fn continuity_is_measured_matched_and_faired() {
         false
     ));
     app.selected_ids = vec![loft_a, loft_b];
-    app.eng
-        .class_a
-        .analyze_selection(&app.doc, &app.selected_ids)
-        .expect("cross-body gap check");
-    assert!(
-        app.eng.class_a.seam_reports[0]
-            .report
-            .summary
-            .max_position_gap
-            > 0.2,
-        "Offset patch pair must initially have a measurable gap"
-    );
+    assert_eq!(level(&mut app), None, "a gap is no continuity");
     app.run_action("class_a_match");
     app.confirm_live_command();
     assert!(app.create_tool.is_none(), "{}", app.toast);
-    app.eng
-        .class_a
-        .analyze_selection(&app.doc, &app.selected_ids)
-        .expect("the gap is checked again");
-    assert!(
-        app.eng.class_a.seam_reports[0]
-            .report
-            .meets_engineering_grade(Continuity::G2),
-        "Cross-body Match [B] -> [A] must achieve exact G2 continuity: {:?}",
-        app.eng.class_a.seam_reports[0].report.summary
-    );
+    app.selected_ids = vec![loft_a, loft_b];
+    assert!(level(&mut app) >= Some(Continuity::G2));
 
     // 3. An energy patch
     assert!(app.exec_cmd(r#"{"op":"xnurbs_patch","sides":5,"bubble":0.5}"#, false));
@@ -240,6 +206,8 @@ fn continuity_is_measured_matched_and_faired() {
     app.eng.class_a.isophote_freq = 18.0;
     app.eng.class_a.comb_metric = SeamCombMetric::TangentAngle;
 
+    app.selected_ids = vec![loft_a, loft_b];
+    assert!(level(&mut app) >= Some(Continuity::G2));
     let vp_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
     let frame = app.build_viewport_frame(vp_rect);
     assert_eq!(frame.shader_mode, 12);
@@ -251,10 +219,7 @@ fn continuity_is_measured_matched_and_faired() {
         frame.dyn_lines.len() >= 2,
         "Must emit 3D seam continuity overlay + U/V iso-grid lines"
     );
-    assert!(
-        !frame.dyn_points.is_empty(),
-        "Must emit worst-deviation station pin"
-    );
+    assert!(!frame.dyn_points.is_empty(), "Must mark where the two meet");
 
     let k_leg = app.eng.active_contour_legend(3).expect("Gaussian K legend");
     assert!(k_leg.title.contains("Gaussian") && k_leg.badge.as_ref().unwrap().0.contains("2.50"));

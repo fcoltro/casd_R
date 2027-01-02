@@ -506,9 +506,9 @@ impl StudioApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
-                            let dirty = self.doc.undo_depth() > 0;
+                            let dirty = self.modified.1;
                             ui.label(
-                                RichText::new(if dirty { "● Modified" } else { "● Clean" })
+                                RichText::new(if dirty { "● Not saved" } else { "● Saved" })
                                     .size(font::SMALL)
                                     .color(if dirty { GOLD } else { GREEN }),
                             );

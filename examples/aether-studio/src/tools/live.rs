@@ -192,7 +192,7 @@ impl StudioApp {
     }
 
     /// The command as it would run now. `None` if it would change nothing.
-    fn live_json(&self) -> Option<(Vec<u64>, String)> {
+    pub(crate) fn live_command_json(&self) -> Option<(Vec<u64>, String)> {
         if let Some(m) = &self.modal {
             return Some((m.kind.bodies(), self.command_json(&m.kind)?));
         }
@@ -232,7 +232,7 @@ impl StudioApp {
             self.confirm_modal();
             self.modal.is_none()
         } else {
-            let Some((_, json)) = self.live_json() else {
+            let Some((_, json)) = self.live_command_json() else {
                 self.set_toast("Select something for this command first", true);
                 return;
             };
@@ -299,7 +299,7 @@ impl StudioApp {
     pub(crate) fn update_live_preview(&mut self, tool: &'static str, ctx: &egui::Context) {
         // Moving, turning and scaling whole bodies is shown by the bodies themselves.
         let request = self
-            .live_json()
+            .live_command_json()
             .filter(|(ids, _)| {
                 !matches!(tool, "move" | "rotate" | "scale")
                     || self.changes_inside(ids)
@@ -350,7 +350,9 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                rest = app.live_command_keys(ui.ctx());
+                rest = (app.live_command_keys(ui.ctx()).into_iter())
+                    .map(|k| k.0)
+                    .collect();
             },
         );
         out.textures_delta.clear();

@@ -131,7 +131,12 @@ impl StudioApp {
                         }
                     });
                     hairline(ui, theme);
-                    self.show_class_a_seam_diagnostics_card(ui, theme);
+                    if soft_button(ui, "Check Continuity")
+                        .on_hover_text("How smoothly these surfaces meet, kept up to date")
+                        .clicked()
+                    {
+                        self.run_action("class_a_analyze");
+                    }
                     return true;
                 }
                 section_header(ui, "Two Objects", None);
@@ -372,21 +377,6 @@ impl StudioApp {
             if danger_button(ui, "Delete Selected").clicked() {
                 self.run_action("delete");
             }
-            return true;
-        }
-        false
-    }
-
-    /// The continuity of surfaces that were checked.
-    pub(crate) fn seams_card(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) -> bool {
-        if !self.eng.class_a.seam_reports.is_empty() {
-            card_header_band(
-                ui,
-                theme,
-                "Class-A Seam Diagnostics",
-                Some(("G0–G3", GREEN)),
-            );
-            self.show_class_a_seam_diagnostics_card(ui, theme);
             return true;
         }
         false

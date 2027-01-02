@@ -273,13 +273,7 @@ impl StudioApp {
                             act = Some("tool_sph");
                         }
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(
-                            ui,
-                            &theme,
-                            StudioIcon::MeasureDist,
-                            "3D Caliper Measure",
-                            "M",
-                        ) {
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::MeasureDist, "Measure", "M") {
                             act = Some("measure");
                         }
                         if dropdown_cmd_row(

@@ -78,6 +78,9 @@ impl eframe::App for StudioApp {
         self.show_engineering_windows(&ctx);
         self.handle_file_drops(&ctx);
         self.show_close_tab_confirm_modal(&ctx);
+        self.guard_work(&ctx);
+        self.follow_evaluation(ctx.input(|i| i.pointer.any_down()));
+        self.show_work_questions(&ctx);
         self.show_help_modals(&ctx);
 
         // Keep camera easing, pulsing failure highlight, and live modals smooth

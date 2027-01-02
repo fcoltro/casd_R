@@ -1500,4 +1500,121 @@ mod tests {
             [("a", r#""x,}y""#), ("b", r#"[1,{"c":2}]"#), ("d", "-1.5")]
         );
     }
+
+    /// Random numbers that are the same every time.
+    struct Dice(u64);
+
+    impl Dice {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        /// A value that somebody could type, sensible or not.
+        fn value(&mut self, p: &Param) -> f64 {
+            let pick = self.next();
+            let (up, far) = (self.next(), self.next());
+            let v = match p.kind {
+                Kind::Toggle => (pick > 0.5) as u8 as f64,
+                Kind::Choice(names) => (pick * names.len() as f64).floor(),
+                _ => match (pick * 8.0) as u32 {
+                    0 => p.min,
+                    1 => p.max,
+                    2 => 0.0,
+                    3 => -p.value,
+                    4 => 10f64.powf(up * 10.0 - 5.0) * (far - 0.5).signum(),
+                    _ => p.value * up * 4.0,
+                },
+            };
+            p.clamp(v)
+        }
+    }
+
+    /// Any values that the dialogs allow either give a sound result or a message, in good time.
+    #[test]
+    fn any_values_give_a_sound_result_or_a_message() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let rounds = std::env::var("AETHER_STRESS").map_or(3, |n| n.parse().unwrap());
+        let mut bad = Vec::new();
+        let surface_tools = [
+            CreateTool::SurfaceFillet,
+            CreateTool::FreeformBlend,
+            CreateTool::Match,
+            CreateTool::EnergyPatch,
+            CreateTool::CornerBlend,
+            CreateTool::ExtendSurface,
+            CreateTool::RebuildSurface,
+            CreateTool::TubeOffset,
+            CreateTool::Symmetry,
+            CreateTool::Thicken,
+        ];
+        for (at, tool) in TOOLS.into_iter().chain(surface_tools).enumerate() {
+            let mut dice = Dice(0x9E37_79B9_7F4A_7C15 ^ (at as u64 + 1) << 17);
+            let ready = if surface_tools.contains(&tool) {
+                let mut app = StudioApp::new_headless();
+                app.exec_cmd(r#"{"op":"preset","preset":"surface_tools"}"#, false);
+                let wanted: &[&str] = match tool {
+                    CreateTool::CornerBlend => &["Corner Floor", "Corner Wall 1", "Corner Wall 2"],
+                    CreateTool::SurfaceFillet => &["Corner Floor", "Corner Wall 1"],
+                    CreateTool::ExtendSurface
+                    | CreateTool::RebuildSurface
+                    | CreateTool::Symmetry
+                    | CreateTool::Thicken => &["Panel A"],
+                    CreateTool::EnergyPatch => &["Frame 1", "Frame 2", "Frame 3", "Frame 4"],
+                    _ => &["Panel A", "Panel B"],
+                };
+                app.selected_ids = (app.doc.bodies.iter())
+                    .filter(|b| wanted.contains(&b.name.as_str()))
+                    .map(|b| b.id)
+                    .collect();
+                app
+            } else {
+                with_things_for(tool)
+            };
+            for _ in 0..rounds {
+                let mut app = StudioApp::new_headless();
+                app.doc = ready.doc.clone();
+                app.selected_ids = ready.selected_ids.clone();
+                app.open_tool(tool);
+                app.set_command_value("place", 0.0);
+                // Twice, because some options only exist once others are set.
+                for _ in 0..2 {
+                    for p in app.live_spec().unwrap().params {
+                        if p.id != "place" && dice.next() < 0.5 {
+                            app.set_command_value(p.id, dice.value(&p));
+                        }
+                    }
+                }
+                let Some((_, json)) = app.live_command_json() else {
+                    continue;
+                };
+                let mut doc = app.doc.clone();
+                if rounds > 3 {
+                    eprintln!("{json}");
+                }
+                let start = std::time::Instant::now();
+                let ran = catch_unwind(AssertUnwindSafe(|| doc.run(&json, &app.eng.formulas)));
+                let took = start.elapsed().as_secs_f64();
+                let what = match ran {
+                    Err(_) => "stopped the program".to_owned(),
+                    Ok(Ok(_))
+                        if doc.bodies.iter().any(|b| {
+                            let c = &b.cache;
+                            !(c.positions.iter().chain(&c.cv_points))
+                                .all(|p| p.length().is_finite())
+                        }) =>
+                    {
+                        "has no finite shape".to_owned()
+                    }
+                    Ok(Err(e)) if e.trim().is_empty() => "fails without a word".to_owned(),
+                    _ if took > 6.0 => format!("took {took:.1} s"),
+                    _ => continue,
+                };
+                bad.push(format!("{tool:?} {what}: {json}"));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
 }

@@ -22,6 +22,7 @@ pub(crate) struct DocSnapshot {
 }
 
 impl StudioDoc {
+    #[cfg(test)]
     pub fn undo_depth(&self) -> usize {
         self.undo_stack.len()
     }

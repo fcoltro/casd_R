@@ -5,6 +5,7 @@ use eframe::egui::{
     Vec2,
 };
 
+use crate::analysis::evaluate::Measurement;
 use crate::app::state::StudioApp;
 use crate::ui::icons::simple::{CadIcon, paint_icon};
 use crate::ui::theme::font;
@@ -182,6 +183,7 @@ impl StudioApp {
             || self.cplane.is_some()
             || self.cam.ortho
             || self.shader_mode != 0
+            || self.eng.evaluate.result.is_some()
             || self.show_wire
             || self.measure.active
             || self.box_select_mode
@@ -225,7 +227,7 @@ impl StudioApp {
                 id: "section",
                 label: sec_lbl,
                 accent: ORANGE,
-                tooltip: "Clear Section Cutaway Plane",
+                tooltip: "End the section",
             });
         }
         if let Some(cp) = &self.cplane {
@@ -233,7 +235,7 @@ impl StudioApp {
                 id: "cplane",
                 label: format!("CPlane: {}", cp.label),
                 accent: TEAL,
-                tooltip: "Reset Construction Plane to World XY (Space)",
+                tooltip: "Back to the ground plane (Space)",
             });
         }
         if self.cam.ortho {
@@ -241,29 +243,51 @@ impl StudioApp {
                 id: "ortho",
                 label: "Orthographic".into(),
                 accent: ACCENT,
-                tooltip: "Switch back to Perspective Camera",
+                tooltip: "Back to perspective",
+            });
+        }
+        if let Some((rev, e)) = &self.eng.evaluate.result {
+            let (good, all) = e.good_of_all();
+            let (label, accent) = match e.kind {
+                kind if *rev != self.doc_rev => (format!("{}: out of date", kind.label()), ORANGE),
+                Measurement::Continuity if all == 0 => {
+                    ("Continuity: nothing meets".to_owned(), ORANGE)
+                }
+                Measurement::Continuity if good == all => {
+                    (format!("Continuity: all {all} good"), GREEN)
+                }
+                Measurement::Continuity => {
+                    (format!("Continuity: {} to repair", all - good), ORANGE)
+                }
+                kind => (kind.label().to_owned(), GREEN),
+            };
+            pills.push(ViewportPill {
+                id: "evaluate",
+                label,
+                accent,
+                tooltip: "Clear the marks of this measurement",
             });
         }
         if self.shader_mode != 0 {
             let sname = match self.shader_mode {
                 1 => "Zebra Stripes",
-                3 => "Gauss K",
+                3 => "Gaussian Curvature",
                 4 => "Normals",
                 5 => "X-Ray",
                 6 => "Rep Colors",
                 7 => "Ceramic",
                 8 => "Chrome",
-                9 => "Mean H",
-                10 => "Max κ",
+                9 => "Mean Curvature",
+                10 => "Largest Curvature",
                 11 => "Draft Angle",
                 12 => "Isophotes",
                 _ => "Shader",
             };
             pills.push(ViewportPill {
                 id: "shader",
-                label: format!("Shader: {sname}"),
+                label: sname.to_owned(),
                 accent: VIOLET,
-                tooltip: "Reset Viewport Shading to Studio",
+                tooltip: "Back to the normal look",
             });
         }
         if self.show_wire {
@@ -271,7 +295,7 @@ impl StudioApp {
                 id: "wire",
                 label: "Wireframe".into(),
                 accent: GOLD,
-                tooltip: "Hide Triangle Wireframe Overlay (W)",
+                tooltip: "Hide the triangles (W)",
             });
         }
         let hidden_cnt = self.doc.bodies.iter().filter(|b| !b.visible).count();
@@ -280,16 +304,16 @@ impl StudioApp {
                 id: "hidden",
                 label: format!("Hidden: {hidden_cnt}"),
                 accent: RED,
-                tooltip: "Unhide All Bodies (Alt+H)",
+                tooltip: "Show everything (Alt+H)",
             });
         }
 
         if self.measure.active {
             pills.push(ViewportPill {
                 id: "measure",
-                label: "Measure Caliper (M)".into(),
+                label: "Measure (M)".into(),
                 accent: GOLD,
-                tooltip: "Exit 3D Point-to-Point Measure Tool (Esc)",
+                tooltip: "End measuring (Esc)",
             });
         }
         if self.box_select_mode {
@@ -297,7 +321,7 @@ impl StudioApp {
                 id: "box_sel",
                 label: "Box Select (V)".into(),
                 accent: GREEN,
-                tooltip: "Exit Marquee Box Selection Mode",
+                tooltip: "End box selection",
             });
         }
 
@@ -314,6 +338,7 @@ impl StudioApp {
                 "cplane" => self.cplane = None,
                 "ortho" => self.cam.ortho = false,
                 "shader" => self.shader_mode = 0,
+                "evaluate" => self.eng.evaluate.result = None,
                 "wire" => self.show_wire = false,
                 "hidden" => {
                     self.exec_cmd(r#"{"op":"show_all"}"#, false);

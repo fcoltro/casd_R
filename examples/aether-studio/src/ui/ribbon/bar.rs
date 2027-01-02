@@ -309,7 +309,7 @@ impl StudioApp {
 
                                                 // Group 5: Measure, Formulas & Part Family Configs
                                                 ribbon_group(ui, &theme, None, "Parametric", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Gold), "Measure", self.measure.active, "3D Point-to-Point Caliper Measure (M)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Gold), "Measure", self.measure.active, "Measure between two points (M)").clicked() {
                                                         pending_action = Some("measure");
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::FormulaFx, Some(IconAccent::Teal), "fx Sheet", self.eng.formulas.open, "Open fx Symbolic Formula & Parameter Sheet").clicked() {
@@ -388,7 +388,7 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Evaluate, Some(IconAccent::Green), "Evaluate", self.create_tool == Some(CreateTool::Evaluate), "Measure continuity, deviation, curvature combs, radius, draft and highlight lines").clicked() {
                                                         pending_tool = Some(CreateTool::Evaluate);
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ContinuityCheck, Some(IconAccent::Green), "Continuity", !self.eng.class_a.seam_reports.is_empty(), "Analyze Live G0/G1/G2/G3 Boundary Seam Continuity").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ContinuityCheck, Some(IconAccent::Green), "Continuity", self.eng.evaluate.result.as_ref().is_some_and(|r| r.1.kind == crate::analysis::evaluate::Measurement::Continuity), "How smoothly the selected surfaces and curves meet, kept up to date").clicked() {
                                                         pending_action = Some("class_a_analyze");
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::ZebraStripes, Some(IconAccent::Violet), "Zebra", self.shader_mode == 1, "Toggle Rotatable GPU Zebra Reflection Stripes").clicked() {

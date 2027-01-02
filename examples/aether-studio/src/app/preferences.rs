@@ -64,7 +64,7 @@ impl StudioPrefs {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(path, self.to_text());
+        let _ = crate::app::recovery::write_whole(&path, self.to_text().as_bytes());
     }
 
     pub fn record_recent(&mut self, path: &str) {

@@ -1,15 +1,14 @@
 //! Several documents at the same time, each in a tab.
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, RichText, Vec2};
+use eframe::egui;
 
 use crate::analysis::inspect::EngineeringState;
 use crate::app::state::StudioApp;
 use crate::document::state::StudioDoc;
 use crate::io::project::NamedCameraView;
+use crate::io::project::fingerprint;
 use crate::selection::state::SelectMode;
 use crate::ui::ribbon::tabs::RibbonTab;
-use crate::ui::theme::font;
-use crate::ui::theme::{ThemeMode, danger_button, main_button, soft_button};
 use crate::view::camera::Camera;
 use crate::view::plane::ConstructionPlane;
 
@@ -28,6 +27,8 @@ pub struct DocumentTab {
     pub named_views: Vec<NamedCameraView>,
     pub eng: EngineeringState,
     pub ribbon_tab: RibbonTab,
+    pub saved_state: u64,
+    pub modified: bool,
 }
 
 /// Summary descriptor for rendering one tab pill in the App Bar without borrowing `StudioApp`.
@@ -50,7 +51,7 @@ impl StudioApp {
                     Some(TabSummary {
                         id,
                         title: self.active_tab_title.clone(),
-                        dirty: self.doc.undo_depth() > 0,
+                        dirty: self.modified.1,
                         body_count: self.doc.bodies.len(),
                         active: true,
                     })
@@ -61,7 +62,7 @@ impl StudioApp {
                         .map(|t| TabSummary {
                             id: t.id,
                             title: t.title.clone(),
-                            dirty: t.doc.undo_depth() > 0,
+                            dirty: t.modified,
                             body_count: t.doc.bodies.len(),
                             active: false,
                         })
@@ -71,6 +72,10 @@ impl StudioApp {
     }
 
     fn take_active_tab(&mut self) -> DocumentTab {
+        let modified = self.check_modified();
+        if modified {
+            self.keep_copy();
+        }
         DocumentTab {
             id: self.active_tab_id,
             title: std::mem::take(&mut self.active_tab_title),
@@ -84,6 +89,8 @@ impl StudioApp {
             named_views: std::mem::take(&mut self.named_views),
             eng: std::mem::take(&mut self.eng),
             ribbon_tab: self.ribbon_tab,
+            saved_state: self.saved_state,
+            modified,
         }
     }
 
@@ -110,7 +117,9 @@ impl StudioApp {
         self.open_ribbon_group = None;
         self.context_menu_pos = None;
         self.renaming_body_id = None;
+        self.saved_state = tab.saved_state;
         self.sync_doc_changed();
+        self.modified = (self.doc_rev, tab.modified);
     }
 
     /// Opens a fresh empty CAD document in a new tab and activates it.
@@ -134,7 +143,13 @@ impl StudioApp {
             format!("Part {new_id} ({preset})")
         };
 
+        let eng = EngineeringState {
+            unit: self.prefs.unit,
+            ..Default::default()
+        };
         let fresh = DocumentTab {
+            saved_state: fingerprint(&doc, &[], &eng),
+            modified: false,
             id: new_id,
             title,
             preset_name: preset.to_string(),
@@ -145,7 +160,7 @@ impl StudioApp {
             selected_ids: Vec::new(),
             cplane: None,
             named_views: Vec::new(),
-            eng: EngineeringState::default(),
+            eng,
             ribbon_tab: RibbonTab::Model,
         };
         self.restore_tab(fresh);
@@ -168,15 +183,15 @@ impl StudioApp {
     }
 
     /// Requests closing a document tab: closes immediately if clean, or opens an unsaved-changes
-    /// confirmation modal if the tab has uncommitted modeling edits (`undo_depth > 0`).
+    /// confirmation modal if the tab has uncommitted modeling edits .
     pub fn request_close_tab(&mut self, id: u64) {
         let is_dirty = if id == self.active_tab_id {
-            self.doc.undo_depth() > 0
+            self.check_modified()
         } else {
             self.bg_tabs
                 .iter()
                 .find(|t| t.id == id)
-                .is_some_and(|t| t.doc.undo_depth() > 0)
+                .is_some_and(|t| t.modified)
         };
         if is_dirty {
             self.pending_close_tab = Some(id);
@@ -190,75 +205,37 @@ impl StudioApp {
         let Some(tid) = self.pending_close_tab else {
             return;
         };
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let Some(title) = (self.tab_summaries().into_iter())
+            .find(|t| t.id == tid)
+            .map(|t| t.title)
+        else {
             self.pending_close_tab = None;
             return;
+        };
+        let answer = self.ask(
+            ctx,
+            &format!("Save the changes to “{title}”?"),
+            "They are lost if the tab closes without saving.",
+            ["Save", "Do Not Save", "Cancel"],
+        );
+        if answer.is_some() {
+            self.pending_close_tab = None;
         }
-        let (title, _body_count) = if tid == self.active_tab_id {
-            (self.active_tab_title.clone(), self.doc.bodies.len())
-        } else if let Some(t) = self.bg_tabs.iter().find(|t| t.id == tid) {
-            (t.title.clone(), t.doc.bodies.len())
-        } else {
-            self.pending_close_tab = None;
-            return;
-        };
-
-        let theme = self.theme();
-        let (mut do_save, mut do_discard, mut do_cancel) = (false, false, false);
-
-        let scrim_col = match theme.mode {
-            ThemeMode::Dark => Color32::from_black_alpha(115),
-            ThemeMode::Light => Color32::from_black_alpha(52),
-        };
-        // Above all panels, but below the window itself.
-        ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Middle,
-            egui::Id::unique("aether_close_tab_scrim"),
-        ))
-        .rect_filled(ctx.content_rect(), CornerRadius::ZERO, scrim_col);
-
-        egui::Area::new(egui::Id::unique("aether_close_tab_confirm"))
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                theme.panel_frame(12).show(ui, |ui| {
-                    ui.set_width(368.0);
-                    let question = format!("Save the changes to “{title}”?");
-                    ui.label(
-                        RichText::new(question)
-                            .size(font::HEADING)
-                            .color(theme.text),
-                    );
-                    let note = "They are lost if the tab closes without saving.";
-                    ui.label(RichText::new(note).size(font::TEXT).color(theme.muted));
-                    ui.add_space(10.0);
-                    // What loses work stands apart, and what is safe is the main button.
-                    ui.horizontal(|ui| {
-                        do_discard = danger_button(ui, "Do Not Save").clicked();
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            do_save = main_button(ui, "Save").clicked();
-                            do_cancel = soft_button(ui, "Cancel").clicked();
-                        });
-                    });
-                });
-            });
-
-        if do_cancel {
-            self.pending_close_tab = None;
-        } else if do_discard {
-            self.pending_close_tab = None;
-            self.close_tab(tid);
-        } else if do_save {
-            self.pending_close_tab = None;
-            if tid != self.active_tab_id {
+        match answer {
+            Some(0) => {
                 self.switch_to_tab(tid);
+                if self.save_project_quick() {
+                    self.close_tab(tid);
+                }
             }
-            self.save_project_quick();
+            Some(1) => self.close_tab(tid),
+            _ => {}
         }
     }
 
     /// Closes an open document tab (resets to a fresh empty part if it is the last open tab).
     pub fn close_tab(&mut self, id: u64) {
+        self.recovery.forget(id);
         if self.tab_order.len() <= 1 {
             self.preset_name = "empty".into();
             self.active_tab_title = "Part 1".into();
@@ -267,6 +244,7 @@ impl StudioApp {
             self.doc.clear_history();
             self.clear_selection();
             self.sync_doc_changed();
+            self.mark_saved();
             self.set_toast("Cleared workspace to empty part", false);
             return;
         }

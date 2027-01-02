@@ -62,7 +62,7 @@ impl StudioApp {
                             ("Scroll Wheel", "Smooth Zoom"),
                             ("/ · Home · Shift+F", "Frame Scene / Selection (or MMB×2)"),
                             ("V", "Box Select Lock (Ignore Gizmos)"),
-                            ("M / N", "3D Caliper Measure / Toggle 3D Snaps"),
+                            ("M / N", "Measure / Snapping on and off"),
                             ("2×Click 3D", "Edit the Curves Inside an Object"),
                             ("Click Gizmo", "Type Exact Value (Drag for Freehand)"),
                             ("Space", "Align / Clear CPlane"),

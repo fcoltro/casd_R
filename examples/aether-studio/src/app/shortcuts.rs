@@ -9,14 +9,18 @@ use crate::selection::state::SelectMode;
 
 impl StudioApp {
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.question_open() {
+            return;
+        }
         if self.palette_open || ctx.egui_wants_keyboard_input() {
             return;
         }
         if self.held_pie_keys(ctx) {
             return;
         }
-        let mods = ctx.input(|i| i.modifiers);
-        for key in self.live_command_keys(ctx) {
+        // Keys come with what was held when they were pressed: when a frame takes long, a quick
+        // Ctrl+Z is over before it is read.
+        for (key, mods) in self.live_command_keys(ctx) {
             if self.modal.is_some() {
                 match key {
                     egui::Key::Escape => self.cancel_modal(false),
@@ -177,9 +181,9 @@ impl StudioApp {
                 self.measure.toggle();
                 self.set_toast(
                     if self.measure.active {
-                        "3D Caliper Measure ON (M) — Click 2 points to measure · Esc exits"
+                        "Measure: click two points, Esc ends"
                     } else {
-                        "3D Caliper Measure OFF"
+                        "Measuring ended"
                     },
                     false,
                 );

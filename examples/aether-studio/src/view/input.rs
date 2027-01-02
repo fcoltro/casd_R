@@ -102,10 +102,7 @@ impl StudioApp {
                         );
                     } else {
                         self.set_toast(
-                            format!(
-                                "Caliper Point A snapped ({}) — click Point B",
-                                pt.kind.label()
-                            ),
+                            format!("First point at {}, click the second", pt.kind.label()),
                             false,
                         );
                     }

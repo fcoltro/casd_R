@@ -314,12 +314,12 @@ impl EngineeringState {
             }
         }
 
-        // 5. Class-A Surfacing Seam Continuity Combs, Worst-Station Pins & Parametric U/V Iso-Grids
+        // 5. Lines of constant U and V
         if matches!(
             self.workbench,
             ActiveWorkbench::Modeling | ActiveWorkbench::Inspect
         ) {
-            self.class_a.emit_3d_overlays(doc, dyn_lines, dyn_points);
+            self.class_a.emit_3d_overlays(doc, dyn_lines);
         }
     }
 }

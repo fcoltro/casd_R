@@ -227,10 +227,9 @@ mod tests {
             LengthUnit::default(),
         )
         .unwrap();
-        let good = crate::analysis::evaluate::GOOD;
-        e.rows
-            .into_iter()
-            .map(|r| (r.text, r.grade == Some(good)))
+        e.meetings
+            .iter()
+            .map(|m| (format!("{:?} {:?}", m.names, m.readings), m.good))
             .collect()
     }
 
@@ -592,7 +591,8 @@ mod tests {
                 .current(app.doc_rev)
                 .unwrap_or_else(|| panic!("{m:?}: {}", app.toast));
             assert!(
-                e.rows.iter().any(|r| r.text.contains(says)),
+                e.rows.iter().any(|r| r.text.contains(says))
+                    || (e.meetings.iter()).any(|m| format!("{:?}", m.level).contains(says)),
                 "{m:?}: {:?}",
                 e.rows
             );

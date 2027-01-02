@@ -5,6 +5,7 @@ pub mod files;
 pub mod frame;
 pub mod options;
 pub mod preferences;
+pub mod recovery;
 pub mod run;
 pub mod shortcuts;
 pub mod state;

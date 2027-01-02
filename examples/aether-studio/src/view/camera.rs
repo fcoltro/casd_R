@@ -156,6 +156,11 @@ impl Camera {
         self.animate_to(self.yaw, self.pitch, dist, target, 0.24);
     }
 
+    /// Smoothly turns to a point, and comes near if it is far away.
+    pub fn look_at_animated(&mut self, at: DVec3) {
+        self.animate_to(self.yaw, self.pitch, self.dist.min(6.0), at, 0.24);
+    }
+
     /// Smoothly rotates camera 180° around Z without altering pitch or zoom.
     pub fn turn_around_animated(&mut self) {
         self.animate_to(

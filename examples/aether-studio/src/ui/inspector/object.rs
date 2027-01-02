@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 
+use crate::analysis::evaluate::Measurement;
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
 use crate::app::workbench::ActiveWorkbench;
@@ -317,10 +318,7 @@ impl StudioApp {
                         let act = continuity == lv;
                         if toggle_button(&mut c[i], theme, lv, act).clicked() {
                             self.exec_cmd(&format!(r#"{{"op":"align_class_a","id":{},"continuity":"{lv}","mode":"asymmetric","fair":true}}"#, b.id), false);
-                            let _ = self
-                                .eng
-                                .class_a
-                                .analyze_selection(&self.doc, &self.selected_ids);
+                            self.run_evaluation(Measurement::Continuity);
                         }
                     }
                 });
@@ -335,10 +333,7 @@ impl StudioApp {
                     {
                         if c[i].button(lbl).clicked() {
                             self.exec_cmd(&format!(r#"{{"op":"align_class_a","id":{},"continuity":"{continuity}","mode":"{m}","fair":true}}"#, b.id), false);
-                            let _ = self
-                                .eng
-                                .class_a
-                                .analyze_selection(&self.doc, &self.selected_ids);
+                            self.run_evaluation(Measurement::Continuity);
                         }
                     }
                 });
@@ -372,7 +367,12 @@ impl StudioApp {
                     }
                 });
                 hairline(ui, theme);
-                self.show_class_a_seam_diagnostics_card(ui, theme);
+                if soft_button(ui, "Check Continuity")
+                    .on_hover_text("How smoothly these surfaces meet, kept up to date")
+                    .clicked()
+                {
+                    self.run_action("class_a_analyze");
+                }
             }
             BodyKind::Surfaces { .. } => {
                 button_row(ui, 2, |c| {

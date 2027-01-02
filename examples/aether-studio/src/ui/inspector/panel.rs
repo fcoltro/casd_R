@@ -63,9 +63,9 @@ impl StudioApp {
         let mut new_insp_h = self.insp_height;
         let mut new_insp_w = self.insp_width;
         let ctx_title = if self.measure.active {
-            "3D Caliper"
+            "Measure"
         } else if self.create_tool.is_some() {
-            "Create Tool"
+            "Tool"
         } else if self.editing_feature_id.is_some() {
             "Edit Feature"
         } else if self.eng.workbench != ActiveWorkbench::Modeling {
@@ -187,7 +187,7 @@ impl StudioApp {
         card_header_band(
             ui,
             theme,
-            "3D Caliper & Measure (M)",
+            "Measure (M)",
             Some((
                 if self.measure.active {
                     "SNAPPING"
@@ -324,7 +324,6 @@ impl StudioApp {
             || self.face_card(ui, theme)
             || self.object_card(ui, theme)
             || self.objects_card(ui, theme)
-            || self.seams_card(ui, theme)
         {
             return;
         }

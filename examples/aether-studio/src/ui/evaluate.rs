@@ -1,16 +1,19 @@
 //! The panel of *Evaluate*.
 
-use eframe::egui::{self, Color32, RichText};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use kernel_class_a::Continuity;
 
-use crate::analysis::evaluate::{Measurement, evaluate};
+use crate::analysis::evaluate::{Measurement, Meeting, evaluate};
+use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
 use crate::tools::surface::choice;
 use crate::ui::controls::button_row;
 use crate::ui::theme::font;
 use crate::ui::theme::{
-    GREEN, ORANGE, StudioTheme, card_header_band, hairline, prop_row, soft_button, toggle_button,
-    unit_slider,
+    GREEN, ORANGE, RED, StudioTheme, card_header_band, hairline, prop_row, soft_button,
+    toggle_button, unit_slider,
 };
 
 impl StudioApp {
@@ -50,10 +53,13 @@ impl StudioApp {
                     Continuity::G3,
                 ];
                 let levels = levels.map(|l| (l, ["G0", "G1", "G2", "G3"][l as usize]));
+                let before = o.target;
                 choice(ui, theme, "Wanted", &levels, &mut o.target);
+                live |= o.target != before;
                 prop_row(ui, theme, "Search within", |ui| {
                     unit_slider(ui, &mut o.search_distance, 0.001..=1.0, unit)
-                });
+                })
+                .on_hover_text("Edges further apart than this do not count as meeting");
             }
             Some(Measurement::Comb) => {
                 live |= prop_row(ui, theme, "Comb size", |ui| {
@@ -87,10 +93,10 @@ impl StudioApp {
             }
             _ => {}
         }
-        if live {
-            run = run.or(active);
+        if live && let Some(m) = active {
+            self.measure_again(m);
         }
-        if let Some(m) = active {
+        if let Some(m) = self.eng.evaluate.result.as_ref().map(|r| r.1.kind) {
             button_row(ui, 2, |c| {
                 if soft_button(&mut c[0], "Measure Again").clicked() {
                     run = Some(m);
@@ -104,7 +110,24 @@ impl StudioApp {
             self.run_evaluation(m);
         }
 
-        if let Some(e) = self.eng.evaluate.current(self.doc_rev) {
+        let meetings = (self.eng.evaluate.current(self.doc_rev))
+            .filter(|e| !e.meetings.is_empty())
+            .map(|e| (e.good_of_all(), e.meetings.clone()));
+        if let Some(((good, all), meetings)) = meetings {
+            let (text, ink) = if good == all {
+                (format!("All {all} are smooth enough"), GREEN)
+            } else {
+                (format!("{} of {all} to repair", all - good), ORANGE)
+            };
+            ui.label(
+                RichText::new(text)
+                    .size(font::TEXT)
+                    .color(theme.readable_accent(ink)),
+            );
+            for m in &meetings {
+                self.meeting_card(ui, theme, m);
+            }
+        } else if let Some(e) = self.eng.evaluate.current(self.doc_rev) {
             theme.metric_frame().show(ui, |ui| {
                 for r in &e.rows {
                     let color = r.grade.map_or(theme.text, |[r, g, b, _]| {
@@ -130,20 +153,117 @@ impl StudioApp {
             );
         }
         hairline(ui, theme);
-        if ui.button("Close").clicked() {
+        if ui
+            .button("Close")
+            .on_hover_text("The marks stay in the view until you clear them")
+            .clicked()
+        {
             self.create_tool = None;
+        }
+    }
+
+    /// One place where two things meet: how smooth it is, what is missing, and how to repair it.
+    fn meeting_card(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, m: &Meeting) {
+        let ink = theme.readable_accent(if m.good { GREEN } else { RED });
+        let (mut show, mut repair) = (false, false);
+        egui::Frame::NONE
+            .fill(theme.card_bg)
+            .stroke(Stroke::new(
+                1.0,
+                if m.good { theme.control_border } else { ink },
+            ))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let level = m.level.map_or("Open".into(), |l| format!("{l:?}"));
+                    ui.label(RichText::new(level).size(font::HEADING).color(ink));
+                    let names = format!("{} ↔ {}", m.names[0], m.names[1]);
+                    let text = RichText::new(names).size(font::TEXT).color(theme.text);
+                    ui.add(egui::Label::new(text).truncate());
+                });
+                egui::Grid::new((m.bodies, m.names.clone(), m.worst.x.to_bits()))
+                    .num_columns(4)
+                    .spacing([10.0, 2.0])
+                    .show(ui, |ui| {
+                        for (k, r) in m.readings.iter().enumerate() {
+                            let color = match (r.good, r.needed) {
+                                (true, _) => theme.text,
+                                (false, true) => theme.readable_accent(RED),
+                                (false, false) => theme.muted,
+                            };
+                            ui.label(RichText::new(r.label).size(font::SMALL).color(theme.muted));
+                            ui.label(RichText::new(&r.text).size(font::SMALL).color(color));
+                            if k == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                if !m.good {
+                    let can = m.surfaces && m.bodies[0] != m.bodies[1];
+                    button_row(ui, if can { 2 } else { 1 }, |c| {
+                        show = c[0]
+                            .button("Show")
+                            .on_hover_text("Go to where it is worst")
+                            .clicked();
+                        repair = can
+                            && soft_button(&mut c[1], "Match…")
+                                .on_hover_text("Move the edge of the first onto the second")
+                                .clicked();
+                    });
+                }
+            });
+        if show {
+            self.selected_ids = m.bodies.to_vec();
+            self.selected_ids.dedup();
+            self.cam.look_at_animated(m.worst);
+        } else if repair {
+            self.selected_ids = m.bodies.to_vec();
+            let wanted = self.eng.evaluate.options.target;
+            self.open_tool(CreateTool::Match);
+            self.set_command_value("continuity", wanted as usize as f64);
         }
     }
 
     /// Measures the selection and shows the result in the viewport and the panel.
     pub fn run_evaluation(&mut self, kind: Measurement) {
-        let options = self.eng.evaluate.options.clone();
-        match evaluate(&self.doc, &self.selected_ids, kind, &options, self.eng.unit) {
+        self.eng.evaluate.measured.clone_from(&self.selected_ids);
+        self.measure_again(kind);
+    }
+
+    /// Measures the same things as before.
+    fn measure_again(&mut self, kind: Measurement) {
+        let start = Instant::now();
+        let e = &self.eng.evaluate;
+        match evaluate(&self.doc, &e.measured, kind, &e.options, self.eng.unit) {
             Ok(e) => self.eng.evaluate.result = Some((self.doc_rev, e)),
             Err(message) => {
                 self.eng.evaluate.result = None;
                 self.set_toast(message, true);
             }
+        }
+        self.eng.evaluate.took = start.elapsed();
+    }
+
+    /// Keeps the result up to date with the model: at once if that is quick, else when nothing is
+    /// being dragged. What takes very long is left for the user to ask for.
+    pub(crate) fn follow_evaluation(&mut self, dragging: bool) {
+        let e = &mut self.eng.evaluate;
+        let Some((rev, kind)) = e.result.as_ref().map(|r| (r.0, r.1.kind)) else {
+            return;
+        };
+        let longest = Duration::from_millis(if dragging { 30 } else { 1500 });
+        if rev == self.doc_rev || e.took > longest {
+            return;
+        }
+        let some = !e.measured.is_empty();
+        e.measured
+            .retain(|id| self.doc.bodies.iter().any(|b| b.id == *id));
+        if some && e.measured.is_empty() {
+            e.result = None;
+        } else {
+            self.measure_again(kind);
         }
     }
 }
