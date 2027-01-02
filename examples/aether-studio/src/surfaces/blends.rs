@@ -35,7 +35,7 @@ pub(crate) fn run_surface_fillet(
 ) -> Result<String, String> {
     let faces = faces_of(picks);
     if faces.len() < 2 {
-        return Err("Select the two surfaces to fillet (Shift+Click)".into());
+        return Err("Click the two surfaces to fillet".into());
     }
     let (r0, r1) = (
         positive(json, "r_start", 0.5)?,
@@ -259,7 +259,7 @@ pub(crate) fn run_tube_offset(
     json: &str,
 ) -> Result<String, String> {
     let radius = positive(json, "radius", 0.3)?;
-    let hint = "Select one surface and a curve that lies on it (Shift+Click)";
+    let hint = "Click one surface and a curve that lies on it";
     let curve = picks.iter().find_map(|p| p.curve.as_ref()).ok_or(hint)?;
     let faces = faces_of(picks);
     let mid = curve

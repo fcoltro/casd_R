@@ -215,6 +215,7 @@ impl ToolParams {
             (T::Symmetry, "continuity") => Word(&mut self.sym_cont, &LEVELS[1..]),
             (T::Symmetry, "reach") => Number(&mut self.sym_reach),
             (T::Symmetry, "copy") => Switch(&mut self.sym_copy),
+            (T::Smooth, "what") => Word(&mut self.smooth_what, &["waves", "bends"]),
             (T::Smooth, "amount") => Number(&mut self.smooth_amount),
             (T::Smooth, "most") => Number(&mut self.smooth_most),
             (T::Smooth, "hold_u") => Word(&mut self.smooth_hold[0], HOLDS),
@@ -673,7 +674,13 @@ impl StudioApp {
                     p("amount", "Amount", Key::D, Number)
                         .range(0.0, 1.0)
                         .quick(&[0.25, 0.5, 0.75, 1.0])
-                        .help("1 bends as little as possible"),
+                        .help(if now.smooth_what == "waves" {
+                            "Waves shorter than this part of the whole go"
+                        } else {
+                            "1 bends as little as possible"
+                        }),
+                    p("what", "Take out", Key::W, Choice(&["Waves", "All bends"]))
+                        .help("Waves leaves the large shape as it is"),
                     len("most", "Move at most", Key::M, 0.0, HUGE)
                         .quick(&[0.0, 0.01, 0.1, 0.5])
                         .zero("No limit")
@@ -1081,6 +1088,7 @@ impl StudioApp {
         // There was no choice before.
         standard.sweep_seat = "path".into();
         standard.thicken_keep = true;
+        (standard.smooth_what, standard.smooth_amount) = ("bends".into(), 1.0);
         let from = &mut self.params;
         from.array_radial = op == "array_radial";
         from.edge_at = json_vec2_array(json, "edge_at").first().map(|p| [p.x, p.y]);

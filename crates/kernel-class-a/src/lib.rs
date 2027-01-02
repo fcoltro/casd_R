@@ -39,3 +39,4 @@ pub use fair::nurbs_surface::{
     NurbsEdgeLock, NurbsFairingOptions, NurbsFairingResult, fair_nurbs_surface,
 };
 pub use fair::to_bezier::nurbs_to_single_span_bezier;
+pub use fair::waves::{Calmed, calm_curve, calm_surface, curve_waves, surface_waves};

@@ -422,7 +422,7 @@ impl StudioDoc {
 
     pub(crate) fn run_bridge_curves(&mut self, json: &str) -> Result<String, String> {
         let [(ia, a), (ib, b)] = &self.curves_of(json)[..] else {
-            return Err("Select two curves (Shift+Click)".into());
+            return Err("Click two curves".into());
         };
         let level = match json_str(json, "continuity", "G2").as_str() {
             "G0" => CurveContinuity::G0,

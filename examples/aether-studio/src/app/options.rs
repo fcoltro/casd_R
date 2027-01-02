@@ -189,6 +189,8 @@ pub struct ToolParams {
     /// What a smoothing holds at the edges, across them and along them.
     pub smooth_hold: [String; 2],
     pub smooth_amount: f64,
+    /// Whether the short "waves" go, or all "bends".
+    pub smooth_what: String,
     /// How far points may move. 0 is any way.
     pub smooth_most: f64,
     pub smooth_points: bool,
@@ -288,7 +290,8 @@ impl Default for ToolParams {
             face: 0,
             side: "auto".into(),
             smooth_hold: ["G1".into(), "G1".into()],
-            smooth_amount: 1.0,
+            smooth_amount: 0.5,
+            smooth_what: "waves".into(),
             smooth_most: 0.0,
             smooth_points: false,
             point_soft: 0,

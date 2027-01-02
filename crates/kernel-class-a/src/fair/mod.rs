@@ -6,3 +6,4 @@ pub mod nurbs_curve;
 pub mod nurbs_surface;
 pub mod quadrature;
 pub mod to_bezier;
+pub mod waves;

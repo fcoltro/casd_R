@@ -43,12 +43,11 @@ fn option_control(
             let field = DragValue::new(&mut shown)
                 .speed((0.01 * f).max(1e-4))
                 .range(p.min * f..=p.max * f)
-                .max_decimals(3)
-                .suffix(format!(" {}", unit.suffix()));
+                .max_decimals(3);
             let field = if p.zero.is_empty() || *value != 0.0 {
-                field
+                field.suffix(format!(" {}", unit.suffix()))
             } else {
-                field.custom_formatter(|_, _| p.zero.into()).suffix("")
+                field.custom_formatter(|_, _| p.zero.into())
             };
             if ui.add_sized(size, field).changed() {
                 *value = (shown / f).clamp(p.min, p.max);

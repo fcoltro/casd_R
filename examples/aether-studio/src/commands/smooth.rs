@@ -1,8 +1,9 @@
-//! Smoothing surfaces and curves: they bend as little as their held edges allow.
+//! Smoothing surfaces and curves: short waves go, or they bend as little as their held edges
+//! allow.
 
 use kernel_class_a::{
-    NurbsCurveFairingOptions, NurbsEdgeLock, NurbsFairingOptions, fair_nurbs_curve,
-    fair_nurbs_surface,
+    NurbsCurveFairingOptions, NurbsEdgeLock, NurbsFairingOptions, calm_curve, calm_surface,
+    curve_waves, fair_nurbs_curve, fair_nurbs_surface, surface_waves,
 };
 use kernel_geom::{NurbsCurve, NurbsSurface};
 use kernel_math::{DVec3, DVec4};
@@ -56,6 +57,11 @@ impl Outcome {
     }
 }
 
+/// Whether only the short waves go, and the large shape stays.
+fn only_waves(json: &str) -> bool {
+    json_str(json, "what", "bends") == "waves"
+}
+
 /// Control points between two sets with the same weights, and these weights.
 fn between(a: &[DVec4], b: &[DVec4], part: f64) -> (Vec<DVec3>, Vec<f64>) {
     let at = |h: &DVec4| DVec3::new(h.x, h.y, h.z) / h.w;
@@ -81,6 +87,17 @@ fn smooth_surface(
             s = s.elevate_v().map_err(failed)?;
         }
     }
+    if only_waves(json) {
+        let held = [hold_u, hold_u, hold_v, hold_v];
+        let calm = calm_surface(&s, held, amount)
+            .map_err(|e| format!("This surface cannot be smoothed: {e}"))?;
+        let part = out.part((0.0, 0.0), calm.moved, 1.0, most);
+        let (from, to) = (s.control_points_hom(), calm.shape.control_points_hom());
+        let new = with_points(&s, between(from, to, part))?;
+        out.before += surface_waves(&s);
+        out.after += surface_waves(&new);
+        return Ok(new);
+    }
     let r = fair_nurbs_surface(
         &s,
         &NurbsFairingOptions {
@@ -94,7 +111,15 @@ fn smooth_surface(
     .map_err(|e| format!("This surface cannot be smoothed: {e}"))?;
     let energy = (r.energy_before, r.energy_after);
     let part = out.part(energy, r.max_cv_displacement, amount, most);
-    let (points, weights) = between(s.control_points_hom(), r.surface.control_points_hom(), part);
+    let (from, to) = (s.control_points_hom(), r.surface.control_points_hom());
+    with_points(&s, between(from, to, part))
+}
+
+/// The same surface with other control points and weights.
+fn with_points(
+    s: &NurbsSurface,
+    (points, weights): (Vec<DVec3>, Vec<f64>),
+) -> Result<NurbsSurface, String> {
     NurbsSurface::new(
         s.deg_u(),
         s.deg_v(),
@@ -126,6 +151,18 @@ fn smooth_curve(
         while c.control_points_hom().len() < 2 * hold.locked_rows() + 2 {
             c = c.elevate_degree().map_err(|e| e.to_string())?;
         }
+    }
+    if only_waves(json) {
+        let calm = calm_curve(&c, [hold; 2], amount)
+            .map_err(|e| format!("This curve cannot be smoothed: {e}"))?;
+        let part = out.part((0.0, 0.0), calm.moved, 1.0, most);
+        let (from, to) = (c.control_points_hom(), calm.shape.control_points_hom());
+        let (points, weights) = between(from, to, part);
+        let new = NurbsCurve::new(c.degree(), c.knots().to_vec(), &points, &weights)
+            .map_err(|e| e.to_string())?;
+        out.before += curve_waves(&c);
+        out.after += curve_waves(&new);
+        return Ok(new);
     }
     let r = fair_nurbs_curve(
         &c,
@@ -172,7 +209,9 @@ impl StudioDoc {
         };
         if out.moved < 1e-12 && how.0 > 0.0 {
             let flat = out.before < 1e-18;
-            return Err(if flat {
+            return Err(if flat && only_waves(json) {
+                "It has no waves"
+            } else if flat {
                 "It does not bend already"
             } else {
                 NOTHING_FREE
@@ -183,8 +222,9 @@ impl StudioDoc {
         self.bodies[idx].kind = kind;
         self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
         let less = 100.0 * (1.0 - out.after / out.before.max(1e-300)).clamp(0.0, 1.0);
+        let what = if only_waves(json) { "Waves" } else { "Bends" };
         Ok(format!(
-            "Bends {less:.0} % less · moved by at most {:.4}",
+            "{what} {less:.0} % less · moved by at most {:.4}",
             out.moved
         ))
     }
@@ -243,6 +283,28 @@ mod tests {
             .map(|(a, b)| (a.truncate() - b.truncate()).length())
             .fold(0.0, f64::max);
         assert!((far - 0.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn waves_go_and_a_crown_stays() {
+        let mut doc = StudioDoc::new();
+        doc.load_preset("surface_tools").unwrap();
+        let panel = doc.bodies.iter().find(|b| b.name == "Panel B").unwrap().id;
+        let height = |doc: &StudioDoc| doc.body(panel).unwrap().cache.aabb_max.z;
+        let before = height(&doc);
+        let json = format!(r#"{{"op":"smooth","id":{panel},"what":"waves","amount":0.5}}"#);
+        doc.execute_command(&json).unwrap();
+        let bottom = doc.body(panel).unwrap().cache.aabb_min.z;
+        assert!(
+            height(&doc) - bottom > 0.8 * (before - bottom),
+            "the crown is gone"
+        );
+
+        let mut doc = StudioDoc::new();
+        let id = wavy(&mut doc);
+        let json = format!(r#"{{"op":"smooth","id":{id},"what":"waves","amount":1.0}}"#);
+        let text = doc.execute_command(&json).unwrap();
+        assert!(text.starts_with("Waves "), "{text}");
     }
 
     #[test]

@@ -434,9 +434,7 @@ fn deviation(
     out: &mut Evaluation,
 ) -> Result<(), String> {
     let [a, b] = targets else {
-        return Err(
-            "Select two objects: the one to measure, then the reference (Shift+Click)".into(),
-        );
+        return Err("Click two objects: the one to measure, then the reference".into());
     };
     let o = DeviationOptions {
         stations: 5,

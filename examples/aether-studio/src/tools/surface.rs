@@ -596,11 +596,19 @@ impl StudioApp {
             curves >= 3
         } else if self.create_tool == Some(CreateTool::CornerBlend) {
             surfaces >= 3
+        } else if self.create_tool == Some(CreateTool::TubeOffset) {
+            (surfaces, curves) == (1, 1)
         } else {
             between.is_none() || self.params.surf.between.len() != 1
         };
         if blends && !enough && surfaces + curves == 1 {
             text += ", click the second side";
+        } else if self.create_tool == Some(CreateTool::TubeOffset) && surfaces + curves == 1 {
+            text += if curves == 0 {
+                ", click a curve on it"
+            } else {
+                ", click the surface under it"
+            };
         } else if self.create_tool == Some(CreateTool::CornerBlend) && matches!(surfaces, 1 | 2) {
             text += ", click the next fillet";
         } else if surfaces + curves > 0
