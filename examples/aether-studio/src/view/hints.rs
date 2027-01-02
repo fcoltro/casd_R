@@ -4,6 +4,7 @@ use kernel_math::DVec3;
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
+use crate::objects::kind::BodyKind;
 use crate::render::uploads::DynamicLineBatch;
 use crate::view::matrix::MAT4_IDENTITY;
 
@@ -44,26 +45,12 @@ impl StudioApp {
             && let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid)
             && b.visible
         {
-            let mn = b.cache.aabb_min;
-            let mx = b.cache.aabb_max;
-            let d = (mx - mn) * 0.16;
-            let mut segs = Vec::with_capacity(24);
-            for (cx, sx) in [(mn.x, d.x), (mx.x, -d.x)] {
-                for (cy, sy) in [(mn.y, d.y), (mx.y, -d.y)] {
-                    for (cz, sz) in [(mn.z, d.z), (mx.z, -d.z)] {
-                        let c = DVec3::new(cx, cy, cz);
-                        segs.push([c, c + DVec3::new(sx, 0.0, 0.0)]);
-                        segs.push([c, c + DVec3::new(0.0, sy, 0.0)]);
-                        segs.push([c, c + DVec3::new(0.0, 0.0, sz)]);
-                    }
-                }
-            }
             dyn_lines.push(DynamicLineBatch {
-                segments: segs,
+                segments: b.cache.edge_lines.clone(),
                 model: self.body_model_matrix(bid),
-                color: [0.34, 0.82, 1.0, 0.65],
-                width_px: 1.7,
-                depth_test: true,
+                color: [1.0, 0.90, 0.35, 0.92],
+                width_px: 3.0,
+                depth_test: !matches!(b.kind, BodyKind::Curve3D { .. }),
             });
         }
     }

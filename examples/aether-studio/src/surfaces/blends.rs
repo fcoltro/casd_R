@@ -16,6 +16,7 @@ use crate::objects::kind::BodyKind;
 use crate::surfaces::edges::{
     Picked, edge_gap, edge_point, edges, faces_of, parse_edge, replace_faces, trim_to_rails,
 };
+use crate::surfaces::energy::{EdgePick, any_boundary_at};
 use crate::surfaces::tools::{parse_continuity, positive, verdict};
 
 /// The surfaces a fillet was asked for: pairs of an object and the place of a face in it.
@@ -140,11 +141,27 @@ pub(crate) fn run_surface_fillet(
     ))
 }
 
-pub(crate) fn run_freeform_blend(
-    doc: &mut StudioDoc,
+/// The two edges or curves of a blend: those that were clicked, or else the nearest ones.
+fn blend_sides(
+    doc: &StudioDoc,
     picks: &[Picked],
     json: &str,
-) -> Result<String, String> {
+) -> Result<[(FillBoundary, String); 2], String> {
+    let clicked = EdgePick::read(json);
+    if !clicked.is_empty() {
+        let mut sides = Vec::new();
+        for edge in &clicked {
+            let name = &doc.bodies[doc.find_idx(edge.body)?].name;
+            sides.push((any_boundary_at(doc, edge, 1e-4)?, name.clone()));
+        }
+        let curves = picks
+            .iter()
+            .filter_map(|p| Some((p.curve.clone()?, p.name.clone())));
+        sides.extend(curves.map(|(c, name)| (FillBoundary::Curve(c), name)));
+        return sides
+            .try_into()
+            .map_err(|_| "Click two edges, or an edge and a curve".into());
+    }
     struct Candidate {
         body: usize,
         boundary: FillBoundary,
@@ -152,7 +169,7 @@ pub(crate) fn run_freeform_blend(
         label: String,
     }
     if picks.is_empty() || (picks.len() == 1 && picks[0].faces.len() < 2) {
-        return Err("Select two surfaces, or a surface and a curve (Shift+Click)".into());
+        return Err("Click two edges, or an edge and a curve".into());
     }
     let two_bodies = picks.len() > 1;
     let wanted = [parse_edge(json, "edge_a")?, parse_edge(json, "edge_b")?];
@@ -195,17 +212,26 @@ pub(crate) fn run_freeform_blend(
             edge_gap(&x.0.points, &x.1.points).total_cmp(&edge_gap(&y.0.points, &y.1.points))
         })
         .ok_or("The chosen edges are trimmed away")?;
+    Ok([a, b].map(|c| (c.boundary.clone(), c.label.clone())))
+}
+
+pub(crate) fn run_freeform_blend(
+    doc: &mut StudioDoc,
+    picks: &[Picked],
+    json: &str,
+) -> Result<String, String> {
+    let [a, b] = blend_sides(doc, picks, json)?;
     let (shape, crown) = (positive(json, "shape", 1.0)?, json_f64(json, "crown", 0.0));
-    let side = |c: &Candidate, key: &str| -> Result<BlendSide, String> {
-        let continuity = match c.boundary {
+    let side = |(boundary, _): &(FillBoundary, String), key: &str| -> Result<BlendSide, String> {
+        let continuity = match boundary {
             FillBoundary::Curve(_) => Continuity::G0,
             _ => parse_continuity(json, key)?,
         };
-        let mut s = BlendSide::new(c.boundary.clone(), continuity);
+        let mut s = BlendSide::new(boundary.clone(), continuity);
         (s.tangent_scale, s.crown) = (shape, crown);
         Ok(s)
     };
-    let (sa, sb) = (side(a, "cont_a")?, side(b, "cont_b")?);
+    let (sa, sb) = (side(&a, "cont_a")?, side(&b, "cont_b")?);
     let options = FreeformBlendOptions {
         flip_direction: json_bool(json, "flip", false),
         ..Default::default()
@@ -214,9 +240,9 @@ pub(crate) fn run_freeform_blend(
         freeform_blend(&sa, &sb, &options).map_err(|e| format!("Freeform Blend failed: {e}"))?;
     let text = format!(
         "{} {:?} ↔ {} {:?}{}",
-        a.label,
+        a.1,
         sa.continuity,
-        b.label,
+        b.1,
         sb.continuity,
         verdict(r.converged)
     );

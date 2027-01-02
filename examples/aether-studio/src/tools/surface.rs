@@ -128,15 +128,18 @@ impl SurfaceToolParams {
     /// Forgets how the last two edges had to be turned.
     pub(crate) fn start_matching(&mut self, tool: CreateTool) {
         if tool == CreateTool::Match {
-            (self.swapped, self.flip) = (false, false);
+            self.swapped = false;
+        }
+        if matches!(tool, CreateTool::Match | CreateTool::FreeformBlend) {
+            self.flip = false;
             self.edges.truncate(2);
+            (self.edge_a, self.edge_b) = ("auto", "auto");
         }
     }
 
     /// The dialog of `tool`, or `None` if it is not one of the surface tools.
     pub fn spec(&self, tool: CreateTool) -> Option<Spec> {
         use Kind::{Choice, Count, Length, Number};
-        let edge_names = Choice(&["Nearest", "U start", "U end", "V start", "V end"]);
         let level = |id, label, key, value: &str| {
             Param::new(id, label, key, Choice(LEVELS), place(LEVELS, value))
         };
@@ -176,7 +179,7 @@ impl SurfaceToolParams {
             CreateTool::FreeformBlend => (
                 "freeform_blend",
                 "Freeform Blend",
-                "Select two surfaces, or a surface and a curve. Nearest takes the two closest edges.",
+                "Click the two edges, or an edge and a curve. The first one is white.",
                 "Create Blend",
                 vec![
                     Param::new("shape", "Shape", Key::D, Number, self.shape)
@@ -188,15 +191,13 @@ impl SurfaceToolParams {
                     ),
                     level("cont_a", "First side", Key::A, self.cont_a),
                     level("cont_b", "Second side", Key::B, self.cont_b),
-                    Param::new("edge_a", "First edge", Key::E, edge_names, place(&EDGES, self.edge_a)),
-                    Param::new("edge_b", "Second edge", Key::R, edge_names, place(&EDGES, self.edge_b)),
                     Param::toggle("flip", "Untwist", Key::F, self.flip).help("Runs the second edge backwards"),
                 ],
             ),
             CreateTool::TubeOffset => (
                 "tube_offset",
                 "Tubular Offset",
-                "Select one surface and a curve that lies on it.",
+                "Click a surface and a curve that lies on it.",
                 "Create Rails",
                 vec![
                     Param::new("radius", "Radius", Key::D, Length, self.tube_r)
@@ -210,7 +211,7 @@ impl SurfaceToolParams {
             CreateTool::CornerBlend => (
                 "corner_blend",
                 "Corner Blend",
-                "Select the fillets in order around the corner, then the same number of surfaces between them.",
+                "Click the fillets in order around the corner, then the same number of surfaces between them.",
                 "Close Corner",
                 vec![
                     Param::new("setback", "Setback", Key::D, Length, self.setback)
@@ -327,8 +328,6 @@ impl SurfaceToolParams {
             (CreateTool::FreeformBlend, "crown") => self.crown = v,
             (CreateTool::FreeformBlend, "cont_a") => self.cont_a = pick(LEVELS),
             (CreateTool::FreeformBlend, "cont_b") => self.cont_b = pick(LEVELS),
-            (CreateTool::FreeformBlend, "edge_a") => self.edge_a = pick(&EDGES),
-            (CreateTool::FreeformBlend, "edge_b") => self.edge_b = pick(&EDGES),
             (CreateTool::FreeformBlend, "flip") => self.flip = on,
             (CreateTool::TubeOffset, "radius") => self.tube_r = v,
             (CreateTool::TubeOffset, "trim") => self.tube_trim = on,
@@ -394,7 +393,8 @@ impl SurfaceToolParams {
                 self.edge_b = name("edge_b", &EDGES, self.edge_b);
                 self.shape = num("shape", self.shape);
                 self.crown = num("crown", self.crown);
-                self.flip = on("flip", self.flip);
+                self.flip = on("flip", false);
+                self.edges = EdgePick::read(json);
             }
             CreateTool::TubeOffset => {
                 self.tube_r = num("radius", self.tube_r);
@@ -431,6 +431,11 @@ impl SurfaceToolParams {
         }
     }
 
+    /// Another edge runs as it does.
+    pub(crate) fn flip_back(&mut self) {
+        self.flip = false;
+    }
+
     /// The document command of `tool` for the bodies `ids` (a JSON list).
     pub fn json(&self, tool: CreateTool, ids: &str) -> Option<String> {
         let p = self;
@@ -448,10 +453,16 @@ impl SurfaceToolParams {
                 ("surface_fillet", options)
             }
             CreateTool::FreeformBlend => {
-                let options = format!(
-                    r#""cont_a":"{}","cont_b":"{}","edge_a":"{}","edge_b":"{}","shape":{:.4},"crown":{:.4},"flip":{}"#,
-                    p.cont_a, p.cont_b, p.edge_a, p.edge_b, p.shape, p.crown, p.flip
+                let mut options = format!(
+                    r#""cont_a":"{}","cont_b":"{}","shape":{:.4},"crown":{:.4},"flip":{}"#,
+                    p.cont_a, p.cont_b, p.shape, p.crown, p.flip
                 );
+                // Older steps name sides of the surfaces.
+                if !p.edges.is_empty() {
+                    options += &format!(r#","edges":{}"#, EdgePick::write(&p.edges));
+                } else if (p.edge_a, p.edge_b) != ("auto", "auto") {
+                    options += &format!(r#","edge_a":"{}","edge_b":"{}""#, p.edge_a, p.edge_b);
+                }
                 ("freeform_blend", options)
             }
             CreateTool::TubeOffset => {
@@ -554,7 +565,8 @@ impl StudioApp {
             [_] => Some("One surface picked, click the second one"),
             _ => Some("Two surfaces picked"),
         };
-        let clicked = self.create_tool == Some(CreateTool::EnergyPatch) && edges > 0;
+        let blends = self.create_tool == Some(CreateTool::FreeformBlend);
+        let clicked = self.create_tool.is_some_and(CreateTool::picks_edges) && edges > 0;
         if clicked {
             surfaces = edges;
         }
@@ -576,12 +588,21 @@ impl StudioApp {
             text += &format!(", {other} unsuitable");
         }
         // A fillet needs the second surface, and a patch at least three sides.
-        let enough = if clicked {
+        let enough = if blends {
+            surfaces + curves == 2
+        } else if clicked {
             edges + curves >= 3
+        } else if self.create_tool == Some(CreateTool::EnergyPatch) && surfaces == 0 {
+            curves >= 3
         } else {
             between.is_none() || self.params.surf.between.len() != 1
         };
-        if clicked && !enough {
+        if blends && !enough && surfaces + curves == 1 {
+            text += ", click the second side";
+        } else if surfaces + curves > 0
+            && !enough
+            && self.create_tool == Some(CreateTool::EnergyPatch)
+        {
             text += ", three or more needed";
         }
         (text, enough && surfaces + curves > 0 && other == 0)

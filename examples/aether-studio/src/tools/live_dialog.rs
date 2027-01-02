@@ -7,6 +7,7 @@ use eframe::egui::{
 use kernel_math::DVec3;
 
 use crate::app::options::CreateTool;
+use crate::app::run::with_names;
 use crate::app::state::StudioApp;
 use crate::app::workbench::LengthUnit;
 use crate::selection::modal::ModalKind;
@@ -377,7 +378,7 @@ impl StudioApp {
             return true;
         };
         let can_clear = !self.selected_ids.is_empty()
-            && (of_surfaces || self.create_tool.is_some_and(|t| t.uses_curves()));
+            && (of_surfaces || self.create_tool.is_some_and(CreateTool::picks_bodies));
         let ink = theme.readable_accent(if good { GREEN } else { GOLD });
         egui::Frame::NONE
             .fill(theme.control_fill)
@@ -855,9 +856,15 @@ impl StudioApp {
                 } else {
                     TEAL
                 };
-                (message.to_owned(), theme.readable_accent(color))
+                (
+                    with_names(message, &[&self.doc]),
+                    theme.readable_accent(color),
+                )
             }
-            Some(Status::Failed(message)) => (message.to_owned(), theme.readable_accent(ORANGE)),
+            Some(Status::Failed(message)) => (
+                with_names(message, &[&self.doc]),
+                theme.readable_accent(ORANGE),
+            ),
         };
         ui.add(egui::Label::new(RichText::new(text).size(font::SMALL).color(color)).wrap());
     }

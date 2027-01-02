@@ -179,18 +179,23 @@ fn line_on(s: &NurbsSurface, uv: &[DVec2], tol: f64) -> Result<NurbsCurve, Strin
 
 /// The edge that was clicked, whether it is a side of the surface, a part of one, or cut by a trim.
 fn clicked(doc: &StudioDoc, pick: &EdgePick, tol: f64) -> Result<Segment, String> {
+    let segment = edge_at(doc, pick, tol)?;
+    if (segment.ends[0] - segment.ends[1]).length() <= tol {
+        return Err(format!(
+            "An edge of '{}' goes all around by itself. Pick edges that have two ends",
+            doc.bodies[doc.find_idx(pick.body)?].name
+        ));
+    }
+    Ok(segment)
+}
+
+/// The edge that was clicked, also one that goes all around.
+fn edge_at(doc: &StudioDoc, pick: &EdgePick, tol: f64) -> Result<Segment, String> {
     let body = &doc.bodies[doc.find_idx(pick.body)?];
     let faces = body.kind.faces();
     let edge = (faces.get(pick.face))
         .and_then(|f| face_edge_at(f, pick.at, &body.cache))
         .ok_or_else(|| format!("'{}' no longer has that edge", body.name))?;
-    let (first, last) = (edge.points[0], edge.points[edge.points.len() - 1]);
-    if (first - last).length() <= tol {
-        return Err(format!(
-            "An edge of '{}' goes all around by itself. Pick edges that have two ends",
-            body.name
-        ));
-    }
     let s = &faces[pick.face].surface;
     let ((u0, u1), (v0, v1)) = (s.domain_u(), s.domain_v());
     let on = |x: fn(&DVec2) -> f64, side: f64, size: f64| {
@@ -251,6 +256,15 @@ pub(crate) fn boundary_at(
     tol: f64,
 ) -> Result<FillBoundary, String> {
     clicked(doc, pick, tol).map(|s| s.boundary)
+}
+
+/// The same for an edge that may go all around.
+pub(crate) fn any_boundary_at(
+    doc: &StudioDoc,
+    pick: &EdgePick,
+    tol: f64,
+) -> Result<FillBoundary, String> {
+    edge_at(doc, pick, tol).map(|s| s.boundary)
 }
 
 /// What the selected objects offer: curves, and of each surface one of its edges.

@@ -275,7 +275,10 @@ impl StudioApp {
                 draw_tangent_edges: self.show_edges && self.show_tangent_edges && !is_curve,
                 draw_wire: self.show_wire,
                 // The points of its curves are what is changed here.
-                draw_cage: self.show_cage && !shows_curves && (s_idx.is_some() || draw_cvs),
+                draw_cage: self.show_cage
+                    && !shows_curves
+                    && self.create_tool.is_none()
+                    && (s_idx.is_some() || draw_cvs),
                 draw_combs: self.show_combs,
                 draw_cvs,
                 cv_size: if self.select_mode == SelectMode::Cv {

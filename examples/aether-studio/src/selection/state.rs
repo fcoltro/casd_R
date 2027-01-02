@@ -252,18 +252,17 @@ impl StudioApp {
         if !matches!(mode, SelectMode::Edge | SelectMode::All) {
             self.picked_edges = None;
         }
-        let msg = match mode {
+        // A running tool says itself what to pick.
+        if self.create_tool.is_some() || self.modal.is_some() {
+            return;
+        }
+        let hint = match mode {
             SelectMode::Cv => "Points: drag one, or click several with Shift and press G",
-            SelectMode::Edge => {
-                "Edge Mode (2): Click an edge → extract it as a curve, or use it for a blend"
-            }
-            SelectMode::Face => {
-                "Face Mode (3): Click a face → put the construction plane on it (Space)"
-            }
-            SelectMode::Body => "Picks objects: G moves, R turns, S scales",
-            SelectMode::All => "Smart All Mode (5): Picks edges, curves, faces and objects",
+            SelectMode::Edge => "Edges: click one to make a curve of it or to blend from it",
+            SelectMode::Face => "Faces: click one, Space draws on it",
+            SelectMode::Body | SelectMode::All => return,
         };
-        self.set_toast(msg, false);
+        self.set_toast(hint, false);
     }
 
     pub fn convert_selection(&mut self, target: SelectMode) {
@@ -279,17 +278,13 @@ impl StudioApp {
                 && !edges.is_empty()
             {
                 let bid = b.id;
-                let fi = pf.face_index;
                 self.picked_face = None;
                 self.picked_edges = Some(PickedEdges {
                     body_id: bid,
                     edge_indices: edges.clone(),
                 });
                 self.set_select_mode(SelectMode::Edge);
-                self.set_toast(
-                    format!("Converted Face #{fi} → {} boundary edge(s)", edges.len()),
-                    false,
-                );
+                self.set_toast(format!("Picked {} edges of the face", edges.len()), false);
                 return;
             }
             if self.selected_ids.len() == 1
@@ -308,7 +303,7 @@ impl StudioApp {
                     edge_indices: edges.clone(),
                 });
                 self.set_select_mode(SelectMode::Edge);
-                self.set_toast(format!("Converted Object → {} edges", edges.len()), false);
+                self.set_toast(format!("Picked {} edges", edges.len()), false);
                 return;
             }
         } else if target == SelectMode::Body {

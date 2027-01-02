@@ -377,6 +377,16 @@ impl StudioApp {
     /// Draws the handle with the value that is being changed.
     pub fn paint_live_command(&self, painter: &egui::Painter, rect: Rect, theme: &StudioTheme) {
         let Some(spec) = self.live_spec() else { return };
+        for (at, text) in self.pick_labels() {
+            let Some((at, _)) = project_to_screen(at, &self.last_vp, rect) else {
+                continue;
+            };
+            let font = FontId::proportional(font::TEXT);
+            let galley = painter.layout_no_wrap(text, font, Color32::BLACK);
+            let chip = Rect::from_center_size(at, galley.size() + Vec2::new(12.0, 4.0));
+            painter.rect_filled(chip, 9.0, GOLD);
+            painter.galley(chip.center() - galley.size() * 0.5, galley, Color32::BLACK);
+        }
         let armed = self.live.armed.as_ref().and_then(|a| spec.get(a.id));
         let typing = self.live.typing.as_ref();
         let in_use = typing.and_then(|t| spec.get(t.id)).or(armed);

@@ -18,7 +18,7 @@ pub struct FailFlash {
 }
 
 /// A message with the names of objects in place of their numbers, such as `#4`.
-fn with_names(message: &str, docs: [&StudioDoc; 2]) -> String {
+pub(crate) fn with_names(message: &str, docs: &[&StudioDoc]) -> String {
     let message = message.replace(" -> ", " → ");
     let mut parts = message.split('#');
     let mut out = parts.next().unwrap_or_default().to_owned();
@@ -34,8 +34,9 @@ fn with_names(message: &str, docs: [&StudioDoc; 2]) -> String {
             Some(name) if name.contains('#') && out.ends_with(name.split('#').next().unwrap()) => {
                 out += &format!("#{number}");
             }
-            Some(name) => out += &format!("“{name}”"),
-            None => out += &format!("#{number}"),
+            // "Loft “Loft”" says it twice, and a number without an object says nothing.
+            Some(name) if !out.trim_end().ends_with(name.as_str()) => out += &format!("“{name}”"),
+            _ => out.truncate(out.trim_end().len()),
         }
         out += rest;
     }
@@ -118,7 +119,7 @@ impl StudioApp {
                     self.cached_uploads.as_deref().map_or(&[], |u| u),
                 ));
                 self.fail_flash = None;
-                self.set_toast(with_names(&msg, [&self.doc, &old]), false);
+                self.set_toast(with_names(&msg, &[&self.doc, &old]), false);
                 self.reconcile_selection();
                 if reframe {
                     self.cam.frame_scene(&self.doc, &self.selected_ids);
@@ -126,7 +127,7 @@ impl StudioApp {
                 true
             }
             Ok(Err(e)) => {
-                self.set_toast(with_names(&e, [&self.doc, &self.doc]), true);
+                self.set_toast(with_names(&e, &[&self.doc]), true);
                 self.trigger_fail_flash_from_selection();
                 false
             }
@@ -228,5 +229,7 @@ mod tests {
         assert!(app.toast.starts_with("Moved “Roof” by"), "{}", app.toast);
         app.exec_cmd(&format!(r#"{{"op":"delete","ids":[{id}]}}"#), false);
         assert_eq!(app.toast, "Deleted “Roof”");
+        let said = with_names("Loft #77 through 3 curves", &[&app.doc]);
+        assert_eq!(said, "Loft through 3 curves");
     }
 }

@@ -470,21 +470,21 @@ impl StudioApp {
             T::Loft => (
                 "loft",
                 "Loft",
-                "Select two or more curves in order. Without them it shows an example.",
+                "Click two or more curves in order. Without them it shows an example.",
                 "Create Loft",
                 vec![p("solid", "Close ends", Key::E, Toggle).help("Closed curves only")],
             ),
             T::Sweep => (
                 "sweep",
                 "Sweep",
-                "Select a profile and its path, or two rails and then the profile. Without them it shows an example.",
+                "Click the path and then the profile, or two rails and then the profile. Without them it shows an example.",
                 "Create Sweep",
                 vec![],
             ),
             T::Square => (
                 "square",
                 "Four-Sided Patch",
-                "Select the four curves around it. Without them it shows an example.",
+                "Click the four curves around it. Without them it shows an example.",
                 "Create Patch",
                 vec![
                     p("energy", "Least bending", Key::E, Toggle)
@@ -507,7 +507,7 @@ impl StudioApp {
                 (
                     "revolve",
                     "Revolve",
-                    "Select a curve. It turns around the axis.",
+                    "Click a curve. It turns around the axis.",
                     "Revolve",
                     params,
                 )
@@ -515,7 +515,7 @@ impl StudioApp {
             T::Network => (
                 "network",
                 "Curve Network",
-                "Select curves that run in two directions and cross each other, in any order.",
+                "Click curves that run in two directions and cross each other, in any order.",
                 "Create Surface",
                 vec![],
             ),
@@ -1042,19 +1042,36 @@ impl StudioApp {
         };
         let text = match tool {
             CreateTool::TrimSurface if !note.is_empty() => note,
-            _ if tool.uses_curves() => many(ids.len(), "curve"),
-            _ if tool.changes_curves() => many(ids.len(), "curve"),
-            _ if tool.needs_body() && ids.is_empty() => "Select an object first".into(),
-            CreateTool::Mirror | CreateTool::Array => {
-                many(ids.len(), "body").replace("bodys", "bodies")
+            _ if tool.uses_curves() => {
+                let of = many(ids.len(), "curve");
+                match (tool, ids.len()) {
+                    (_, 0) => "Nothing picked yet".into(),
+                    (CreateTool::Loft, 1) => of + ", click the next one",
+                    (CreateTool::Sweep, 1) => "Path picked, click the profile".into(),
+                    (CreateTool::Sweep, 2) => "Path and profile".into(),
+                    (CreateTool::Sweep, 3) => "Two rails and the profile".into(),
+                    (CreateTool::Square, n) if n != 4 => of + ", four needed",
+                    _ => of,
+                }
             }
+            CreateTool::Network if (1..4).contains(&ids.len()) => {
+                many(ids.len(), "curve") + ", at least two each way"
+            }
+            _ if tool.changes_curves() => many(ids.len(), "curve"),
+            _ if tool.needs_body() && ids.is_empty() => "Nothing picked yet".into(),
+            CreateTool::Mirror | CreateTool::Array => many(ids.len(), "object"),
             _ if tool == CreateTool::Thicken || tool.changes_surface() => {
                 let body = self.doc.bodies.iter().find(|b| b.id == ids[0]);
                 format!("On {}", body.map_or("", |b| b.name.as_str()))
             }
             _ => return None,
         };
-        Some((text, can && !ids.is_empty()))
+        let enough = match tool {
+            CreateTool::Loft | CreateTool::Sweep => ids.len() >= 2,
+            CreateTool::Square | CreateTool::Network => ids.len() >= 4,
+            _ => !ids.is_empty(),
+        };
+        Some((text, can && enough))
     }
 }
 

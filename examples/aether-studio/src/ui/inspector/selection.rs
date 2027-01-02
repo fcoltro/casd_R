@@ -56,7 +56,7 @@ impl StudioApp {
                 if curve_ids.len() >= 3 {
                     "2-Rail Sweep (Shift+P)"
                 } else {
-                    "Lead the first curve along the second (Shift+P)"
+                    "Lead the second curve along the first (Shift+P)"
                 },
             )
             .clicked()

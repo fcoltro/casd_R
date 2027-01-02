@@ -43,7 +43,6 @@ impl CreateTool {
             || matches!(
                 self,
                 Self::SurfaceFillet
-                    | Self::FreeformBlend
                     | Self::CornerBlend
                     | Self::Loft
                     | Self::Sweep
@@ -54,7 +53,26 @@ impl CreateTool {
 
     /// Whether the tool works on edges that are clicked one after the other.
     pub(crate) fn picks_edges(self) -> bool {
-        matches!(self, Self::EnergyPatch | Self::Match)
+        matches!(self, Self::EnergyPatch | Self::Match | Self::FreeformBlend)
+    }
+
+    /// Whether the tool takes nothing but curves.
+    pub(crate) fn picks_curves_only(self) -> bool {
+        matches!(
+            self,
+            Self::Loft
+                | Self::Sweep
+                | Self::Square
+                | Self::Network
+                | Self::Revolve
+                | Self::ExtendCurve
+                | Self::RoundCurves
+        )
+    }
+
+    /// Whether the tool works on one object, so that a click on another one changes over to it.
+    pub(crate) fn picks_one(self) -> bool {
+        self.changes_surface() || matches!(self, Self::Revolve | Self::ExtendCurve | Self::Thicken)
     }
 
     /// Whether the tool works on selected bodies, so that selecting one must not close it.

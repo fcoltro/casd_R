@@ -137,6 +137,7 @@ pub fn sample_scene() -> Vec<(String, BodyKind)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surfaces::energy::EdgePick;
     use kernel_diag::EvalFace;
     use kernel_geom::ParametricSurface;
     use kernel_geom::{EdgeSide, TrimmedNurbsSurface};
@@ -362,6 +363,42 @@ mod tests {
         assert!(msg.contains("U0") && msg.contains("curve G0"), "{msg}");
         let msg = command(&mut doc, "freeform_blend", &[a, b], r#","edge_a":"v1""#).unwrap();
         assert!(msg.contains("V1"), "{msg}");
+    }
+
+    #[test]
+    fn freeform_blend_goes_all_around_between_two_tubes() {
+        let mut doc = empty();
+        for (z, r) in [(0.0, 1.0), (5.0, 0.6)] {
+            let json =
+                format!(r#"{{"op":"create_curve","kind":"circle","r":{r},"x":0,"y":0,"z":{z}}}"#);
+            doc.execute_command(&json).unwrap();
+            let id = doc.bodies.last().unwrap().id;
+            let json = format!(r#"{{"op":"extrude_curve","id":{id},"depth":2,"cap":false}}"#);
+            doc.execute_command(&json).unwrap();
+        }
+        let tubes: Vec<_> = (doc.bodies.iter())
+            .filter(|b| !b.kind.faces().is_empty())
+            .collect();
+        let pick = |k: usize, top: bool| {
+            let c = &tubes[k].cache;
+            let edges = c.edges_meta.iter().filter(|e| e.start().z == e.end().z);
+            let sign = if top { 1.0 } else { -1.0 };
+            let e = edges.max_by(|a, b| (sign * a.start().z).total_cmp(&(sign * b.start().z)));
+            EdgePick {
+                body: tubes[k].id,
+                face: 0,
+                at: e.unwrap().at,
+                level: 2,
+            }
+        };
+        let picks = [pick(0, true), pick(1, false)];
+        let ids = picks.map(|p| p.body);
+        let more = format!(r#","edges":{}"#, EdgePick::write(&picks));
+        let msg = command(&mut doc, "freeform_blend", &ids, &more).unwrap();
+        assert!(!msg.contains("WARNING"), "{msg}");
+        let c = &doc.bodies.last().unwrap().cache;
+        assert!((c.aabb_min.z - 2.0).abs() < 1e-3 && (c.aabb_max.z - 5.0).abs() < 1e-3);
+        assert!((c.aabb_max.x - 1.0).abs() < 0.05);
     }
 
     #[test]

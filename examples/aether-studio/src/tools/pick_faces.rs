@@ -9,7 +9,8 @@ use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
 use crate::document::state::SceneBody;
 use crate::objects::display::EdgeMeta;
-use crate::selection::pick::{pick_curve_body, pick_edge, pick_face_hit};
+use crate::selection::pick::{pick_curve_body, pick_edge, pick_face_hit, pick_surface};
+use crate::selection::state::SelectMode;
 use crate::surfaces::energy::EdgePick;
 
 /// Distance of `p` from the line between `a` and `b`.
@@ -119,6 +120,99 @@ impl StudioApp {
         })
     }
 
+    /// The edge that a click takes for the running tool.
+    fn edge_under(&self, rect: Rect, pos: Pos2) -> Option<(u64, usize)> {
+        pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos).or_else(|| {
+            let two = matches!(
+                self.create_tool,
+                Some(CreateTool::Match | CreateTool::FreeformBlend)
+            );
+            let more = two && self.params.surf.edges.len() < 2;
+            more.then(|| self.edge_beside(rect, pos)).flatten()
+        })
+    }
+
+    /// The object that a click takes for the running tool.
+    fn object_under(&self, tool: CreateTool, rect: Rect, pos: Pos2) -> Option<u64> {
+        pick_curve_body(&self.doc, &self.last_vp, rect, pos).or_else(|| {
+            let hit = pick_surface(&self.doc, &self.cam, rect, pos);
+            hit.map(|h| h.0).filter(|_| !tool.picks_curves_only())
+        })
+    }
+
+    /// A click on an object takes it for the running tool, and a second one lets it go. A click
+    /// beside them changes nothing. `false` if no tool collects objects.
+    pub(crate) fn pick_object_for_tool(&mut self, rect: Rect, pos: Pos2) -> bool {
+        let Some(tool) = self.create_tool.filter(|t| t.picks_bodies()) else {
+            return false;
+        };
+        if self.select_mode != SelectMode::Body
+            || self.changed_feature().is_some()
+            || tool == CreateTool::TrimSurface
+        {
+            return false;
+        }
+        // These take their surfaces and edges themselves, and get here only beside them.
+        let own = tool == CreateTool::SurfaceFillet
+            || matches!(tool, CreateTool::Match | CreateTool::FreeformBlend);
+        let Some(id) = (self.object_under(tool, rect, pos)).filter(|_| !own) else {
+            return true;
+        };
+        if tool.picks_one() {
+            self.select_body(id, false);
+        } else {
+            if tool == CreateTool::RoundCurves && !self.selected_ids.contains(&id) {
+                self.selected_ids.truncate(1);
+            }
+            self.select_body(id, true);
+        }
+        true
+    }
+
+    /// Lights up what a click takes for the running tool. `false` if that is a whole object.
+    pub(crate) fn hover_for_tool(&mut self, rect: Rect, pos: Pos2) -> bool {
+        if self.changed_feature().is_some() {
+            return false;
+        }
+        if self.create_tool == Some(CreateTool::SurfaceFillet) {
+            let hit = pick_face_hit(&self.doc, &self.cam, rect, pos);
+            self.hover_face = hit.and_then(|(_, id, f)| Some((id, usize::try_from(f).ok()?)));
+            return true;
+        }
+        if let Some(tool) = self.create_tool.filter(|t| t.picks_curves_only()) {
+            self.hover_body_id = self.object_under(tool, rect, pos);
+            return true;
+        }
+        if !self.picks_edges() && !self.is_at_edge() {
+            return false;
+        }
+        let curves = self.picks_edges() && self.create_tool != Some(CreateTool::Match);
+        let curve = pick_curve_body(&self.doc, &self.last_vp, rect, pos).filter(|_| curves);
+        if curve.is_some() {
+            self.hover_body_id = curve;
+        } else {
+            self.hover_edge = self.edge_under(rect, pos);
+        }
+        true
+    }
+
+    /// The edge next to the place on a surface that was clicked, unless it is taken already.
+    fn edge_beside(&self, rect: Rect, pos: Pos2) -> Option<(u64, usize)> {
+        let (p, id, face) = pick_face_hit(&self.doc, &self.cam, rect, pos)?;
+        let body = self.doc.body(id)?;
+        let far = |e: &EdgeMeta| {
+            (e.points.windows(2))
+                .map(|w| distance(p, [w[0], w[1]]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let edge = (body.cache.edges_meta.iter())
+            .filter(|e| usize::try_from(face) == Ok(e.face_index))
+            .min_by(|a, b| far(a).total_cmp(&far(b)))?;
+        let pick = self.edge_to_patch(id, edge.edge_index)?;
+        let taken = |e: &EdgePick| (e.body, e.face, e.at) == (pick.body, pick.face, pick.at);
+        (!self.params.surf.edges.iter().any(taken)).then_some((id, edge.edge_index))
+    }
+
     fn picks_edges(&self) -> bool {
         self.create_tool.is_some_and(CreateTool::picks_edges)
     }
@@ -144,8 +238,9 @@ impl StudioApp {
                 .sum::<f64>()
         };
         // Only a whole side can move.
+        let moves = self.create_tool == Some(CreateTool::Match);
         let pairs = of(a)
-            .filter(|x| x.side.is_some())
+            .filter(|x| !moves || x.side.is_some())
             .flat_map(|x| of(b).map(move |y| (gap(x, y), x.edge_index, y.edge_index)));
         pairs
             .min_by(|p, q| p.0.total_cmp(&q.0))
@@ -155,7 +250,8 @@ impl StudioApp {
 
     /// The edges picked already when the tool opens.
     pub(crate) fn edges_to_start_with(&self, tool: CreateTool) -> Vec<EdgePick> {
-        if tool == CreateTool::Match && self.picked_edges.is_none() {
+        let two = matches!(tool, CreateTool::Match | CreateTool::FreeformBlend);
+        if two && self.picked_edges.is_none() {
             return self.nearest_edges();
         }
         let picked = self.picked_edges.iter();
@@ -189,6 +285,7 @@ impl StudioApp {
     /// where there is neither, or only a surface to select as a whole.
     pub(crate) fn pick_edge_to_patch(&mut self, rect: Rect, pos: Pos2) -> bool {
         let matches = self.create_tool == Some(CreateTool::Match);
+        let blends = self.create_tool == Some(CreateTool::FreeformBlend);
         if !self.picks_edges() || self.changed_feature().is_some() {
             return false;
         }
@@ -198,34 +295,98 @@ impl StudioApp {
                 Some(k) => {
                     self.selected_ids.remove(k);
                 }
+                None if blends => {
+                    // It takes the place of the second side.
+                    let edges = &mut self.params.surf.edges;
+                    edges.truncate(1);
+                    let curves = self.selected_curve_ids();
+                    let keep = curves.into_iter().take(1 - self.params.surf.edges.len());
+                    self.selected_ids = keep.chain([id]).collect();
+                    self.params.surf.flip_back();
+                    self.select_picked_edges();
+                }
                 None => self.selected_ids.push(id),
             }
             return true;
         }
-        let Some(edge) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos)
-            .and_then(|(body, index)| self.edge_to_patch(body, index))
-        else {
+        let edge = self.edge_under(rect, pos);
+        let edge = edge.and_then(|(body, index)| self.edge_to_patch(body, index));
+        let Some(edge) = edge else {
             // A click beside the edges does not lose them.
-            return (matches || !self.params.surf.edges.is_empty())
+            return (matches || blends || !self.params.surf.edges.is_empty())
                 && pick_face_hit(&self.doc, &self.cam, rect, pos).is_some();
         };
+        let mut drops_curves = false;
         let surf = &mut self.params.surf;
         let same = |e: &EdgePick| EdgePick { level: 0, ..*e } == EdgePick { level: 0, ..edge };
         if let Some(k) = surf.edges.iter().position(same) {
             surf.edges.remove(k);
         } else {
             // A third edge to match takes the place of the one that the first goes to.
-            if matches {
+            if matches || blends {
                 surf.edges.truncate(1);
+            }
+            if blends {
+                surf.flip_back();
+                if !surf.edges.is_empty() {
+                    drops_curves = true;
+                }
             }
             surf.edges.push(edge);
         }
         surf.edge_side = 0;
         if surf.edges.is_empty() {
             self.selected_ids = self.selected_curve_ids();
+        } else if drops_curves {
+            self.selected_ids.clear();
         }
         self.select_picked_edges();
         true
+    }
+
+    /// What each pick of the running tool is for, and where in the view to say so.
+    pub(crate) fn pick_labels(&self) -> Vec<(DVec3, String)> {
+        let Some(tool) = self.create_tool else {
+            return Vec::new();
+        };
+        let count = self.params.surf.edges.len();
+        if self.picks_edges() && count > 0 {
+            let name = |k: usize| match (tool, k) {
+                (CreateTool::Match, 0) => "Moves".into(),
+                (CreateTool::Match, _) => "Stays".into(),
+                (CreateTool::FreeformBlend, 0) => "First".into(),
+                (CreateTool::FreeformBlend, _) => "Second".into(),
+                _ => (k + 1).to_string(),
+            };
+            let place = |p: &EdgePick| {
+                let edges = self.doc.body(p.body)?.cache.edges_meta.iter();
+                let far = |e: &EdgeMeta| (e.at - p.at).length();
+                let edge = (edges.filter(|e| e.face_index == p.face))
+                    .min_by(|a, b| far(a).total_cmp(&far(b)))?;
+                edge.points.get(edge.points.len() / 2).copied()
+            };
+            return (self.params.surf.edges.iter().enumerate())
+                .filter_map(|(k, p)| Some((place(p)?, name(k))))
+                .collect();
+        }
+        if !matches!(tool, CreateTool::Loft | CreateTool::Sweep) {
+            return Vec::new();
+        }
+        let ids = self.create_ids(tool);
+        let name = |k: usize| match (tool, ids.len(), k) {
+            (CreateTool::Sweep, 3.., 0 | 1) => format!("Rail {}", k + 1),
+            (CreateTool::Sweep, 3.., 2) => "Profile".into(),
+            (CreateTool::Sweep, 3.., _) => "Not used".into(),
+            (CreateTool::Sweep, _, 0) => "Path".into(),
+            (CreateTool::Sweep, _, _) => "Profile".into(),
+            _ => (k + 1).to_string(),
+        };
+        (ids.iter().enumerate())
+            .filter_map(|(k, id)| {
+                let lines = &self.doc.body(*id)?.cache.edge_lines;
+                Some((lines.get(lines.len() / 2)?[0], name(k)))
+            })
+            .collect()
     }
 
     /// The edges of this object that the patch goes to, and whether the dialog sets that one.
@@ -233,7 +394,10 @@ impl StudioApp {
         if !self.picks_edges() {
             return Vec::new();
         }
-        let matches = self.create_tool == Some(CreateTool::Match);
+        let two = matches!(
+            self.create_tool,
+            Some(CreateTool::Match | CreateTool::FreeformBlend)
+        );
         let surf = &self.params.surf;
         (surf.edges.iter().enumerate())
             .filter(|(_, p)| p.body == body.id)
@@ -243,7 +407,7 @@ impl StudioApp {
                     let far = |e: &EdgeMeta| (e.at - p.at).length();
                     far(a).total_cmp(&far(b))
                 })?;
-                Some((edge, k + 1 == if matches { 1 } else { surf.edge_side }))
+                Some((edge, k + 1 == if two { 1 } else { surf.edge_side }))
             })
             .collect()
     }
@@ -518,6 +682,120 @@ mod tests {
             assert_eq!(app.params.surf.edges.len(), (n + 1).min(2));
         }
         assert_eq!(app.params.surf.edges[0].body, panels[0]);
+    }
+
+    #[test]
+    fn a_blend_goes_between_the_clicked_edges() {
+        let mut app = StudioApp::new_headless();
+        app.doc.load_preset("surface_tools").unwrap();
+        let id = |app: &StudioApp, name: &str| {
+            let b = app.doc.bodies.iter().find(|b| b.name == name);
+            b.unwrap().id
+        };
+        let [a, b, c] = ["Panel A", "Panel B", "Curve on Panel A"].map(|n| id(&app, n));
+        app.doc.bodies.retain(|x| [a, b, c].contains(&x.id));
+        app.sync_doc_changed();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        app.cam.frame_scene(&app.doc, &[]);
+        app.build_viewport_frame(rect);
+        let click = |app: &mut StudioApp, p: DVec3| {
+            let at = project_to_screen(p, &app.last_vp, rect).unwrap().0;
+            assert!(app.pick_edge_to_patch(rect, at));
+        };
+        // Not in the middle, where the curve ends.
+        let place = |app: &StudioApp, id: u64, k: usize| {
+            let e = &app.doc.body(id).unwrap().cache.edges_meta[k];
+            e.points[e.points.len() / 4]
+        };
+
+        // What a click takes lights up before.
+        app.open_tool(CreateTool::FreeformBlend);
+        let p = place(&app, b, 1);
+        let at = project_to_screen(p, &app.last_vp, rect).unwrap().0;
+        assert!(app.hover_for_tool(rect, at));
+        assert_eq!(app.hover_edge, Some((b, 1)));
+        app.open_tool(CreateTool::SurfaceFillet);
+        app.hover_edge = None;
+        assert!(app.hover_for_tool(rect, at) && app.hover_edge.is_none());
+
+        // Two selected surfaces start with the edges that face each other.
+        app.selected_ids = vec![a, b];
+        app.open_tool(CreateTool::FreeformBlend);
+        assert_eq!(app.params.surf.edges.len(), 2);
+
+        // One after the other. The third takes the place of the second.
+        app.selected_ids.clear();
+        app.open_tool(CreateTool::FreeformBlend);
+        for (k, (body, edge)) in [(a, 0), (b, 1), (b, 0)].into_iter().enumerate() {
+            let p = place(&app, body, edge);
+            click(&mut app, p);
+            assert_eq!(app.params.surf.edges.len(), (k + 1).min(2));
+            assert_eq!(app.selection_text().1, k > 0);
+        }
+        // A curve does so as well, and an edge takes its place again.
+        let on_curve = app.doc.body(c).unwrap().cache.edge_lines[3][0];
+        click(&mut app, on_curve);
+        assert_eq!(app.params.surf.edges.len(), 1);
+        assert!(app.selected_ids.contains(&c) && app.selection_text().1);
+        let p = place(&app, b, 1);
+        click(&mut app, p);
+        assert_eq!(app.params.surf.edges.len(), 2);
+        assert!(!app.selected_ids.contains(&c));
+
+        // A click on a surface means its nearest edge.
+        let edges = app.params.surf.edges.clone();
+        click(&mut app, p);
+        let inside = (p * 9.0 + place(&app, b, 0)) / 10.0;
+        click(&mut app, inside);
+        assert_eq!(app.params.surf.edges, edges);
+
+        let ends = [place(&app, a, 0), p];
+        app.confirm_live_command();
+        assert!(!app.toast_err, "{}", app.toast);
+        let made = &app.doc.bodies.last().unwrap().cache;
+        for end in ends {
+            let far = made.edge_lines.iter().map(|&s| distance(end, s));
+            assert!(far.fold(f64::INFINITY, f64::min) < 1e-2);
+        }
+        let step = app.doc.features.last().unwrap().id;
+        app.reopen_feature(step);
+        assert_eq!(app.params.surf.edges, edges);
+    }
+
+    #[test]
+    fn clicks_collect_curves_and_a_miss_loses_none() {
+        let mut app = StudioApp::new_headless();
+        app.doc.load_preset("surface_tools").unwrap();
+        app.doc.bodies.retain(|b| b.name.starts_with("Frame"));
+        app.sync_doc_changed();
+        let ids: Vec<u64> = app.doc.bodies.iter().map(|b| b.id).collect();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        app.cam.frame_scene(&app.doc, &[]);
+        app.build_viewport_frame(rect);
+        let at = |app: &StudioApp, k: usize| {
+            let lines = &app.doc.bodies[k].cache.edge_lines;
+            let p = lines[lines.len() / 2][0];
+            project_to_screen(p, &app.last_vp, rect).unwrap().0
+        };
+        app.open_tool(CreateTool::Sweep);
+        let names = |app: &StudioApp| -> Vec<String> {
+            app.pick_labels().into_iter().map(|l| l.1).collect()
+        };
+        for k in [2, 0] {
+            app.handle_viewport_click(rect, at(&app, k), false);
+        }
+        assert_eq!(app.selected_ids, [ids[2], ids[0]]);
+        assert_eq!(names(&app), ["Path", "Profile"]);
+        app.handle_viewport_click(rect, Pos2::new(3.0, 3.0), false);
+        assert_eq!(app.selected_ids.len(), 2);
+        app.handle_viewport_click(rect, at(&app, 1), false);
+        assert_eq!(names(&app), ["Rail 1", "Rail 2", "Profile"]);
+        app.handle_viewport_click(rect, at(&app, 2), false);
+        assert_eq!(app.selected_ids, [ids[0], ids[1]]);
+        // One that works on a single curve goes over to the next.
+        app.open_tool(CreateTool::ExtendCurve);
+        app.handle_viewport_click(rect, at(&app, 3), false);
+        assert_eq!(app.selected_ids, [ids[3]]);
     }
 
     #[test]

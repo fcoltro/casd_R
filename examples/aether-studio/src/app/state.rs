@@ -142,6 +142,9 @@ pub struct StudioApp {
     pub insp_collapsed: bool,
     pub ol_height: Option<f32>,
     pub ol_width: Option<f32>,
+    /// The last selected object, and whether its row is still to come into sight.
+    pub ol_shown: Option<u64>,
+    pub ol_scroll_to: Option<u64>,
     /// Right edge of the browser, as last drawn.
     pub ol_right: f32,
     pub insp_height: Option<f32>,
@@ -276,6 +279,8 @@ impl StudioApp {
             insp_collapsed: false,
             ol_height: None,
             ol_width: None,
+            ol_shown: None,
+            ol_scroll_to: None,
             ol_right: 300.0,
             insp_height: None,
             insp_width: None,

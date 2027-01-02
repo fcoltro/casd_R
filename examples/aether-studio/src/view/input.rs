@@ -587,6 +587,9 @@ impl StudioApp {
         self.hover_body_id = None;
         self.hover_face = None;
         self.hover_edge = None;
+        if self.hover_for_tool(rect, pos) {
+            return;
+        }
         match self.select_mode {
             SelectMode::Edge => {
                 if let Some((bid, eidx)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos)
@@ -760,6 +763,9 @@ impl StudioApp {
     }
 
     pub(crate) fn handle_viewport_click(&mut self, rect: Rect, pos: Pos2, shift: bool) {
+        if self.pick_object_for_tool(rect, pos) {
+            return;
+        }
         if self.select_mode == SelectMode::Cv || self.inner_cv_at(rect, pos).is_some() {
             if let Some((bid, idx, pt)) = self
                 .inner_cv_at(rect, pos)

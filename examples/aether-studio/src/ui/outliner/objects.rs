@@ -365,6 +365,11 @@ impl StudioApp {
                     let mut reset_filters = false;
                     let shift = ui.input(|i| i.modifiers.shift || i.modifiers.command);
 
+                    // What was selected last, in the view or by a tool, comes into sight.
+                    let last = self.selected_ids.last().copied();
+                    self.ol_scroll_to = last.filter(|_| last != self.ol_shown);
+                    self.ol_shown = last;
+
                     let used_h = (ui.cursor().top() - content_top).max(0.0);
                     let scroll_h = (ol_h - used_h - 18.0).max(100.0);
                     ui.allocate_ui(Vec2::new(ol_w, scroll_h), |ui| {
@@ -576,8 +581,12 @@ impl StudioApp {
     ) {
         // Rows that are scrolled away only take their place.
         let usual = egui::Id::unique("aether_ol_row_height");
+        let scroll = self.ol_scroll_to == Some(bid);
         if let Some(h) = ui.data(|d| d.get_temp::<f32>(usual)) {
             let row = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(8.0, h));
+            if scroll {
+                ui.scroll_to_rect(row, None);
+            }
             if !ui.is_rect_visible(row) && self.renaming_body_id != Some(bid) {
                 ui.allocate_space(Vec2::new(ui.available_width(), h));
                 return;
@@ -606,7 +615,6 @@ impl StudioApp {
         let row_stroke = match s_idx {
             Some(0) => Stroke::new(1.0, theme.accent),
             Some(_) => Stroke::new(1.0, ORANGE),
-            None if is_hovered_3d => Stroke::new(1.0, TEAL),
             None => Stroke::new(1.0, Color32::TRANSPARENT),
         };
 

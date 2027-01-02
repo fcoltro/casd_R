@@ -350,7 +350,7 @@ impl StudioApp {
                     }
                 });
                 button_row(ui, 2, |c| {
-                    if soft_button(&mut c[0], "Thicken Sheet").clicked() {
+                    if soft_button(&mut c[0], "Thicken…").clicked() {
                         self.open_tool(CreateTool::Thicken);
                     }
                     if soft_button(
@@ -374,12 +374,12 @@ impl StudioApp {
                     self.run_action("class_a_analyze");
                 }
             }
-            BodyKind::Surfaces { .. } => {
+            BodyKind::Surfaces { faces } => {
                 button_row(ui, 2, |c| {
                     if main_button(&mut c[0], "Points (1)").clicked() {
                         self.set_select_mode(SelectMode::Cv);
                     }
-                    if soft_button(&mut c[1], "Thicken Sheet").clicked() {
+                    if soft_button(&mut c[1], "Thicken…").clicked() {
                         self.open_tool(CreateTool::Thicken);
                     }
                 });
@@ -392,22 +392,33 @@ impl StudioApp {
                     }
                 });
                 button_row(ui, 2, |c| {
-                    if soft_button(&mut c[0], "Make Class-A").clicked() {
+                    if soft_button(&mut c[0], "Single Span")
+                        .on_hover_text("One polynomial piece with few control points, the base of Class A work")
+                        .clicked() {
                         self.run_action("class_a_promote");
                     }
                     if soft_button(&mut c[1], "Continuity").clicked() {
                         self.run_action("class_a_analyze");
                     }
                 });
-                button_row(ui, 3, |c| {
-                    if c[0].button("Unjoin").clicked() {
-                        self.run_action("unjoin");
-                    }
-                    if toggle_button(&mut c[1], theme, "Combs", self.show_combs).clicked() {
+                if faces.len() > 1
+                    && soft_button(ui, "Take Apart")
+                        .on_hover_text("Each surface becomes an object of its own")
+                        .clicked()
+                {
+                    self.run_action("unjoin");
+                }
+                button_row(ui, 2, |c| {
+                    if toggle_button(&mut c[0], theme, "Combs", self.show_combs).clicked() {
                         self.show_combs = !self.show_combs;
                     }
-                    if toggle_button(&mut c[2], theme, "Iso-Grid", self.eng.class_a.show_iso_grid)
-                        .clicked()
+                    if toggle_button(
+                        &mut c[1],
+                        theme,
+                        "U/V Lines",
+                        self.eng.class_a.show_iso_grid,
+                    )
+                    .clicked()
                     {
                         self.run_action("toggle_iso_grid");
                     }

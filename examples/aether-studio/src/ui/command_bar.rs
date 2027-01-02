@@ -294,7 +294,7 @@ impl StudioApp {
                             if sel_curves.len() >= 2 {
                                 badge(ui, &format!("{} curves", sel_curves.len()), TEAL);
                                 if ctx_btn(ui, StudioIcon::Loft, "Loft", "L", "A surface through these curves (L)") { act = Some("loft"); }
-                                if ctx_btn(ui, StudioIcon::Sweep, "Sweep", "Shift+P", "Lead the first curve along the second (Shift+P)") { act = Some("sweep"); }
+                                if ctx_btn(ui, StudioIcon::Sweep, "Sweep", "Shift+P", "Lead the second curve along the first (Shift+P)") { act = Some("sweep"); }
                                 if ctx_btn(ui, StudioIcon::G2Fillet, "Bridge", "", "A smooth curve between the two (G2)") { act = Some("bridge_curves"); }
                                 if ctx_btn(ui, StudioIcon::Spline, "Join", "", "Make one curve of them") { act = Some("join_curves"); }
                                 if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Move selected curves (G)") { act = Some("move"); }
