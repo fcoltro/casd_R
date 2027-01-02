@@ -5,6 +5,9 @@
 //! history. Once it has run, the steps since the blend run again on the side, with the surfaces
 //! as they are going to be, and the linked objects are taken over from there. Trimming a surface
 //! is no change of its shape.
+//!
+//! A trimmed surface follows what cuts it in the same way. It can still be moved by itself, and
+//! takes the trim along: what cuts it counts as it was when it was last changed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,7 +16,8 @@ use kernel_math::DVec3;
 use crate::document::features::{FeatureRecipe, FeatureStatus, ParametricFeature};
 use crate::document::inside::bodies_in;
 use crate::document::json::{
-    json_bool, json_f64, json_find_val, json_str, json_u64, json_usize_array, target_ids_from_json,
+    json_bool, json_f64, json_find_val, json_str, json_u64, json_u64_array, json_usize_array,
+    target_ids_from_json,
 };
 use crate::document::nodes::is_fixed_shape;
 use crate::document::state::{SceneBody, StudioDoc};
@@ -25,11 +29,48 @@ use crate::surfaces::tools::OPS;
 #[derive(Debug, Clone)]
 struct Link {
     sources: Vec<u64>,
+    /// The ones among them whose changes it follows.
+    leads: Vec<u64>,
+    /// The surface that is trimmed, if the step is a trim. It is a source as well.
+    trims: Option<u64>,
     made: Vec<u64>,
     /// Curves that became part of the result.
     used: Vec<u64>,
     /// The first step it does not follow any more.
     end: usize,
+}
+
+impl Link {
+    /// What the step has made, if that cannot be changed by hand.
+    fn held(&self) -> &[u64] {
+        if self.trims.is_some() {
+            &[]
+        } else {
+            &self.made
+        }
+    }
+
+    /// The objects that change when it follows.
+    fn following(&self) -> Vec<u64> {
+        self.trims
+            .into_iter()
+            .chain(self.made.iter().copied())
+            .collect()
+    }
+}
+
+/// Whether steps of this kind can follow other objects.
+fn can_follow(op: &str) -> bool {
+    op == "trim_surface" || OPS.contains(&op)
+}
+
+/// The bodies that a step works on, and those that only cut there.
+fn named_in(json: &str) -> Vec<u64> {
+    let mut ids = bodies_in(json);
+    if json_str(json, "op", "") == "trim_surface" {
+        ids.extend(json_u64_array(json, "by"));
+    }
+    ids
 }
 
 /// The bodies as they were before a linked step, for running it again.
@@ -121,7 +162,7 @@ impl StudioDoc {
         let FeatureRecipe::Command(json) = &f.recipe else {
             return None;
         };
-        if f.suppressed || !OPS.contains(&f.op.as_str()) {
+        if f.suppressed || !can_follow(&f.op) {
             return None;
         }
         // One that was switched off keeps what it had followed until then.
@@ -132,13 +173,17 @@ impl StudioDoc {
             _ => self.features.iter().rposition(|f| f.id <= until)? + 1,
         };
         let used = f.effect.used.clone();
-        let mut sources = bodies_in(json);
+        let mut sources = named_in(json);
         sources.sort_unstable();
         sources.dedup();
         sources.retain(|id| !used.contains(id));
         if sources.is_empty() {
             return None;
         }
+        let trims = (f.op == "trim_surface").then(|| json_u64(json, "id", 0));
+        let leads: Vec<u64> = (sources.iter().copied())
+            .filter(|id| Some(*id) != trims)
+            .collect();
         let made = f.effect.made.clone();
         // It ends where its objects become a single one, or where the result is applied.
         let closes = |f: &ParametricFeature| {
@@ -146,7 +191,7 @@ impl StudioDoc {
                 return false;
             }
             if is_fixed_shape(f) {
-                return f.effect.ids.iter().any(|id| made.contains(id));
+                return (f.effect.ids.iter()).any(|id| made.contains(id) || trims == Some(*id));
             }
             matches!(f.op.as_str(), "join_bodies" | "join_curves")
                 && f.recipe.command().is_some_and(|json| {
@@ -163,6 +208,8 @@ impl StudioDoc {
         }
         Some(Link {
             sources,
+            leads,
+            trims,
             made,
             used,
             end,
@@ -181,7 +228,7 @@ impl StudioDoc {
     fn held_at(&self, at: usize) -> Vec<u64> {
         self.links_at(at)
             .into_iter()
-            .flat_map(|(_, l)| l.made)
+            .flat_map(|(_, l)| l.held().to_vec())
             .collect()
     }
 
@@ -193,7 +240,7 @@ impl StudioDoc {
     /// The name of the step that an object follows, if it does.
     pub fn follows(&self, body: u64) -> Option<&str> {
         let links = self.links_at(self.steps_in_use());
-        let (at, _) = links.iter().find(|(_, l)| l.made.contains(&body))?;
+        let (at, _) = links.iter().find(|(_, l)| l.held().contains(&body))?;
         Some(&self.features[*at].name)
     }
 
@@ -201,7 +248,7 @@ impl StudioDoc {
     pub fn leads(&self, bodies: &[u64]) -> bool {
         self.links_at(self.steps_in_use())
             .iter()
-            .any(|(_, l)| l.sources.iter().any(|id| bodies.contains(id)))
+            .any(|(_, l)| l.leads.iter().any(|id| bodies.contains(id)))
     }
 
     /// Refuses to change only objects that follow others.
@@ -228,6 +275,7 @@ impl StudioDoc {
         json: &str,
         formulas: &FormulaSheetState,
     ) -> Result<String, String> {
+        let json = &self.with_sides(json);
         let ids = reshaped(json);
         let held = if ids.is_empty() {
             Vec::new()
@@ -252,11 +300,12 @@ impl StudioDoc {
         let following: Vec<&str> = self
             .links_at(at)
             .iter()
-            .filter(|(_, l)| l.sources.iter().any(|id| ids.contains(id)))
-            .map(|(i, _)| &self.features[*i])
-            .filter(|f| !f.status.is_error())
-            .filter_map(|f| f.effect.made.first())
-            .filter_map(|id| self.bodies.iter().find(|b| b.id == *id))
+            .filter(|(i, l)| {
+                let moved = l.leads.iter().any(|id| ids.contains(id));
+                moved && !self.features[*i].status.is_error()
+            })
+            .filter_map(|(_, l)| l.following().first().copied())
+            .filter_map(|id| self.bodies.iter().find(|b| b.id == id))
             .map(|b| b.name.as_str())
             .collect();
         if !following.is_empty() {
@@ -305,7 +354,11 @@ impl StudioDoc {
         };
         let first = &self.features[at];
         let mut out = Vec::new();
-        for k in at + 1..until.min(link.end) {
+        let mut until = until.min(link.end);
+        if link.trims.is_some() {
+            until = self.last_lead(at, &link, until, formulas);
+        }
+        for k in at + 1..until {
             let f = &self.features[k];
             if f.suppressed {
                 continue;
@@ -341,6 +394,31 @@ impl StudioDoc {
             }
         }
         out
+    }
+
+    /// The end of the steps up to the last one before `until` that changes what cuts a surface. Later
+    /// on, the trim goes with the surface.
+    fn last_lead(
+        &self,
+        at: usize,
+        link: &Link,
+        until: usize,
+        formulas: &FormulaSheetState,
+    ) -> usize {
+        // What cuts can follow others itself.
+        let mut leads = link.leads.clone();
+        for (_, l) in self.links_at(at).iter().rev() {
+            if l.following().iter().any(|id| leads.contains(id)) {
+                leads.extend(&l.leads);
+            }
+        }
+        let moves = |k: &usize| {
+            let f = &self.features[*k];
+            !f.suppressed
+                && command_of(f, formulas)
+                    .is_some_and(|json| reshaped(&json).iter().any(|id| leads.contains(id)))
+        };
+        (at + 1..until).rev().find(moves).map_or(at + 1, |k| k + 1)
     }
 
     fn face_count(&self, id: u64) -> usize {
@@ -396,7 +474,24 @@ impl StudioDoc {
             only(self, json, *id)?;
         }
         let moved = of(self);
+        let known: BTreeSet<u64> = self.bodies.iter().map(|b| b.id).collect();
         self.replay_single_recipe(recipe)?;
+        // A piece that became an object of its own has not gone with the surface.
+        if let Some(whole) = self.link(at).and_then(|l| l.trims) {
+            let new: Vec<u64> = (self.bodies.iter().map(|b| b.id))
+                .filter(|id| !known.contains(id))
+                .collect();
+            for id in new {
+                for (_, json) in later.iter().rev().filter(|(of, _)| *of == whole) {
+                    let back = undone(json, id)
+                        .ok_or("A later change of this surface cannot be followed")?;
+                    only(self, &back, id)?;
+                }
+                let i = self.find_idx(id)?;
+                self.bodies[i].cache =
+                    crate::objects::display::build_display_cache(&self.bodies[i].kind);
+            }
+        }
         for (old, moved) in old.into_iter().zip(moved) {
             let id = old.id;
             let Ok(i) = self.find_idx(id) else { continue };
@@ -425,7 +520,7 @@ impl StudioDoc {
         }
         let held = self.held_at(at);
         let moved = |l: &Link| {
-            l.sources
+            l.leads
                 .iter()
                 .any(|id| ids.contains(id) && !held.contains(id))
         };
@@ -495,13 +590,10 @@ impl StudioDoc {
             for f in &mut self.features[i + 1..until] {
                 let moves = matches!(f.status, FeatureStatus::Ok)
                     && command_of(f, formulas)
-                        .is_some_and(|j| reshaped(&j).iter().any(|id| new.sources.contains(id)));
+                        .is_some_and(|j| reshaped(&j).iter().any(|id| new.leads.contains(id)));
                 if moves {
                     let changed = &mut f.effect.changed;
-                    let more: Vec<u64> = new
-                        .made
-                        .iter()
-                        .copied()
+                    let more: Vec<u64> = (new.following().into_iter())
                         .filter(|id| !changed.contains(id))
                         .collect();
                     changed.extend(more);
@@ -524,7 +616,7 @@ impl StudioDoc {
             }
             let e = &f.effect;
             let mut of: Vec<u64> = [&e.ids[..], &e.made, &e.changed, &e.removed, &e.used].concat();
-            of.extend(f.recipe.command().iter().flat_map(|json| bodies_in(json)));
+            of.extend(f.recipe.command().iter().flat_map(|json| named_in(json)));
             if links.iter().any(|(i, _)| *i == k) || of.iter().any(|id| need.contains(id)) {
                 need.extend(of);
                 steps.push(k);
@@ -548,7 +640,7 @@ fn command_of(f: &ParametricFeature, formulas: &FormulaSheetState) -> Option<Str
 /// A link that is switched off: `new` is the changed command of the step `old`. What followed
 /// until now stays where it is, so the command remembers the last step it has followed.
 pub(crate) fn keep_what_followed(new: &mut String, old: &ParametricFeature, last: u64) {
-    if !OPS.contains(&old.op.as_str())
+    if !can_follow(&old.op)
         || json_bool(new, "live", false)
         || json_find_val(new, "until").is_some()
     {
@@ -1007,5 +1099,260 @@ mod tests {
             run(&mut doc, json);
         }
         same_bodies(&doc, &expected(&changes, &[first, second]));
+    }
+
+    /// A flat sheet of 4 by 4 at z = 0 and a wall across it at x = 0.5, and the trim that takes the
+    /// small side away.
+    fn sheet_and_wall(keep: &str) -> (StudioDoc, [u64; 2], String) {
+        let mut doc = StudioDoc::new();
+        doc.load_preset("empty").unwrap();
+        let sheet = pulled(
+            &mut doc,
+            [-2.0, -2.0, 0.0],
+            [2.0, -2.0, 0.0],
+            [0.0, 4.0, 0.0],
+        );
+        let wall = pulled(
+            &mut doc,
+            [0.5, -4.0, -3.0],
+            [0.5, 4.0, -3.0],
+            [0.0, 0.0, 6.0],
+        );
+        let trim = format!(
+            r#"{{"op":"trim_surface","id":{sheet},"face":1,"by":[{wall}],"at":[1.5,0,0],"keep":"{keep}","live":true}}"#
+        );
+        (doc, [sheet, wall], trim)
+    }
+
+    /// A line pulled up into a sheet.
+    fn pulled(doc: &mut StudioDoc, a: [f64; 3], b: [f64; 3], up: [f64; 3]) -> u64 {
+        let line = [a, b].concat();
+        run(
+            doc,
+            &format!(r#"{{"op":"create_curve","kind":"polyline","points3":{line:?}}}"#),
+        );
+        let (line, depth) = (last(doc), up.iter().sum::<f64>());
+        let [x, y, z] = up;
+        run(
+            doc,
+            &format!(
+                r#"{{"op":"extrude_curve","id":{line},"depth":{depth},"dir_x":{x},"dir_y":{y},"dir_z":{z}}}"#
+            ),
+        );
+        last(doc)
+    }
+
+    fn reach(doc: &StudioDoc, id: u64) -> [f64; 2] {
+        let b = doc.bodies.iter().find(|b| b.id == id).unwrap();
+        [b.cache.aabb_min.x, b.cache.aabb_max.x]
+    }
+
+    fn near(a: [f64; 2], b: [f64; 2]) {
+        assert!(
+            (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3,
+            "{a:?} {b:?}"
+        );
+    }
+
+    #[test]
+    fn a_trim_follows_what_cuts_it() {
+        let (mut doc, [sheet, wall], trim) = sheet_and_wall("rest");
+        near(reach(&doc, sheet), [-2.0, 2.0]);
+        run(&mut doc, &trim);
+        near(reach(&doc, sheet), [-2.0, 0.5]);
+        assert!(doc.leads(&[wall]) && !doc.leads(&[sheet]) && doc.follows(sheet).is_none());
+        let message = run(&mut doc, &shift(&[wall], [1.0, 0.0, 0.0]));
+        assert!(message.contains("followed"), "{message}");
+        near(reach(&doc, sheet), [-2.0, 1.5]);
+        // Past the point that was clicked, the same side goes away.
+        run(&mut doc, &shift(&[wall], [-2.0, 0.0, 0.0]));
+        near(reach(&doc, sheet), [-2.0, -0.5]);
+        // The sheet moves by itself and takes its edge along.
+        run(&mut doc, &shift(&[sheet], [0.25, 0.0, 0.0]));
+        near(reach(&doc, sheet), [-1.75, -0.25]);
+        run(&mut doc, &shift(&[wall], [0.5, 0.0, 0.0]));
+        near(reach(&doc, sheet), [-1.75, 0.0]);
+        let now = reach(&doc, sheet);
+        doc.rebuild_features(&fx());
+        near(reach(&doc, sheet), now);
+        assert!(doc.features.iter().all(|f| !f.status.is_error()));
+        for _ in 0..4 {
+            doc.execute_command(r#"{"op":"undo"}"#).unwrap();
+        }
+        near(reach(&doc, sheet), [-2.0, 0.5]);
+    }
+
+    #[test]
+    fn a_trim_that_misses_comes_back_and_a_fixed_one_stays() {
+        let (mut doc, [sheet, wall], trim) = sheet_and_wall("rest");
+        run(&mut doc, &trim);
+        let message = run(&mut doc, &shift(&[wall], [9.0, 0.0, 0.0]));
+        assert!(message.contains("cannot follow"), "{message}");
+        near(reach(&doc, sheet), [-2.0, 2.0]);
+        run(&mut doc, &shift(&[wall], [-9.0, 0.0, 0.0]));
+        near(reach(&doc, sheet), [-2.0, 0.5]);
+        assert!(doc.features.iter().all(|f| !f.status.is_error()));
+
+        let (mut doc, [sheet, wall], trim) = sheet_and_wall("rest");
+        run(&mut doc, &trim.replace("true", "false"));
+        run(&mut doc, &shift(&[wall], [1.0, 0.0, 0.0]));
+        near(reach(&doc, sheet), [-2.0, 0.5]);
+        doc.rebuild_features(&fx());
+        near(reach(&doc, sheet), [-2.0, 0.5]);
+
+        let (mut doc, [sheet, wall], trim) = sheet_and_wall("rest");
+        run(&mut doc, &trim);
+        run(&mut doc, &shift(&[wall], [0.5, 0.0, 0.0]));
+        let step = doc
+            .nodes_of(sheet)
+            .last()
+            .map(|n| doc.features[n.index].id)
+            .unwrap();
+        doc.apply_node(step, sheet, &fx()).unwrap();
+        run(&mut doc, &shift(&[wall], [0.5, 0.0, 0.0]));
+        near(reach(&doc, sheet), [-2.0, 1.0]);
+    }
+
+    #[test]
+    fn a_trim_outlives_its_cutter_and_its_link() {
+        let (mut doc, [sheet, wall], trim) = sheet_and_wall("rest");
+        run(&mut doc, &trim);
+        run(&mut doc, &shift(&[wall], [0.5, 0.0, 0.0]));
+        run(&mut doc, &format!(r#"{{"op":"delete","id":{wall}}}"#));
+        near(reach(&doc, sheet), [-2.0, 1.0]);
+        run(&mut doc, &shift(&[sheet], [0.5, 0.0, 0.0]));
+        doc.rebuild_features(&fx());
+        assert!(doc.features.iter().all(|f| !f.status.is_error()));
+        near(reach(&doc, sheet), [-1.5, 1.5]);
+
+        // Switched off it stays, and on again it catches up.
+        let (mut doc, [sheet, wall], trim) = sheet_and_wall("rest");
+        run(&mut doc, &trim);
+        let step = doc.features.last().unwrap();
+        let (step, json) = (step.id, step.recipe.command().unwrap().to_owned());
+        run(&mut doc, &shift(&[wall], [0.5, 0.0, 0.0]));
+        doc.change_feature(step, &json.replace("true", "false"), &fx())
+            .unwrap();
+        near(reach(&doc, sheet), [-2.0, 1.0]);
+        run(&mut doc, &shift(&[wall], [-2.0, 0.0, 0.0]));
+        near(reach(&doc, sheet), [-2.0, 1.0]);
+        doc.change_feature(step, &json, &fx()).unwrap();
+        near(reach(&doc, sheet), [-2.0, -1.0]);
+    }
+
+    #[test]
+    fn both_pieces_follow() {
+        let (mut doc, [sheet, wall], trim) = sheet_and_wall("both");
+        run(&mut doc, &trim);
+        let piece = last(&doc);
+        near(reach(&doc, piece), [0.5, 2.0]);
+        // Each goes its own way first.
+        run(&mut doc, &shift(&[sheet], [-1.0, 0.0, 0.0]));
+        near(reach(&doc, piece), [0.5, 2.0]);
+        run(&mut doc, &shift(&[piece], [3.0, 0.0, 0.0]));
+        near(reach(&doc, piece), [3.5, 5.0]);
+        run(&mut doc, &shift(&[wall], [0.25, 0.0, 0.0]));
+        assert!(doc.features.iter().all(|f| !f.status.is_error()));
+        near(reach(&doc, sheet), [-3.0, 0.75]);
+        // It is the rest of the sheet, and has moved by 3 since.
+        near(reach(&doc, piece), [4.75, 5.0]);
+    }
+
+    #[test]
+    fn a_trim_by_a_curve_follows_it() {
+        let (mut doc, [sheet, _], _) = sheet_and_wall("rest");
+        run(
+            &mut doc,
+            r#"{"op":"create_curve","kind":"circle","r":0.5,"oz":0}"#,
+        );
+        let ring = last(&doc);
+        run(
+            &mut doc,
+            &format!(
+                r#"{{"op":"trim_surface","id":{sheet},"face":1,"by":[{ring}],"at":[0,0,0],"keep":"piece","live":true}}"#
+            ),
+        );
+        near(reach(&doc, sheet), [-0.5, 0.5]);
+        run(&mut doc, &shift(&[ring], [1.2, 0.0, 0.0]));
+        near(reach(&doc, sheet), [0.7, 1.7]);
+        run(
+            &mut doc,
+            &format!(r#"{{"op":"scale","ids":[{ring}],"sx":0.5,"sy":0.5,"sz":1}}"#),
+        );
+        near(reach(&doc, sheet), [0.95, 1.45]);
+    }
+
+    #[test]
+    fn a_trim_by_what_follows_others_follows_too() {
+        // The wall cuts a sheet, which cuts a second one that stands on it.
+        let (mut doc, [first, wall], trim) = sheet_and_wall("rest");
+        run(&mut doc, &trim);
+        let low = pulled(
+            &mut doc,
+            [-1.0, -1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [0.0, 0.0, 2.0],
+        );
+        let by_both = format!(
+            r#"{{"op":"trim_surface","id":{low},"face":1,"by":[{first}],"at":[-1,0,0.5],"live":true}}"#
+        );
+        run(&mut doc, &by_both);
+        let top = |doc: &StudioDoc| {
+            doc.bodies
+                .iter()
+                .find(|b| b.id == low)
+                .unwrap()
+                .cache
+                .aabb_max
+                .z
+        };
+        assert!(top(&doc).abs() < 1e-3);
+        run(&mut doc, &shift(&[low], [0.0, 0.0, 0.5]));
+        assert!((top(&doc) - 0.5).abs() < 1e-3);
+        // Moved up it is cut where it is now, as soon as something else changes.
+        run(&mut doc, &shift(&[wall], [-1.0, 0.0, 0.0]));
+        near(reach(&doc, first), [-2.0, -0.5]);
+        assert!(doc.features.iter().all(|f| !f.status.is_error()));
+        assert!(top(&doc).abs() < 1e-3, "{}", top(&doc));
+        // Shorter still, it does not reach it any more.
+        let message = run(&mut doc, &shift(&[wall], [-1.0, 0.0, 0.0]));
+        assert!(message.contains("cannot follow"), "{message}");
+        assert!((top(&doc) - 1.5).abs() < 1e-3, "{}", top(&doc));
+    }
+
+    #[test]
+    fn a_trim_by_a_live_blend_follows_its_surfaces() {
+        // A sheet stands across two walls and the fillet between them, and is cut by all three.
+        let cut = |moves: &[String], later: &[String]| {
+            let (mut doc, [a, b, _]) = walls();
+            for json in moves {
+                run(&mut doc, json);
+            }
+            let low = pulled(
+                &mut doc,
+                [-8.0, 0.0, -1.0],
+                [-3.0, 0.0, -1.0],
+                [0.0, 0.0, 1.8],
+            );
+            run(&mut doc, &fillet(a, b, ""));
+            let f = last(&doc);
+            run(
+                &mut doc,
+                &format!(
+                    r#"{{"op":"trim_surface","id":{low},"face":1,"by":[{a},{b},{f}],"at":[-3.1,0,0.79],"keep":"piece","live":true}}"#
+                ),
+            );
+            for json in later {
+                run(&mut doc, json);
+            }
+            (doc, low)
+        };
+        let (_, [a, b, _]) = walls();
+        let (before, low) = cut(&[], &[]);
+        let moves = [shift(&[b], [0.3, 0.0, 0.0]), shift(&[a], [0.0, 0.0, 0.1])];
+        let (after, _) = cut(&[], &moves);
+        assert!(after.features.iter().all(|f| !f.status.is_error()));
+        assert!((reach(&before, low)[0] - reach(&after, low)[0]).abs() > 0.2);
+        same_bodies(&after, &cut(&moves, &[]).0);
     }
 }

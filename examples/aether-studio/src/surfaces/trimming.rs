@@ -1,5 +1,7 @@
 //! What cuts a surface, and the pieces that it is cut into.
 
+use std::collections::BTreeSet;
+
 use kernel_geom::{
     DividedFace, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, TrimmedNurbsSurface,
     nearest_on_surface,
@@ -68,30 +70,84 @@ fn way_onto(curve: &NurbsCurve, surface: &NurbsSurface, along: &str) -> Option<D
     }
 }
 
-/// The curves along which an object cuts a surface, as points of its parameter plane.
-fn cuts(surface: &NurbsSurface, by: &BodyKind, along: &str) -> Result<Vec<Vec<DVec2>>, String> {
-    if let BodyKind::Curve3D { curve, .. } = by {
-        return cuts_by_curve(surface, curve, way_onto(curve, surface, along))
-            .map_err(|e| e.to_string());
-    }
-    Ok((by.faces().iter())
-        .flat_map(|f| cuts_by_face(surface, f))
-        .collect())
+/// A side of something that cuts: the object, its surface, and 1 for the left of the cut.
+type Side = [u64; 3];
+
+/// A surface cut by objects.
+#[derive(Debug)]
+pub(crate) struct Cut {
+    pub pieces: DividedFace,
+    /// The objects that have a part in it.
+    pub by: Vec<u64>,
+    /// For each piece the sides on which it lies.
+    sides: Vec<BTreeSet<Side>>,
 }
 
-/// Cuts a face by objects. Also tells which of them have a part in it.
+/// Cuts a face by objects.
 pub(crate) fn divide(
     face: &TrimmedNurbsSurface,
     by: &[(u64, BodyKind)],
     along: &str,
-) -> Result<(DividedFace, Vec<u64>), String> {
-    let (mut all, mut used) = (Vec::new(), Vec::new());
+) -> Result<Cut, String> {
+    let surface = &face.surface;
+    let mut cuts: Vec<([u64; 2], Vec<DVec2>)> = Vec::new();
     for (id, kind) in by {
-        let found = cuts(&face.surface, kind, along)?;
-        if !found.is_empty() {
-            used.push(*id);
-            all.extend(found);
+        if let BodyKind::Curve3D { curve, .. } = kind {
+            let found = cuts_by_curve(surface, curve, way_onto(curve, surface, along));
+            let found = found.map_err(|e| e.to_string())?;
+            cuts.extend(found.into_iter().map(|c| ([*id, 0], c)));
+        } else {
+            for (k, f) in (0..).zip(&kind.faces()) {
+                cuts.extend(cuts_by_face(surface, f).into_iter().map(|c| ([*id, k], c)));
+            }
         }
     }
-    Ok((face.divide(&all), used))
+    let lines: Vec<Vec<DVec2>> = cuts.iter().map(|c| c.1.clone()).collect();
+    let pieces = face.divide(&lines);
+    let mut sides = vec![BTreeSet::new(); pieces.len()];
+    for ([id, k], line) in cuts.iter().filter(|_| pieces.len() > 1) {
+        for w in line.windows(2).step_by(line.len() / 16 + 1) {
+            if let [Some(left), Some(right)] = pieces.beside(w[0], w[1])
+                && left != right
+            {
+                sides[left].insert([*id, *k, 1]);
+                sides[right].insert([*id, *k, 0]);
+            }
+        }
+    }
+    let mut used: Vec<u64> = cuts.iter().map(|c| c.0[0]).collect();
+    used.dedup();
+    Ok(Cut {
+        pieces,
+        by: used,
+        sides,
+    })
+}
+
+impl Cut {
+    /// The sides of a piece as numbers in a row.
+    pub(crate) fn sides_of(&self, piece: usize) -> Vec<u64> {
+        self.sides
+            .get(piece)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// The piece on the given sides of what cuts, wherever that is now. If several are, or without
+    /// any, the one nearest to `uv`.
+    pub(crate) fn piece_on(&self, sides: &[u64], uv: DVec2) -> Option<usize> {
+        let wanted: BTreeSet<Side> = sides.as_chunks::<3>().0.iter().copied().collect();
+        let wrong = |k: usize| {
+            if wanted.is_empty() {
+                0
+            } else {
+                self.sides[k].symmetric_difference(&wanted).count()
+            }
+        };
+        let off = self.pieces.distances(uv);
+        (0..off.len()).min_by(|a, b| wrong(*a).cmp(&wrong(*b)).then(off[*a].total_cmp(&off[*b])))
+    }
 }

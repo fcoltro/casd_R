@@ -205,6 +205,7 @@ impl ToolParams {
             (T::Symmetry, "reach") => Number(&mut self.sym_reach),
             (T::Symmetry, "copy") => Switch(&mut self.sym_copy),
             (T::TrimSurface, "keep") => Word(&mut self.trim_keep, KEEPS),
+            (T::TrimSurface, "live") => Switch(&mut self.trim_live),
             (T::TrimSurface, "along") => Word(&mut self.trim_along, WAYS),
             (T::ClassA, "crown_a") => Number(&mut self.ca_crown_a),
             (T::ClassA, "crown_b") => Number(&mut self.ca_crown_b),
@@ -645,6 +646,8 @@ impl StudioApp {
                         Choice(&["Auto", "Nearest", "X", "Y", "Z"]),
                     )
                     .help("How curves get onto the surface. Auto: flat ones straight, others to the nearest points"),
+                    p("live", "Live", Key::L, Toggle)
+                        .help("Follows what cuts it when that moves later. Off keeps it as it is"),
                 ],
             ),
             T::ExtendCurve => (
@@ -920,7 +923,8 @@ impl StudioApp {
                     add("id", piece.id.to_string());
                     add("face", piece.face.to_string());
                     add("by", Self::ids_json(&piece.by));
-                    add("at", format!("{:?}", [piece.at.x, piece.at.y, piece.at.z]));
+                    add("uv", format!("{:?}", piece.at));
+                    add("sides", Self::ids_json(&piece.sides));
                 }
                 _ if tool.changes_surface() => add("id", ids[0].to_string()),
                 _ if tool.needs_body() || tool.uses_curves() => add("ids", Self::ids_json(&ids)),

@@ -144,6 +144,7 @@ pub struct ToolParams {
     pub trim_piece: Option<crate::tools::trim_surface::TrimPiece>,
     pub trim_along: String,
     pub trim_keep: String,
+    pub trim_live: bool,
     pub surf: crate::tools::surface::SurfaceToolParams,
 }
 
@@ -223,6 +224,8 @@ impl Default for ToolParams {
             trim_piece: None,
             trim_along: "auto".into(),
             trim_keep: "rest".into(),
+            // New ones are. Steps that do not say so are not.
+            trim_live: false,
             surf: Default::default(),
         }
     }

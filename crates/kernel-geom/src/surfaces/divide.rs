@@ -578,23 +578,53 @@ impl DividedFace {
         self.pieces == 0
     }
 
-    /// The piece at a point of the parameter plane, or the nearest one.
-    pub fn piece_at(&self, uv: DVec2) -> Option<usize> {
+    /// The pieces with their distances from a point of the parameter plane, as shares of its size.
+    /// The one that the point lies in is at 0.
+    pub fn distances(&self, uv: DVec2) -> Vec<f64> {
         let p = DVec2::new(
             (uv.x - self.low.x) / self.size.x,
             (uv.y - self.low.y) / self.size.y,
         );
-        let off = |Cell { outer, holes, .. }: &Cell| {
-            if is_inside(p, outer) && !holes.iter().any(|h| is_inside(p, h)) {
-                return 0.0;
-            }
-            std::iter::once(outer)
-                .chain(holes)
-                .flat_map(|l| (0..l.len()).map(move |i| nearest(p, l[i], l[(i + 1) % l.len()]).1))
-                .fold(f64::MAX, f64::min)
-        };
-        let cells = self.cells.iter().map(|c| (off(c), c.piece));
-        cells.min_by(|a, b| a.0.total_cmp(&b.0)).map(|c| c.1)
+        let mut off = vec![f64::MAX; self.pieces];
+        for Cell {
+            outer,
+            holes,
+            piece,
+            ..
+        } in &self.cells
+        {
+            let far = if is_inside(p, outer) && !holes.iter().any(|h| is_inside(p, h)) {
+                0.0
+            } else {
+                std::iter::once(outer)
+                    .chain(holes)
+                    .flat_map(|l| {
+                        (0..l.len()).map(move |i| nearest(p, l[i], l[(i + 1) % l.len()]).1)
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            off[*piece] = off[*piece].min(far);
+        }
+        off
+    }
+
+    /// The piece at a point of the parameter plane, or the nearest one.
+    pub fn piece_at(&self, uv: DVec2) -> Option<usize> {
+        let off = self.distances(uv);
+        (0..off.len()).min_by(|a, b| off[*a].total_cmp(&off[*b]))
+    }
+
+    /// The pieces to the left and to the right of a line between two points, at its middle. `None`
+    /// beside the face.
+    pub fn beside(&self, a: DVec2, b: DVec2) -> [Option<usize>; 2] {
+        let way = DVec2::new((b.x - a.x) / self.size.x, (b.y - a.y) / self.size.y);
+        let length = way.length();
+        let m = (a + b) * 0.5;
+        [1.0, -1.0].map(|side| {
+            let s = side * 1e-4 / length.max(1e-300);
+            let q = DVec2::new(m.x - way.y * s * self.size.x, m.y + way.x * s * self.size.y);
+            self.distances(q).iter().position(|off| *off == 0.0)
+        })
     }
 
     /// A point of the parameter plane well inside a piece.

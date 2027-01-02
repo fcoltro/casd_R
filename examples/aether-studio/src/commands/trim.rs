@@ -1,23 +1,28 @@
 //! Cutting pieces off surfaces.
 
-use kernel_geom::nearest_on_surface;
+use kernel_geom::{ParametricSurface, TrimmedNurbsSurface, nearest_on_surface};
+use kernel_math::DVec2;
 
-use crate::document::json::{json_points, json_str, json_u64_array, json_usize};
+use crate::document::features::with_field;
+use crate::document::json::{
+    json_bool, json_points, json_str, json_u64_array, json_usize, json_vec2_array,
+};
 use crate::document::state::StudioDoc;
 use crate::objects::kind::BodyKind;
-use crate::surfaces::trimming::divide;
+use crate::surfaces::trimming::{Cut, divide};
+
+type Faces = Vec<TrimmedNurbsSurface>;
 
 impl StudioDoc {
-    /// Cuts a surface where curves and other surfaces cross it. `at` is a point on the piece that
-    /// goes away, stays alone or becomes an object of its own.
-    pub(crate) fn run_trim_surface(&mut self, json: &str) -> Result<String, String> {
-        let (idx, mut faces) = self.faces_to_change(json)?;
-        let id = self.bodies[idx].id;
-        let name = self.bodies[idx].name.clone();
+    /// The object that a trim works on, its surfaces, the place of the one to cut, how it is cut,
+    /// and the chosen piece. It is the one on the given `sides` of what cuts, or at the point `uv`,
+    /// as shares of the parameters, or `at` in space.
+    fn cut_for(&self, json: &str) -> Result<(usize, Faces, usize, Cut, Option<usize>), String> {
+        let (idx, faces) = self.faces_to_change(json)?;
+        let (id, name) = (self.bodies[idx].id, &self.bodies[idx].name);
         let nth = json_usize(json, "face", 1).max(1);
-        if nth > faces.len() {
-            return Err(format!("There is no surface {nth} in this object"));
-        }
+        let face = (faces.get(nth - 1))
+            .ok_or_else(|| format!("There is no surface {nth} in this object"))?;
         let cutters = json_u64_array(json, "by");
         let by: Vec<(u64, BodyKind)> = (self.bodies.iter())
             .filter(|b| b.id != id && cutters.contains(&b.id))
@@ -26,18 +31,46 @@ impl StudioDoc {
         if by.is_empty() {
             return Err("What cut this surface is not there any more".into());
         }
-        let Some(at) = json_points(json, "at").first().copied() else {
-            return Err("Trim needs a point on the piece".into());
-        };
-        let face = faces.remove(nth - 1);
-        let (pieces, _) = divide(&face, &by, &json_str(json, "along", "auto"))?;
-        if pieces.len() < 2 {
+        let cut = divide(face, &by, &json_str(json, "along", "auto"))?;
+        if cut.pieces.len() < 2 {
             return Err(format!(
                 "Nothing divides {name}. A cut has to go all the way across, or close"
             ));
         }
-        let uv = nearest_on_surface(&face.surface, at).0;
-        let piece = pieces.piece_at(uv);
+        let s = &face.surface;
+        let uv = match json_vec2_array(json, "uv").first() {
+            Some(q) => {
+                let at = |d: (f64, f64), share: f64| d.0 + (d.1 - d.0) * share;
+                DVec2::new(at(s.domain_u(), q.x), at(s.domain_v(), q.y))
+            }
+            None => {
+                let at = json_points(json, "at");
+                nearest_on_surface(s, *at.first().ok_or("Trim needs a point on the piece")?).0
+            }
+        };
+        let piece = cut.piece_on(&json_u64_array(json, "sides"), uv);
+        Ok((idx, faces, nth - 1, cut, piece))
+    }
+
+    /// A live trim that also says on which sides of what cuts the piece lies, so that it stays the
+    /// same one when that moves.
+    pub(crate) fn with_sides(&self, json: &str) -> String {
+        if json_str(json, "op", "") == "trim_surface"
+            && json_bool(json, "live", false)
+            && json_u64_array(json, "sides").is_empty()
+            && let Ok((.., cut, Some(piece))) = self.cut_for(json)
+        {
+            return with_field(json, "sides", &format!("{:?}", cut.sides_of(piece)));
+        }
+        json.to_owned()
+    }
+
+    /// Cuts a surface where curves and other surfaces cross it. One piece goes away, stays alone or
+    /// becomes an object of its own.
+    pub(crate) fn run_trim_surface(&mut self, json: &str) -> Result<String, String> {
+        let (idx, mut faces, nth, cut, piece) = self.cut_for(json)?;
+        let name = self.bodies[idx].name.clone();
+        let pieces = &cut.pieces;
         let of = |this: bool| {
             (pieces.faces(|k| (Some(k) == piece) == this)).map_err(|e| format!("Trim failed: {e}"))
         };
@@ -48,7 +81,7 @@ impl StudioDoc {
         } else {
             Vec::new()
         };
-        faces.splice(nth - 1..nth - 1, stay);
+        faces.splice(nth..=nth, stay);
         self.push_undo();
         self.set_faces(idx, faces);
         if own.is_empty() {
@@ -67,7 +100,6 @@ impl StudioDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kernel_geom::ParametricSurface;
 
     fn with(commands: &[&str]) -> StudioDoc {
         let mut doc = StudioDoc::new();
