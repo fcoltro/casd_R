@@ -9,7 +9,7 @@ use kernel_math::DVec3;
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
 use crate::objects::kind::BodyKind;
-use crate::selection::pick::pick_surface_hit;
+use crate::selection::pick::pick_face_hit;
 use crate::surfaces::trimming::{divide, lies_on};
 
 /// A piece of a surface, and what cuts it.
@@ -163,7 +163,7 @@ impl StudioApp {
         wait: bool,
         ctx: &egui::Context,
     ) -> Result<Option<TrimPiece>, String> {
-        let Some((p, id, face)) = pick_surface_hit(&self.doc, &self.cam, rect, pos) else {
+        let Some((p, id, face)) = pick_face_hit(&self.doc, &self.cam, rect, pos) else {
             return Err("Point at a surface".into());
         };
         let face = usize::try_from(face).unwrap_or(0);
@@ -284,6 +284,11 @@ mod tests {
             project_to_screen(p, &app.last_vp, rect).unwrap().0
         };
 
+        // The circle lies on the box and never gets in the way.
+        for k in 0..40 {
+            let at = on(&app, 0.02 * f64::from(k) - 0.4, 0.013 * f64::from(k) - 0.2);
+            assert!(matches!(app.piece_under(rect, at, true, &ctx), Ok(Some(p)) if p.id == ids[0]));
+        }
         let inside = on(&app, 0.2, 0.1);
         let disc = app.piece_under(rect, inside, true, &ctx).unwrap().unwrap();
         assert_eq!((disc.id, &disc.by), (ids[0], &vec![ids[1]]));

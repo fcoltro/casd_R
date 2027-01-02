@@ -8,7 +8,7 @@ use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
 use crate::document::state::SceneBody;
 use crate::objects::display::EdgeMeta;
-use crate::selection::pick::{pick_edge, pick_surface_hit};
+use crate::selection::pick::{pick_edge, pick_face_hit};
 
 /// Distance of `p` from the line between `a` and `b`.
 fn distance(p: DVec3, [a, b]: [DVec3; 2]) -> f64 {
@@ -63,7 +63,7 @@ impl StudioApp {
         if self.create_tool != Some(CreateTool::SurfaceFillet) || self.changed_feature().is_some() {
             return false;
         }
-        let Some((_, id, face)) = pick_surface_hit(&self.doc, &self.cam, rect, pos) else {
+        let Some((_, id, face)) = pick_face_hit(&self.doc, &self.cam, rect, pos) else {
             return false;
         };
         let (Ok(face), Some(body)) = (
