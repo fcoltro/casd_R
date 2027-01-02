@@ -43,7 +43,7 @@ pub(crate) fn surface_tool(json: &str) -> Option<CreateTool> {
         "freeform_blend" => CreateTool::FreeformBlend,
         "tube_offset" => CreateTool::TubeOffset,
         "corner_blend" => CreateTool::CornerBlend,
-        "fill_surface" => CreateTool::FillSurface,
+        "fill_surface" => CreateTool::EnergyPatch,
         _ => return None,
     })
 }
@@ -647,7 +647,7 @@ mod tests {
             CreateTool::FreeformBlend,
             CreateTool::TubeOffset,
             CreateTool::CornerBlend,
-            CreateTool::FillSurface,
+            CreateTool::EnergyPatch,
         ];
         type Start = Box<dyn Fn(&mut StudioApp)>;
         let start: Vec<Start> = vec![

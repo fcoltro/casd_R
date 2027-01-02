@@ -7,6 +7,7 @@ use crate::app::state::StudioApp;
 use crate::document::json::{json_bool, json_f64, json_str};
 use crate::objects::kind::BodyKind;
 use crate::surfaces::blends::faces_between;
+use crate::surfaces::energy::EdgePick;
 use crate::tools::param::{Kind, Param, Spec};
 use crate::ui::theme::{GOLD, StudioTheme, TEAL, prop_row, toggle_button};
 
@@ -17,6 +18,10 @@ pub struct SurfaceToolParams {
     /// The surfaces a fillet goes between, each by its object and its place in there. Empty for
     /// the first two that fit.
     pub between: Vec<(u64, usize)>,
+    /// The edges that were clicked for an energy patch. Empty to find them by the selection.
+    pub edges: Vec<EdgePick>,
+    /// Which of them the continuity is set for. 0 is all.
+    pub edge_side: usize,
     section: &'static str,
     r_start: f64,
     r_end: f64,
@@ -50,6 +55,8 @@ impl Default for SurfaceToolParams {
         Self {
             live: true,
             between: Vec::new(),
+            edges: Vec::new(),
+            edge_side: 0,
             section: "g2",
             r_start: 0.5,
             r_end: 0.5,
@@ -93,6 +100,11 @@ fn place(values: &[&str], value: &str) -> f64 {
 }
 
 impl SurfaceToolParams {
+    /// The continuity that an edge gets when it is clicked, as its place in the list.
+    pub(crate) fn patch_level(&self) -> usize {
+        place(LEVELS, self.fill_cont) as usize
+    }
+
     /// The dialog of `tool`, or `None` if it is not one of the surface tools.
     pub fn spec(&self, tool: CreateTool) -> Option<Spec> {
         use Kind::{Choice, Count, Length, Number};
@@ -180,25 +192,46 @@ impl SurfaceToolParams {
                     Param::new("continuity", "Continuity", Key::C, Choice(&LEVELS_FROM_G1), place(&LEVELS_FROM_G1, self.corner_cont)),
                 ],
             ),
-            CreateTool::FillSurface => (
-                "fill_surface",
-                "Fill Surface",
-                "Select the surfaces or curves around the opening, in any order.",
-                "Fill Opening",
-                vec![
+            CreateTool::EnergyPatch => {
+                let level_now = match self.edges.get(self.edge_side.wrapping_sub(1)) {
+                    Some(edge) => edge.level as f64,
+                    None => place(LEVELS, self.fill_cont),
+                };
+                let mut params = vec![
                     Param::new("bulge", "Bulge", Key::D, Length, self.bubble)
                         .range(-1000.0, 1000.0)
                         .quick(&[-0.5, 0.0, 0.5, 1.0]),
-                    level("continuity", "To surfaces", Key::C, self.fill_cont),
-                    Param::new("tension", "Tension", Key::T, Number, self.tension).range(0.0, 10.0),
+                    Param::new("continuity", "Continuity", Key::C, Choice(LEVELS), level_now)
+                        .help("How smoothly it meets the surfaces. Curves alone are always G0"),
+                    Param::new("tension", "Tension", Key::T, Number, self.tension)
+                        .range(0.0, 10.0)
+                        .help("0 bends the least, more pulls it tight"),
                     Param::toggle("patches", "Four-sided", Key::P, self.patches)
                         .help("Four-sided patches instead of one trimmed surface"),
-                    Param::new("loop", "Opening", Key::O, Count, self.fill_loop as f64 + 1.0)
-                        .range(1.0, 16.0)
-                        .help("If the surfaces have several openings, the shortest comes first"),
                     Param::new("tolerance", "Gap allowed", Key::G, Length, self.tolerance).range(1e-6, 0.1),
-                ],
-            ),
+                ];
+                if self.edges.is_empty() {
+                    params.push(
+                        Param::new("loop", "Opening", Key::O, Count, self.fill_loop as f64 + 1.0)
+                            .range(1.0, 16.0)
+                            .help("If the surfaces have several openings, the shortest comes first"),
+                    );
+                } else {
+                    params.insert(
+                        1,
+                        Param::new("side", "Edge", Key::E, Count, self.edge_side as f64)
+                            .range(0.0, self.edges.len() as f64)
+                            .help("The edge that the continuity is set for, white in the view. 0 is all"),
+                    );
+                }
+                (
+                    "fill_surface",
+                    "Energy Patch",
+                    "Click three or more edges or curves around an opening. A second click lets one go.",
+                    "Create Patch",
+                    params,
+                )
+            }
             _ => return None,
         };
         params.push(Param::toggle("live", "Live", Key::L, self.live).help(
@@ -244,12 +277,21 @@ impl SurfaceToolParams {
             (CreateTool::TubeOffset, "keep") => self.keep_tube = on,
             (CreateTool::CornerBlend, "setback") => self.setback = v,
             (CreateTool::CornerBlend, "continuity") => self.corner_cont = pick(&LEVELS_FROM_G1),
-            (CreateTool::FillSurface, "bulge") => self.bubble = v,
-            (CreateTool::FillSurface, "continuity") => self.fill_cont = pick(LEVELS),
-            (CreateTool::FillSurface, "tension") => self.tension = v,
-            (CreateTool::FillSurface, "patches") => self.patches = on,
-            (CreateTool::FillSurface, "loop") => self.fill_loop = at.max(1) - 1,
-            (CreateTool::FillSurface, "tolerance") => self.tolerance = v,
+            (CreateTool::EnergyPatch, "bulge") => self.bubble = v,
+            (CreateTool::EnergyPatch, "side") => self.edge_side = at.min(self.edges.len()),
+            (CreateTool::EnergyPatch, "continuity") => {
+                match self.edges.get_mut(self.edge_side.wrapping_sub(1)) {
+                    Some(edge) => edge.level = at.min(3),
+                    None => {
+                        self.fill_cont = pick(LEVELS);
+                        self.edges.iter_mut().for_each(|e| e.level = at.min(3));
+                    }
+                }
+            }
+            (CreateTool::EnergyPatch, "tension") => self.tension = v,
+            (CreateTool::EnergyPatch, "patches") => self.patches = on,
+            (CreateTool::EnergyPatch, "loop") => self.fill_loop = at.max(1) - 1,
+            (CreateTool::EnergyPatch, "tolerance") => self.tolerance = v,
             _ => {}
         }
     }
@@ -292,13 +334,15 @@ impl SurfaceToolParams {
                 self.corner_cont = name("continuity", LEVELS, self.corner_cont);
                 self.setback = num("setback", self.setback);
             }
-            CreateTool::FillSurface => {
+            CreateTool::EnergyPatch => {
                 self.fill_cont = name("continuity", LEVELS, self.fill_cont);
                 self.bubble = num("bubble", self.bubble);
                 self.tension = num("tension", self.tension);
                 self.tolerance = num("tolerance", self.tolerance);
                 self.fill_loop = num("loop", 0.0) as usize;
                 self.patches = on("patches", self.patches);
+                self.edges = EdgePick::read(json);
+                self.edge_side = 0;
             }
             _ => {}
         }
@@ -341,11 +385,14 @@ impl SurfaceToolParams {
                     p.corner_cont, p.setback
                 ),
             ),
-            CreateTool::FillSurface => {
-                let options = format!(
+            CreateTool::EnergyPatch => {
+                let mut options = format!(
                     r#""continuity":"{}","bubble":{:.6},"tension":{:.4},"tolerance":{:.8},"loop":{},"patches":{}"#,
                     p.fill_cont, p.bubble, p.tension, p.tolerance, p.fill_loop, p.patches
                 );
+                if !p.edges.is_empty() {
+                    options += &format!(r#","edges":{}"#, EdgePick::write(&p.edges));
+                }
                 ("fill_surface", options)
             }
             _ => return None,
@@ -393,14 +440,22 @@ impl StudioApp {
                 _ => other += 1,
             }
         }
+        let edges = self.params.surf.edges.len();
         let between = match self.params.surf.between.as_slice() {
             _ if self.create_tool != Some(CreateTool::SurfaceFillet) => None,
             [] => None,
             [_] => Some("One surface picked, click the second one"),
             _ => Some("Two surfaces picked"),
         };
+        let clicked = self.create_tool == Some(CreateTool::EnergyPatch) && edges > 0;
+        if clicked {
+            surfaces = edges;
+        }
         let mut text = between.map_or_else(
-            || format!("Selected: {surfaces} surface(s), {curves} curve(s)"),
+            || {
+                let what = if clicked { "edge" } else { "surface" };
+                format!("Selected: {surfaces} {what}(s), {curves} curve(s)")
+            },
             str::to_owned,
         );
         if other > 0 {

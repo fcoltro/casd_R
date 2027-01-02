@@ -220,21 +220,9 @@ fn continuity_is_measured_matched_and_faired() {
         app.eng.class_a.seam_reports[0].report.summary
     );
 
-    // 3. Live Multi-Sided xNURBS Continuity Upgrade (G0 -> G2), Ribbon Scaling & Biharmonic Center Optimization
-    assert!(app.exec_cmd(
-        r#"{"op":"xnurbs_patch","sides":5,"continuity":"G0","bubble":0.5,"tension":0.55}"#,
-        false
-    ));
+    // 3. An energy patch
+    assert!(app.exec_cmd(r#"{"op":"xnurbs_patch","sides":5,"bubble":0.5}"#, false));
     let xn_id = app.doc.bodies.last().unwrap().id;
-    assert!(app.exec_cmd(
-            &format!(r#"{{"op":"update_multisided","id":{xn_id},"bubble":0.7,"fullness":0.6,"continuity":"G2","tangent_scale":1.2,"optimize":true}}"#),
-            false
-        ));
-    assert!(
-        app.doc.last_message.contains("G2=5/5"),
-        "msg={}",
-        app.doc.last_message
-    );
 
     // 4. GPU Isophote Shader (mode 12), Custom Zebra Freq/Angle, Curvature Legend, Iso-Grid & v4 Persistence
     app.run_action("sh_12");
@@ -282,7 +270,7 @@ fn continuity_is_measured_matched_and_faired() {
         SeamCombMetric::TangentAngle
     );
 
-    // 5. Headless egui pass across Surface Ribbon, Cross-Body Match, BezierGroup, MultiSided & Inspect Cockpit
+    // 5. Headless egui pass across Surface Ribbon, Cross-Body Match, BezierGroup, Energy Patch & Inspect Cockpit
     let ctx = egui::Context::default();
     install_studio_fonts(&ctx);
     apply_studio_preset(&ctx, ThemePreset::DarkSlate);

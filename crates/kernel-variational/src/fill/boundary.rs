@@ -284,8 +284,15 @@ impl Boundary {
             }
             Layout::Square => {
                 let opposite = self.sample((side + 2) % 4, 1.0 - s).point;
-                let length = (opposite - sample.point).length();
-                (sample.inward * length, FLOW_WEIGHT)
+                let across = opposite - sample.point;
+                let length = across.length();
+                // A side that runs steeply up from the loop needs a firm length, as above.
+                let weight = if sample.inward.dot(across) < 0.35 * length {
+                    FULLNESS_WEIGHT
+                } else {
+                    FLOW_WEIGHT
+                };
+                (sample.inward * length, weight)
             }
             Layout::Polygon { .. } => (sample.inward, FULLNESS_WEIGHT),
         }

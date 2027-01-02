@@ -1,8 +1,7 @@
 //! What an object is made of, and how it is moved.
 
-use kernel_geom::{BezierCurve, BezierSurface, NurbsCurve, NurbsSurface, TrimmedNurbsSurface};
+use kernel_geom::{BezierSurface, NurbsCurve, NurbsSurface, TrimmedNurbsSurface};
 use kernel_math::{DVec3, DVec4};
-use kernel_variational::{BoundaryRibbon, MultiSidedPatch};
 
 /// What an object is made of.
 #[derive(Debug, Clone)]
@@ -19,11 +18,6 @@ pub enum BodyKind {
     /// Single-span Class-A patches.
     BezierGroup {
         patches: Vec<BezierSurface>,
-        continuity: String,
-    },
-    /// A patch with any number of sides.
-    MultiSided {
-        patch: MultiSidedPatch,
         continuity: String,
     },
     PolygonMesh {
@@ -50,7 +44,6 @@ pub struct RepInfo {
 /// An affine map: of points, of directions, and of the normals of a mesh.
 struct Map<'a> {
     point: &'a dyn Fn(DVec3) -> DVec3,
-    vector: &'a dyn Fn(DVec3) -> DVec3,
     normal: &'a dyn Fn(DVec3) -> DVec3,
     /// Whether it turns left into right.
     mirrors: bool,
@@ -94,7 +87,7 @@ impl BodyKind {
         match self {
             Self::Surfaces { faces } => faces.clone(),
             Self::BezierGroup { patches, .. } => whole(patches),
-            Self::Curve3D { .. } | Self::MultiSided { .. } | Self::PolygonMesh { .. } => Vec::new(),
+            Self::Curve3D { .. } | Self::PolygonMesh { .. } => Vec::new(),
         }
     }
 
@@ -132,13 +125,6 @@ impl BodyKind {
                 title: "Class-A surface",
                 ops: "Match, fair, raise the degree, fillet, blend, thicken",
                 rgb: [0.76, 0.52, 0.99],
-            },
-            Self::MultiSided { .. } => RepInfo {
-                pill: "N-SIDED",
-                category: "nurbs",
-                title: "xNURBS patch with many sides",
-                ops: "Change continuity, fullness and bulge",
-                rgb: [0.85, 0.48, 0.98],
             },
             Self::PolygonMesh { .. } => RepInfo {
                 pill: "MESH",
@@ -178,9 +164,6 @@ impl BodyKind {
                 }
             }
             Self::BezierGroup { patches, .. } => patches.iter_mut().for_each(patch),
-            Self::MultiSided { patch: p, .. } => {
-                *p = transform_multisided_patch(p, map.point, map.vector)
-            }
             Self::PolygonMesh {
                 positions,
                 normals,
@@ -206,7 +189,6 @@ impl BodyKind {
     pub(crate) fn translate(&mut self, by: DVec3) {
         self.apply(&Map {
             point: &|p| p + by,
-            vector: &|v| v,
             normal: &|n| n,
             mirrors: false,
         });
@@ -216,7 +198,6 @@ impl BodyKind {
         let turn = |v| rotated(v, axis, angle);
         self.apply(&Map {
             point: &|p| pivot + turn(p - pivot),
-            vector: &turn,
             normal: &turn,
             mirrors: false,
         });
@@ -225,7 +206,6 @@ impl BodyKind {
     pub(crate) fn scale(&mut self, pivot: DVec3, f: DVec3) {
         self.apply(&Map {
             point: &|p| scaled(p, pivot, f),
-            vector: &|v| scaled(v, DVec3::ZERO, f),
             normal: &|n| DVec3::new(n.x / f.x, n.y / f.y, n.z / f.z),
             mirrors: f.x * f.y * f.z < 0.0,
         });
@@ -235,7 +215,6 @@ impl BodyKind {
         let flip = |v| reflected(v, n);
         self.apply(&Map {
             point: &|p| origin + flip(p - origin),
-            vector: &flip,
             normal: &flip,
             mirrors: true,
         });
@@ -281,51 +260,7 @@ impl BodyKind {
                 }
                 none
             }
-            Self::MultiSided { patch, .. } if index == 0 => {
-                patch.center_point += by;
-                Ok(())
-            }
-            Self::MultiSided { .. } => none,
             Self::PolygonMesh { .. } => Err("A mesh has no control points".into()),
         }
     }
-}
-
-fn transform_multisided_patch(
-    patch: &MultiSidedPatch,
-    f_pt: impl Fn(DVec3) -> DVec3,
-    f_vec: impl Fn(DVec3) -> DVec3,
-) -> MultiSidedPatch {
-    let new_ribbons: Vec<BoundaryRibbon> = patch
-        .ribbons()
-        .iter()
-        .map(|r| {
-            let pos_pts: Vec<DVec3> = r
-                .position
-                .control_points()
-                .iter()
-                .map(|&p| f_pt(p))
-                .collect();
-            let pos = BezierCurve::new(pos_pts).expect("transformed ribbon pos");
-            let d1 = r.cross_d1.as_ref().map(|c| {
-                let pts: Vec<DVec3> = c.control_points().iter().map(|&v| f_vec(v)).collect();
-                BezierCurve::new(pts).expect("transformed d1")
-            });
-            let d2 = r.cross_d2.as_ref().map(|c| {
-                let pts: Vec<DVec3> = c.control_points().iter().map(|&v| f_vec(v)).collect();
-                BezierCurve::new(pts).expect("transformed d2")
-            });
-            BoundaryRibbon {
-                position: pos,
-                cross_d1: d1,
-                cross_d2: d2,
-                continuity: r.continuity,
-            }
-        })
-        .collect();
-    let mut out = MultiSidedPatch::new(new_ribbons, 1e-2).unwrap_or_else(|_| patch.clone());
-    out.fullness = patch.fullness;
-    out.center_point = f_pt(patch.center_point);
-    out.interior_strength = patch.interior_strength;
-    out
 }

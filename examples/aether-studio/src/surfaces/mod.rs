@@ -2,7 +2,7 @@
 
 pub mod blends;
 pub mod edges;
-pub mod fill;
+pub mod energy;
 pub mod from_curves;
 pub mod thicken;
 pub mod tools;

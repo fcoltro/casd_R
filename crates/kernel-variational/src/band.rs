@@ -50,7 +50,7 @@ impl BandMatrix {
             let sq: f64 = row[c0 + b - r..b].iter().map(|x| x * x).sum();
             let pivot = row[b] - sq;
             if !pivot.is_finite() || pivot <= 0.0 {
-                return Err("fill system is not symmetric positive definite");
+                return Err("its conditions contradict each other");
             }
             row[b] = pivot.sqrt();
         }

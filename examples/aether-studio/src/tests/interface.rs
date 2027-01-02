@@ -487,7 +487,6 @@ fn themes_units_messages_and_dialogs_in_narrow_windows() {
         CreateTool::Loft,
         CreateTool::Sweep,
         CreateTool::Square,
-        CreateTool::Xnurbs,
         CreateTool::Network,
         CreateTool::ExtendSurface,
         CreateTool::RebuildSurface,
@@ -502,7 +501,7 @@ fn themes_units_messages_and_dialogs_in_narrow_windows() {
         CreateTool::FreeformBlend,
         CreateTool::TubeOffset,
         CreateTool::CornerBlend,
-        CreateTool::FillSurface,
+        CreateTool::EnergyPatch,
         CreateTool::Evaluate,
     ];
     for (idx, tool) in all_tools.into_iter().enumerate() {

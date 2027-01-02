@@ -60,15 +60,28 @@ pub fn loop_corners(surface: &NurbsSurface, uv: &[DVec2], points: &[DVec3]) -> V
                 || length(k) > 3.0 * beside.map(length).into_iter().fold(0.0, f64::max)
         })
     };
+    // How sharply the line turns at a point, in degrees.
+    let turn = |k: usize| {
+        let (a, b) = (
+            points[k % n] - points[(k + n - 1) % n],
+            points[(k + 1) % n] - points[k % n],
+        );
+        if a.length() > 0.0 && b.length() > 0.0 {
+            a.cross(b).length().atan2(a.dot(b)).to_degrees()
+        } else {
+            0.0
+        }
+    };
     (0..n)
         .filter(|&k| {
-            let (before, after) = ((k + n - 1) % n, (k + 1) % n);
+            let before = (k + n - 1) % n;
             // Where the loop comes to a side of the surface or leaves it.
             if side(before) != side(k) {
                 return true;
             }
-            let (a, b) = (points[k] - points[before], points[after] - points[k]);
-            a.length() > 0.0 && b.length() > 0.0 && a.normalize().dot(b.normalize()) < 0.85
+            // A blunt corner turns much more than the line does beside it.
+            let here = turn(k);
+            here > 31.8 || here > 10.0 && here > 4.0 * turn(k + n - 1).max(turn(k + 1))
         })
         .collect()
 }

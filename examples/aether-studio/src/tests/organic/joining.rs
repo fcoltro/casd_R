@@ -177,9 +177,7 @@ fn patches_through_bent_lines_keep_to_them() {
             .collect();
         run(
             &mut doc,
-            &format!(
-                r#"{{"op":"xnurbs_patch","ids":{ids:?},"continuity":"G2","bubble":0.0,"tension":0.5}}"#
-            ),
+            &format!(r#"{{"op":"fill_surface","ids":{ids:?}}}"#),
         );
         let cache = &doc.bodies.last().unwrap().cache;
         // The border of its picture lies on the lines.

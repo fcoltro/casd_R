@@ -109,7 +109,7 @@ impl CreateTool {
 
     /// Whether the tool runs through the selected curves, or shows an example without them.
     fn uses_curves(self) -> bool {
-        matches!(self, Self::Loft | Self::Sweep | Self::Square | Self::Xnurbs)
+        matches!(self, Self::Loft | Self::Sweep | Self::Square)
     }
 
     /// The tool that makes a command, if all of the command fits into its dialog.
@@ -131,7 +131,6 @@ impl CreateTool {
             "loft" => Self::Loft,
             "sweep" => Self::Sweep,
             "square_patch" => Self::Square,
-            "xnurbs_patch" => Self::Xnurbs,
             "network_surface" => Self::Network,
             "extend_surface" => Self::ExtendSurface,
             "rebuild_surface" => Self::RebuildSurface,
@@ -188,10 +187,7 @@ impl ToolParams {
             (T::Cylinder, "h") => Number(&mut self.cyl_h),
             (T::Sphere, "r") => Number(&mut self.sph_r),
             (T::Loft, "solid") => Switch(&mut self.loft_solid),
-            (T::Xnurbs, "sides") => Count(&mut self.xnurbs_sides),
-            (T::Xnurbs, "continuity") => Word(&mut self.xnurbs_cont, &LEVELS[1..4]),
-            (T::Xnurbs, "bubble") => Number(&mut self.xnurbs_bubble),
-            (T::Xnurbs, "tension") => Number(&mut self.xnurbs_tension),
+            (T::Square, "energy") => Switch(&mut self.square_energy),
             (T::ExtendSurface | T::RebuildSurface | T::Symmetry, "face") => Count(&mut self.face),
             (T::ExtendSurface, "edge") => Word(&mut self.side, GROWING_SIDES),
             (T::ExtendSurface, "length") => Number(&mut self.grow_len),
@@ -482,31 +478,11 @@ impl StudioApp {
                 "Four-Sided Patch",
                 "Select the four curves around it. Without them it shows an example.",
                 "Create Patch",
-                vec![],
+                vec![
+                    p("energy", "Least bending", Key::E, Toggle)
+                        .help("The smoothest surface inside, instead of an even mix of the curves"),
+                ],
             ),
-            T::Xnurbs => {
-                let mut params = vec![
-                    p("bubble", "Bulge", Key::D, Number).range(-2.0, 2.0),
-                    p("tension", "Tension", Key::T, Number).range(0.1, 1.5),
-                    p(
-                        "continuity",
-                        "Continuity",
-                        Key::C,
-                        Choice(&["G0", "G1", "G2"]),
-                    ),
-                ];
-                let curves = self.create_ids(tool);
-                if !(3..=6).contains(&curves.len()) {
-                    params.push(p("sides", "Sides", Key::S, Count).range(3.0, 6.0));
-                }
-                (
-                    "xnurbs",
-                    "xNURBS Patch",
-                    "Select three to six curves around it. Without them it shows an example.",
-                    "Create Patch",
-                    params,
-                )
-            }
             T::Revolve => {
                 let at = |id, label, key| len(id, label, key, -HUGE, HUGE);
                 let params = vec![
@@ -860,7 +836,6 @@ impl StudioApp {
             CreateTool::Loft => "loft",
             CreateTool::Sweep => "sweep",
             CreateTool::Square => "square_patch",
-            CreateTool::Xnurbs => "xnurbs_patch",
             CreateTool::Network => "network_surface",
             CreateTool::ExtendSurface => "extend_surface",
             CreateTool::RebuildSurface => "rebuild_surface",
@@ -1046,7 +1021,7 @@ mod tests {
 
     use eframe::egui::{Event, PointerButton};
 
-    const TOOLS: [CreateTool; 21] = [
+    const TOOLS: [CreateTool; 20] = [
         CreateTool::CurveSpline,
         CreateTool::CurveCircle,
         CreateTool::CurveSlot,
@@ -1057,7 +1032,6 @@ mod tests {
         CreateTool::Loft,
         CreateTool::Sweep,
         CreateTool::Square,
-        CreateTool::Xnurbs,
         CreateTool::Network,
         CreateTool::ExtendSurface,
         CreateTool::RebuildSurface,
@@ -1154,6 +1128,7 @@ mod tests {
             CreateTool::Array => each("type", 2),
             CreateTool::Mirror => each("keep_original", 2),
             CreateTool::Loft => each("solid", 2),
+            CreateTool::Square => each("energy", 2),
             _ => vec![vec![]],
         }
     }

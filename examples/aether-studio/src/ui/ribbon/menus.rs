@@ -277,15 +277,6 @@ impl StudioApp {
                             if dropdown_cmd_row(
                                 ui,
                                 theme,
-                                StudioIcon::Xnurbs,
-                                "xNURBS Multi-Sided (3–6)",
-                                "",
-                            ) {
-                                *pending_tool = Some(CreateTool::Xnurbs);
-                            }
-                            if dropdown_cmd_row(
-                                ui,
-                                theme,
                                 StudioIcon::Spline,
                                 "Bridge Two Curves (G1)",
                                 "",
@@ -333,11 +324,11 @@ impl StudioApp {
                             if dropdown_cmd_row(
                                 ui,
                                 theme,
-                                StudioIcon::FillSurface,
-                                "Fill Surface",
+                                StudioIcon::EnergyPatch,
+                                "Energy Patch (3 or More Edges)",
                                 "",
                             ) {
-                                *pending_tool = Some(CreateTool::FillSurface);
+                                *pending_tool = Some(CreateTool::EnergyPatch);
                             }
                         }
                         "Reshape" => {

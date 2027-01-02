@@ -12,7 +12,6 @@ pub enum CreateTool {
     Loft,
     Sweep,
     Square,
-    Xnurbs,
     Network,
     ExtendSurface,
     RebuildSurface,
@@ -26,7 +25,7 @@ pub enum CreateTool {
     FreeformBlend,
     TubeOffset,
     CornerBlend,
-    FillSurface,
+    EnergyPatch,
     TrimCurve,
     TrimSurface,
     ExtendCurve,
@@ -43,12 +42,11 @@ impl CreateTool {
                 | Self::FreeformBlend
                 | Self::TubeOffset
                 | Self::CornerBlend
-                | Self::FillSurface
+                | Self::EnergyPatch
                 | Self::Evaluate
                 | Self::Loft
                 | Self::Sweep
                 | Self::Square
-                | Self::Xnurbs
                 | Self::Network
                 | Self::ExtendSurface
                 | Self::RebuildSurface
@@ -92,10 +90,8 @@ pub struct ToolParams {
     /// Whether a spline runs "through" its points or has them as "control" points.
     pub curve_by: String,
     pub curve_degree: usize,
-    pub xnurbs_sides: usize,
-    pub xnurbs_cont: String,
-    pub xnurbs_bubble: f64,
-    pub xnurbs_tension: f64,
+    /// Whether a four-sided patch is the one that bends the least.
+    pub square_energy: bool,
     pub ca_crown_a: f64,
     pub ca_crown_b: f64,
     pub ca_cont: String,
@@ -105,8 +101,6 @@ pub struct ToolParams {
     pub array_step: f64,
     pub thicken_val: f64,
     pub curve_array_count: usize,
-    pub ms_bubble: f64,
-    pub ms_fullness: f64,
     pub rect_w: f64,
     pub rect_h: f64,
     pub curve_sweep: f64,
@@ -177,10 +171,7 @@ impl Default for ToolParams {
             curve_closed: false,
             curve_by: "through".into(),
             curve_degree: 3,
-            xnurbs_sides: 5,
-            xnurbs_cont: "G2".into(),
-            xnurbs_bubble: 0.60,
-            xnurbs_tension: 0.55,
+            square_energy: false,
             ca_crown_a: 0.4,
             ca_crown_b: -0.8,
             ca_cont: "G3".into(),
@@ -190,8 +181,6 @@ impl Default for ToolParams {
             array_step: 3.8,
             thicken_val: 0.25,
             curve_array_count: 5,
-            ms_bubble: 0.50,
-            ms_fullness: 0.50,
             rect_w: 3.6,
             rect_h: 2.4,
             curve_sweep: 120.0,

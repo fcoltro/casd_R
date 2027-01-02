@@ -57,16 +57,16 @@ impl StudioApp {
                     self.run_action("bridge_curves");
                 }
             });
-            if (3..=6).contains(&curve_ids.len())
+            if curve_ids.len() >= 3
                 && accent_button(
                     ui,
-                    &format!("Fit {}-Sided xNURBS Patch", curve_ids.len()),
+                    &format!("Energy Patch in {} Curves", curve_ids.len()),
                     VIOLET,
                     StudioTheme::contrast_ink(VIOLET),
                 )
                 .clicked()
             {
-                self.exec_cmd(&format!(r#"{{"op":"xnurbs_patch","ids":{},"continuity":"G2","bubble":0.35,"tension":0.55}}"#, Self::ids_json(&curve_ids)), false);
+                self.run_action("tool_fill");
             }
             if curve_ids.len() == 4
                 && accent_button(
@@ -378,6 +378,17 @@ impl StudioApp {
             {
                 self.run_action("extract_edge_curve");
             }
+            if pe.edge_indices.len() >= 3
+                && accent_button(
+                    ui,
+                    "Energy Patch",
+                    ORANGE,
+                    StudioTheme::contrast_ink(ORANGE),
+                )
+                .clicked()
+            {
+                self.run_action("tool_fill");
+            }
             return true;
         }
         false
@@ -502,8 +513,8 @@ impl StudioApp {
             if accent_button(&mut c[0], "Draw a Curve", theme.accent, theme.accent_ink).clicked() {
                 self.open_tool(CreateTool::CurveSpline);
             }
-            if soft_button(&mut c[1], "xNURBS Patch", TEAL).clicked() {
-                self.open_tool(CreateTool::Xnurbs);
+            if soft_button(&mut c[1], "Energy Patch", TEAL).clicked() {
+                self.open_tool(CreateTool::EnergyPatch);
             }
         });
         ui.columns(2, |c| {

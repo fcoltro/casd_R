@@ -9,6 +9,7 @@ use kernel_geom::{
 use kernel_math::{DVec2, DVec3};
 
 mod cutting;
+mod energy;
 mod joining;
 mod making;
 

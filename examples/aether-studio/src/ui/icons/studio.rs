@@ -59,13 +59,12 @@ pub enum StudioIcon {
     SurfaceExtend,
     SurfaceRebuild,
     SurfaceSymmetry,
-    Xnurbs,
     G2Fillet,
     SurfFillet,
     FreeBlend,
     TubeOffset,
     CornerBlend,
-    FillSurface,
+    EnergyPatch,
     Evaluate,
     ClassA,
     SurfaceMatch,
@@ -105,7 +104,7 @@ pub enum StudioIcon {
 impl StudioIcon {
     /// All 94 original vector icons in the catalog (useful for prewarm/validation).
     #[cfg(test)]
-    pub const ALL: [Self; 72] = [
+    pub const ALL: [Self; 71] = [
         Self::AetherMark,
         Self::WorkspaceDesign,
         Self::Spline,
@@ -139,13 +138,12 @@ impl StudioIcon {
         Self::SurfaceExtend,
         Self::SurfaceRebuild,
         Self::SurfaceSymmetry,
-        Self::Xnurbs,
         Self::G2Fillet,
         Self::SurfFillet,
         Self::FreeBlend,
         Self::TubeOffset,
         Self::CornerBlend,
-        Self::FillSurface,
+        Self::EnergyPatch,
         Self::Evaluate,
         Self::ClassA,
         Self::SurfaceMatch,
@@ -205,13 +203,12 @@ impl StudioIcon {
             | Self::SurfaceExtend
             | Self::SurfaceRebuild
             | Self::SurfaceSymmetry
-            | Self::Xnurbs
             | Self::G2Fillet
             | Self::SurfFillet
             | Self::FreeBlend
             | Self::TubeOffset
             | Self::CornerBlend
-            | Self::FillSurface
+            | Self::EnergyPatch
             | Self::ClassA
             | Self::Thicken
             | Self::CurvatureComb
@@ -301,7 +298,6 @@ pub fn icon_for_body_kind(kind: &crate::objects::kind::BodyKind) -> StudioIcon {
         BodyKind::Curve3D { closed: false, .. } => StudioIcon::Spline,
         BodyKind::Surfaces { .. } => StudioIcon::Loft,
         BodyKind::BezierGroup { .. } => StudioIcon::ClassA,
-        BodyKind::MultiSided { .. } => StudioIcon::Xnurbs,
         BodyKind::PolygonMesh { .. } => StudioIcon::Remesh,
     }
 }

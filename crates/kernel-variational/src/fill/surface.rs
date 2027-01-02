@@ -1,9 +1,9 @@
-//! Alias **N-Sided / Fill / xNURBS**: fills a closed loop of NURBS curves, surface edges and
+//! Fills a closed loop of NURBS curves, surface edges and
 //! curves-on-surface with one adaptive multi-span [`NurbsSurface`].
 //!
 //! Four well-separated sides map to the natural edges of an untrimmed surface. Any other loop is
-//! laid out in a planar parameter domain and returned as a [`TrimmedNurbsSurface`], the way xNURBS
-//! does it, which avoids singular corners. [`FillResult::to_patches`] converts the result to a
+//! laid out in a planar parameter domain and returned as a [`TrimmedNurbsSurface`], which
+//! avoids singular corners. [`FillResult::to_patches`] converts the result to a
 //! network of untrimmed four-sided patches.
 //!
 //! Continuity is imposed geometrically. Along a boundary with unit normal `n`, and for a parameter
@@ -15,7 +15,7 @@
 use kernel_class_a::{Continuity, path_normal_derivs};
 use kernel_geom::numeric::uniform_knots;
 use kernel_geom::{NurbsCurve, NurbsSurface, ParametricCurve, TrimLoop2D, TrimmedNurbsSurface};
-use kernel_math::{DVec2, DVec3};
+use kernel_math::{DVec2, DVec3, solve_dense};
 
 use crate::fill::boundary::{Boundary, Layout};
 use crate::fill::certify::{FillSideReport, certify, refine};
@@ -187,23 +187,40 @@ impl<'a> LevelSolver<'a> {
         load: Option<&[f64]>,
         guess: impl Fn(usize) -> (DVec3, DVec3),
     ) -> Vec<DVec3> {
-        let n = self.stations.len();
-        let mut lam_p = vec![DVec3::ZERO; n];
-        let mut lam_n = vec![[0.0_f64; 4]; n];
-        let mut derivs: Vec<(DVec3, DVec3)> = (0..n).map(&guess).collect();
+        let (plain, [last, least]) = self.steps(load, &guess, None);
+        if last <= 1e-4 || last <= 3.0 * least {
+            return plain;
+        }
+        // The steps grow instead of settling.
+        let (settled, [end, _]) = self.steps(load, &guess, Some(Settle::default()));
+        if end < 0.1 * last { settled } else { plain }
+    }
+
+    /// The result, with the size of the last step and of the smallest one. `settle` keeps the steps
+    /// from growing, but fits conditions that contradict each other a little less evenly.
+    fn steps(
+        &self,
+        load: Option<&[f64]>,
+        guess: &impl Fn(usize) -> (DVec3, DVec3),
+        mut settle: Option<Settle>,
+    ) -> (Vec<DVec3>, [f64; 2]) {
+        let mut derivs: Vec<(DVec3, DVec3)> = (0..self.stations.len()).map(guess).collect();
+        let (mut last, mut least) = (f64::MAX, f64::MAX);
+        let mut state = Multipliers::new(self.stations.len());
         let mut ctrl: Vec<DVec3> = vec![DVec3::ZERO; self.dim / 3];
         for _ in 0..MAX_FIXED_POINT_ITERS {
             let mut rhs = self.fixed.clone();
             if let Some(l) = load {
                 rhs.iter_mut().zip(l).for_each(|(r, l)| *r += l);
             }
-            let mut targets = vec![[0.0; 3]; n];
+            let mut targets = vec![[0.0; 3]; self.stations.len()];
             for (i, st) in self.stations.iter().enumerate() {
-                add_vector(&mut rhs, &st.jet, 0, st.point * st.weight[0] + lam_p[i]);
+                let p = st.point * st.weight[0] + state.point[i];
+                add_vector(&mut rhs, &st.jet, 0, p);
                 if let (Some((t, nrm)), true) = (&st.target, st.order > 0) {
                     targets[i] = path_normal_derivs(t, *nrm, derivs[i].0, derivs[i].1);
                     for k in 1..=st.order {
-                        let c = targets[i][k - 1] * st.weight[k] + lam_n[i][k];
+                        let c = targets[i][k - 1] * st.weight[k] + state.normal[i][k];
                         add_vector(&mut rhs, &st.jet, k, *nrm * c);
                     }
                 }
@@ -213,23 +230,127 @@ impl<'a> LevelSolver<'a> {
                 .iter()
                 .zip(&ctrl)
                 .map(|(a, b)| (*a - *b).length())
-                .fold(0.0_f64, f64::max);
+                .fold(
+                    0.0_f64,
+                    |m, d| if d.is_finite() { m.max(d) } else { f64::MAX },
+                );
             ctrl = next;
+            (last, least) = (change, least.min(change));
+            if change < 1e-9 {
+                break;
+            }
+            let before = settle.as_ref().map(|_| self.pack(&state, &derivs));
             for (i, st) in self.stations.iter().enumerate() {
-                lam_p[i] += (st.point - st.jet.eval(0, &ctrl)) * st.weight[0];
+                state.point[i] += (st.point - st.jet.eval(0, &ctrl)) * st.weight[0];
                 if let (Some((_, nrm)), true) = (&st.target, st.order > 0) {
                     derivs[i] = (st.jet.eval(1, &ctrl), st.jet.eval(2, &ctrl));
                     for k in 1..=st.order {
                         let r = targets[i][k - 1] - nrm.dot(st.jet.eval(k, &ctrl));
-                        lam_n[i][k] += r * st.weight[k];
+                        state.normal[i][k] += r * st.weight[k];
                     }
                 }
             }
-            if change < 1e-9 {
-                break;
+            if let (Some(settle), Some(before)) = (&mut settle, before) {
+                let after = settle.next(before, self.pack(&state, &derivs));
+                self.unpack(&after, &mut state, &mut derivs);
             }
         }
-        ctrl
+        (ctrl, [last, least])
+    }
+
+    /// What changes from step to step, scaled so that all of it has units of position.
+    fn pack(&self, state: &Multipliers, derivs: &[(DVec3, DVec3)]) -> Vec<f64> {
+        let mut out = Vec::with_capacity(derivs.len() * 12);
+        for (i, st) in self.stations.iter().enumerate() {
+            let p = state.point[i] / st.weight[0];
+            out.extend([p.x, p.y, p.z]);
+            if st.order > 0 {
+                for k in 1..=st.order {
+                    out.push(state.normal[i][k] / (st.weight[k] * st.weight[0]).sqrt());
+                }
+                let h = (st.weight[1] / st.weight[0]).sqrt();
+                let (a, b) = (derivs[i].0 * h, derivs[i].1 * (h * h));
+                out.extend([a.x, a.y, a.z, b.x, b.y, b.z]);
+            }
+        }
+        out
+    }
+
+    fn unpack(&self, x: &[f64], state: &mut Multipliers, derivs: &mut [(DVec3, DVec3)]) {
+        let mut x = x.iter().copied();
+        let mut get = || x.next().unwrap_or_default();
+        for (i, st) in self.stations.iter().enumerate() {
+            state.point[i] = DVec3::new(get(), get(), get()) * st.weight[0];
+            if st.order > 0 {
+                for k in 1..=st.order {
+                    state.normal[i][k] = get() * (st.weight[k] * st.weight[0]).sqrt();
+                }
+                let h = (st.weight[1] / st.weight[0]).sqrt();
+                derivs[i].0 = DVec3::new(get(), get(), get()) / h;
+                derivs[i].1 = DVec3::new(get(), get(), get()) / (h * h);
+            }
+        }
+    }
+}
+
+/// What keeps each station at its point and its normal derivatives.
+struct Multipliers {
+    point: Vec<DVec3>,
+    normal: Vec<[f64; 4]>,
+}
+
+impl Multipliers {
+    fn new(n: usize) -> Self {
+        Self {
+            point: vec![DVec3::ZERO; n],
+            normal: vec![[0.0; 4]; n],
+        }
+    }
+}
+
+/// Makes repeated steps settle that would swing or grow on their own (Anderson's method): each new
+/// state is the mix of the last ones for which the steps nearly cancel.
+#[derive(Default)]
+struct Settle {
+    /// Earlier states after their step, each with the step.
+    seen: Vec<(Vec<f64>, Vec<f64>)>,
+}
+
+impl Settle {
+    const KEEP: usize = 8;
+
+    fn next(&mut self, before: Vec<f64>, after: Vec<f64>) -> Vec<f64> {
+        let step: Vec<f64> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
+        let m = self.seen.len();
+        let mut out = after.clone();
+        if m > 0 {
+            let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+            let change: Vec<Vec<f64>> = (self.seen.iter())
+                .map(|(_, s)| step.iter().zip(s).map(|(a, b)| a - b).collect())
+                .collect();
+            let mut a = vec![0.0; m * m];
+            let mut b: Vec<f64> = change.iter().map(|c| dot(c, &step)).collect();
+            for i in 0..m {
+                for j in 0..m {
+                    a[m * i + j] = dot(&change[i], &change[j]);
+                }
+            }
+            for i in 0..m {
+                a[m * i + i] *= 1.0 + 1e-10;
+            }
+            if solve_dense(m, &mut a, &mut b, 1, 1e-300) && b.iter().all(|x| x.is_finite()) {
+                for ((old, _), w) in self.seen.iter().zip(&b) {
+                    for ((o, now), old) in out.iter_mut().zip(&after).zip(old) {
+                        *o -= w * (now - old);
+                    }
+                }
+            }
+        }
+        self.seen.push((after, step));
+        if self.seen.len() > Self::KEEP {
+            self.seen.remove(0);
+        }
+        out
     }
 }
 
@@ -303,7 +424,14 @@ pub fn fill_surface(sides: &[FillSide], options: &FillOptions) -> Result<FillRes
         kv: uniform_knots(options.degree, spans(b.extent.y), 0.0, b.extent.y),
     };
 
+    // No grid is fine enough for corners whose sides contradict each other.
+    let refinements = if corner_mismatch > 5.0 {
+        options.max_refinements.min(3)
+    } else {
+        options.max_refinements
+    };
     let mut previous: Option<NurbsSurface> = None;
+    let mut best: Option<FillResult> = None;
     let mut level = 0;
     loop {
         level += 1;
@@ -323,7 +451,15 @@ pub fn fill_surface(sides: &[FillSide], options: &FillOptions) -> Result<FillRes
                 stations.push(guide_station(&grid, uv, p));
             }
         }
-        let surface = solve_level(&b, &grid, options, &stations, &trim)?;
+        let surface = match (
+            solve_level(&b, &grid, options, &stations, &trim),
+            best.take(),
+        ) {
+            (Ok(s), _) => s,
+            // A finer grid can be too much for sides that contradict each other.
+            (Err(FillError::SolverFailed(_)), Some(found)) => return Ok(found),
+            (Err(e), _) => return Err(e),
+        };
         let (reports, marks) = certify(&b, &surface, &grid, options);
         let guide_gap = guides
             .iter()
@@ -331,26 +467,25 @@ pub fn fill_surface(sides: &[FillSide], options: &FillOptions) -> Result<FillRes
             .fold(0.0_f64, f64::max);
         let converged =
             guide_gap <= options.tol_position && reports.iter().all(|r| r.within_tolerance);
-        if converged
-            || level > options.max_refinements
-            || !refine(&mut grid, &marks, options.max_spans)
-        {
-            let mut world = surface;
-            for h in world.control_points_hom_mut() {
-                let p = b.origin + h.truncate() * b.scale;
-                *h = kernel_math::DVec4::new(p.x, p.y, p.z, 1.0);
-            }
-            return Ok(FillResult {
-                surface: TrimmedNurbsSurface::with_trim_loops(world, trim, Vec::new())?,
-                is_four_sided: matches!(b.layout, Layout::Square),
-                levels: level,
-                converged,
-                sides: reports,
-                max_guide_gap: guide_gap,
-                max_corner_mismatch_deg: corner_mismatch,
-                boundary: b,
-            });
+        let mut world = surface.clone();
+        for h in world.control_points_hom_mut() {
+            let p = b.origin + h.truncate() * b.scale;
+            *h = kernel_math::DVec4::new(p.x, p.y, p.z, 1.0);
         }
+        let found = FillResult {
+            surface: TrimmedNurbsSurface::with_trim_loops(world, trim.clone(), Vec::new())?,
+            is_four_sided: matches!(b.layout, Layout::Square),
+            levels: level,
+            converged,
+            sides: reports,
+            max_guide_gap: guide_gap,
+            max_corner_mismatch_deg: corner_mismatch,
+            boundary: b.clone(),
+        };
+        if converged || level > refinements || !refine(&mut grid, &marks, options.max_spans) {
+            return Ok(found);
+        }
+        best = Some(found);
         previous = Some(surface);
     }
 }

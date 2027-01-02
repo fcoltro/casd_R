@@ -1,4 +1,5 @@
-//! Picking the two surfaces that a fillet goes between, and the edge that a surface is changed at.
+//! Picking the two surfaces that a fillet goes between, the edges around a patch, and the edge that
+//! a surface is changed at.
 
 use eframe::egui::{Pos2, Rect};
 use kernel_geom::EdgeSide;
@@ -8,7 +9,8 @@ use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
 use crate::document::state::SceneBody;
 use crate::objects::display::EdgeMeta;
-use crate::selection::pick::{pick_edge, pick_face_hit};
+use crate::selection::pick::{pick_curve_body, pick_edge, pick_face_hit};
+use crate::surfaces::energy::EdgePick;
 
 /// Distance of `p` from the line between `a` and `b`.
 fn distance(p: DVec3, [a, b]: [DVec3; 2]) -> f64 {
@@ -103,6 +105,99 @@ impl StudioApp {
         }
         self.select_picked_faces();
         true
+    }
+
+    /// An edge to put a patch at, with the continuity of the dialog.
+    fn edge_to_patch(&self, body: u64, index: usize) -> Option<EdgePick> {
+        let b = self.doc.bodies.iter().find(|b| b.id == body)?;
+        let edge = (b.cache.edges_meta.iter()).find(|e| e.edge_index == index)?;
+        Some(EdgePick {
+            body,
+            face: edge.face_index,
+            at: edge.at,
+            level: self.params.surf.patch_level(),
+        })
+    }
+
+    /// The edges picked already when the tool opens.
+    pub(crate) fn edges_to_start_with(&self, tool: CreateTool) -> Vec<EdgePick> {
+        let picked = self.picked_edges.iter();
+        picked
+            .filter(|_| tool == CreateTool::EnergyPatch)
+            .flat_map(|p| p.edge_indices.iter().map(|i| (p.body_id, *i)))
+            .filter_map(|(body, i)| self.edge_to_patch(body, i))
+            .collect()
+    }
+
+    /// The objects of the clicked edges, and the curves that were selected, are what the patch is
+    /// made of.
+    pub(crate) fn select_picked_edges(&mut self) {
+        let edges = &self.params.surf.edges;
+        if self.create_tool != Some(CreateTool::EnergyPatch) || edges.is_empty() {
+            return;
+        }
+        self.selected_ids = self.selected_curve_ids();
+        for e in edges {
+            if !self.selected_ids.contains(&e.body) {
+                self.selected_ids.push(e.body);
+            }
+        }
+    }
+
+    /// A click on an edge or a curve takes it for the patch, and a second one lets it go. `false`
+    /// where there is neither, or only a surface to select as a whole.
+    pub(crate) fn pick_edge_to_patch(&mut self, rect: Rect, pos: Pos2) -> bool {
+        if self.create_tool != Some(CreateTool::EnergyPatch) || self.changed_feature().is_some() {
+            return false;
+        }
+        if let Some(id) = pick_curve_body(&self.doc, &self.last_vp, rect, pos) {
+            match self.selected_ids.iter().position(|i| *i == id) {
+                Some(k) => {
+                    self.selected_ids.remove(k);
+                }
+                None => self.selected_ids.push(id),
+            }
+            return true;
+        }
+        let Some(edge) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos)
+            .and_then(|(body, index)| self.edge_to_patch(body, index))
+        else {
+            // A click beside the edges does not lose them.
+            return !self.params.surf.edges.is_empty()
+                && pick_face_hit(&self.doc, &self.cam, rect, pos).is_some();
+        };
+        let surf = &mut self.params.surf;
+        let same = |e: &EdgePick| EdgePick { level: 0, ..*e } == EdgePick { level: 0, ..edge };
+        if let Some(k) = surf.edges.iter().position(same) {
+            surf.edges.remove(k);
+        } else {
+            surf.edges.push(edge);
+        }
+        surf.edge_side = 0;
+        if surf.edges.is_empty() {
+            self.selected_ids = self.selected_curve_ids();
+        }
+        self.select_picked_edges();
+        true
+    }
+
+    /// The edges of this object that the patch goes to, and whether the dialog sets that one.
+    pub(crate) fn patch_edges<'a>(&'a self, body: &'a SceneBody) -> Vec<(&'a EdgeMeta, bool)> {
+        if self.create_tool != Some(CreateTool::EnergyPatch) {
+            return Vec::new();
+        }
+        let surf = &self.params.surf;
+        (surf.edges.iter().enumerate())
+            .filter(|(_, p)| p.body == body.id)
+            .filter_map(|(k, p)| {
+                let edges = body.cache.edges_meta.iter();
+                let edge = (edges.filter(|e| e.face_index == p.face)).min_by(|a, b| {
+                    let far = |e: &EdgeMeta| (e.at - p.at).length();
+                    far(a).total_cmp(&far(b))
+                })?;
+                Some((edge, k + 1 == surf.edge_side))
+            })
+            .collect()
     }
 
     /// Starts a tool that changes a surface with what is picked already.
@@ -306,6 +401,68 @@ mod tests {
         assert!(!app.pick_face_to_blend(rect, Pos2::new(2.0, 2.0)));
         assert!(app.pick_face_to_blend(rect, seen[0]));
         fillet(&mut app).unwrap();
+    }
+
+    #[test]
+    fn clicks_on_edges_and_curves_make_a_patch() {
+        let mut app = with_box();
+        let id = app.doc.bodies[0].id;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        app.build_viewport_frame(rect);
+        let cache = app.doc.bodies[0].cache.clone();
+        let top = cache.aabb_max.z;
+        let middles: Vec<DVec3> = (cache.edges_meta.iter())
+            .filter(|e| e.points.iter().all(|p| p.z > top - 1e-6))
+            .map(|e| e.points[e.points.len() / 2])
+            .collect();
+        assert_eq!(middles.len(), 4);
+        app.open_tool(CreateTool::EnergyPatch);
+        let click = |app: &mut StudioApp, p: DVec3| {
+            let pos = project_to_screen(p, &app.last_vp, rect).unwrap().0;
+            assert!(app.pick_edge_to_patch(rect, pos));
+        };
+        for (k, p) in middles.iter().enumerate() {
+            click(&mut app, *p);
+            assert_eq!(app.params.surf.edges.len(), k + 1);
+            assert_eq!(app.selected_ids, [id]);
+        }
+        // Each can have its own continuity, and a second click lets one go.
+        app.set_command_value("continuity", 1.0);
+        app.set_command_value("side", 2.0);
+        app.set_command_value("continuity", 3.0);
+        let levels = |app: &StudioApp| -> Vec<usize> {
+            app.params.surf.edges.iter().map(|e| e.level).collect()
+        };
+        assert_eq!(levels(&app), [1, 3, 1, 1]);
+        let body = &app.doc.bodies[0];
+        assert_eq!(app.patch_edges(body).iter().filter(|e| e.1).count(), 1);
+        click(&mut app, middles[1]);
+        assert_eq!(levels(&app), [1, 1, 1]);
+        // A curve can be the last side.
+        let edge = |p: DVec3| {
+            let far = |e: &&EdgeMeta| (e.points[e.points.len() / 2] - p).length();
+            let edges = cache.edges_meta.iter();
+            edges.min_by(|a, b| far(a).total_cmp(&far(b))).unwrap()
+        };
+        let (a, b) = (edge(middles[1]).start(), edge(middles[1]).end());
+        let line = format!(
+            r#"{{"op":"create_curve","kind":"polyline","points3":{:?}}}"#,
+            [a.x, a.y, a.z, b.x, b.y, b.z]
+        );
+        app.doc.execute_command(&line).unwrap();
+        app.doc_rev += 1;
+        app.build_viewport_frame(rect);
+        click(&mut app, middles[1]);
+        assert_eq!(app.selected_ids.len(), 2);
+        app.set_command_value("continuity", 0.0);
+        app.confirm_live_command();
+        assert!(!app.toast_err, "{}", app.toast);
+        let made = app.doc.bodies.last().unwrap();
+        assert!((made.cache.aabb_min.z - top).abs() < 1e-3, "{}", app.toast);
+        // Opened again it knows its edges.
+        let step = app.doc.features.last().unwrap().id;
+        app.reopen_feature(step);
+        assert_eq!(app.params.surf.edges.len(), 3);
     }
 
     #[test]

@@ -207,7 +207,7 @@ fn curves_cv_drag_mirror_arrays_pipe_assets_and_svg() {
 }
 
 #[test]
-fn loft_sweep_square_xnurbs_thicken_and_combs() {
+fn loft_sweep_square_patch_thicken_and_combs() {
     let mut doc = StudioDoc::new();
     doc.execute_command(r#"{"op":"preset","preset":"surfacing"}"#)
         .expect("load surfacing showcase preset");
@@ -288,31 +288,21 @@ fn loft_sweep_square_xnurbs_thicken_and_combs() {
         );
     }
 
-    // 4. Adaptive 4-sided xNURBS + Genuine 5-sided Ribbon xNURBS + Live Bubble Sculpt
-    let xn4 = doc
-        .execute_command(
-            r#"{"op":"xnurbs_patch","sides":4,"continuity":"G2","bubble":0.5,"tension":0.55}"#,
-        )
-        .expect("4-sided adaptive xNURBS succeeds");
-    assert!(xn4.contains("G2"), "xn4 = {xn4}");
-    let xn5 = doc
-        .execute_command(
-            r#"{"op":"xnurbs_patch","sides":5,"continuity":"G2","bubble":0.65,"tension":0.50}"#,
-        )
-        .expect("5-sided Várady-Salvi-Vaitkus xNURBS succeeds");
-    assert!(
-        matches!(doc.bodies.last().unwrap().kind, BodyKind::MultiSided { .. }),
-        "xn5 = {xn5}"
-    );
-    let xn5_id = doc.bodies.last().unwrap().id;
-    doc.execute_command(&format!(
-        r#"{{"op":"update_multisided","id":{xn5_id},"bubble":0.95,"fullness":0.62}}"#
-    ))
-    .expect("live update_multisided sculpt succeeds");
-    doc.execute_command(&format!(
-        r#"{{"op":"move_cv","id":{xn5_id},"cv_index":0,"dx":0,"dy":0,"dz":0.2}}"#
-    ))
-    .expect("live CV drag on MultiSided bubble center succeeds");
+    // 4. The patch steps of older files still make one NURBS surface each, and change its bulge.
+    for sides in [4, 5] {
+        let json = format!(r#"{{"op":"xnurbs_patch","sides":{sides},"bubble":0.5}}"#);
+        doc.execute_command(&json).unwrap();
+        let old = doc.bodies.last().unwrap();
+        let (id, top) = (old.id, old.cache.aabb_max.z);
+        assert_eq!(old.kind.faces().len(), 1);
+        let json = format!(r#"{{"op":"update_multisided","id":{id},"bubble":1.5}}"#);
+        let message = doc.execute_command(&json).unwrap();
+        let new = doc.bodies.last().unwrap();
+        assert!(
+            new.id == id && new.cache.aabb_max.z > top + 0.5,
+            "{message}"
+        );
+    }
 
     // 6. Symmetric & Collinear Class-A Edge Align modes
     doc.execute_command(
@@ -467,7 +457,7 @@ fn curve_commands_arrays_mirrors_patches_and_measures() {
         "{got:?} {normal:?}"
     );
 
-    // 8. Real-Curve xNURBS Patch across 4 actual user curves!
+    // 8. Energy Patch in 4 curves
     doc.execute_command(r#"{"op":"preset","preset":"empty"}"#)
         .unwrap();
     let make_edge_curve = |doc: &mut StudioDoc, a: DVec3, b: DVec3| -> u64 {
@@ -489,12 +479,13 @@ fn curve_commands_arrays_mirrors_patches_and_measures() {
     let c1 = make_edge_curve(&mut doc, p1, p2);
     let c2 = make_edge_curve(&mut doc, p2, p3);
     let c3 = make_edge_curve(&mut doc, p3, p0);
-    let xn_msg = doc
-            .execute_command(&format!(
-                r#"{{"op":"xnurbs_patch","ids":[{c0},{c1},{c2},{c3}],"continuity":"G2","bubble":0.4,"tension":0.55}}"#
-            ))
-            .expect("xNURBS fit across 4 real user boundary curves succeeds");
-    assert!(xn_msg.contains("4 user boundary curves"), "xn_msg={xn_msg}");
+    let ids = [c0, c1, c2, c3];
+    let message = doc
+        .execute_command(&format!(
+            r#"{{"op":"fill_surface","ids":{ids:?},"bubble":0.4}}"#
+        ))
+        .unwrap();
+    assert!(message.contains("4 sides"), "{message}");
 
     // 9. Exact Mass Properties & Measurement
     doc.execute_command(r#"{"op":"create_box","w":2.0,"d":3.0,"h":4.0,"x":0.0,"y":0.0,"z":0.0}"#)

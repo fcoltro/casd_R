@@ -30,7 +30,7 @@ impl StudioApp {
                         crate::ui::theme::section_header(ui, "Viewport: Rep Type", None);
                         let rows = [
                             (TEAL, "CURVE · 3D", "NURBS Curve"),
-                            (VIOLET, "NURBS / xNURBS", "Parametric Sheet"),
+                            (VIOLET, "NURBS", "Parametric Sheet"),
                             (RED, "POLY MESH", "Triangle Mesh"),
                         ];
                         for (col, k, v) in rows {

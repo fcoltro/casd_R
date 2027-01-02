@@ -169,9 +169,7 @@ pub(super) fn solve_level(
         for _ in 0..2 {
             let got = rise(&f)?;
             if !(got.is_finite() && got > 0.0) {
-                return Err(FillError::SolverFailed(
-                    "the loop leaves no room for a bubble",
-                ));
+                return Err(FillError::SolverFailed("no room for the bulge"));
             }
             f.iter_mut().for_each(|x| *x *= want / got);
         }

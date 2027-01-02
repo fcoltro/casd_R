@@ -220,12 +220,6 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Surfacing",
-        name: "xNURBS Multi-Sided G0/G1/G2 Patch (3–6 Curves)",
-        kbd: "",
-        action: "tool_xnurbs",
-    },
-    PaletteCmd {
-        cat: "Surfacing",
         name: "Surface Through a Curve Network (Gordon)",
         kbd: "",
         action: "tool_network",

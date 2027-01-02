@@ -9,8 +9,8 @@ use crate::document::state::SceneBody;
 use crate::objects::kind::BodyKind;
 use crate::selection::state::SelectMode;
 use crate::ui::theme::{
-    GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, VIOLET, accent_button, hairline, rep_colors,
-    rep_pill, section_header, selection_banner, soft_button, toggle_button,
+    GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, accent_button, hairline, rep_colors, rep_pill,
+    section_header, selection_banner, soft_button, toggle_button,
 };
 
 impl StudioApp {
@@ -478,76 +478,6 @@ impl StudioApp {
                 });
                 hairline(ui, theme);
                 self.show_class_a_seam_diagnostics_card(ui, theme);
-            }
-            BodyKind::MultiSided {
-                patch, continuity, ..
-            } => {
-                let (n_sides, loop_gap, g1_c, g2_c) = patch.boundary_loop_report();
-                section_header(
-                    ui,
-                    "Live Multi-Sided xNURBS Sculpt",
-                    Some((&format!("{n_sides}-Side {continuity}"), VIOLET)),
-                );
-                theme.metric_frame().show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Loop: {n_sides} edges · Gap: {loop_gap:.2e} · G1: {g1_c}/{n_sides} · G2: {g2_c}/{n_sides}"
-                            ))
-                            .monospace()
-                            .size(9.5)
-                            .color(if loop_gap < 1e-3 { GREEN } else { GOLD }),
-                        );
-                    });
-                ui.columns(3, |c| {
-                        for (i, lv) in ["G0", "G1", "G2"].into_iter().enumerate() {
-                            if toggle_button(&mut c[i], theme, lv, continuity == lv, ORANGE).clicked() {
-                                self.exec_cmd(
-                                    &format!(
-                                        r#"{{"op":"update_multisided","id":{},"bubble":{:.3},"fullness":{:.3},"continuity":"{lv}"}}"#,
-                                        b.id, self.params.ms_bubble, self.params.ms_fullness
-                                    ),
-                                    false,
-                                );
-                            }
-                        }
-                    });
-                let mut ch = ui
-                    .add(
-                        egui::Slider::new(&mut self.params.ms_bubble, -1.5..=1.8)
-                            .text("Bubble Dome"),
-                    )
-                    .changed();
-                ch |= ui
-                    .add(
-                        egui::Slider::new(&mut self.params.ms_fullness, 0.15..=1.2).text("Tension"),
-                    )
-                    .changed();
-                ui.add(
-                    egui::Slider::new(&mut self.eng.class_a.ms_tangent_scale, 0.4..=2.0)
-                        .text("Ribbon Scale"),
-                );
-                if ch
-                    || accent_button(ui, "Apply xNURBS Update", theme.accent, theme.accent_ink)
-                        .clicked()
-                {
-                    self.exec_cmd(
-                            &format!(
-                                r#"{{"op":"update_multisided","id":{},"bubble":{:.3},"fullness":{:.3},"tangent_scale":{:.3}}}"#,
-                                b.id, self.params.ms_bubble, self.params.ms_fullness, self.eng.class_a.ms_tangent_scale
-                            ),
-                            false,
-                        );
-                    self.eng.class_a.ms_tangent_scale = 1.0;
-                }
-                if soft_button(ui, "Optimize Biharmonic Center", GREEN).clicked() {
-                    self.exec_cmd(
-                            &format!(
-                                r#"{{"op":"update_multisided","id":{},"bubble":{:.3},"fullness":{:.3},"optimize":true}}"#,
-                                b.id, self.params.ms_bubble, self.params.ms_fullness
-                            ),
-                            false,
-                        );
-                }
             }
             BodyKind::Surfaces { .. } => {
                 ui.columns(2, |c| {

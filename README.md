@@ -23,9 +23,9 @@ Each curve is an object of its own, drawn straight into the view. There is no sk
 
 ### Surfaces
 
-- **From curves:** extrude, revolve, loft, sweep along one or two rails, pipe, a patch inside of four curves, a surface through a **network** of curves that cross each other, and **xNURBS** patches inside of three to six.
+- **From curves:** extrude, revolve, loft, sweep along one or two rails, pipe, a patch inside of four curves, a surface through a **network** of curves that cross each other, and an **Energy Patch** inside of three or more edges or curves: of all surfaces that meet each side as you ask, from G0 to G3, the one that bends the least.
 - **Fillets** are blends between two surfaces. Click the two surfaces, or pick the edge between them first. The section is linear, an arc, a chord, `G1`, `G2` or `G3`, with one size or two, and the surfaces are trimmed back to it.
-- **More blends:** freeform blend between two edges or curves, tubular offset along a curve, corner blend between three or more fillets, and fill for openings.
+- **More blends:** freeform blend between two edges or curves, tubular offset along a curve, and corner blend between three or more fillets.
 - **Reshape:** trim surfaces with curves and with each other by pointing at the piece to cut off, keep or split; extend a surface at any edge, also where a trim has cut it, rebuild it with other degrees and spans, give it a thickness.
 - **Class A:** single-span Bézier surfaces, matching up to `G3`, fairing, promoting a NURBS surface to one span, and **symmetry**, which lets a surface run smoothly into its mirror image.
 - **Ready-made:** box, cylinder and sphere, as groups of surfaces.
@@ -81,7 +81,7 @@ Each crate builds only on those above it. The folders of a crate go by what the 
 | `kernel-geom` | `curves` and `surfaces`, with one file for each kind and each tool, and `mesh` (triangles out of surfaces) |
 | `kernel-class-a` | `continuity` (measuring `G0` to `G3`), `align`, `fair` |
 | `kernel-diag` | `continuity` (finding joints), `shape` (combs, radii, draft), `differential`, and the deviation and shading of surfaces |
-| `kernel-variational` | `xnurbs`, `fill`, `multi_sided` (patches with any number of sides) |
+| `kernel-variational` | `fill`: the surface of least bending inside of any number of sides, up to G3 |
 | `kernel-ssi` | Where surfaces, curves and planes meet |
 | `kernel-fillet` | `surfaces` (fillets), freeform, tubular and corner blends, and `rail` (what they share) |
 | `kernel-mesh` | `edit` (repair, simplify, remesh), `measure` (volume, distance, cuts) |

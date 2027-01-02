@@ -691,9 +691,9 @@ impl StudioApp {
                     action: "tool_cyl",
                 },
                 PieItem {
-                    label: "xNURBS",
+                    label: "Energy",
                     kbd: "",
-                    action: "tool_xnurbs",
+                    action: "tool_fill",
                 },
                 PieItem {
                     label: "Loft Surf",

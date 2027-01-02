@@ -326,6 +326,21 @@ impl StudioApp {
                 });
             }
 
+            // The edges around a patch
+            for (edge, is_set) in self.patch_edges(b) {
+                dyn_lines.push(DynamicLineBatch {
+                    segments: edge.points.windows(2).map(|w| [w[0], w[1]]).collect(),
+                    model,
+                    color: if is_set {
+                        [1.0, 1.0, 1.0, 1.0]
+                    } else {
+                        [1.0, 0.56, 0.16, 1.0]
+                    },
+                    width_px: if is_set { 5.0 } else { 3.4 },
+                    depth_test: false,
+                });
+            }
+
             // The surfaces a fillet goes between
             if self.create_tool == Some(CreateTool::SurfaceFillet) {
                 for &(_, face) in self.params.surf.between.iter().filter(|f| f.0 == b.id) {

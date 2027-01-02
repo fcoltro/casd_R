@@ -576,7 +576,7 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             c.circle(10.0, 46.0, 3.3, Some(Role::A1), Some((Role::Outline, 1.8)));
             c.circle(54.0, 16.0, 3.3, Some(Role::A1), Some((Role::Outline, 1.8)));
         }
-        StudioIcon::Xnurbs => {
+        StudioIcon::EnergyPatch => {
             let pent: Vec<(f32, f32)> = (0..5)
                 .map(|i| {
                     let a = -PI * 0.5 + TAU * (i as f32) / 5.0;
@@ -713,18 +713,6 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
                 2.2,
             );
             c.circle(32.0, 32.0, 3.4, Some(Role::A1), Some((Role::Outline, 1.5)));
-        }
-        StudioIcon::FillSurface => {
-            // A hole with a smooth cover and its boundary points
-            let hex = IconCanvas::ellipse_pts(32.0, 32.0, 25.0, 23.0, 6);
-            c.fill_stroke_poly(&hex, Role::P2, Role::Outline, 2.0);
-            let inner = IconCanvas::ellipse_pts(32.0, 32.0, 17.0, 15.5, 6);
-            c.fill_stroke_poly(&inner, Role::A2, Role::Outline, 2.0);
-            c.line((20.0, 36.0), (44.0, 28.0), Role::Rim, 1.8);
-            c.line((27.0, 22.0), (37.0, 42.0), Role::Rim, 1.8);
-            for &(x, y) in &inner {
-                c.circle(x, y, 2.6, Some(Role::A1), Some((Role::Outline, 1.3)));
-            }
         }
         StudioIcon::Evaluate => {
             // A curve with its comb under a magnifier

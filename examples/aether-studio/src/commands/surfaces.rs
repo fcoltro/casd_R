@@ -13,7 +13,8 @@ use crate::document::json::{
 use crate::document::state::StudioDoc;
 use crate::objects::display::build_display_cache;
 use crate::objects::kind::BodyKind;
-use crate::surfaces::from_curves;
+use crate::surfaces::tools::verdict;
+use crate::surfaces::{energy, from_curves};
 
 impl StudioDoc {
     pub(crate) fn run_extrude_curve(&mut self, json: &str) -> Result<String, String> {
@@ -263,6 +264,15 @@ impl StudioDoc {
             .sum();
         if gap > 1e-2 * size {
             return Err("The four curves have to meet at their ends".into());
+        }
+        if json_bool(json, "energy", false) {
+            let (kind, converged) = energy::inside_of(&curves, 0.0, 0.0, None)?;
+            self.push_undo();
+            let id = self.add_body(format!("Patch #{}", self.next_id), kind);
+            return Ok(format!(
+                "Created four-sided Patch #{id} of least bending{}",
+                verdict(converged)
+            ));
         }
         let [a, b, c, d] = [&ring[0], &ring[2].reverse(), &ring[3].reverse(), &ring[1]];
         let surface = {

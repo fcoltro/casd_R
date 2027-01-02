@@ -379,9 +379,6 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::CurveNetwork, Some(IconAccent::Orange), "Network", self.create_tool == Some(CreateTool::Network), "Surface through curves that run in two directions and cross each other").clicked() {
                                                         pending_tool = Some(CreateTool::Network);
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Xnurbs, Some(IconAccent::Orange), "xNURBS", self.create_tool == Some(CreateTool::Xnurbs), "3–6 Sided Adaptive G0/G1/G2 xNURBS Patch").clicked() {
-                                                        pending_tool = Some(CreateTool::Xnurbs);
-                                                    }
                                                 });
                                                 ribbon_group_divider(ui, &theme);
                                                 ribbon_group(ui, &theme, Some("Blend"), "Blend & Fill", &mut open_group, &mut open_x, |ui| {
@@ -397,8 +394,8 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::CornerBlend, Some(IconAccent::Orange), "Corner", self.create_tool == Some(CreateTool::CornerBlend), "Close the corner where three or more fillets meet").clicked() {
                                                         pending_tool = Some(CreateTool::CornerBlend);
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FillSurface, Some(IconAccent::Green), "Fill", self.create_tool == Some(CreateTool::FillSurface), "Close an opening bounded by surfaces or curves").clicked() {
-                                                        pending_tool = Some(CreateTool::FillSurface);
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::EnergyPatch, Some(IconAccent::Orange), "Energy", self.create_tool == Some(CreateTool::EnergyPatch), "Energy Patch: the smoothest surface inside of three or more edges (G0–G3)").clicked() {
+                                                        pending_tool = Some(CreateTool::EnergyPatch);
                                                     }
                                                 });
                                                 ribbon_group_divider(ui, &theme);

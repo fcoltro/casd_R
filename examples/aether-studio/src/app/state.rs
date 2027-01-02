@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{Pos2, Rect, Vec2};
-use kernel_geom::ParametricCurve;
 use kernel_math::DVec3;
 
 use crate::analysis::inspect::EngineeringState;
@@ -16,7 +15,6 @@ use crate::app::tabs::DocumentTab;
 use crate::app::workbench::ActiveWorkbench;
 use crate::document::state::StudioDoc;
 use crate::io::project::NamedCameraView;
-use crate::objects::kind::BodyKind;
 use crate::render::callback::init_viewport_renderer;
 use crate::render::uploads::{BodyUpload, build_doc_uploads};
 use crate::selection::gizmo::GizmoDrag;
@@ -433,24 +431,5 @@ impl StudioApp {
             ThemeMode::Light => ThemePreset::DarkSlate,
         };
         self.set_theme_preset(next);
-    }
-
-    pub fn sync_multisided_sliders(&mut self) {
-        if self.selected_ids.len() == 1
-            && let Some(b) = self
-                .doc
-                .bodies
-                .iter()
-                .find(|x| x.id == self.selected_ids[0])
-            && let BodyKind::MultiSided { patch, .. } = &b.kind
-        {
-            let mut bc = DVec3::ZERO;
-            for r in patch.ribbons() {
-                bc += r.position.evaluate(0.5).point;
-            }
-            bc = bc / (patch.sides() as f64);
-            self.params.ms_bubble = patch.center_point.z - bc.z;
-            self.params.ms_fullness = patch.fullness;
-        }
     }
 }

@@ -14,7 +14,7 @@ use crate::ui::theme::{GOLD, GREEN, StudioTheme, TEAL, ThemePreset};
 
 fn scene_tab_title(preset: &str) -> &'static str {
     match preset {
-        "surfacing" => "Studio Surfacing & xNURBS",
+        "surfacing" => "Studio Surfacing",
         "class_a" => "Class-A G3 Fender",
         "surface_tools" => "Surface Tools",
         "empty" => "Untitled Part",
@@ -87,7 +87,7 @@ impl StudioApp {
                                     ui.set_min_width(216.0);
                                     for (key, lbl) in [
                                         ("starter", "Starter Mechanical"),
-                                        ("surfacing", "Studio Surfacing & xNURBS"),
+                                        ("surfacing", "Studio Surfacing"),
                                         ("class_a", "Class-A G3 Fender"),
                                         ("surface_tools", "Surface Tools: Blend & Fill"),
                                         ("empty", "Empty Canvas"),
