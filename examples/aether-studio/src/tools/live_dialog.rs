@@ -138,7 +138,7 @@ fn free_place(size: Vec2, area: Rect, used: Rect, others: &[Rect]) -> Pos2 {
 
 impl StudioApp {
     /// The part of the window without bars and panels.
-    fn free_area(&self, screen: Rect) -> Rect {
+    pub(crate) fn free_area(&self, screen: Rect) -> Rect {
         let left = if self.ol_collapsed {
             12.0
         } else {

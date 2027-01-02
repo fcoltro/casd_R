@@ -4,6 +4,7 @@ use eframe::egui::{self, Pos2, RichText, Vec2};
 
 use crate::app::state::StudioApp;
 use crate::parameters::sheet::FormulaRow;
+use crate::ui::icons::simple::{CadIcon, icon_button};
 use crate::ui::theme::font;
 use crate::ui::theme::{
     GREEN, ORANGE, RED, StudioTheme, TEAL, hairline, main_button, soft_button, toggle_button,
@@ -60,9 +61,13 @@ impl StudioApp {
             .collect();
         let active_id = self.eng.configs.active_id;
 
+        // At the bottom, where a wide and low window covers least.
+        let area = self.free_area(ctx.content_rect());
         egui::Window::new("Configurations")
             .open(&mut open)
-            .default_width(820.0)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .default_pos(area.left_bottom())
+            .default_width(area.width().min(1140.0))
             .default_height(420.0)
             .resizable(true)
             .show(ctx, |ui| {
@@ -70,20 +75,20 @@ impl StudioApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.eng.configs.new_name)
-                            .desired_width(130.0)
-                            .hint_text("New variant name..."),
+                            .desired_width(160.0)
+                            .hint_text("Name of a new variant"),
                     );
-                    if main_button(ui, "+ Add Variant").clicked() {
+                    if main_button(ui, "Add").clicked() {
                         add_new_cfg = true;
                     }
-                    if soft_button(ui, "3-Size Family")
-                        .on_hover_text("Auto-generate Compact (0.75×), Default (1.0×), and Heavy-Duty (1.35×) variants")
+                    if soft_button(ui, "Add Three Sizes")
+                        .on_hover_text("Add a small (0.75×), a normal and a large (1.35×) variant")
                         .clicked()
                     {
                         do_gen_family = true;
                     }
-                    if soft_button(ui, "↻ Evaluate All")
-                        .on_hover_text("Rebuild every configuration and work out Mass/Volume telemetry")
+                    if soft_button(ui, "Work Out Masses")
+                        .on_hover_text("Build every variant and show its mass")
                         .clicked()
                     {
                         do_eval_all = true;
@@ -95,14 +100,14 @@ impl StudioApp {
                     if ui.button("Import CSV").clicked() {
                         do_import_csv = true;
                     }
-                    if soft_button(ui, "Batch STEP")
-                        .on_hover_text("Export every configuration as a separate STEP AP242 file")
+                    if soft_button(ui, "All to STEP")
+                        .on_hover_text("Save each variant as a STEP file of its own")
                         .clicked()
                     {
                         do_batch_step = true;
                     }
-                    if soft_button(ui, "Batch STL")
-                        .on_hover_text("Export every configuration as a separate Binary STL file")
+                    if soft_button(ui, "All to STL")
+                        .on_hover_text("Save each variant as an STL file of its own")
                         .clicked()
                     {
                         do_batch_stl = true;
@@ -111,18 +116,23 @@ impl StudioApp {
 
                 // Material density selector for part-family mass calculation
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Material Density:").size(font::SMALL).color(theme.muted));
+                    ui.label(
+                        RichText::new("Material")
+                            .size(font::SMALL)
+                            .color(theme.muted),
+                    );
                     for (lbl, d) in [
-                        ("Al 6061 (2.70)", 2.70_f64),
-                        ("Steel 1018 (7.85)", 7.85),
-                        ("Ti-6Al-4V (4.43)", 4.43),
-                        ("ABS (1.05)", 1.05),
+                        ("Aluminum 2.70", 2.70_f64),
+                        ("Steel 7.85", 7.85),
+                        ("Titanium 4.43", 4.43),
+                        ("ABS 1.05", 1.05),
                     ] {
                         let sel = (self.eng.configs.density_g_cm3 - d).abs() < 0.05;
                         if toggle_button(ui, theme, lbl, sel).clicked() {
                             self.eng.configs.density_g_cm3 = d;
                         }
                     }
+                    ui.label(RichText::new("g/cm³").size(font::SMALL).color(theme.muted));
                 });
                 hairline(ui, theme);
 
@@ -135,32 +145,37 @@ impl StudioApp {
                         .spacing(Vec2::new(8.0, 5.0))
                         .show(ui, |ui| {
                             // Header Row
-                            ui.label(RichText::new("Active").strong().size(font::SMALL).color(theme.muted));
-                            ui.label(RichText::new("Configuration").strong().size(font::SMALL).color(theme.muted));
-                            ui.label(RichText::new("Part Number").strong().size(font::SMALL).color(theme.muted));
+                            ui.label(RichText::new("").size(font::SMALL).color(theme.muted));
+                            ui.label(
+                                RichText::new("Variant")
+                                    .size(font::SMALL)
+                                    .color(theme.muted),
+                            );
+                            ui.label(
+                                RichText::new("Part number")
+                                    .size(font::SMALL)
+                                    .color(theme.muted),
+                            );
+                            ui.label(RichText::new("Mass").size(font::SMALL).color(theme.muted));
+                            ui.label(RichText::new("").size(font::SMALL).color(theme.muted));
                             for vn in &var_names {
                                 ui.label(
-                                    RichText::new(format!("${vn}"))
-                                        .monospace()
-                                        .strong()
+                                    RichText::new(vn)
                                         .size(font::SMALL)
                                         .color(theme.readable_accent(TEAL)),
                                 );
                             }
                             for (fid, fname) in &feat_cols {
-                                let short: String = fname.chars().take(10).collect();
+                                let short: String = fname.chars().take(12).collect();
                                 ui.label(
-                                    RichText::new(format!("@F{fid}"))
-                                        .monospace()
-                                        .strong()
+                                    RichText::new(short)
                                         .size(font::SMALL)
                                         .color(theme.readable_accent(ORANGE)),
                                 )
-                                .on_hover_text(format!("Suppress/Unsuppress Feature #{fid}: {fname}"));
-                                let _ = short;
+                                .on_hover_text(format!(
+                                    "Whether the variant has step {fid}, {fname}"
+                                ));
                             }
-                            ui.label(RichText::new("Mass / Status").strong().size(font::SMALL).color(theme.muted));
-                            ui.label(RichText::new("Actions").strong().size(font::SMALL).color(theme.muted));
                             ui.end_row();
 
                             for cfg in &mut self.eng.configs.configs {
@@ -172,29 +187,75 @@ impl StudioApp {
                                             .size(font::TEXT)
                                             .color(if is_act { theme.accent } else { theme.muted }),
                                     )
-                                    .on_hover_text("Activate & Rebuild this Configuration")
+                                    .on_hover_text("Show this variant")
                                     .clicked()
                                 {
                                     activate_id = Some(cfg.id);
                                 }
 
-                                ui.add(egui::TextEdit::singleline(&mut cfg.name).desired_width(102.0));
-                                ui.add(egui::TextEdit::singleline(&mut cfg.part_number).desired_width(98.0));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut cfg.name)
+                                        .min_size(Vec2::new(124.0, 0.0)),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut cfg.part_number)
+                                        .min_size(Vec2::new(124.0, 0.0)),
+                                );
 
+                                // Before the formulas, which may reach beyond the window.
+                                let status_txt = match (cfg.cached_mass_g, cfg.cached_errors) {
+                                    (Some(m), 0) => format!("{m:.1} g"),
+                                    (Some(m), e) => format!("{m:.1} g · {e} failed"),
+                                    (None, _) => "–".into(),
+                                };
+                                let st_col = if cfg.cached_errors > 0 {
+                                    theme.readable_accent(RED)
+                                } else if cfg.cached_mass_g.is_some() {
+                                    theme.readable_accent(GREEN)
+                                } else {
+                                    theme.muted
+                                };
+                                ui.label(RichText::new(status_txt).size(font::SMALL).color(st_col));
+
+                                ui.horizontal(|ui| {
+                                    if ui.button("Duplicate").clicked() {
+                                        duplicate_id = Some(cfg.id);
+                                    }
+                                    if cfg_len > 1
+                                        && icon_button(
+                                            ui,
+                                            theme,
+                                            CadIcon::Close,
+                                            24.0,
+                                            Some(theme.muted),
+                                            false,
+                                            "Delete this variant",
+                                        )
+                                        .clicked()
+                                    {
+                                        delete_id = Some(cfg.id);
+                                    }
+                                });
                                 // Formula override cells
                                 for vn in &var_names {
-                                    let base_str = base_formulas
-                                        .get(vn)
-                                        .map(String::as_str)
-                                        .unwrap_or("");
+                                    let base_str =
+                                        base_formulas.get(vn).map(String::as_str).unwrap_or("");
                                     let mut cell = cfg
                                         .formula_overrides
                                         .get(vn)
                                         .cloned()
                                         .unwrap_or_else(|| base_str.to_string());
+                                    // Wide enough to read the formula, as far as there is room.
+                                    let width = ui.fonts_mut(|f| {
+                                        let font = egui::FontId::proportional(font::TEXT);
+                                        f.layout_no_wrap(cell.clone(), font, theme.text).size().x
+                                    });
                                     let te = ui.add(
                                         egui::TextEdit::singleline(&mut cell)
-                                            .desired_width(64.0)
+                                            .min_size(Vec2::new(
+                                                (width + 22.0).clamp(64.0, 180.0),
+                                                0.0,
+                                            ))
                                             .hint_text(base_str),
                                     );
                                     if te.changed() {
@@ -202,26 +263,31 @@ impl StudioApp {
                                         if trimmed.is_empty() || trimmed == base_str.trim() {
                                             cfg.formula_overrides.remove(vn);
                                         } else {
-                                            cfg.formula_overrides.insert(vn.clone(), trimmed.to_string());
+                                            cfg.formula_overrides
+                                                .insert(vn.clone(), trimmed.to_string());
                                         }
                                     }
-                                    if te.lost_focus() && is_act && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    if te.lost_focus()
+                                        && is_act
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
                                         activate_id = Some(cfg.id);
                                     }
                                 }
 
                                 // Per-feature suppression checkboxes (checked = ACTIVE, unchecked = SUPPRESSED)
                                 for (fid, fname) in &feat_cols {
-                                    let mut active_feat = !cfg
-                                        .suppressed_features
-                                        .get(fid)
-                                        .copied()
-                                        .unwrap_or(false);
+                                    let mut active_feat =
+                                        !cfg.suppressed_features.get(fid).copied().unwrap_or(false);
                                     if ui
                                         .checkbox(&mut active_feat, "")
                                         .on_hover_text(format!(
-                                            "Feature #{fid} ({fname}): {}",
-                                            if active_feat { "Active (click to suppress in this variant)" } else { "Suppressed (click to unsuppress)" }
+                                            "Step {fid}, {fname}: {}",
+                                            if active_feat {
+                                                "in this variant"
+                                            } else {
+                                                "left out of this variant"
+                                            }
                                         ))
                                         .changed()
                                     {
@@ -236,37 +302,6 @@ impl StudioApp {
                                     }
                                 }
 
-                                // Mass & rebuild health telemetry
-                                let status_txt = match (cfg.cached_mass_g, cfg.cached_errors) {
-                                    (Some(m), 0) => format!("{m:.1} g · OK"),
-                                    (Some(m), e) => format!("{m:.1} g · {e} err"),
-                                    (None, _) => "Not evaluated".into(),
-                                };
-                                let st_col = if cfg.cached_errors > 0 {
-                                    theme.readable_accent(RED)
-                                } else if cfg.cached_mass_g.is_some() {
-                                    theme.readable_accent(GREEN)
-                                } else {
-                                    theme.muted
-                                };
-                                ui.label(RichText::new(status_txt).monospace().size(font::SMALL).color(st_col));
-
-                                ui.horizontal(|ui| {
-                                    if ui.button("Apply").on_hover_text("Activate & Rebuild").clicked() {
-                                        activate_id = Some(cfg.id);
-                                    }
-                                    if ui.button("Dup").on_hover_text("Duplicate Variant").clicked() {
-                                        duplicate_id = Some(cfg.id);
-                                    }
-                                    if cfg_len > 1
-                                        && ui
-                                            .button(RichText::new("×").color(theme.readable_accent(RED)))
-                                            .on_hover_text("Delete Variant")
-                                            .clicked()
-                                    {
-                                        delete_id = Some(cfg.id);
-                                    }
-                                });
                                 ui.end_row();
                             }
                         });
@@ -276,7 +311,6 @@ impl StudioApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(&self.eng.configs.last_status)
-                            .monospace()
                             .size(font::SMALL)
                             .color(theme.muted),
                     );
