@@ -10,7 +10,7 @@ use crate::surfaces::march::{param_in_domain, wrap_periodic};
 /// inside a translation-only `LocalFrame` via damped 4-variable Newton–Raphson,
 /// handling periodic parameters seamlessly.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn newton_project<SA: ParametricSurface, SB: ParametricSurface>(
+pub(crate) fn newton_project<SA: ParametricSurface, SB: ParametricSurface>(
     surf_a: &SA,
     surf_b: &SB,
     frame: LocalFrame,

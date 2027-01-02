@@ -6,3 +6,4 @@ pub mod fill;
 pub mod from_curves;
 pub mod thicken;
 pub mod tools;
+pub mod trimming;

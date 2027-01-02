@@ -304,6 +304,17 @@ impl StudioApp {
                 }
             }
 
+            // The piece that a click cuts off
+            if let Some(rim) = self.trim_rim(b.id) {
+                dyn_lines.push(DynamicLineBatch {
+                    segments: rim.clone(),
+                    model,
+                    color: [1.0, 0.27, 0.24, 1.0],
+                    width_px: 3.0,
+                    depth_test: false,
+                });
+            }
+
             // The edge that a tool changes a surface at
             if let Some(edge) = self.edge_to_change(b) {
                 dyn_lines.push(DynamicLineBatch {

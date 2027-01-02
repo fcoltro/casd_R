@@ -92,6 +92,7 @@ impl StudioApp {
             }
             "revolve_curve" => self.open_tool(CreateTool::Revolve),
             "tool_trim" => self.open_tool(CreateTool::TrimCurve),
+            "tool_trim_surface" => self.open_tool(CreateTool::TrimSurface),
             "tool_extend" => self.open_tool(CreateTool::ExtendCurve),
             "tool_round" => self.open_tool(CreateTool::RoundCurves),
             "fillet" => self.open_tool(CreateTool::SurfaceFillet),

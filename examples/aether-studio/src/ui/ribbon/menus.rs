@@ -344,6 +344,15 @@ impl StudioApp {
                             if dropdown_cmd_row(
                                 ui,
                                 theme,
+                                StudioIcon::SurfaceTrim,
+                                "Trim Surface",
+                                "",
+                            ) {
+                                *pending_tool = Some(CreateTool::TrimSurface);
+                            }
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
                                 StudioIcon::SurfaceExtend,
                                 "Extend Surface",
                                 "",

@@ -74,7 +74,10 @@ fn reach_along(s: &NurbsSurface, way: DVec3) -> (f64, f64) {
 
 impl StudioDoc {
     /// The object that a command changes, and its surfaces.
-    fn faces_to_change(&self, json: &str) -> Result<(usize, Vec<TrimmedNurbsSurface>), String> {
+    pub(super) fn faces_to_change(
+        &self,
+        json: &str,
+    ) -> Result<(usize, Vec<TrimmedNurbsSurface>), String> {
         let id = target_ids_from_json(json).first().copied().unwrap_or(0);
         let idx = self.find_idx(id)?;
         let faces = self.bodies[idx].kind.faces();
@@ -87,7 +90,7 @@ impl StudioDoc {
         Ok((idx, faces))
     }
 
-    fn set_faces(&mut self, idx: usize, faces: Vec<TrimmedNurbsSurface>) {
+    pub(super) fn set_faces(&mut self, idx: usize, faces: Vec<TrimmedNurbsSurface>) {
         self.bodies[idx].kind = BodyKind::Surfaces { faces };
         self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
     }

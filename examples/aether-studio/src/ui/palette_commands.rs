@@ -238,6 +238,12 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Surfacing",
+        name: "Trim Surface with Curves or Surfaces",
+        kbd: "",
+        action: "tool_trim_surface",
+    },
+    PaletteCmd {
+        cat: "Surfacing",
         name: "Rebuild Surface (Degree and Spans)",
         kbd: "",
         action: "tool_rebuild_surface",

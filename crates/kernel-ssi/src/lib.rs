@@ -7,11 +7,13 @@
 
 pub mod curve_curve;
 pub mod curve_surface;
+pub mod cuts;
 pub mod sections;
 pub mod surfaces;
 
 pub use curve_curve::{CurveCurveHit, intersect_curves_3d};
 pub use curve_surface::{CurveSurfaceHit, intersect_curve_surface};
+pub use cuts::{cuts_by_curve, cuts_by_face};
 pub use sections::{CrossSectionResult, section_surfaces_with_planes};
 pub use surfaces::intersect::{
     IntersectionCurve, IntersectionPoint, SsiConfig, SsiResult, intersect_surfaces,

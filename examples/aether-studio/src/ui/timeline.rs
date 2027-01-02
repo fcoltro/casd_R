@@ -34,6 +34,7 @@ pub(crate) fn icon_for_history_op(op: &str) -> StudioIcon {
         "square_patch" => StudioIcon::CoonsSquare,
         "network_surface" => StudioIcon::CurveNetwork,
         "extend_surface" => StudioIcon::SurfaceExtend,
+        "trim_surface" => StudioIcon::SurfaceTrim,
         "rebuild_surface" => StudioIcon::SurfaceRebuild,
         "align_symmetry" => StudioIcon::SurfaceSymmetry,
         "xnurbs_patch" | "update_multisided" => StudioIcon::Xnurbs,

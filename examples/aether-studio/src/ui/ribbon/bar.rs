@@ -403,6 +403,9 @@ impl StudioApp {
                                                 });
                                                 ribbon_group_divider(ui, &theme);
                                                 ribbon_group(ui, &theme, Some("Reshape"), "Reshape", &mut open_group, &mut open_x, |ui| {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceTrim, Some(IconAccent::Teal), "Trim", self.create_tool == Some(CreateTool::TrimSurface), "Cut a piece off a surface where curves or other surfaces cross it").clicked() {
+                                                        pending_tool = Some(CreateTool::TrimSurface);
+                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceExtend, Some(IconAccent::Orange), "Extend", self.create_tool == Some(CreateTool::ExtendSurface), "Make a surface longer at an edge: straight, as an arc, or on in its own shape").clicked() {
                                                         pending_tool = Some(CreateTool::ExtendSurface);
                                                     }

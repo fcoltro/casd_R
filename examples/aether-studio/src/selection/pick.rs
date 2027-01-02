@@ -3,7 +3,7 @@
 use eframe::egui::{Pos2, Rect};
 use kernel_math::DVec3;
 
-use crate::document::state::StudioDoc;
+use crate::document::state::{SceneBody, StudioDoc};
 use crate::objects::kind::BodyKind;
 use crate::view::camera::{Camera, project_to_screen};
 use crate::view::matrix::Mat4;
@@ -217,12 +217,34 @@ pub fn pick_surface_point(doc: &StudioDoc, cam: &Camera, rect: Rect, pos: Pos2) 
     pick_surface_hit(doc, cam, rect, pos).map(|(p, _, _)| p)
 }
 
-/// The point on the nearest surface under the pointer, its object, and the face of it.
+/// The point on the nearest surface under the pointer, its object, and the face of it. The area
+/// inside a closed curve counts too.
 pub(crate) fn pick_surface_hit(
     doc: &StudioDoc,
     cam: &Camera,
     rect: Rect,
     pos: Pos2,
+) -> Option<(DVec3, u64, i32)> {
+    pick_hit(doc, cam, rect, pos, |_| true)
+}
+
+/// The same without curves, which can lie right on the surface that is meant.
+pub(crate) fn pick_face_hit(
+    doc: &StudioDoc,
+    cam: &Camera,
+    rect: Rect,
+    pos: Pos2,
+) -> Option<(DVec3, u64, i32)> {
+    let counts = |b: &SceneBody| !matches!(b.kind, BodyKind::Curve3D { .. });
+    pick_hit(doc, cam, rect, pos, counts)
+}
+
+fn pick_hit(
+    doc: &StudioDoc,
+    cam: &Camera,
+    rect: Rect,
+    pos: Pos2,
+    counts: impl Fn(&SceneBody) -> bool,
 ) -> Option<(DVec3, u64, i32)> {
     let ndc_x = f64::from(((pos.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0);
     let ndc_y = f64::from(1.0 - ((pos.y - rect.top()) / rect.height().max(1.0)) * 2.0);
@@ -245,7 +267,7 @@ pub(crate) fn pick_surface_hit(
 
     let mut best: Option<(f64, u64, i32)> = None;
     for body in &doc.bodies {
-        if !doc.pickable(body) || body.cache.triangles.is_empty() {
+        if !doc.pickable(body) || body.cache.triangles.is_empty() || !counts(body) {
             continue;
         }
         let positions = &body.cache.positions;

@@ -11,6 +11,7 @@ use crate::app::state::StudioApp;
 use crate::document::json::{
     json_bool, json_f64, json_fields, json_find_val, json_str, target_ids_from_json,
 };
+use crate::surfaces::trimming::WAYS;
 use crate::tools::param::{Kind, Param, Spec};
 use crate::ui::theme::{GOLD, StudioTheme, TEAL};
 
@@ -37,6 +38,8 @@ const GROWING_SIDES: &[&str] = &["u0", "u1", "v0", "v1", "all"];
 const LEVELS: &[&str] = &["RAW", "G0", "G1", "G2", "G3"];
 
 /// Options that only exist in the dialog.
+/// What becomes of the piece that is pointed at.
+const KEEPS: &[&str] = &["rest", "piece", "both"];
 const DIALOG_ONLY: [&str; 2] = ["place", "type"];
 
 /// Where the value of an option is kept.
@@ -132,6 +135,7 @@ impl CreateTool {
             "extend_surface" => Self::ExtendSurface,
             "rebuild_surface" => Self::RebuildSurface,
             "align_symmetry" => Self::Symmetry,
+            "trim_surface" => Self::TrimSurface,
             "revolve_curve" => Self::Revolve,
             "extend_curve" => Self::ExtendCurve,
             "round_curves" => Self::RoundCurves,
@@ -200,6 +204,8 @@ impl ToolParams {
             (T::Symmetry, "continuity") => Word(&mut self.sym_cont, &LEVELS[1..]),
             (T::Symmetry, "reach") => Number(&mut self.sym_reach),
             (T::Symmetry, "copy") => Switch(&mut self.sym_copy),
+            (T::TrimSurface, "keep") => Word(&mut self.trim_keep, KEEPS),
+            (T::TrimSurface, "along") => Word(&mut self.trim_along, WAYS),
             (T::ClassA, "crown_a") => Number(&mut self.ca_crown_a),
             (T::ClassA, "crown_b") => Number(&mut self.ca_crown_b),
             (T::ClassA, "continuity") => Word(&mut self.ca_cont, LEVELS),
@@ -251,6 +257,12 @@ impl StudioApp {
             return target_ids_from_json(&json);
         }
         match tool {
+            CreateTool::TrimSurface => {
+                let piece = self.params.trim_piece.iter();
+                piece
+                    .flat_map(|p| [p.id].into_iter().chain(p.by.clone()))
+                    .collect()
+            }
             _ if tool == CreateTool::Thicken || tool.changes_surface() => {
                 self.selected_ids.first().copied().into_iter().collect()
             }
@@ -618,6 +630,23 @@ impl StudioApp {
                 "Trim",
                 vec![],
             ),
+            T::TrimSurface => (
+                "trim_surface",
+                "Trim Surface",
+                "Point at a piece and click. What you select first cuts it, or else everything that meets the surface.",
+                "Trim",
+                vec![
+                    p("keep", "Piece", Key::K, Choice(&["Cut off", "Keep", "Split"]))
+                        .help("What becomes of the piece you click"),
+                    p(
+                        "along",
+                        "Curves",
+                        Key::C,
+                        Choice(&["Auto", "Nearest", "X", "Y", "Z"]),
+                    )
+                    .help("How curves get onto the surface. Auto: flat ones straight, others to the nearest points"),
+                ],
+            ),
             T::ExtendCurve => (
                 "extend",
                 "Extend",
@@ -832,6 +861,7 @@ impl StudioApp {
             CreateTool::ExtendSurface => "extend_surface",
             CreateTool::RebuildSurface => "rebuild_surface",
             CreateTool::Symmetry => "align_symmetry",
+            CreateTool::TrimSurface => "trim_surface",
             CreateTool::Revolve => "revolve_curve",
             CreateTool::ClassA => "create_class_a",
             CreateTool::Mirror => "mirror",
@@ -884,6 +914,13 @@ impl StudioApp {
             match tool {
                 CreateTool::Thicken | CreateTool::Revolve | CreateTool::ExtendCurve => {
                     add("id", ids[0].to_string())
+                }
+                CreateTool::TrimSurface => {
+                    let piece = p.trim_piece.as_ref()?;
+                    add("id", piece.id.to_string());
+                    add("face", piece.face.to_string());
+                    add("by", Self::ids_json(&piece.by));
+                    add("at", format!("{:?}", [piece.at.x, piece.at.y, piece.at.z]));
                 }
                 _ if tool.changes_surface() => add("id", ids[0].to_string()),
                 _ if tool.needs_body() || tool.uses_curves() => add("ids", Self::ids_json(&ids)),
@@ -961,7 +998,12 @@ impl StudioApp {
         let ids = self.create_ids(tool);
         let many =
             |n: usize, one: &str| format!("Selected: {n} {one}{}", if n == 1 { "" } else { "s" });
+        let (note, can) = match self.trim_note() {
+            Some((note, can)) if tool == CreateTool::TrimSurface => (note, can),
+            _ => (String::new(), true),
+        };
         let text = match tool {
+            CreateTool::TrimSurface if !note.is_empty() => note,
             _ if tool.uses_curves() => many(ids.len(), "curve"),
             _ if tool.changes_curves() => many(ids.len(), "curve"),
             _ if tool.needs_body() && ids.is_empty() => "Select a body first".into(),
@@ -974,7 +1016,7 @@ impl StudioApp {
             }
             _ => return,
         };
-        let color = if ids.is_empty() { GOLD } else { TEAL };
+        let color = if ids.is_empty() || !can { GOLD } else { TEAL };
         ui.label(
             RichText::new(text)
                 .size(9.8)
