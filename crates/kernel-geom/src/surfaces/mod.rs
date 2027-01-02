@@ -17,6 +17,7 @@ pub mod network;
 pub mod nurbs;
 pub mod offset;
 pub mod rebuild;
+pub mod run_on;
 pub mod shapes;
 pub mod square;
 pub mod strips;

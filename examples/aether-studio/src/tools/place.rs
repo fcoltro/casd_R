@@ -131,7 +131,19 @@ impl StudioApp {
                     wide("h", v * (p.rect_h * 0.5)),
                 ],
             },
-            CreateTool::Loft => {
+            CreateTool::Loft | CreateTool::Sweep => {
+                let (ends, strength, ids) = match tool {
+                    CreateTool::Loft => (
+                        &p.loft_ends[..],
+                        &p.loft_pull[..],
+                        ["start_pull", "end_pull"],
+                    ),
+                    _ => (
+                        &p.sweep_from[..],
+                        &p.sweep_pull[..],
+                        ["rail_1_pull", "rail_2_pull"],
+                    ),
+                };
                 let middles: Vec<DVec3> = (self.create_ids(tool).iter())
                     .filter_map(|id| match &self.doc.body(*id)?.kind {
                         BodyKind::Curve3D { curve, .. } => {
@@ -142,6 +154,9 @@ impl StudioApp {
                     })
                     .collect();
                 let [first, second, before, last] = match middles.as_slice() {
+                    // The rails of a sweep.
+                    [a, b, _, ..] if tool == CreateTool::Sweep => [*a, *b, *a, *b],
+                    _ if tool == CreateTool::Sweep => return Vec::new(),
                     [a, b] => [*a, *b, *a, *b],
                     [a, b, .., c, d] => [*a, *b, *c, *d],
                     [a, b, c] => [*a, *b, *b, *c],
@@ -151,18 +166,18 @@ impl StudioApp {
                     let way = (to - from) / 3.0;
                     let handle = Handle::along(
                         id,
-                        from + way * p.loft_pull[k],
+                        from + way * strength[k],
                         way,
                         1.0 / way.length().max(1e-9),
                     );
-                    (p.loft_ends[k] != "free").then_some(Handle {
+                    (ends[k] != "free").then_some(Handle {
                         foot: Some(from),
                         ..handle
                     })
                 };
                 [
-                    pull(0, "start_pull", first, second),
-                    pull(1, "end_pull", last, before),
+                    pull(0, ids[0], first, second),
+                    pull(1, ids[1], last, before),
                 ]
                 .into_iter()
                 .flatten()

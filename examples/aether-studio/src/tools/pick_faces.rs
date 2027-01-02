@@ -215,8 +215,19 @@ impl StudioApp {
         true
     }
 
-    /// A loft from an edge or to one runs on from the surface there, unless this was chosen.
+    /// A loft or a sweep from an edge or to one runs on from the surface there, unless this was chosen.
     fn loft_goes_on_from(&mut self, curve: u64) {
+        if self.create_tool == Some(CreateTool::Sweep) {
+            // Only with a third curve is it known that the first two are rails.
+            if self.selected_ids.len() == 3 {
+                for (k, id) in self.selected_ids.iter().take(2).enumerate() {
+                    if self.edge_curves.contains(id) && self.params.sweep_from[k] == "free" {
+                        self.params.sweep_from[k] = "G1".into();
+                    }
+                }
+            }
+            return;
+        }
         if self.create_tool != Some(CreateTool::Loft) {
             return;
         }
@@ -235,8 +246,20 @@ impl StudioApp {
         let Some((id, edge)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos) else {
             return;
         };
+        self.take_edge_as_curve(id, edge);
+    }
+
+    fn take_edge_as_curve(&mut self, id: u64, edge: usize) {
         let picked = self.selected_ids.clone();
-        let json = format!(r#"{{"op":"extract_edge_curve","id":{id},"edges":[{edge}]}}"#);
+        let meta = (self.doc.body(id))
+            .and_then(|b| b.cache.edges_meta.iter().find(|m| m.edge_index == edge));
+        let Some((face, at)) = meta.map(|m| (m.face_index, m.at)) else {
+            return;
+        };
+        let json = format!(
+            r#"{{"op":"extract_edge_curve","id":{id},"edges":[{edge}],"at":[{face},{:?},{:?}],"live":true}}"#,
+            at.x, at.y
+        );
         if self.exec_cmd(&json, false)
             && let Some(new) = self.doc.bodies.last().map(|b| b.id)
         {
@@ -946,10 +969,100 @@ mod tests {
         let s = loft.kind.faces()[0].surface.clone();
         // One span across, as Class A surfaces have.
         assert_eq!((s.deg_v(), s.nv()), (5, 6));
+        // It follows when a panel is moved or reshaped, and still runs on from it.
+        let (loft, panel) = (loft.id, edges[1].0);
+        for change in [
+            r#""op":"translate","dx":0.2,"dy":0.1,"dz":0.7"#,
+            r#""op":"move_cv","cv_index":1,"cv_indices":[1],"dx":0,"dy":0,"dz":0.4"#,
+            r#""op":"rotate","axis":"z","deg":8"#,
+        ] {
+            assert!(app.exec_cmd(&format!(r#"{{"id":{panel},{change}}}"#), false));
+            assert!(
+                app.toast.contains("Loft followed"),
+                "{change}: {}",
+                app.toast
+            );
+            let faces = |id| app.doc.body(id).unwrap().kind.faces();
+            let (loft, panel) = (&faces(loft)[0].surface, &faces(panel)[0].surface);
+            let (u, v) = (loft.domain_u(), loft.domain_v());
+            for k in 0..=10 {
+                let at = u.0 + (u.1 - u.0) * f64::from(k) / 10.0;
+                let gap = |v| panel.closest_point(loft.evaluate(at, v).point);
+                let (pu, pv, _, off) = gap(v.1);
+                assert!(off < 1e-5, "{change}: {off}");
+                let way = loft.evaluate(at, v.1).normal().unwrap();
+                let same = way.dot(panel.evaluate(pu, pv).normal().unwrap());
+                assert!(same.abs() > 0.99999, "{change}: {same}");
+            }
+        }
         // Opened again it knows its ends.
         let step = app.doc.features.last().unwrap().id;
         app.reopen_feature(step);
         assert_eq!(app.params.loft_ends, ["G2", "G2"]);
+    }
+
+    #[test]
+    fn a_sweep_runs_on_from_the_surfaces_at_its_rails_and_follows_them() {
+        let mut app = StudioApp::new_headless();
+        app.doc.load_preset("surface_tools").unwrap();
+        app.sync_doc_changed();
+        let panel = |app: &StudioApp, n: &str| {
+            let body = app.doc.bodies.iter().find(|b| b.name == n).unwrap();
+            (body.id, body.cache.edges_meta.clone())
+        };
+        let (a, b) = (panel(&app, "Panel A"), panel(&app, "Panel B"));
+        let middle = |e: &EdgeMeta| e.points[e.points.len() / 2];
+        let pairs = a.1.iter().flat_map(|x| b.1.iter().map(move |y| (x, y)));
+        let far = |(x, y): &(&EdgeMeta, &EdgeMeta)| (middle(x) - middle(y)).length();
+        let (x, y) = pairs.min_by(|p, q| far(p).total_cmp(&far(q))).unwrap();
+        // An arched profile from one to the other, at their ends.
+        let (p, q) = (x.start(), y.start());
+        let q = if (y.end() - p).length() < (q - p).length() {
+            y.end()
+        } else {
+            q
+        };
+        let mid = (p + q) * 0.5 + DVec3::Z * 0.4;
+        let points = [p, mid, q].map(|p| [p.x, p.y, p.z]).concat();
+        let json = format!(r#"{{"op":"create_curve","kind":"spline","points3":{points:?}}}"#);
+        assert!(app.exec_cmd(&json, false), "{}", app.toast);
+        let profile = app.doc.bodies.last().unwrap().id;
+        app.open_tool(CreateTool::Sweep);
+        for (id, edge) in [(a.0, x.edge_index), (b.0, y.edge_index)] {
+            app.take_edge_as_curve(id, edge);
+        }
+        app.select_body(profile, true);
+        app.loft_goes_on_from(profile);
+        assert_eq!(app.params.sweep_from, ["G1", "G1", "free"]);
+        for level in [1.0, 2.0] {
+            app.set_command_value("rail_1", level);
+            app.set_command_value("rail_2", level);
+            let (_, json) = app.create_json(CreateTool::Sweep).unwrap();
+            let mut doc = app.doc.without_history();
+            let said = doc.execute_command(&json).unwrap();
+            assert!(!said.contains("WARNING"), "{said}");
+        }
+        app.confirm_live_command();
+        assert!(
+            !app.toast_err && !app.toast.contains("WARNING"),
+            "{}",
+            app.toast
+        );
+        let json = format!(
+            r#"{{"op":"move_cv","id":{},"cv_index":1,"cv_indices":[1],"dz":0.3}}"#,
+            b.0
+        );
+        assert!(app.exec_cmd(&json, false));
+        assert!(app.toast.contains("Sweep followed"), "{}", app.toast);
+        let step = app
+            .doc
+            .features
+            .iter()
+            .find(|f| f.op == "sweep")
+            .unwrap()
+            .id;
+        app.reopen_feature(step);
+        assert_eq!(app.params.sweep_from, ["G2", "G2", "free"]);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! Surfaces from curves, and joining surfaces.
 
 use kernel_geom::{
-    GeomError, LoftEnd, NurbsCurve, ParametricCurve, ParametricSurface, SweepTurn, coons_patch,
-    loft_leaving, network_surface, revolve_faces,
+    GeomError, LoftEnd, NurbsCurve, ParametricCurve, ParametricSurface, RunOn, SweepTurn,
+    TrimmedNurbsSurface, coons_patch, loft_leaving, network_surface, revolve_faces, run_on,
+    without_weights,
 };
 use kernel_math::DVec3;
 
@@ -16,6 +17,21 @@ use crate::objects::kind::BodyKind;
 use crate::surfaces::thicken::{offset, thicken};
 use crate::surfaces::tools::{off, verdict};
 use crate::surfaces::{energy, from_curves};
+
+/// The angle in degrees up to which two surfaces run on from each other smoothly.
+const SMOOTH: f64 = 0.05;
+
+/// Whether the surface is to run on from others at `key`: if it bends like them, and how strongly
+/// it goes their way.
+fn leaving(json: &str, key: &str) -> Option<(bool, f64)> {
+    let bends = match json_str(json, key, "free").as_str() {
+        "G1" => false,
+        "G2" => true,
+        _ => return None,
+    };
+    let pull = json_f64(json, &format!("{key}_pull"), 1.0).clamp(0.05, 20.0);
+    Some((bends, pull))
+}
 
 impl StudioDoc {
     pub(crate) fn run_extrude_curve(&mut self, json: &str) -> Result<String, String> {
@@ -219,15 +235,7 @@ impl StudioDoc {
         if curves.len() < 2 {
             return Err("Select two or more curves in order".into());
         }
-        let ends = ["start", "end"].map(|k| {
-            let bends = match json_str(json, k, "free").as_str() {
-                "G1" => false,
-                "G2" => true,
-                _ => return None,
-            };
-            let pull = json_f64(json, &format!("{k}_pull"), 1.0).clamp(0.05, 20.0);
-            Some((bends, pull))
-        });
+        let ends = ["start", "end"].map(|k| leaving(json, k));
         if ends.iter().any(Option::is_some) {
             return self.loft_from_surfaces(&curves, ends);
         }
@@ -245,6 +253,12 @@ impl StudioDoc {
         ))
     }
 
+    /// All surfaces that a curve may lie on.
+    fn faces_in_scene(&self) -> Vec<TrimmedNurbsSurface> {
+        let bodies = self.bodies.iter().filter(|b| b.inside.is_none());
+        bodies.flat_map(|b| b.kind.faces()).collect()
+    }
+
     /// A loft that runs on from the surfaces that its first or last curve lies on. `ends` say for
     /// each whether it bends like the surface, and how strongly it goes its way.
     fn loft_from_surfaces(
@@ -252,13 +266,10 @@ impl StudioDoc {
         curves: &[NurbsCurve],
         ends: [Option<(bool, f64)>; 2],
     ) -> Result<String, String> {
-        /// In degrees.
-        const ANGLE: f64 = 0.05;
         if curves.iter().any(|c| c.smooth_pieces().len() > 1) {
             return Err("Only curves without corners can run on from a surface".into());
         }
-        let bodies = self.bodies.iter().filter(|b| b.inside.is_none());
-        let faces: Vec<_> = bodies.flat_map(|b| b.kind.faces()).collect();
+        let faces = self.faces_in_scene();
         let ends = ends.map(|e| {
             e.map(|(bends, pull)| LoftEnd {
                 faces: faces.clone(),
@@ -270,7 +281,7 @@ impl StudioDoc {
         let loft = loft_leaving(
             &refs,
             [ends[0].as_ref(), ends[1].as_ref()],
-            ANGLE.to_radians(),
+            SMOOTH.to_radians(),
         )
         .map_err(|e| match e {
             GeomError::InvalidParameter(why) => format!("No loft: {why}"),
@@ -282,7 +293,7 @@ impl StudioDoc {
         if ends.iter().flatten().any(|e| e.bends) {
             note += &format!(" · bend off by {}", off(loft.bend[0].max(loft.bend[1])));
         }
-        if angle > ANGLE {
+        if angle > SMOOTH {
             note += " · WARNING: it does not run on smoothly everywhere";
         }
         self.push_undo();
@@ -293,6 +304,16 @@ impl StudioDoc {
     pub(crate) fn run_sweep(&mut self, json: &str) -> Result<String, String> {
         let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
         let tolerance = json_f64(json, "tolerance", 1e-3).clamp(1e-7, 1.0);
+        // From surfaces it cannot have weights.
+        let from = ["rail_1", "rail_2", "profile"].map(|k| leaving(json, k));
+        let smooth = from.iter().any(Option::is_some);
+        let mut curves = curves;
+        let last = if curves.len() > 2 { 2 } else { 1 };
+        if let Some(profile) = curves.get_mut(last)
+            && smooth
+        {
+            *profile = without_weights(profile, 0.1 * tolerance).map_err(|e| e.to_string())?;
+        }
         let swept = match curves.as_slice() {
             [rail, profile] => {
                 // Commands from before there was a choice put the profile on the path.
@@ -312,7 +333,7 @@ impl StudioDoc {
                     twist: json_f64(json, "twist", 0.0).to_radians(),
                     end_size: json_f64(json, "end_size", 1.0).clamp(0.001, 1e3),
                     tolerance,
-                    ends: json_bool(json, "solid", false),
+                    ends: json_bool(json, "solid", false) && !smooth,
                 };
                 from_curves::sweep(rail, profile, &wishes)
             }
@@ -323,9 +344,64 @@ impl StudioDoc {
                 );
             }
         };
-        let (faces, off) = swept.map_err(|e| format!("No sweep: {e}"))?;
-        let note = if off > tolerance {
-            format!(" · WARNING: off by {off:.4}, as the path bends too sharply")
+        let (mut faces, gap) = swept.map_err(|e| format!("No sweep: {e}"))?;
+        let mut note = String::new();
+        if smooth {
+            let [face] = &faces[..] else {
+                return Err("Only curves without corners can run on from a surface".into());
+            };
+            let sides: Vec<RunOn> = (from.into_iter().enumerate())
+                .filter_map(|(k, f)| {
+                    let curve = match (k, curves.len()) {
+                        (0, _) => &curves[0],
+                        (1, 3..) => &curves[1],
+                        (1, _) => return None,
+                        (_, n) => &curves[n.min(3) - 1],
+                    };
+                    let (bends, pull) = f?;
+                    Some(RunOn {
+                        along: curve.clone(),
+                        from: LoftEnd {
+                            faces: self.faces_in_scene(),
+                            bends,
+                            pull,
+                        },
+                    })
+                })
+                .collect();
+            let size = face.surface.bounding_box().diagonal_len();
+            let on = run_on(
+                &face.surface,
+                &sides,
+                SMOOTH.to_radians(),
+                (1e-3 * size).max(2.0 * tolerance),
+            )
+            .map_err(|e| match e {
+                GeomError::InvalidParameter("a side does not go along its curve") => {
+                    "No sweep: to run on from a surface, the profile has to start at the path or \
+                     go from rail to rail, as it is drawn"
+                        .to_owned()
+                }
+                GeomError::InvalidParameter(why) => format!("No sweep: {why}"),
+                e => format!("No sweep: {e}"),
+            })?;
+            let angle = on.angle.iter().copied().fold(0.0, f64::max).to_degrees();
+            note = format!(
+                " · {} × {} points · angle {}°",
+                on.surface.nu(),
+                on.surface.nv(),
+                off(angle)
+            );
+            if on.moved > 1e-3 * size {
+                note += &format!(" · the profile moved by {} for it", off(on.moved));
+            }
+            if angle > SMOOTH {
+                note += " · WARNING: it does not run on smoothly everywhere";
+            }
+            faces = vec![TrimmedNurbsSurface::untrimmed(on.surface)];
+        }
+        note += &if gap > tolerance {
+            format!(" · WARNING: off by {gap:.4}, as the path bends too sharply")
         } else {
             String::new()
         };

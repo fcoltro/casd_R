@@ -391,7 +391,7 @@ fn inner_knots(curve: &NurbsCurve) -> Vec<f64> {
 }
 
 /// The curve over `0..1` without weights. One that has some is followed within `tolerance`.
-pub(crate) fn without_weights(curve: &NurbsCurve, tolerance: f64) -> Result<NurbsCurve, GeomError> {
+pub fn without_weights(curve: &NurbsCurve, tolerance: f64) -> Result<NurbsCurve, GeomError> {
     let options = SweepOptions {
         turn: SweepTurn::Parallel,
         seat: SweepSeat::Drawn,

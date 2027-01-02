@@ -6,15 +6,15 @@ use kernel_geom::{
     CurveContinuity, CurveEnd, CurveExtendMode, CurveFilletMode, HelixSpec, NurbsCurve,
     Parameterization, ParametricCurve, extend_curve, join_nurbs_curves, rebuild_curve,
 };
-use kernel_math::DVec3;
+use kernel_math::{DVec2, DVec3};
 
 use crate::curves::{edit, offset, shape};
 use crate::document::json::{
-    cplane_frame_from_json, json_bool, json_f64, json_points, json_str, json_u64, json_u64_array,
-    json_usize, json_usize_array, json_vec2_array, target_ids_from_json,
+    cplane_frame_from_json, json_bool, json_f64, json_f64_array, json_points, json_str, json_u64,
+    json_u64_array, json_usize, json_usize_array, json_vec2_array, target_ids_from_json,
 };
 use crate::document::state::StudioDoc;
-use crate::objects::display::{build_display_cache, edge_curve};
+use crate::objects::display::{EdgeMeta, build_display_cache, edge_curve};
 use crate::objects::kind::BodyKind;
 use crate::selection::modal::ModalAxis;
 use crate::selection::points::{PointField, Push};
@@ -374,10 +374,26 @@ impl StudioDoc {
         let body = &self.bodies[idx];
         let faces = body.kind.faces();
         let edges = json_usize_array(json, "edges");
-        let picked = edges
-            .iter()
-            .filter_map(|e| body.cache.edges_meta.iter().find(|m| m.edge_index == *e));
-        let curves: Vec<NurbsCurve> = picked
+        // A surface that is followed may not have been drawn yet as it is now.
+        let now = json_bool(json, "live", false).then(|| build_display_cache(&body.kind));
+        let all = &now.as_ref().unwrap_or(&body.cache).edges_meta;
+        // The place on the surface still says which edge it is when the edges are others.
+        let place = json_f64_array(json, "at");
+        let there = |m: &EdgeMeta| match place[..] {
+            [face, u, v] if m.face_index == face as usize => (m.at - DVec2::new(u, v)).length(),
+            _ => f64::INFINITY,
+        };
+        let picked: Vec<&EdgeMeta> = match place.len() {
+            3 => (all.iter())
+                .min_by(|a, b| there(a).total_cmp(&there(b)))
+                .filter(|m| there(m).is_finite())
+                .into_iter()
+                .collect(),
+            _ => (edges.iter())
+                .filter_map(|e| all.iter().find(|m| m.edge_index == *e))
+                .collect(),
+        };
+        let curves: Vec<NurbsCurve> = (picked.into_iter())
             .map(|e| edge_curve(&faces, e))
             .collect::<Result<_, _>>()
             .map_err(|e| e.to_string())?;

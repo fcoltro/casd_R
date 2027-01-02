@@ -203,7 +203,7 @@ pub struct LeavingLoft {
 }
 
 /// A curve on a face, and the side of it that the loft is on.
-struct Leaving<'a> {
+pub(super) struct Leaving<'a> {
     on: NearestOn<'a, NurbsSurface>,
     surface: &'a NurbsSurface,
     curve: &'a NurbsCurve,
@@ -215,16 +215,16 @@ struct Leaving<'a> {
 }
 
 /// What a surface has to do at a place of the curve.
-struct Wanted {
-    dv: DVec3,
-    dvv: DVec3,
-    normal: DVec3,
+pub(super) struct Wanted {
+    pub(super) dv: DVec3,
+    pub(super) dvv: DVec3,
+    pub(super) normal: DVec3,
     /// The curvature along `dv`.
     bend: f64,
 }
 
 impl<'a> Leaving<'a> {
-    fn new(
+    pub(super) fn new(
         end: &'a LoftEnd,
         curve: &'a NurbsCurve,
         free: &'a NurbsSurface,
@@ -295,7 +295,7 @@ impl<'a> Leaving<'a> {
         Some((x, d, uv, step_for(s.du, s.dv, x)?))
     }
 
-    fn wanted(&self, u: f64) -> Option<Wanted> {
+    pub(super) fn wanted(&self, u: f64) -> Option<Wanted> {
         // Where the curve stands still, a place beside it does.
         let (u, (x, d, uv, _)) = [0.0, 1e-4, -1e-4, 1e-3, -1e-3]
             .into_iter()
@@ -326,7 +326,7 @@ impl<'a> Leaving<'a> {
     }
 
     /// How far a loft is off here: the angle, and the curvature.
-    fn off(&self, loft: &NurbsSurface) -> (f64, f64) {
+    pub(super) fn off(&self, loft: &NurbsSurface) -> (f64, f64) {
         const N: u32 = 61;
         let places = (0..N).map(|k| f64::from(k) / f64::from(N - 1));
         let all = places.filter_map(|u| {

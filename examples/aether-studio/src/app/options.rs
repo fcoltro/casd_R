@@ -209,6 +209,10 @@ pub struct ToolParams {
     /// How smoothly a loft leaves the surfaces under its first and last curve, and how strongly.
     pub loft_ends: [String; 2],
     pub loft_pull: [f64; 2],
+    /// How a sweep runs on from the surfaces at its path or first rail, its second rail and its
+    /// profile: "free", "G1" or "G2".
+    pub sweep_from: [String; 3],
+    pub sweep_pull: [f64; 3],
     pub sweep_seat: String,
     pub sweep_turn: String,
     pub sweep_twist: f64,
@@ -321,6 +325,8 @@ impl Default for ToolParams {
             loft_around: false,
             loft_ends: ["free".into(), "free".into()],
             loft_pull: [1.0; 2],
+            sweep_from: ["free".into(), "free".into(), "free".into()],
+            sweep_pull: [1.0; 3],
             sweep_seat: "auto".into(),
             sweep_turn: "follow".into(),
             sweep_twist: 0.0,

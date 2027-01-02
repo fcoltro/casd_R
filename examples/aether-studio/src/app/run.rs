@@ -214,6 +214,7 @@ impl StudioApp {
         self.edge_curves.clear();
         // These depend on what is picked.
         self.params.loft_ends = ["free".into(), "free".into()];
+        self.params.sweep_from = ["free".into(), "free".into(), "free".into()];
         self.create_tool = Some(tool);
         self.tool_feature = None;
         // New ones are linked, whatever the step has that was open before.

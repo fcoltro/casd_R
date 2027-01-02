@@ -118,8 +118,9 @@ impl LivePreview {
             // It looks for the surfaces beside the fillets by itself.
             None if wanted.tool == "corner_blend" => doc.without_history(),
             // The same for those that its ends lie on.
-            None if wanted.json.contains(r#""start":"G"#)
-                || wanted.json.contains(r#""end":"G"#) =>
+            None if ["start", "end", "rail_1", "rail_2", "profile"]
+                .iter()
+                .any(|k| wanted.json.contains(&format!(r#""{k}":"G"#))) =>
             {
                 doc.without_history()
             }

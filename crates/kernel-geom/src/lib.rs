@@ -48,12 +48,14 @@ pub use surfaces::network::{NetworkSurface, coons_patch, network_surface};
 pub use surfaces::nurbs::NurbsSurface;
 pub use surfaces::offset::{OffsetSurfaceResult, offset_surface_nurbs};
 pub use surfaces::rebuild::{RebuildSurfaceResult, rebuild_surface};
+pub use surfaces::run_on::{RunOn, RunningOn, run_on, side_along};
 pub use surfaces::square::{
     BoundaryContinuity, CrossBoundarySource, SquareEdgeConstraint, SquareSurfaceResult,
     square_surface,
 };
 pub use surfaces::sweep::{
     SweepOptions, SweepSeat, SweepTurn, Swept, frames_along, sweep_one_rail, sweep_two_rails,
+    without_weights,
 };
 pub use surfaces::trim_convert::{TrimConvertResult, trim_convert_four_sided};
 pub use surfaces::trimmed::{TrimLoop2D, TrimmedNurbsSurface};

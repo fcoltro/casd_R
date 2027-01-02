@@ -220,6 +220,12 @@ impl ToolParams {
             (T::Loft, "start_pull") => Number(&mut self.loft_pull[0]),
             (T::Loft, "end_pull") => Number(&mut self.loft_pull[1]),
             (T::Loft, "solid") => Switch(&mut self.loft_solid),
+            (T::Sweep, "rail_1") => Word(&mut self.sweep_from[0], LEAVING),
+            (T::Sweep, "rail_2") => Word(&mut self.sweep_from[1], LEAVING),
+            (T::Sweep, "profile") => Word(&mut self.sweep_from[2], LEAVING),
+            (T::Sweep, "rail_1_pull") => Number(&mut self.sweep_pull[0]),
+            (T::Sweep, "rail_2_pull") => Number(&mut self.sweep_pull[1]),
+            (T::Sweep, "profile_pull") => Number(&mut self.sweep_pull[2]),
             (T::Sweep, "seat") => Word(&mut self.sweep_seat, &["auto", "drawn", "path"]),
             (T::Sweep, "turn") => Word(&mut self.sweep_turn, &["follow", "upright", "parallel"]),
             (T::Sweep, "twist") => Number(&mut self.sweep_twist),
@@ -622,10 +628,35 @@ impl StudioApp {
                 let gap = len("tolerance", "Gap allowed", Key::G, 1e-6, 0.1)
                     .help("A larger one needs fewer control points along the path");
                 // Between two rails the profile has no choice.
-                let params = if self.create_ids(tool).len() > 2 {
+                let two = self.create_ids(tool).len() > 2;
+                let mut params = Vec::new();
+                for (k, id, label, key, pull, more) in [
+                    (0, "rail_1", "At rail 1", Key::A, "rail_1_pull", Key::Q),
+                    (1, "rail_2", "At rail 2", Key::B, "rail_2_pull", Key::W),
+                    (2, "profile", "At profile", Key::F, "profile_pull", Key::R),
+                ] {
+                    if k == 1 && !two {
+                        continue;
+                    }
+                    let label = if k == 0 && !two { "At path" } else { label };
+                    params.push(p(id, label, key, Choice(&["Free", "G1", "G2"])).help(
+                        "Runs on smoothly from the surface that this curve lies on, as from an \
+                         edge. G2 also bends like it there",
+                    ));
+                    if now.sweep_from[k] != "free" {
+                        params.push(
+                            p(pull, "Pull", more, Number)
+                                .range(0.1, 5.0)
+                                .quick(&[0.5, 1.0, 1.5, 2.0])
+                                .help("How far it goes that way before it turns"),
+                        );
+                    }
+                }
+                let smooth = now.sweep_from.iter().any(|f| f != "free");
+                params.extend(if two {
                     vec![gap]
                 } else {
-                    vec![
+                    let mut more = vec![
                         p("twist", "Twist", Key::D, Angle)
                             .range(-3600.0, 3600.0)
                             .quick(&[0.0, 90.0, 180.0, 360.0])
@@ -650,13 +681,18 @@ impl StudioApp {
                              Parallel does not turn",
                         ),
                         gap,
-                        p("solid", "Close ends", Key::E, Toggle).help("Closed profiles only"),
-                    ]
-                };
+                    ];
+                    if !smooth {
+                        more.push(
+                            p("solid", "Close ends", Key::E, Toggle).help("Closed profiles only"),
+                        );
+                    }
+                    more
+                });
                 (
                     "sweep",
                     "Sweep",
-                    "Click the path and then the profile, or two rails and then the profile. Without them it shows an example.",
+                    "Click the path and then the profile, or two rails and then the profile. Surface edges do as well. Without them it shows an example.",
                     "Create Sweep",
                     params,
                 )
@@ -1197,6 +1233,14 @@ impl StudioApp {
             for (name, v) in ["x", "y", "z"].into_iter().zip([p.pos_x, p.pos_y, p.pos_z]) {
                 add(name, format!("{v:?}"));
             }
+        }
+        let on = match tool.takes_edges_as_curves() {
+            true => self.doc.edges_of(&ids),
+            false => Vec::new(),
+        };
+        if !on.is_empty() {
+            add("live", "true".into());
+            add("on", Self::ids_json(&on));
         }
         if let Some(old) = self.changed_json() {
             // What the dialog does not show stays as it was: bodies, faces, planes.

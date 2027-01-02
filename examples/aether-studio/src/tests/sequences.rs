@@ -74,9 +74,26 @@ fn with_links(app: &mut StudioApp, round: usize) {
         vec![fillet.clone()],
         vec![lines],
         vec![trim, fillet],
+        vec![],
     ];
-    for json in &steps[round % 4] {
+    for json in &steps[round % 5] {
         assert!(app.exec_cmd(json, false), "{json}: {}", app.toast);
+    }
+    if round % 5 == 4 {
+        // A loft between two edges that follows both of its surfaces.
+        let other = id(app, "Panel B");
+        let mut curves = Vec::new();
+        for body in [panel, other] {
+            let json = format!(
+                r#"{{"op":"extract_edge_curve","id":{body},"edges":[1],"at":[0,1,0.5],"live":true}}"#
+            );
+            assert!(app.exec_cmd(&json, false), "{json}: {}", app.toast);
+            curves.push(app.doc.bodies.last().unwrap().id);
+        }
+        let json = format!(
+            r#"{{"op":"loft","start":"G1","end":"G2","ids":{curves:?},"live":true,"on":[{panel},{other}]}}"#
+        );
+        assert!(app.exec_cmd(&json, false), "{json}: {}", app.toast);
     }
 }
 

@@ -60,9 +60,20 @@ impl Link {
     }
 }
 
+/// Surfaces from curves. They follow the surfaces that their curves are edges of.
+const FROM_CURVES: [&str; 5] = [
+    "loft",
+    "sweep",
+    "square_patch",
+    "network_surface",
+    "flat_surface",
+];
+
 /// Whether steps of this kind can follow other objects.
 fn can_follow(op: &str) -> bool {
-    matches!(op, "trim_surface" | "surface_curves") || OPS.contains(&op)
+    matches!(op, "trim_surface" | "surface_curves" | "extract_edge_curve")
+        || FROM_CURVES.contains(&op)
+        || OPS.contains(&op)
 }
 
 /// The bodies that a step works on, and those that only cut there.
@@ -71,6 +82,7 @@ fn named_in(json: &str) -> Vec<u64> {
     if json_str(json, "op", "") == "trim_surface" {
         ids.extend(json_u64_array(json, "by"));
     }
+    ids.extend(json_u64_array(json, "on"));
     ids
 }
 
@@ -224,6 +236,19 @@ impl StudioDoc {
             used,
             end,
         })
+    }
+
+    /// The surfaces that these curves are the edges of, as far as the curves follow them.
+    pub(crate) fn edges_of(&self, curves: &[u64]) -> Vec<u64> {
+        let mut of: Vec<u64> = (0..self.steps_in_use())
+            .filter(|i| self.features[*i].op == "extract_edge_curve")
+            .filter_map(|i| self.link(i))
+            .filter(|l| l.made.iter().any(|id| curves.contains(id)))
+            .flat_map(|l| l.sources)
+            .collect();
+        of.sort_unstable();
+        of.dedup();
+        of
     }
 
     /// The links that hold at the step `at`, with the places of their steps.
