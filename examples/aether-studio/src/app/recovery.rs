@@ -391,8 +391,18 @@ impl StudioApp {
 }
 
 fn names(lost: &[Lost]) -> String {
-    let all: Vec<String> = lost.iter().map(|l| format!("“{}”", l.title)).collect();
-    all.join(", ")
+    let mut all: Vec<(&str, usize)> = Vec::new();
+    for l in lost {
+        match all.iter_mut().find(|a| a.0 == l.title) {
+            Some(a) => a.1 += 1,
+            None => all.push((&l.title, 1)),
+        }
+    }
+    let each = all.iter().map(|(title, n)| match n {
+        1 => format!("“{title}”"),
+        n => format!("“{title}” ({n} times)"),
+    });
+    each.collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]

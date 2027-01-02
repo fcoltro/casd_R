@@ -395,7 +395,7 @@ impl StudioApp {
                     if soft_button(&mut c[0], "Make Class-A").clicked() {
                         self.run_action("class_a_promote");
                     }
-                    if soft_button(&mut c[1], "Analyze Seam").clicked() {
+                    if soft_button(&mut c[1], "Continuity").clicked() {
                         self.run_action("class_a_analyze");
                     }
                 });

@@ -1,5 +1,6 @@
 //! A document: its objects, its history and its parameters.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use kernel_math::DVec3;
@@ -24,7 +25,7 @@ pub struct SceneBody {
     pub color: [f32; 3],
     pub material: PbrMaterialPreset,
     pub kind: BodyKind,
-    pub cache: DisplayCache,
+    pub cache: Arc<DisplayCache>,
     /// The objects that a curve has gone into.
     pub inside: Option<crate::document::inside::Inside>,
 }
@@ -58,8 +59,8 @@ pub struct StudioDoc {
     pub(crate) next_id: u64,
     pub(crate) next_param_feat_id: u64,
     pub(crate) replaying: bool,
-    pub(crate) undo_stack: Vec<DocSnapshot>,
-    pub(crate) redo_stack: Vec<DocSnapshot>,
+    pub(crate) undo_stack: Vec<Arc<DocSnapshot>>,
+    pub(crate) redo_stack: Vec<Arc<DocSnapshot>>,
     pub(crate) undo_ops: Vec<HistoryOp>,
     pub(crate) redo_ops: Vec<HistoryOp>,
     pub last_message: String,

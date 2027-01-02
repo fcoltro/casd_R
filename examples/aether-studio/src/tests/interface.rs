@@ -756,3 +756,40 @@ fn contrast_ribbon_palette_empty_states_and_escape() {
         out.textures_delta.clear();
     }
 }
+
+#[test]
+fn a_row_of_the_browser_takes_clicks_beside_the_name() {
+    let mut app = StudioApp::new_headless();
+    let ctx = egui::Context::default();
+    install_studio_fonts(&ctx);
+    apply_theme(&ctx, ThemeMode::Dark);
+    let frame = |app: &mut StudioApp, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            app.show_outliner(&c);
+        });
+        out.textures_delta.clear();
+    };
+    frame(&mut app, Vec::new());
+    let mut picked = std::collections::BTreeSet::new();
+    for k in 0..30 {
+        let pos = Pos2::new(185.0, 325.0 + 5.0 * k as f32);
+        frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(&mut app, vec![click]);
+        }
+        picked.extend(app.selected_ids.iter().copied());
+    }
+    assert_eq!(picked.len(), app.doc.bodies.len());
+}

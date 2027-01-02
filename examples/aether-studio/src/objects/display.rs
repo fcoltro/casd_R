@@ -1,6 +1,7 @@
 //! What is drawn and picked of an object.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use kernel_class_a::measure_surface_seam;
 use kernel_diag::{ZebraConfig, tessellate_surface};
@@ -454,8 +455,10 @@ pub(crate) fn edge_curve(
     kernel_geom::interpolate_ep_curve(&points, 3, kernel_geom::Parameterization::ChordLength)
 }
 
-pub(crate) fn build_display_cache(kind: &BodyKind) -> DisplayCache {
-    match kind {
+/// What is drawn of an object. It is shared between the states of a document, as it is large and
+/// only ever made anew.
+pub(crate) fn build_display_cache(kind: &BodyKind) -> Arc<DisplayCache> {
+    Arc::new(match kind {
         BodyKind::Curve3D { curve, closed } => build_curve_cache(curve, *closed),
         BodyKind::Surfaces { faces } => faces_cache(faces),
         BodyKind::BezierGroup {
@@ -483,7 +486,7 @@ pub(crate) fn build_display_cache(kind: &BodyKind) -> DisplayCache {
             triangles,
             source,
         } => build_polygon_mesh_cache(positions, normals, triangles, source),
-    }
+    })
 }
 
 fn build_polygon_mesh_cache(

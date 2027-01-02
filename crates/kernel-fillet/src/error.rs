@@ -32,7 +32,7 @@ impl fmt::Display for FilletError {
         match self {
             Self::InvalidRadius => write!(f, "fillet radius must be strictly positive"),
             Self::DegenerateCorner => write!(f, "degenerate or parallel planes cannot be filleted"),
-            Self::InvalidParameter(msg) => write!(f, "invalid fillet parameter: {msg}"),
+            Self::InvalidParameter(msg) => f.write_str(msg),
             Self::DoesNotFit => write!(f, "the blend does not fit between the surfaces"),
             Self::RailDoesNotDivideSurface => write!(f, "the rail does not divide the surface"),
             Self::TrimSplitBySeam => write!(f, "the surface's seam divides the trimmed part"),

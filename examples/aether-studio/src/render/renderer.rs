@@ -15,6 +15,8 @@ pub(crate) const MSAA_SAMPLES: u32 = 4;
 pub(crate) const UNIFORM_STRIDE: usize = 256;
 
 pub(crate) struct GpuBodyBuffers {
+    /// What the buffers hold.
+    from: Arc<BodyUpload>,
     pub(crate) surf_vb: Option<wgpu::Buffer>,
     pub(crate) surf_ib: Option<wgpu::Buffer>,
     pub(crate) tri_count: u32,
@@ -231,7 +233,8 @@ impl CadGpuRenderer {
         if frame.doc_rev != self.uploaded_rev
             && let Some(uploads) = &frame.uploads
         {
-            self.bodies.clear();
+            let wanted: HashMap<u64, _> = uploads.iter().map(|u| (u.id, u)).collect();
+            (self.bodies).retain(|id, b| wanted.get(id).is_some_and(|u| Arc::ptr_eq(u, &b.from)));
             self.upload(device, queue, uploads, 0);
             self.uploaded_rev = frame.doc_rev;
             self.uploaded_preview = 0;
@@ -251,10 +254,13 @@ impl CadGpuRenderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        uploads: &[BodyUpload],
+        uploads: &[Arc<BodyUpload>],
         flag: u64,
     ) {
         for u in uploads {
+            if (self.bodies.get(&(u.id | flag))).is_some_and(|b| Arc::ptr_eq(u, &b.from)) {
+                continue;
+            }
             let opt_buf = |label: &str, usage: wgpu::BufferUsages, bytes: &[u8]| {
                 if bytes.is_empty() {
                     None
@@ -310,6 +316,7 @@ impl CadGpuRenderer {
             self.bodies.insert(
                 u.id | flag,
                 GpuBodyBuffers {
+                    from: u.clone(),
                     surf_vb: opt_buf("b_svb", wgpu::BufferUsages::VERTEX, &u.surface_verts),
                     surf_ib: opt_buf("b_sib", wgpu::BufferUsages::INDEX, &u.surface_indices),
                     tri_count: u.tri_count,
@@ -598,7 +605,7 @@ mod tests {
         if !exact {
             Arc::make_mut(&mut uploads)
                 .iter_mut()
-                .for_each(|u| u.exact = None);
+                .for_each(|u| Arc::make_mut(u).exact = None);
         }
         let eye = cam.basis().eye;
         let command = |b: &SceneBody| BodyDrawCmd {
@@ -825,12 +832,7 @@ mod tests {
         ))
         .unwrap();
         let second = build_doc_uploads(&doc, &first);
-        let same = |k: usize| {
-            Arc::ptr_eq(
-                first[k].exact.as_ref().unwrap(),
-                second[k].exact.as_ref().unwrap(),
-            )
-        };
+        let same = |k: usize| Arc::ptr_eq(&first[k], &second[k]);
         assert!(same(0));
         assert!(!same(1));
     }

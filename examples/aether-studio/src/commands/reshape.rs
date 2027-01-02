@@ -86,7 +86,7 @@ impl StudioDoc {
         let faces = self.bodies[idx].kind.faces();
         if faces.is_empty() {
             return Err(format!(
-                "'{}' is not a NURBS surface",
+                "“{}” is not a surface. Select one",
                 self.bodies[idx].name
             ));
         }

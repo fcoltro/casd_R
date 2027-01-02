@@ -46,7 +46,7 @@ impl Request {
 pub struct Ghost {
     pub message: String,
     /// Display data of the changed and new bodies.
-    pub uploads: Arc<Vec<BodyUpload>>,
+    pub uploads: Arc<Vec<Arc<BodyUpload>>>,
     /// Bodies shown in place of those with the same id.
     pub changed: Vec<u64>,
     /// New bodies, and whether they are curves.
@@ -196,7 +196,7 @@ fn build(mut doc: StudioDoc, formulas: &FormulaSheetState, request: &Request) ->
                 .push((body.id, matches!(body.kind, BodyKind::Curve3D { .. }))),
         }
         let cache = &body.cache;
-        uploads.push(BodyUpload::of(body, &[]));
+        uploads.push(Arc::new(BodyUpload::of(body)));
         let fresh: Vec<_> = cache
             .edge_lines
             .iter()

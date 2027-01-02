@@ -574,11 +574,22 @@ impl StudioApp {
         pending_rename_cancel: &mut bool,
         pending_ctx_pos: &mut Option<egui::Pos2>,
     ) {
-        let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid).cloned() else {
+        // Rows that are scrolled away only take their place.
+        let usual = egui::Id::unique("aether_ol_row_height");
+        if let Some(h) = ui.data(|d| d.get_temp::<f32>(usual)) {
+            let row = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(8.0, h));
+            if !ui.is_rect_visible(row) && self.renaming_body_id != Some(bid) {
+                ui.allocate_space(Vec2::new(ui.available_width(), h));
+                return;
+            }
+        }
+        let Some(b) = self.doc.bodies.iter().find(|x| x.id == bid) else {
             return;
         };
-        let s_idx = self.selected_ids.iter().position(|&id| id == bid);
+        let (name, visible, locked) = (b.name.clone(), b.visible, b.locked);
+        let icon = icon_for_body_kind(&b.kind);
         let rep = b.kind.rep_info();
+        let s_idx = self.selected_ids.iter().position(|&id| id == bid);
         let (solid_c, _, _) = rep_colors(rep.rgb);
         let is_hovered_3d = self.hover_body_id == Some(bid);
         let row_bg = match s_idx {
@@ -599,97 +610,147 @@ impl StudioApp {
             None => Stroke::new(1.0, Color32::TRANSPARENT),
         };
 
-        egui::Frame::NONE
-            .fill(row_bg)
-            .stroke(row_stroke)
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(5, 3))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    // Crisp HiDPI isometric geometry icon
-                    let (sw, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                    paint_studio_icon(
-                        ui,
-                        sw,
-                        icon_for_body_kind(&b.kind),
-                        None,
-                        theme.mode == ThemeMode::Dark,
-                        if b.visible {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_white_alpha(120)
-                        },
-                    );
-                    if self.renaming_body_id == Some(bid) {
-                        let te = ui.add(
-                            egui::TextEdit::singleline(&mut self.rename_buf)
-                                .desired_width(142.0),
+        // All of the row takes the click, except for its buttons.
+        let sense = egui::UiBuilder::new()
+            .id_salt(("aether_ol_row", bid))
+            .sense(egui::Sense::click());
+        let row = ui.scope_builder(sense, |ui| {
+            egui::Frame::NONE
+                .fill(row_bg)
+                .stroke(row_stroke)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(5, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        // Crisp HiDPI isometric geometry icon
+                        let (sw, _) =
+                            ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                        paint_studio_icon(
+                            ui,
+                            sw,
+                            icon,
+                            None,
+                            theme.mode == ThemeMode::Dark,
+                            if visible {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_white_alpha(120)
+                            },
                         );
-                        te.request_focus();
-                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            *pending_rename_commit = true;
-                        } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            *pending_rename_cancel = true;
-                        }
-                    } else {
-                        let tag = if s_idx == Some(0) && self.selected_ids.len() == 2 {
-                            " [A]"
-                        } else if s_idx == Some(1) && self.selected_ids.len() == 2 {
-                            " [B]"
+                        if self.renaming_body_id == Some(bid) {
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut self.rename_buf)
+                                    .desired_width(142.0),
+                            );
+                            te.request_focus();
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                *pending_rename_commit = true;
+                            } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                *pending_rename_cancel = true;
+                            }
                         } else {
-                            ""
-                        };
-                        let name_col = if b.visible { theme.text } else { theme.muted };
-                        let name_lbl = egui::Label::new(
-                            RichText::new(format!("{}{}", b.name, tag)).size(font::TEXT).color(name_col),
-                        )
-                        .truncate()
-                        .sense(egui::Sense::click());
-                        let room = Vec2::new((ui.available_width() - 90.0).max(60.0), 24.0);
-                        let left = egui::Layout::left_to_right(egui::Align::Center);
-                        let r = ui
-                            .allocate_ui_with_layout(room, left, |ui| {
+                            let tag = if s_idx == Some(0) && self.selected_ids.len() == 2 {
+                                " [A]"
+                            } else if s_idx == Some(1) && self.selected_ids.len() == 2 {
+                                " [B]"
+                            } else {
+                                ""
+                            };
+                            let name_col = if visible { theme.text } else { theme.muted };
+                            let name_lbl = egui::Label::new(
+                                RichText::new(format!("{name}{tag}"))
+                                    .size(font::TEXT)
+                                    .color(name_col),
+                            )
+                            .truncate()
+                            .selectable(false);
+                            let room = Vec2::new((ui.available_width() - 90.0).max(60.0), 24.0);
+                            let left = egui::Layout::left_to_right(egui::Align::Center);
+                            ui.allocate_ui_with_layout(room, left, |ui| {
                                 ui.set_min_size(room);
                                 ui.add(name_lbl)
-                            })
-                            .inner
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!(
-                                "{} [{} — {}]\nClick to select · Double-click or F2 to rename · Right-click for menu",
-                                b.name, rep.pill, rep.title
-                            ));
-                        if r.double_clicked() {
-                            *pending_rename_start = Some(bid);
-                        } else if r.clicked() {
-                            *pending_select = Some((bid, shift));
-                        } else if r.secondary_clicked() {
-                            *pending_select = Some((bid, false));
-                            *pending_ctx_pos = ui.ctx().pointer_interact_pos();
+                            });
+                            // Compact semantic geometry-type indicator dot (full pill shown in Inspector)
+                            let (dot_r, dot_resp) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_r.center(), 3.6, solid_c);
+                            dot_resp.on_hover_text(format!("{}\n{}", rep.title, rep.ops));
                         }
-                        // Compact semantic geometry-type indicator dot (full pill shown in Inspector)
-                        let (dot_r, dot_resp) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot_r.center(), 3.6, solid_c);
-                        dot_resp.on_hover_text(format!("{}\n{}", rep.title, rep.ops));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if icon_button(ui, theme, CadIcon::Close, 24.0, Some(theme.muted), false, "Delete").clicked() {
-                            *pending_cmd = Some(format!(r#"{{"op":"delete","id":{bid}}}"#));
-                        }
-                        let eye_ic = if b.visible { CadIcon::Eye } else { CadIcon::EyeOff };
-                        let eye_tint = if b.visible { Some(theme.text) } else { Some(theme.muted) };
-                        if icon_button(ui, theme, eye_ic, 24.0, eye_tint, false, "Show or hide").clicked() {
-                            *pending_cmd = Some(format!(r#"{{"op":"set_visible","id":{bid},"visible":{}}}"#, !b.visible));
-                        }
-                        let lk_ic = if b.locked { CadIcon::Lock } else { CadIcon::Unlock };
-                        let lk_tint = if b.locked { Some(ORANGE) } else { Some(theme.muted) };
-                        if icon_button(ui, theme, lk_ic, 24.0, lk_tint, false, "Lock or unlock").clicked() {
-                            *pending_cmd = Some(format!(r#"{{"op":"set_locked","id":{bid},"locked":{}}}"#, !b.locked));
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if icon_button(
+                                ui,
+                                theme,
+                                CadIcon::Close,
+                                24.0,
+                                Some(theme.muted),
+                                false,
+                                "Delete",
+                            )
+                            .clicked()
+                            {
+                                *pending_cmd = Some(format!(r#"{{"op":"delete","id":{bid}}}"#));
+                            }
+                            let eye_ic = if visible {
+                                CadIcon::Eye
+                            } else {
+                                CadIcon::EyeOff
+                            };
+                            let eye_tint = if visible {
+                                Some(theme.text)
+                            } else {
+                                Some(theme.muted)
+                            };
+                            if icon_button(ui, theme, eye_ic, 24.0, eye_tint, false, "Show or hide")
+                                .clicked()
+                            {
+                                *pending_cmd = Some(format!(
+                                    r#"{{"op":"set_visible","id":{bid},"visible":{}}}"#,
+                                    !visible
+                                ));
+                            }
+                            let lk_ic = if locked {
+                                CadIcon::Lock
+                            } else {
+                                CadIcon::Unlock
+                            };
+                            let lk_tint = if locked {
+                                Some(ORANGE)
+                            } else {
+                                Some(theme.muted)
+                            };
+                            if icon_button(ui, theme, lk_ic, 24.0, lk_tint, false, "Lock or unlock")
+                                .clicked()
+                            {
+                                *pending_cmd = Some(format!(
+                                    r#"{{"op":"set_locked","id":{bid},"locked":{}}}"#,
+                                    !locked
+                                ));
+                            }
+                        });
                     });
                 });
-            });
+        });
+        let row = row.response;
+        ui.data_mut(|d| d.insert_temp(usual, row.rect.height()));
+        if self.renaming_body_id == Some(bid) {
+            return;
+        }
+        let row = row
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "{name} [{} — {}]\nClick to select · Double-click or F2 to rename · Right-click for menu",
+                rep.pill, rep.title
+            ));
+        if row.double_clicked() {
+            *pending_rename_start = Some(bid);
+        } else if row.clicked() {
+            *pending_select = Some((bid, shift));
+        } else if row.secondary_clicked() {
+            *pending_select = Some((bid, false));
+            *pending_ctx_pos = ui.ctx().pointer_interact_pos();
+        }
     }
 }
 

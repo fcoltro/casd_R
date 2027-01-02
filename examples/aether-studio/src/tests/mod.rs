@@ -5,3 +5,4 @@ mod commands;
 mod interface;
 mod modeling;
 mod organic;
+mod sequences;

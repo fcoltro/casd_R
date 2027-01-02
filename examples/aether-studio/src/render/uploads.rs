@@ -1,5 +1,6 @@
 //! What is drawn in one frame, as the renderer takes it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use kernel_math::DVec3;
@@ -14,6 +15,8 @@ use crate::view::matrix::Mat4;
 #[derive(Debug, Clone)]
 pub struct BodyUpload {
     pub id: u64,
+    /// What it was made of.
+    from: Arc<DisplayCache>,
     pub surface_verts: Vec<u8>,
     pub surface_indices: Vec<u8>,
     pub tri_count: u32,
@@ -33,23 +36,13 @@ pub struct BodyUpload {
 }
 
 impl BodyUpload {
-    /// `before` is what was made for the bodies the last time. What is still right is used again.
-    pub fn of(body: &SceneBody, before: &[Self]) -> Self {
+    pub fn of(body: &SceneBody) -> Self {
         let mut out = Self::from_cache(body.id, &body.cache);
-        let same = before.iter().find(|b| {
-            b.id == out.id
-                && b.surface_verts == out.surface_verts
-                && b.edge_segs == out.edge_segs
-                && b.cv_pts == out.cv_pts
-        });
-        out.exact = match same {
-            Some(same) => same.exact.clone(),
-            None => ExactSurfaces::of(&body.kind, &body.cache).map(Arc::new),
-        };
+        out.exact = ExactSurfaces::of(&body.kind, &body.cache).map(Arc::new);
         out
     }
 
-    pub fn from_cache(id: u64, c: &DisplayCache) -> Self {
+    pub fn from_cache(id: u64, c: &Arc<DisplayCache>) -> Self {
         let mut sv = Vec::with_capacity(c.positions.len() * 32);
         for (i, &p) in c.positions.iter().enumerate() {
             let n = c.normals.get(i).copied().unwrap_or(DVec3::Z);
@@ -86,6 +79,7 @@ impl BodyUpload {
         let cv_pts = pack_points(&c.cv_points);
         Self {
             id,
+            from: c.clone(),
             surface_verts: sv,
             surface_indices: si,
             tri_count: (c.triangles.len() * 3) as u32,
@@ -163,10 +157,10 @@ pub const PREVIEW_ID: u64 = 1 << 63;
 #[derive(Debug, Clone)]
 pub struct ViewportFrame {
     pub doc_rev: u64,
-    pub uploads: Option<Arc<Vec<BodyUpload>>>,
+    pub uploads: Option<Arc<Vec<Arc<BodyUpload>>>>,
     /// Bodies of the live preview with their number. They are drawn by commands whose id has
     /// [`PREVIEW_ID`] set.
-    pub preview: Option<(u64, Arc<Vec<BodyUpload>>)>,
+    pub preview: Option<(u64, Arc<Vec<Arc<BodyUpload>>>)>,
     pub vp: Mat4,
     pub eye: [f32; 3],
     pub shader_mode: i32,
@@ -192,11 +186,12 @@ pub struct ViewportFrame {
 }
 
 /// Builds GPU upload snapshots for every body in `doc`.
-pub fn build_doc_uploads(doc: &StudioDoc, before: &[BodyUpload]) -> Arc<Vec<BodyUpload>> {
-    Arc::new(
-        doc.bodies
-            .iter()
-            .map(|b| BodyUpload::of(b, before))
-            .collect(),
-    )
+pub fn build_doc_uploads(doc: &StudioDoc, before: &[Arc<BodyUpload>]) -> Arc<Vec<Arc<BodyUpload>>> {
+    // What is still right is used again.
+    let before: HashMap<u64, &Arc<BodyUpload>> = before.iter().map(|u| (u.id, u)).collect();
+    let uploads = doc.bodies.iter().map(|b| match before.get(&b.id) {
+        Some(u) if Arc::ptr_eq(&u.from, &b.cache) => (*u).clone(),
+        _ => Arc::new(BodyUpload::of(b)),
+    });
+    Arc::new(uploads.collect())
 }

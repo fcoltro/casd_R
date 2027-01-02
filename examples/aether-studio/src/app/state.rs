@@ -78,7 +78,7 @@ pub struct StudioApp {
     pub pivot_picking: bool,
     /// `Ctrl` switches snapping over while it is held.
     pub snap_switched: bool,
-    pub cached_uploads: Option<Arc<Vec<BodyUpload>>>,
+    pub cached_uploads: Option<Arc<Vec<Arc<BodyUpload>>>>,
     pub cam: Camera,
     pub last_vp: Mat4,
     pub last_viewport_rect: Rect,

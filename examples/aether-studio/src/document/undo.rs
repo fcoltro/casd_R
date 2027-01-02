@@ -1,5 +1,7 @@
 //! Undo and redo.
 
+use std::sync::Arc;
+
 use crate::document::features::ParametricFeature;
 use crate::document::state::{SceneBody, StudioDoc};
 
@@ -61,8 +63,10 @@ impl StudioDoc {
         }
     }
 
-    fn swap_snapshot(&mut self, snap: DocSnapshot) -> DocSnapshot {
-        DocSnapshot {
+    fn swap_snapshot(&mut self, snap: Arc<DocSnapshot>) -> Arc<DocSnapshot> {
+        // Another copy of the document may still have it.
+        let snap = Arc::unwrap_or_clone(snap);
+        Arc::new(DocSnapshot {
             bodies: std::mem::replace(&mut self.bodies, snap.bodies),
             features: std::mem::replace(&mut self.features, snap.features),
             feature_seed_bodies: std::mem::replace(
@@ -75,7 +79,7 @@ impl StudioDoc {
             ),
             next_id: std::mem::replace(&mut self.next_id, snap.next_id),
             rollback_limit: std::mem::replace(&mut self.rollback_limit, snap.rollback_limit),
-        }
+        })
     }
 
     /// Steps undo/redo forward or backward until `self.undo_depth() == target_undo_depth`.
@@ -124,7 +128,7 @@ impl StudioDoc {
         if self.replaying {
             return;
         }
-        self.undo_stack.push(self.take_snapshot());
+        self.undo_stack.push(Arc::new(self.take_snapshot()));
         self.fresh_undo = true;
         self.undo_ops.push(HistoryOp {
             op: "edit".into(),
