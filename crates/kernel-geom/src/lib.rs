@@ -23,7 +23,8 @@ pub use curves::join::{join_exact, join_nurbs_curves};
 pub use curves::nurbs::NurbsCurve;
 pub use curves::offset::{OffsetCurveResult, offset_curve_nurbs};
 pub use curves::project::{
-    CurveOnSurface, ProjectMode, project_curve_onto_surface, project_curve_onto_surface_directed,
+    CurveOnSurface, ProjectMode, curve_over_surface, nearest_on_surface,
+    project_curve_onto_surface, project_curve_onto_surface_directed,
 };
 pub use curves::rebuild::{RebuildCurveResult, rebuild_curve};
 pub use curves::shapes::HelixSpec;
@@ -35,6 +36,7 @@ pub use surfaces::analytic::{Cone, Cylinder, Plane, Sphere, Torus};
 pub use surfaces::basic::BasicSurface;
 pub use surfaces::bezier::{BezierSurface, EdgeSide};
 pub use surfaces::curvature::{min_principal_radius, principal_curvatures};
+pub use surfaces::divide::DividedFace;
 pub use surfaces::draft::{FlangeEdge, draft_surface, flange_surface};
 pub use surfaces::extend::{SurfaceExtendMode, extend_surface};
 pub use surfaces::extrude::extrude_curve_to_nurbs;

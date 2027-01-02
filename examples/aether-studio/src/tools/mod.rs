@@ -15,3 +15,4 @@ pub mod place;
 pub mod preview;
 pub mod reopen;
 pub mod surface;
+pub mod trim_surface;

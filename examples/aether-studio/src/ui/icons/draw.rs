@@ -473,6 +473,15 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             }
             c.arrow((33.0, 25.0), (50.0, 16.0), Role::AccentStroke, 3.2, 7.0);
         }
+        StudioIcon::SurfaceTrim => {
+            let kept = [(10.0, 18.0), (36.0, 12.0), (28.0, 52.0), (10.0, 48.0)];
+            c.fill_stroke_poly(&kept, Role::P2, Role::Outline, 2.0);
+            let gone = [(44.0, 14.0), (56.0, 18.0), (56.0, 48.0), (36.0, 52.0)];
+            for i in 0..4 {
+                c.line(gone[i], gone[(i + 1) % 4], Role::Rim, 1.8);
+            }
+            c.line((42.0, 6.0), (30.0, 58.0), Role::AccentStroke, 3.4);
+        }
         StudioIcon::SurfaceRebuild => {
             let sheet = [(10.0, 14.0), (54.0, 14.0), (54.0, 50.0), (10.0, 50.0)];
             c.fill_stroke_poly(&sheet, Role::P2, Role::Outline, 2.0);

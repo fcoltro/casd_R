@@ -253,6 +253,7 @@ impl FeatureRecipe {
             "network_surface" => "Curve network",
             "extend_surface" => "Extend surface",
             "rebuild_surface" => "Rebuild surface",
+            "trim_surface" => "Trim surface",
             "align_symmetry" => "Symmetry",
             "xnurbs_patch" => "xNURBS patch",
             "surface_fillet" => "Fillet",

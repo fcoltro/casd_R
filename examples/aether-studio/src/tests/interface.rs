@@ -491,6 +491,7 @@ fn themes_units_messages_and_dialogs_in_narrow_windows() {
         CreateTool::Network,
         CreateTool::ExtendSurface,
         CreateTool::RebuildSurface,
+        CreateTool::TrimSurface,
         CreateTool::Symmetry,
         CreateTool::Revolve,
         CreateTool::ClassA,

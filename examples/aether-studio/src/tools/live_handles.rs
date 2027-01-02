@@ -98,6 +98,12 @@ impl StudioApp {
         if self.create_tool == Some(CreateTool::TrimCurve) && !modal {
             return self.trim_with_pointer(ctx, rect, resp, pos);
         }
+        if self.create_tool == Some(CreateTool::TrimSurface)
+            && !modal
+            && self.changed_feature().is_none()
+        {
+            return self.trim_surface_with_pointer(ctx, rect, resp, pos);
+        }
         let orbiting = resp.dragged_by(egui::PointerButton::Middle)
             || resp.dragged_by(egui::PointerButton::Secondary);
         if orbiting {

@@ -9,3 +9,4 @@ pub mod patches;
 pub mod reshape;
 pub mod shapes;
 pub mod surfaces;
+pub mod trim;

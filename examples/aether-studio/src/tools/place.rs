@@ -38,6 +38,7 @@ impl StudioApp {
         self.drawn = Default::default();
         self.params.curve_closed = false;
         self.params.trim_at = None;
+        self.params.trim_piece = None;
     }
 
     /// The directions of the plane that a curve is drawn on.

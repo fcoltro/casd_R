@@ -66,6 +66,7 @@ impl StudioDoc {
             "extend_surface" => self.run_extend_surface(json)?,
             "rebuild_surface" => self.run_rebuild_surface(json)?,
             "align_symmetry" => self.run_align_symmetry(json)?,
+            "trim_surface" => self.run_trim_surface(json)?,
             "xnurbs_patch" => self.run_xnurbs_patch(json)?,
             "update_multisided" => self.run_update_multisided(json)?,
             tool if crate::surfaces::tools::OPS.contains(&tool) => {

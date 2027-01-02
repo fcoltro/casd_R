@@ -71,6 +71,7 @@ pub struct StudioApp {
     pub(crate) section_meshes: crate::analysis::section::SectionMeshes,
     pub live_preview: crate::tools::preview::LivePreview,
     pub live: crate::tools::live::LiveCommand,
+    pub(crate) trim_pieces: crate::tools::trim_surface::TrimPieces,
     /// The step of the history that the surface tool in `create_tool` is changing.
     pub tool_feature: Option<u64>,
     pub held_pie: Option<crate::tools::pies::HeldPie>,
@@ -305,6 +306,7 @@ impl StudioApp {
             pie_center: Pos2::new(640.0, 400.0),
             eng: EngineeringState::default(),
             live_preview: Default::default(),
+            trim_pieces: Default::default(),
             live: Default::default(),
             tool_feature: None,
             held_pie: None,

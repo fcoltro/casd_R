@@ -28,6 +28,7 @@ pub enum CreateTool {
     CornerBlend,
     FillSurface,
     TrimCurve,
+    TrimSurface,
     ExtendCurve,
     RoundCurves,
     Evaluate,
@@ -52,6 +53,7 @@ impl CreateTool {
                 | Self::ExtendSurface
                 | Self::RebuildSurface
                 | Self::Symmetry
+                | Self::TrimSurface
                 | Self::Mirror
                 | Self::Array
                 | Self::Thicken
@@ -138,6 +140,10 @@ pub struct ToolParams {
     pub round_join: bool,
     /// The curve under the cursor and where on it, from 0 to 1. What lies there is cut off.
     pub trim_at: Option<(u64, f64)>,
+    /// The piece of a surface under the cursor.
+    pub trim_piece: Option<crate::tools::trim_surface::TrimPiece>,
+    pub trim_along: String,
+    pub trim_keep: String,
     pub surf: crate::tools::surface::SurfaceToolParams,
 }
 
@@ -214,6 +220,9 @@ impl Default for ToolParams {
             round_section: "arc".into(),
             round_join: true,
             trim_at: None,
+            trim_piece: None,
+            trim_along: "auto".into(),
+            trim_keep: "rest".into(),
             surf: Default::default(),
         }
     }

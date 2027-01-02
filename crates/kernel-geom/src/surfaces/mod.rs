@@ -4,6 +4,7 @@ pub mod analytic;
 pub mod basic;
 pub mod bezier;
 pub mod curvature;
+pub mod divide;
 pub mod draft;
 pub mod extend;
 pub mod extrude;

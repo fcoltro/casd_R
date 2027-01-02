@@ -168,6 +168,98 @@ pub fn project_curve_onto_surface<C: ParametricCurve, S: ParametricSurface>(
     }
 }
 
+/// Points all over a surface, to start from.
+fn seeds<S: ParametricSurface>(surf: &S) -> Vec<(DVec2, DVec3)> {
+    const N: u32 = 24;
+    let (u, v) = (surf.domain_u(), surf.domain_v());
+    let at = |d: (f64, f64), k: u32| d.0 + (d.1 - d.0) * f64::from(k) / f64::from(N);
+    (0..=N)
+        .flat_map(|i| (0..=N).map(move |j| (i, j)))
+        .map(|(i, j)| DVec2::new(at(u, i), at(v, j)))
+        .map(|q| (q, surf.evaluate(q.x, q.y).point))
+        .collect()
+}
+
+fn nearest_from<S: ParametricSurface>(
+    surf: &S,
+    seeds: &[(DVec2, DVec3)],
+    before: Option<DVec2>,
+    target: DVec3,
+) -> (DVec2, DVec3) {
+    let far = |p: DVec3| (p - target).length_squared();
+    let seed = (seeds.iter()).min_by(|a, b| far(a.1).total_cmp(&far(b.1)));
+    (seed.map(|s| s.0).into_iter().chain(before))
+        .map(|q| project_point_newton(surf, target, q.x, q.y))
+        .min_by(|a, b| far(a.2).total_cmp(&far(b.2)))
+        .map_or((DVec2::ZERO, target), |(u, v, p)| (DVec2::new(u, v), p))
+}
+
+/// The parameters of the point of a surface that is nearest to `target`, and the point.
+pub fn nearest_on_surface<S: ParametricSurface>(surf: &S, target: DVec3) -> (DVec2, DVec3) {
+    nearest_from(surf, &seeds(surf), None, target)
+}
+
+/// The parts of a smooth curve that lie over a surface, each point moved to the nearest one on it.
+/// Where the curve goes over an edge its part ends on that edge.
+pub fn curve_over_surface<C: ParametricCurve, S: ParametricSurface>(
+    curve: &C,
+    surf: &S,
+) -> Vec<Vec<DVec2>> {
+    const N: u32 = 240;
+    let seeds = seeds(surf);
+    let (t0, t1) = curve.domain();
+    let (u, v) = (surf.domain_u(), surf.domain_v());
+    let size = {
+        let b = surf.bounding_box();
+        (b.max() - b.min()).length()
+    };
+    let at = |t: f64, before: Option<DVec2>| {
+        let target = curve.evaluate(t).point;
+        let (q, p) = nearest_from(surf, &seeds, before, target);
+        let on = |x: f64, d: (f64, f64)| (x - d.0).min(d.1 - x) <= 1e-9 * (d.1 - d.0);
+        // Beside the surface if the way there leans over an edge.
+        let way = target - p;
+        let e = surf.evaluate(q.x, q.y);
+        let lean = |d: DVec3| way.dot(d).abs() > 1e-3 * way.length() * d.length();
+        let beside = way.length() > 1e-6 * size
+            && ((on(q.x, u) && lean(e.du)) || (on(q.y, v) && lean(e.dv)));
+        (q, !beside)
+    };
+    let mut parts: Vec<Vec<DVec2>> = Vec::new();
+    let mut last: Option<(f64, DVec2, bool)> = None;
+    for k in 0..=N {
+        let t = t0 + (t1 - t0) * f64::from(k) / f64::from(N);
+        let (q, over) = at(t, last.map(|l| l.1));
+        // The place where it goes over the edge.
+        let edge = last.filter(|l| l.2 != over).map(|(mut a, from, was)| {
+            let (mut b, mut q) = (t, if was { from } else { q });
+            for _ in 0..40 {
+                let mid = 0.5 * (a + b);
+                let (m, o) = at(mid, Some(q));
+                if o {
+                    q = m;
+                }
+                if o == was { a = mid } else { b = mid }
+            }
+            at(if was { b } else { a }, Some(q)).0
+        });
+        if over && last.is_none_or(|l| !l.2) {
+            parts.push(Vec::new());
+        }
+        if let Some(part) = parts.last_mut()
+            && (over || edge.is_some())
+        {
+            part.extend(edge);
+            if over {
+                part.push(q);
+            }
+        }
+        last = Some((t, q, over));
+    }
+    parts.retain(|p| p.len() > 1);
+    parts
+}
+
 /// Alias **Project Curve (Curve-on-Surface)** projection mode.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ProjectMode {
