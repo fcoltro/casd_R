@@ -131,6 +131,43 @@ impl StudioApp {
                     wide("h", v * (p.rect_h * 0.5)),
                 ],
             },
+            CreateTool::Loft => {
+                let middles: Vec<DVec3> = (self.create_ids(tool).iter())
+                    .filter_map(|id| match &self.doc.body(*id)?.kind {
+                        BodyKind::Curve3D { curve, .. } => {
+                            let (a, b) = curve.domain();
+                            Some(curve.evaluate(0.5 * (a + b)).point)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let [first, second, before, last] = match middles.as_slice() {
+                    [a, b] => [*a, *b, *a, *b],
+                    [a, b, .., c, d] => [*a, *b, *c, *d],
+                    [a, b, c] => [*a, *b, *b, *c],
+                    _ => return Vec::new(),
+                };
+                let pull = |k: usize, id, from: DVec3, to: DVec3| {
+                    let way = (to - from) / 3.0;
+                    let handle = Handle::along(
+                        id,
+                        from + way * p.loft_pull[k],
+                        way,
+                        1.0 / way.length().max(1e-9),
+                    );
+                    (p.loft_ends[k] != "free").then_some(Handle {
+                        foot: Some(from),
+                        ..handle
+                    })
+                };
+                [
+                    pull(0, "start_pull", first, second),
+                    pull(1, "end_pull", last, before),
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
+            }
             CreateTool::SurfaceCurves | CreateTool::DivideSurface => {
                 let id = self.create_ids(tool).first().copied();
                 let faces = id.and_then(|id| self.doc.body(id)).map(|b| b.kind.faces());

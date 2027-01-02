@@ -394,6 +394,7 @@ impl StudioApp {
         let handles = self.handles();
         // A number without a handle of its own is shown at the first one.
         let borrowed = in_use.filter(|p| handles.iter().all(|h| h.id != p.id));
+        let mut labels: Vec<Rect> = Vec::new();
         for (i, h) in handles.iter().enumerate() {
             let Some((tip, _)) = project_to_screen(h.tip, &self.last_vp, rect) else {
                 continue;
@@ -406,7 +407,7 @@ impl StudioApp {
                 continue;
             };
             let active = in_use.is_some_and(|p| p.id == shown.id);
-            self.paint_handle(painter, theme, tip, foot, shown, active);
+            self.paint_handle(painter, theme, (tip, foot), shown, active, &mut labels);
         }
     }
 
@@ -414,10 +415,10 @@ impl StudioApp {
         &self,
         painter: &egui::Painter,
         theme: &StudioTheme,
-        tip: Pos2,
-        foot: Option<Pos2>,
+        (tip, foot): (Pos2, Option<Pos2>),
         shown: &Param,
         active: bool,
+        labels: &mut Vec<Rect>,
     ) {
         let typing = self.live.typing.as_ref().filter(|_| active);
         let dark = Color32::from_rgba_unmultiplied(8, 12, 20, 220);
@@ -443,10 +444,15 @@ impl StudioApp {
             theme.text
         };
         let galley = painter.layout_no_wrap(text, FontId::monospace(font::TEXT), color);
-        let chip = Rect::from_min_size(
+        let mut chip = Rect::from_min_size(
             tip + Vec2::new(16.0, -11.0),
             galley.size() + Vec2::new(14.0, 8.0),
         );
+        // Handles can be close to each other, and their labels go below one another then.
+        while let Some(other) = labels.iter().find(|l| l.intersects(chip)) {
+            chip = chip.translate(Vec2::new(0.0, other.bottom() + 2.0 - chip.top()));
+        }
+        labels.push(chip);
         let edge = if active { theme.accent } else { theme.divider };
         painter.rect(
             chip,
