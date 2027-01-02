@@ -3,7 +3,7 @@
 use kernel_geom::{
     Axis3, GeomError, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, SweepOptions,
     SweepSeat, SweepTurn, Swept, TrimmedNurbsSurface, extrude_faces, flat_face,
-    interpolate_surface_grid, loft_curves, sweep_one_rail, sweep_two_rails,
+    interpolate_surface_grid, loft_curves, loft_loop, loft_strips, sweep_one_rail, sweep_two_rails,
 };
 use kernel_math::DVec3;
 
@@ -59,24 +59,50 @@ fn winding(faces: &[TrimmedNurbsSurface], way: DVec3) -> f64 {
     all.iter().map(|(p, n)| flat(*p - middle).dot(*n)).sum()
 }
 
+/// What a loft is to look like.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoftWishes {
+    /// Straight from each curve to the next, with an edge along those in between.
+    pub straight: bool,
+    /// From the last curve on to the first.
+    pub around: bool,
+    /// Flat ends for closed curves.
+    pub ends: bool,
+}
+
 /// A surface through curves, one face for each of their smooth pieces if they all have as many.
-pub fn loft(curves: &[NurbsCurve], ends: bool) -> Result<Vec<TrimmedNurbsSurface>, String> {
+pub fn loft(curves: &[NurbsCurve], wishes: LoftWishes) -> Result<Vec<TrimmedNurbsSurface>, String> {
     let pieces: Vec<Vec<NurbsCurve>> = curves.iter().map(NurbsCurve::smooth_pieces).collect();
     let n = pieces[0].len();
-    let rows: Vec<Vec<&NurbsCurve>> = if pieces.iter().all(|p| p.len() == n) {
+    // Around a loop only whole curves come back as they were.
+    let rows: Vec<Vec<&NurbsCurve>> = if pieces.iter().all(|p| p.len() == n) && !wishes.around {
         (0..n)
             .map(|k| pieces.iter().map(|p| &p[k]).collect())
             .collect()
     } else {
         vec![curves.iter().collect()]
     };
-    let face = |row: &Vec<&NurbsCurve>| {
-        loft_curves(row, 3)
-            .map(TrimmedNurbsSurface::untrimmed)
-            .map_err(failed)
+    let faces = if wishes.straight {
+        let mut faces = Vec::new();
+        for mut row in rows {
+            if wishes.around && row.len() > 2 {
+                row.push(row[0]);
+            }
+            for pair in row.windows(2) {
+                faces.push(loft_curves(pair, 1).map_err(said)?);
+            }
+        }
+        faces
+    } else if wishes.around {
+        vec![loft_loop(&rows[0]).map_err(said)?]
+    } else {
+        loft_strips(&rows, 3).map_err(said)?
     };
-    let faces = rows.iter().map(face).collect::<Result<Vec<_>, _>>()?;
-    if !ends {
+    let faces = faces
+        .into_iter()
+        .map(TrimmedNurbsSurface::untrimmed)
+        .collect();
+    if !wishes.ends || wishes.around {
         return Ok(faces);
     }
     if !curves.iter().all(is_closed) {
@@ -344,7 +370,19 @@ mod tests {
         volume(faces);
         for z in [1.0, -1.0] {
             let c = [circle(0.0, 1.0), circle(z, 1.0), circle(2.0 * z, 1.0)];
-            near(volume(loft(&c, true).unwrap()), std::f64::consts::TAU);
+            near(
+                volume(
+                    loft(
+                        &c,
+                        LoftWishes {
+                            ends: true,
+                            ..LoftWishes::default()
+                        },
+                    )
+                    .unwrap(),
+                ),
+                std::f64::consts::TAU,
+            );
         }
         let rail = NurbsCurve::line(DVec3::new(1.0, 0.0, 0.0), DVec3::new(1.0, 5.0, 0.0)).unwrap();
         near(

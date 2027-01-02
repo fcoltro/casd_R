@@ -187,6 +187,8 @@ impl ToolParams {
             (T::Cylinder, "r") => Number(&mut self.cyl_r),
             (T::Cylinder, "h") => Number(&mut self.cyl_h),
             (T::Sphere, "r") => Number(&mut self.sph_r),
+            (T::Loft, "between") => Word(&mut self.loft_between, &["smooth", "straight"]),
+            (T::Loft, "around") => Switch(&mut self.loft_around),
             (T::Loft, "solid") => Switch(&mut self.loft_solid),
             (T::Sweep, "seat") => Word(&mut self.sweep_seat, &["auto", "drawn", "path"]),
             (T::Sweep, "turn") => Word(&mut self.sweep_turn, &["follow", "upright", "parallel"]),
@@ -478,7 +480,13 @@ impl StudioApp {
                 "Loft",
                 "Click two or more curves in order. Without them it shows an example.",
                 "Create Loft",
-                vec![p("solid", "Close ends", Key::E, Toggle).help("Closed curves only")],
+                vec![
+                    p("between", "Between", Key::B, Choice(&["Smooth", "Straight"]))
+                        .help("Straight goes the shortest way from each curve to the next"),
+                    p("around", "Back to first", Key::R, Toggle)
+                        .help("Goes on from the last curve to the first, for three or more"),
+                    p("solid", "Close ends", Key::E, Toggle).help("Closed curves only"),
+                ],
             ),
             T::Sweep => {
                 let gap = len("tolerance", "Gap allowed", Key::G, 1e-6, 0.1)
@@ -1249,7 +1257,11 @@ mod tests {
             CreateTool::CurveLine => each("kind", 6),
             CreateTool::Array => each("type", 2),
             CreateTool::Mirror => each("keep_original", 2),
-            CreateTool::Loft => each("solid", 2),
+            CreateTool::Loft => {
+                let mut all: Vec<_> = each("solid", 2);
+                all.extend(each("between", 2));
+                all
+            }
             CreateTool::Square => each("energy", 2),
             CreateTool::Sweep => {
                 let mut all: Vec<_> = each("turn", 3);

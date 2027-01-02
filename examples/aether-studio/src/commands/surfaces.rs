@@ -181,8 +181,12 @@ impl StudioDoc {
         if curves.len() < 2 {
             return Err("Select two or more curves in order".into());
         }
-        let faces = from_curves::loft(&curves, json_bool(json, "solid", false))
-            .map_err(|e| format!("Loft failed: {e}"))?;
+        let wishes = from_curves::LoftWishes {
+            straight: json_str(json, "between", "smooth") == "straight",
+            around: json_bool(json, "around", false),
+            ends: json_bool(json, "solid", false),
+        };
+        let faces = from_curves::loft(&curves, wishes).map_err(|e| format!("No loft: {e}"))?;
         self.push_undo();
         let id = self.add_body(
             format!("Loft #{}", self.next_id),

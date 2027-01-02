@@ -10,14 +10,17 @@ use crate::traits::{GeomError, ParametricCurve};
 /// The sections of a loft with the same start and direction as the one before each of them.
 fn aligned_sections(sections: &[&NurbsCurve]) -> Result<Vec<NurbsCurve>, GeomError> {
     const N: usize = 24;
+    // Around their middle, as only the shape says which points belong together.
     let points = |c: &NurbsCurve, from: f64, back: bool| -> Vec<DVec3> {
-        (0..=N)
+        let p: Vec<DVec3> = (0..N)
             .map(|i| {
-                let t = i as f64 / N as f64;
+                let t = (i as f64 + 0.5) / N as f64;
                 let t = from + if back { 1.0 - t } else { t };
                 c.evaluate(if t > 1.0 { t - 1.0 } else { t }).point
             })
-            .collect()
+            .collect();
+        let middle = p.iter().fold(DVec3::ZERO, |a, b| a + *b) / N as f64;
+        p.iter().map(|q| *q - middle).collect()
     };
     let mut out: Vec<NurbsCurve> = Vec::new();
     for c in sections {
@@ -102,29 +105,90 @@ pub(crate) fn made_compatible(mut curves: Vec<NurbsCurve>) -> Result<Vec<NurbsCu
 /// A surface that goes exactly through curves, which run along `u`. `v` has the given degree, or
 /// less if there are only a few curves. They may start anywhere and go either way.
 pub fn loft_curves(sections: &[&NurbsCurve], v_degree: usize) -> Result<NurbsSurface, GeomError> {
-    let nv = sections.len();
-    if nv < 2 {
+    loft_strips(&[sections.to_vec()], v_degree).map(|mut s| s.remove(0))
+}
+
+/// Surfaces through rows of curves side by side. Where the curves of a row meet those of the next,
+/// the surfaces do as well.
+pub fn loft_strips(
+    rows: &[Vec<&NurbsCurve>],
+    v_degree: usize,
+) -> Result<Vec<NurbsSurface>, GeomError> {
+    if rows.iter().any(|r| r.len() < 2 || r.len() != rows[0].len()) {
         return Err(GeomError::InvalidParameter(
             "loft requires at least 2 section curves",
         ));
     }
-    let curves = made_compatible(aligned_sections(sections)?)?;
+    let rows = (rows.iter())
+        .map(|r| made_compatible(aligned_sections(r)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    let each: Vec<Vec<f64>> = rows.iter().map(|r| places(r)).collect();
+    let mut at: Vec<f64> = (0..each[0].len())
+        .map(|k| each.iter().map(|e| e[k]).sum::<f64>() / each.len() as f64)
+        .collect();
+    *at.last_mut().expect("two or more") = 1.0;
+    rows.iter().map(|r| through(r, v_degree, &at)).collect()
+}
+
+/// The same from the last curve on to the first again, without a seam to be seen there.
+pub fn loft_loop(sections: &[&NurbsCurve]) -> Result<NurbsSurface, GeomError> {
+    let n = sections.len();
+    if n < 3 {
+        return Err(GeomError::InvalidParameter(
+            "a loop needs three curves or more",
+        ));
+    }
+    let around: Vec<&NurbsCurve> = sections.iter().chain(&sections[..1]).copied().collect();
+    let aligned = aligned_sections(&around)?;
+    let middle = |c: &NurbsCurve| c.evaluate(0.3).point;
+    let size = aligned[0].bounding_box().diagonal_len();
+    if (middle(&aligned[0]) - middle(&aligned[n])).length() > 1e-3 * size {
+        return Err(GeomError::InvalidParameter(
+            "the curves come back turned over at the end of the loop",
+        ));
+    }
+    // It goes on for some curves on both sides, where the ends do not matter any more.
+    const MORE: usize = 12;
+    let curves = made_compatible(aligned[..n].to_vec())?;
+    let round: Vec<NurbsCurve> = (0..n + 1 + 2 * MORE)
+        .map(|k| curves[(k + n * MORE - MORE) % n].clone())
+        .collect();
+    let at = places(&round);
+    let surface = through(&round, 3, &at)?;
+    let (_, on) = surface.split_v(at[MORE])?;
+    let (once, _) = on.split_v(at[MORE + n])?;
+    once.reparameterize(0.0, 1.0, 0.0, 1.0)
+}
+
+/// Where along `0..1` each of some curves with the same knots is: the distances between them, as a
+/// mean over all their points.
+fn places(curves: &[NurbsCurve]) -> Vec<f64> {
     let nu = curves[0].control_points_hom().len();
-    // The distances between the curves, as a mean over all their points.
-    let mut params_v = vec![0.0; nv];
+    let mut at = vec![0.0; curves.len()];
     for i in 0..nu {
         let column: Vec<DVec3> = curves
             .iter()
             .map(|c| c.control_points_hom()[i])
             .map(|h| h.truncate() / h.w)
             .collect();
-        for (v, p) in params_v.iter_mut().zip(chord_length_params(&column)) {
+        for (v, p) in at.iter_mut().zip(chord_length_params(&column)) {
             *v += p / nu as f64;
         }
     }
-    params_v[nv - 1] = 1.0;
+    at[curves.len() - 1] = 1.0;
+    at
+}
+
+/// A surface through curves with the same knots, each at its place along `v`.
+fn through(
+    curves: &[NurbsCurve],
+    v_degree: usize,
+    params_v: &[f64],
+) -> Result<NurbsSurface, GeomError> {
+    let nv = curves.len();
+    let nu = curves[0].control_points_hom().len();
     let dv = v_degree.clamp(1, nv - 1);
-    let knots_v = averaging_knot_vector(dv, &params_v);
+    let knots_v = averaging_knot_vector(dv, params_v);
     let mut matrix = vec![0.0; nv * nv];
     for (row, &v) in params_v.iter().enumerate() {
         let span = find_knot_span(nv, dv, v, &knots_v);
@@ -206,6 +270,60 @@ mod tests {
             let u = k as f64 / 37.0;
             assert!((surf.evaluate(u, 0.0).point - s0.evaluate(u).point).length() < 1e-12);
             assert!((surf.evaluate(u, 1.0).point - s3.evaluate(u).point).length() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn strips_side_by_side_meet() {
+        // Rectangles at uneven distances that change their shape, so that each side would space
+        // its curves differently.
+        let sides: Vec<Vec<NurbsCurve>> = [(0.0, 4.0, 2.0), (1.0, 1.0, 3.0), (4.0, 3.0, 0.5)]
+            .map(|(z, w, h)| {
+                let at = crate::frame::Axis3::world(DVec3::Z * z);
+                let c = NurbsCurve::rectangle(at, w, h, 0.0).unwrap();
+                c.smooth_pieces()
+            })
+            .to_vec();
+        let rows: Vec<Vec<&NurbsCurve>> = (0..4)
+            .map(|k| sides.iter().map(|s| &s[k]).collect())
+            .collect();
+        let s = loft_strips(&rows, 3).unwrap();
+        for k in 0..4 {
+            for i in 0..=20 {
+                let v = f64::from(i) / 20.0;
+                let (a, b) = (s[k].evaluate(1.0, v), s[(k + 1) % 4].evaluate(0.0, v));
+                assert!((a.point - b.point).length() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn a_loop_of_curves_closes_smoothly() {
+        // Ellipses around a ring, of different sizes.
+        let rings: Vec<NurbsCurve> = (0..5)
+            .map(|k| {
+                let a = f64::from(k) / 5.0 * std::f64::consts::TAU;
+                let out = DVec3::new(a.cos(), a.sin(), 0.0);
+                let frame = crate::frame::Axis3 {
+                    origin: out * 5.0,
+                    x_axis: out,
+                    y_axis: DVec3::Z,
+                    z_axis: out.cross(DVec3::Z),
+                };
+                NurbsCurve::circle(frame, 1.0 + 0.3 * (2.0 * a).sin()).unwrap()
+            })
+            .collect();
+        let s = loft_loop(&rings.iter().collect::<Vec<_>>()).unwrap();
+        for k in 0..20 {
+            let u = f64::from(k) / 20.0;
+            let (a, b) = (s.evaluate(u, 0.0), s.evaluate(u, 1.0));
+            assert!((a.point - b.point).length() < 1e-9);
+            assert!((a.dv - b.dv).length() < 1e-4 * a.dv.length());
+            assert!((a.dvv - b.dvv).length() < 1e-3 * a.dvv.length().max(a.dv.length()));
+        }
+        for c in &rings {
+            let p = c.evaluate(0.37).point;
+            assert!(s.closest_point(p).3 < 1e-6);
         }
     }
 

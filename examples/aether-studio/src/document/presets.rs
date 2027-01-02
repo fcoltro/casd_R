@@ -93,7 +93,7 @@ impl StudioDoc {
                 self.add_body(
                     "Vase",
                     BodyKind::Surfaces {
-                        faces: from_curves::loft(&sections, false)?,
+                        faces: from_curves::loft(&sections, Default::default())?,
                     },
                 );
                 let corner = DVec3::new(-1.2, -1.2, 0.0);
