@@ -203,6 +203,14 @@ pub(crate) fn json_u64_array(json: &str, key: &str) -> Vec<u64> {
         .collect()
 }
 
+/// Parses a flat list of numbers.
+pub(crate) fn json_f64_array(json: &str, key: &str) -> Vec<f64> {
+    let list = json_find_val(json, key).and_then(|v| v.strip_prefix('[')?.split_once(']'));
+    list.map_or_else(Vec::new, |(list, _)| {
+        (list.split(',').filter_map(|s| s.trim().parse().ok())).collect()
+    })
+}
+
 /// Resolves target body IDs from either `"ids":[...]` or fallback `"id":N`.
 /// The names and values at the top level of a JSON object, as they are written there.
 pub(crate) fn json_fields(json: &str) -> Vec<(&str, &str)> {

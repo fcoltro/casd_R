@@ -8,7 +8,7 @@
 use kernel_geom::{NurbsSurface, ParametricSurface, TrimmedNurbsSurface};
 use kernel_math::{DVec2, DVec3};
 
-use crate::objects::display::{DisplayCache, MULTI_SIDED_RINGS};
+use crate::objects::display::DisplayCache;
 use crate::objects::kind::BodyKind;
 use crate::view::matrix::Mat4;
 
@@ -52,8 +52,6 @@ pub struct ExactSurfaces {
     pub shapes: Vec<Cell>,
     /// Lines on the surfaces along their parameters.
     pub wires: Vec<[DVec3; 2]>,
-    /// How many triangles at the end of the mesh are still needed.
-    pub rest: usize,
 }
 
 fn f3(p: DVec3) -> [f32; 3] {
@@ -157,15 +155,10 @@ impl ExactSurfaces {
     pub fn of(kind: &BodyKind, cache: &DisplayCache) -> Option<Self> {
         let mut out = Self::default();
         match kind {
-            BodyKind::Surfaces { .. }
-            | BodyKind::BezierGroup { .. }
-            | BodyKind::MultiSided { .. } => {
+            BodyKind::Surfaces { .. } | BodyKind::BezierGroup { .. } => {
                 let tolerance = tolerance(cache.aabb_min, cache.aabb_max);
                 for f in &kind.faces() {
                     out.add_face(f, tolerance)?;
-                }
-                if let BodyKind::MultiSided { patch, .. } = kind {
-                    out.rest = patch.ribbons().len() * MULTI_SIDED_RINGS.pow(2);
                 }
             }
             // The region in a closed flat curve.

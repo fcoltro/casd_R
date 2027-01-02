@@ -7,6 +7,7 @@ use kernel_math::DVec3;
 
 use crate::app::workbench::LengthUnit;
 use crate::document::state::StudioDoc;
+use crate::ui::theme::font;
 use crate::ui::theme::{ACCENT, GOLD, GREEN, ORANGE, StudioTheme, TEAL};
 use crate::view::camera::{Camera, project_to_screen};
 use crate::view::matrix::Mat4;
@@ -469,7 +470,7 @@ pub fn paint_3d_snap_glyph(
         tag_r.center(),
         Align2::CENTER_CENTER,
         pt.kind.short_tag(),
-        FontId::monospace(8.8),
+        FontId::monospace(font::SMALL),
         theme.readable_accent(col),
     );
 }

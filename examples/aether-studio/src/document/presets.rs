@@ -7,12 +7,11 @@ use kernel_class_a::{Continuity, SurfaceAlignOptions, align_bezier_surface};
 use kernel_geom::{Axis3, BezierSurface, EdgeSide, NurbsCurve, box_faces};
 use kernel_math::DVec3;
 
-use crate::commands::patches::{build_adaptive_xnurbs_patch, build_multisided_xnurbs_patch};
 use crate::curves::shape;
 use crate::document::json::json_str;
 use crate::document::state::StudioDoc;
 use crate::objects::kind::BodyKind;
-use crate::surfaces::from_curves;
+use crate::surfaces::{energy, from_curves};
 
 impl StudioDoc {
     /// Loads one of the curated interactive kernel showcase scenes.
@@ -72,18 +71,14 @@ impl StudioDoc {
                         },
                     );
                 }
-                let patch =
-                    build_multisided_xnurbs_patch(DVec3::new(3.2, 0.6, 0.0), 6, "G2", 0.6, 0.55)?;
-                self.add_body(
-                    "xNURBS 6 Sides",
-                    BodyKind::MultiSided {
-                        patch,
-                        continuity: "G2".into(),
-                    },
-                );
-                let dome =
-                    build_adaptive_xnurbs_patch(DVec3::new(0.0, -4.4, 0.4), "G2", 0.55, 0.5)?;
-                self.add_body("xNURBS Dome", BodyKind::surface(dome.surface));
+                for (at, sides) in [
+                    (DVec3::new(3.2, 0.6, 0.0), 6),
+                    (DVec3::new(0.0, -4.4, 0.4), 4),
+                ] {
+                    let ring = energy::sample_ring(at, sides, 0.6)?;
+                    let (kind, _) = energy::inside_of(&ring, 0.6, 0.0, None)?;
+                    self.add_body(format!("Energy Patch {sides} Sides"), kind);
+                }
                 self.last_message = "Select the three curves and press L for a loft".into();
             }
             _ => {

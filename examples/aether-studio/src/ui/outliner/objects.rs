@@ -7,12 +7,14 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, RichText, Stroke
 use crate::app::options::CreateTool;
 use crate::app::state::{OutlinerTab, RepFilter, StudioApp};
 use crate::objects::kind::RepInfo;
+use crate::ui::controls::button_row;
+use crate::ui::controls::segmented;
 use crate::ui::icons::simple::{CadIcon, icon_button, icon_label_button, paint_icon};
 use crate::ui::icons::studio::{StudioIcon, icon_for_body_kind, paint_studio_icon};
 use crate::ui::ribbon::tabs::{HISTORY_BAR_H, TOP_CHROME_H};
+use crate::ui::theme::font;
 use crate::ui::theme::{
-    ACCENT, ORANGE, RED, StudioTheme, TEAL, ThemeMode, VIOLET, accent_button, rep_colors,
-    section_header, soft_button, toggle_button,
+    ORANGE, StudioTheme, TEAL, ThemeMode, main_button, rep_colors, section_header, soft_button,
 };
 
 impl StudioApp {
@@ -44,7 +46,7 @@ impl StudioApp {
 
         let screen = ctx.content_rect();
         let max_ol_w = (screen.width() * 0.38).clamp(240.0, 440.0);
-        let default_ol_w = (screen.width() * 0.21).clamp(228.0, 264.0);
+        let default_ol_w = (screen.width() * 0.21).clamp(248.0, 288.0);
         let ol_w = self.ol_width.unwrap_or(default_ol_w).clamp(216.0, max_ol_w);
         let max_ol_h = (screen.height() - top_y - HISTORY_BAR_H - 44.0).max(180.0);
         let default_ol_h = (max_ol_h * 0.78).clamp(220.0_f32.min(max_ol_h), max_ol_h);
@@ -55,7 +57,7 @@ impl StudioApp {
         let mut new_ol_h = self.ol_height;
         let mut new_ol_w = self.ol_width;
 
-        egui::Area::new(egui::Id::unique("aether_outliner"))
+        let shown = egui::Area::new(egui::Id::unique("aether_outliner"))
             .anchor(Align2::LEFT_TOP, Vec2::new(12.0, top_y))
             .show(ctx, |ui| {
                 theme.panel_frame(8).show(ui, |ui| {
@@ -64,16 +66,16 @@ impl StudioApp {
                     let content_top = ui.cursor().top();
                     // Browser header band
                     egui::Frame::NONE
-                        .fill(theme.panel_header)
-                        .stroke(Stroke::new(1.0, theme.divider))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(8, 5))
+.inner_margin(Margin::symmetric(4, 0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Browser").strong().size(12.0).color(theme.text));
+                                ui.label(RichText::new("Browser").strong().size(font::TEXT).color(theme.text));
                                 ui.label(
-                                    RichText::new(format!("{} bodies", self.listed_count()))
-                                        .size(9.6)
+                                    RichText::new(match self.listed_count() {
+ 1 => "1 object".to_owned(),
+ n => format!("{n} objects"),
+ })
+                                        .size(font::SMALL)
                                         .color(theme.muted),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -81,7 +83,7 @@ impl StudioApp {
                                         ui,
                                         &theme,
                                         CadIcon::ChevronLeft,
-                                        20.0,
+                                        24.0,
                                         None,
                                         false,
                                         "Collapse Browser ([)",
@@ -102,21 +104,18 @@ impl StudioApp {
                     } else {
                         "Features".into()
                     };
-                    ui.columns(3, |c| {
-                        let s_act = self.ol_tab == OutlinerTab::Scene;
-                        if toggle_button(&mut c[0], &theme, "Browser", s_act, theme.accent).clicked() {
-                            self.ol_tab = OutlinerTab::Scene;
-                        }
-                        let f_act = self.ol_tab == OutlinerTab::Features;
-                        let f_col = if has_feat_err { RED } else { VIOLET };
-                        if toggle_button(&mut c[1], &theme, &feat_tab_lbl, f_act, f_col).clicked() {
-                            self.ol_tab = OutlinerTab::Features;
-                        }
-                        let a_act = self.ol_tab == OutlinerTab::Assets;
-                        if toggle_button(&mut c[2], &theme, "Assets", a_act, TEAL).clicked() {
-                            self.ol_tab = OutlinerTab::Assets;
-                        }
-                    });
+                    let feat_tab_lbl = if has_feat_err { format!("⚠ {feat_tab_lbl}") } else { feat_tab_lbl };
+                    let tabs = [
+                        (OutlinerTab::Scene, "Objects"),
+                        (OutlinerTab::Features, &feat_tab_lbl),
+                        (OutlinerTab::Assets, "Assets"),
+                    ];
+                    let names = tabs.map(|t| t.1);
+                    let taken = tabs.iter().position(|t| t.0 == self.ol_tab).unwrap_or(0);
+                    let room = ui.available_width();
+                    if let Some(i) = segmented(ui, &theme, &names, taken, room) {
+                        self.ol_tab = tabs[i].0;
+                    }
 
                     match self.ol_tab {
                         OutlinerTab::Features => {
@@ -149,7 +148,7 @@ impl StudioApp {
                                         ui,
                                         &theme,
                                         chev,
-                                        16.0,
+                                        24.0,
                                         Some(theme.muted),
                                         false,
                                         "Expand / Collapse Document Nodes (Origin, fx Parameters, Named Views)",
@@ -168,7 +167,7 @@ impl StudioApp {
                                         .add(
                                             egui::Label::new(
                                                 RichText::new(summary)
-                                                    .size(10.2)
+                                                    .size(font::SMALL)
                                                     .strong()
                                                     .color(if self.cplane.is_some() { TEAL } else { theme.text }),
                                             )
@@ -181,7 +180,7 @@ impl StudioApp {
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if ui
-                                            .small_button("+ View")
+                                            .button("+ View")
                                             .on_hover_text("Bookmark current 3D camera viewpoint")
                                             .clicked()
                                         {
@@ -200,9 +199,9 @@ impl StudioApp {
                                             .cplane
                                             .as_ref()
                                             .map_or("Origin · World XY", |c| c.label.as_str());
-                                        ui.label(RichText::new(cp_lbl).size(10.2).color(if self.cplane.is_some() { TEAL } else { theme.text }));
+                                        ui.label(RichText::new(cp_lbl).size(font::SMALL).color(if self.cplane.is_some() { TEAL } else { theme.text }));
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if ui.small_button(if self.cplane.is_some() { "Reset" } else { "Align" })
+                                            if ui.button(if self.cplane.is_some() { "Reset" } else { "Align" })
                                                 .on_hover_text("Align / Reset Construction Plane (Space)")
                                                 .clicked()
                                             {
@@ -214,10 +213,10 @@ impl StudioApp {
                                     ui.horizontal(|ui| {
                                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
                                         paint_studio_icon(ui, ir, StudioIcon::FormulaFx, None, is_dark, Color32::WHITE);
-                                        ui.label(RichText::new("Parameters (fx)").size(10.2).color(theme.text));
+                                        ui.label(RichText::new("Parameters (fx)").size(font::SMALL).color(theme.text));
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             let cnt = self.eng.formulas.rows.len();
-                                            if ui.small_button(format!("{cnt} vars"))
+                                            if ui.button(format!("{cnt} vars"))
                                                 .on_hover_text("Open Symbolic Algebraic Formula Sheet")
                                                 .clicked()
                                             {
@@ -235,14 +234,14 @@ impl StudioApp {
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 1.0;
                                                     if ui
-                                                        .small_button(RichText::new(&nv.name).size(9.6).color(theme.accent))
+                                                        .button(RichText::new(&nv.name).size(font::SMALL).color(theme.accent))
                                                         .on_hover_text("Click to glide camera smoothly to this view")
                                                         .clicked()
                                                     {
                                                         apply_view = Some(vi);
                                                     }
                                                     if ui
-                                                        .small_button(RichText::new("×").size(9.0).color(theme.muted))
+                                                        .button(RichText::new("×").size(font::SMALL).color(theme.muted))
                                                         .on_hover_text("Delete bookmark")
                                                         .clicked()
                                                     {
@@ -266,18 +265,18 @@ impl StudioApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         let has_q = !self.search_query.is_empty();
-                        let search_w = (ol_w - if has_q { 138.0 } else { 116.0 }).max(90.0);
+                        let search_w = (ol_w - if has_q { 204.0 } else { 182.0 }).max(90.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.search_query)
                                 .desired_width(search_w)
-                                .hint_text("Filter bodies..."),
+                                .hint_text("Find..."),
                         );
                         if has_q
                             && icon_button(
                                 ui,
                                 &theme,
                                 CadIcon::Close,
-                                18.0,
+                                24.0,
                                 Some(theme.muted),
                                 false,
                                 "Clear Search Filter",
@@ -286,41 +285,29 @@ impl StudioApp {
                         {
                             self.search_query.clear();
                         }
-                        if ui.small_button("Grp").on_hover_text("Group Selected (Ctrl+G)").clicked() {
+                        if ui.button("Group").on_hover_text("Group the selected objects (Ctrl+G)").clicked() {
                             self.run_action("group");
                         }
-                        if ui.small_button("Iso").on_hover_text("Isolate Selected (.)").clicked() {
+                        if ui.button("Isolate").on_hover_text("Show only the selected objects (.)").clicked() {
                             self.run_action("isolate");
                         }
-                        if ui.small_button("All").on_hover_text("Unhide All (Alt+H)").clicked() {
+                        if icon_button(ui, &theme, CadIcon::Eye, 24.0, None, false, "Show all objects (Alt+H)").clicked() {
                             self.run_action("show_all");
                         }
                     });
 
                     // Rep Filter Chips
-                    ui.horizontal_wrapped(|ui| {
-                        let chips = [
-                            (RepFilter::All,     "All"),
-                            (RepFilter::Curve,   "Curve"),
-                            (RepFilter::Nurbs,   "NURBS"),
-                            (RepFilter::Polygon, "Poly"),
-                        ];
-                        for (rf, lbl) in chips {
-                            let active = self.rep_filter == rf;
-                            let btn = egui::Button::new(
-                                RichText::new(lbl)
-                                    .size(9.4)
-                                    .strong()
-                                    .color(if active { theme.accent_ink } else { theme.muted }),
-                            )
-                            .fill(if active { theme.accent } else { theme.control_fill })
-                            .stroke(Stroke::new(1.0, if active { theme.accent } else { theme.divider }))
-                            .corner_radius(CornerRadius::same(10));
-                            if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                self.rep_filter = rf;
-                            }
-                        }
-                    });
+                    let filters = [
+                        (RepFilter::All, "All"),
+                        (RepFilter::Curve, "Curves"),
+                        (RepFilter::Nurbs, "Surfaces"),
+                        (RepFilter::Polygon, "Meshes"),
+                    ];
+                    let taken = filters.iter().position(|f| f.0 == self.rep_filter).unwrap_or(0);
+                    let room = ui.available_width();
+                    if let Some(i) = segmented(ui, &theme, &filters.map(|f| f.1), taken, room) {
+                        self.rep_filter = filters[i].0;
+                    }
 
                     // Scene Tree List (Grouped + Ungrouped)
                     let q = self.search_query.trim().to_lowercase();
@@ -362,11 +349,9 @@ impl StudioApp {
                     } else {
                         format!("{}", self.listed_count())
                     };
-                    section_header(
-                        ui,
-                        "Outliner (Shift-Click Multi)",
-                        Some((&count_tag, if filter_active { theme.accent } else { theme.muted })),
-                    );
+                    if filter_active {
+                        section_header(ui, "Found", Some((&count_tag, theme.accent)));
+                    }
 
                     let mut pending_cmd: Option<String> = None;
                     let mut pending_select: Option<(u64, bool)> = None;
@@ -393,25 +378,25 @@ impl StudioApp {
                                     ui.label(
                                         RichText::new("Empty Scene")
                                             .strong()
-                                            .size(11.0)
+                                            .size(font::TEXT)
                                             .color(theme.text),
                                     );
                                     ui.label(
                                         RichText::new("Draw a curve, or start with a simple shape.")
-                                            .size(9.8)
+                                            .size(font::SMALL)
                                             .color(theme.muted),
                                     );
                                     ui.add_space(4.0);
-                                    ui.columns(2, |c| {
-                                        if soft_button(&mut c[0], "+ Box", ACCENT).clicked() {
+                                    button_row(ui, 2, |c| {
+                                        if soft_button(&mut c[0], "+ Box").clicked() {
                                             quick_create_tool = Some(CreateTool::Box);
                                         }
-                                        if soft_button(&mut c[1], "+ Cylinder", TEAL).clicked() {
+                                        if soft_button(&mut c[1], "+ Cylinder").clicked() {
                                             quick_create_tool = Some(CreateTool::Cylinder);
                                         }
                                     });
-                                    ui.columns(2, |c| {
-                                        if accent_button(&mut c[0], "Spline", theme.accent, theme.accent_ink).clicked() {
+                                    button_row(ui, 2, |c| {
+                                        if main_button(&mut c[0], "Spline").clicked() {
                                             quick_create_tool = Some(CreateTool::CurveSpline);
                                         }
                                         if c[1].button("Load Starter").clicked() {
@@ -422,21 +407,21 @@ impl StudioApp {
                             } else if groups.is_empty() && ungrouped.is_empty() {
                                 theme.metric_frame().show(ui, |ui| {
                                     ui.label(
-                                        RichText::new("No matching bodies")
+                                        RichText::new("Nothing found")
                                             .strong()
-                                            .size(10.8)
+                                            .size(font::TEXT)
                                             .color(theme.text),
                                     );
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} body(s) hidden by current search/type filter.",
+                                            "The filter hides all {} objects.",
                                             self.listed_count()
                                         ))
-                                        .size(9.6)
+                                        .size(font::SMALL)
                                         .color(theme.muted),
                                     );
                                     ui.add_space(3.0);
-                                    if soft_button(ui, "Reset Filters", theme.accent).clicked() {
+                                    if soft_button(ui, "Reset Filters").clicked() {
                                         reset_filters = true;
                                     }
                                 });
@@ -456,24 +441,24 @@ impl StudioApp {
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             let chev = if collapsed { CadIcon::ChevronRight } else { CadIcon::ChevronDown };
-                                            if icon_button(ui, &theme, chev, 16.0, Some(theme.accent), false, "Toggle Group").clicked() {
+                                            if icon_button(ui, &theme, chev, 24.0, Some(theme.accent), false, "Toggle Group").clicked() {
                                                 if collapsed { self.collapsed_groups.remove(gname); }
                                                 else { self.collapsed_groups.insert(gname.clone()); }
                                             }
                                             let (fr, _) = ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
                                             paint_icon(ui.painter(), fr, CadIcon::Folder, theme.accent, 1.35);
                                             if ui
-                                                .selectable_label(false, RichText::new(format!("{gname} ({})", member_ids.len())).size(10.6).strong().color(theme.text))
+                                                .selectable_label(false, RichText::new(format!("{gname} ({})", member_ids.len())).size(font::TEXT).strong().color(theme.text))
                                                 .clicked()
                                             {
                                                 if collapsed { self.collapsed_groups.remove(gname); }
                                                 else { self.collapsed_groups.insert(gname.clone()); }
                                             }
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if ui.small_button("Ungrp").on_hover_text("Ungroup").clicked() {
+                                                if ui.button("Ungroup").clicked() {
                                                     pending_cmd = Some(format!(r#"{{"op":"ungroup","ids":{}}}"#, Self::ids_json(member_ids)));
                                                 }
-                                                if ui.small_button("Sel").on_hover_text("Select Group").clicked() {
+                                                if ui.button("Select").clicked() {
                                                     pending_select_group = Some(member_ids.clone());
                                                 }
                                             });
@@ -570,6 +555,7 @@ impl StudioApp {
                     );
                 });
             });
+        self.ol_right = shown.response.rect.right() - screen.left();
         self.ol_height = new_ol_h;
         self.ol_width = new_ol_w;
     }
@@ -656,12 +642,18 @@ impl StudioApp {
                         };
                         let name_col = if b.visible { theme.text } else { theme.muted };
                         let name_lbl = egui::Label::new(
-                            RichText::new(format!("{}{}", b.name, tag)).size(10.8).color(name_col),
+                            RichText::new(format!("{}{}", b.name, tag)).size(font::TEXT).color(name_col),
                         )
                         .truncate()
                         .sense(egui::Sense::click());
+                        let room = Vec2::new((ui.available_width() - 90.0).max(60.0), 24.0);
+                        let left = egui::Layout::left_to_right(egui::Align::Center);
                         let r = ui
-                            .add_sized(Vec2::new(138.0, 18.0), name_lbl)
+                            .allocate_ui_with_layout(room, left, |ui| {
+                                ui.set_min_size(room);
+                                ui.add(name_lbl)
+                            })
+                            .inner
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(format!(
                                 "{} [{} — {}]\nClick to select · Double-click or F2 to rename · Right-click for menu",
@@ -682,17 +674,17 @@ impl StudioApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        if icon_button(ui, theme, CadIcon::Close, 18.0, Some(theme.muted), false, "Delete Body").clicked() {
+                        if icon_button(ui, theme, CadIcon::Close, 24.0, Some(theme.muted), false, "Delete").clicked() {
                             *pending_cmd = Some(format!(r#"{{"op":"delete","id":{bid}}}"#));
                         }
                         let eye_ic = if b.visible { CadIcon::Eye } else { CadIcon::EyeOff };
                         let eye_tint = if b.visible { Some(theme.text) } else { Some(theme.muted) };
-                        if icon_button(ui, theme, eye_ic, 18.0, eye_tint, false, "Hide / Show Body").clicked() {
+                        if icon_button(ui, theme, eye_ic, 24.0, eye_tint, false, "Show or hide").clicked() {
                             *pending_cmd = Some(format!(r#"{{"op":"set_visible","id":{bid},"visible":{}}}"#, !b.visible));
                         }
                         let lk_ic = if b.locked { CadIcon::Lock } else { CadIcon::Unlock };
                         let lk_tint = if b.locked { Some(ORANGE) } else { Some(theme.muted) };
-                        if icon_button(ui, theme, lk_ic, 18.0, lk_tint, false, "Lock / Unlock Body").clicked() {
+                        if icon_button(ui, theme, lk_ic, 24.0, lk_tint, false, "Lock or unlock").clicked() {
                             *pending_cmd = Some(format!(r#"{{"op":"set_locked","id":{bid},"locked":{}}}"#, !b.locked));
                         }
                     });

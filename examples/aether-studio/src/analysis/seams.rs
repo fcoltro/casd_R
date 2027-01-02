@@ -86,8 +86,6 @@ pub struct ClassADiagState {
     pub match_lock_opposite: bool,
     /// Boundary rows locked during standalone Thin-Plate Variational Fairing (`0=Free..4=G3`).
     pub fair_lock_rows: usize,
-    /// Cross-tangent ribbon scaling factor for Multi-Sided xNURBS edits (`0.25..=2.5`).
-    pub ms_tangent_scale: f64,
     /// Live per-station analyzed surface seams.
     pub seam_reports: Vec<AnalyzedSeam>,
     /// Human-readable diagnostic summary.
@@ -115,7 +113,6 @@ impl Default for ClassADiagState {
             match_fair_interior: true,
             match_lock_opposite: true,
             fair_lock_rows: 3,
-            ms_tangent_scale: 1.0,
             seam_reports: Vec::new(),
             last_summary:
                 "Select a Class-A/NURBS pair and click 'Analyze Seams' for live G0–G3 diagnostics."

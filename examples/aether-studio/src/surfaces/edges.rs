@@ -125,7 +125,7 @@ pub(crate) fn parse_edge(json: &str, key: &str) -> Result<Option<EdgeSide>, Stri
 
 /// What a selected body offers to the tools.
 pub(crate) struct Picked {
-    id: u64,
+    pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) faces: Vec<TrimmedNurbsSurface>,
     pub(crate) curve: Option<NurbsCurve>,

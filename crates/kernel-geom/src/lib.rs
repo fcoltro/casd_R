@@ -23,7 +23,7 @@ pub use curves::join::{join_exact, join_nurbs_curves};
 pub use curves::nurbs::NurbsCurve;
 pub use curves::offset::{OffsetCurveResult, offset_curve_nurbs};
 pub use curves::project::{
-    CurveOnSurface, ProjectMode, curve_over_surface, nearest_on_surface,
+    CurveOnSurface, NearestOn, ProjectMode, curve_over_surface, nearest_on_surface,
     project_curve_onto_surface, project_curve_onto_surface_directed,
 };
 pub use curves::rebuild::{RebuildCurveResult, rebuild_curve};

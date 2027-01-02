@@ -67,8 +67,8 @@ impl StudioDoc {
             "rebuild_surface" => self.run_rebuild_surface(json)?,
             "align_symmetry" => self.run_align_symmetry(json)?,
             "trim_surface" => self.run_trim_surface(json)?,
-            "xnurbs_patch" => self.run_xnurbs_patch(json)?,
-            "update_multisided" => self.run_update_multisided(json)?,
+            "xnurbs_patch" => self.run_older_patch(json)?,
+            "update_multisided" => self.run_older_bulge(json)?,
             tool if crate::surfaces::tools::OPS.contains(&tool) => {
                 crate::surfaces::tools::run(self, tool, json)?
             }

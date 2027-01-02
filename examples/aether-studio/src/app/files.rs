@@ -8,6 +8,7 @@ use crate::app::state::StudioApp;
 use crate::io::project::{decode_project, encode_project};
 use crate::ui::ribbon::tabs::RibbonTab;
 use crate::ui::theme::StudioTheme;
+use crate::ui::theme::font;
 
 impl StudioApp {
     /// Asks for a file of this kind, such as "step", and puts what is in it into the scene.
@@ -286,14 +287,14 @@ impl StudioApp {
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new("Drop CAD or Mesh File to Import")
-                                        .size(16.0)
+                                        .size(font::TITLE)
                                         .strong()
                                         .color(theme.accent),
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new("Supports .aetherproj · ISO STEP (.step/.stp) · IGES (.igs) · Wavefront OBJ (.obj) · Stanford PLY (.ply)")
-                                        .size(11.0)
+                                        .size(font::TEXT)
                                         .color(theme.muted),
                                 );
                             });

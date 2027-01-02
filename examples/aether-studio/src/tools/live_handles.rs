@@ -12,6 +12,7 @@ use crate::selection::pick::{pick_curve_body, pick_edge, pick_surface};
 use crate::tools::live_keys::Armed;
 use crate::tools::param::{Kind, Param, Spec};
 use crate::tools::preview::Status;
+use crate::ui::theme::font;
 use crate::ui::theme::{GOLD, ORANGE, StudioTheme};
 use crate::view::camera::project_to_screen;
 
@@ -158,6 +159,7 @@ impl StudioApp {
                 Some(_) => true,
                 // A click on nothing finishes, once there is a result to keep.
                 None if self.pick_face_to_blend(rect, pos)
+                    || self.pick_edge_to_patch(rect, pos)
                     || self.pick_edge_to_change(rect, pos) =>
                 {
                     true
@@ -427,7 +429,7 @@ impl StudioApp {
         } else {
             theme.text
         };
-        let galley = painter.layout_no_wrap(text, FontId::monospace(11.0), color);
+        let galley = painter.layout_no_wrap(text, FontId::monospace(font::TEXT), color);
         let chip = Rect::from_min_size(
             tip + Vec2::new(16.0, -11.0),
             galley.size() + Vec2::new(14.0, 8.0),

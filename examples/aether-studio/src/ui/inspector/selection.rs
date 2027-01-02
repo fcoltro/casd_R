@@ -1,16 +1,18 @@
 //! What the panel shows for several objects, and for points, edges and faces.
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use kernel_class_a::Continuity;
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
 use crate::objects::kind::BodyKind;
 use crate::selection::state::SelectMode;
+use crate::ui::controls::button_row;
 use crate::ui::icons::simple::{CadIcon, icon_label_button};
+use crate::ui::theme::font;
 use crate::ui::theme::{
-    GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, VIOLET, accent_button, card_header_band, hairline,
-    rep_pill, section_header, selection_banner, soft_button, toggle_button,
+    GOLD, GREEN, ORANGE, StudioTheme, TEAL, VIOLET, card_header_band, danger_button, hairline,
+    main_button, rep_pill, section_header, selection_banner, soft_button, toggle_button,
 };
 
 impl StudioApp {
@@ -28,28 +30,25 @@ impl StudioApp {
                 return true;
             }
             section_header(ui, "Surface from Curves", None);
-            if accent_button(ui, "Loft (L)", theme.accent, theme.accent_ink).clicked() {
+            if main_button(ui, "Loft (L)").clicked() {
                 self.run_action("loft");
             }
             if soft_button(
                 ui,
                 if curve_ids.len() >= 3 {
-                    "2-Rail Sweep (⇧P)"
+                    "2-Rail Sweep (Shift+P)"
                 } else {
-                    "1-Rail Bishop-RMF Sweep (⇧P)"
+                    "1-Rail Bishop-RMF Sweep (Shift+P)"
                 },
-                TEAL,
             )
             .clicked()
             {
                 self.run_action("sweep");
             }
-            if curve_ids.len() >= 4
-                && soft_button(ui, "Surface Through the Network", TEAL).clicked()
-            {
+            if curve_ids.len() >= 4 && soft_button(ui, "Surface Through the Network").clicked() {
                 self.run_action("tool_network");
             }
-            ui.columns(2, |c| {
+            button_row(ui, 2, |c| {
                 if c[0].button("Join Touching Curves").clicked() {
                     self.run_action("join_curves");
                 }
@@ -57,26 +56,12 @@ impl StudioApp {
                     self.run_action("bridge_curves");
                 }
             });
-            if (3..=6).contains(&curve_ids.len())
-                && accent_button(
-                    ui,
-                    &format!("Fit {}-Sided xNURBS Patch", curve_ids.len()),
-                    VIOLET,
-                    StudioTheme::contrast_ink(VIOLET),
-                )
-                .clicked()
+            if curve_ids.len() >= 3
+                && soft_button(ui, &format!("Energy Patch in {} Curves", curve_ids.len())).clicked()
             {
-                self.exec_cmd(&format!(r#"{{"op":"xnurbs_patch","ids":{},"continuity":"G2","bubble":0.35,"tension":0.55}}"#, Self::ids_json(&curve_ids)), false);
+                self.run_action("tool_fill");
             }
-            if curve_ids.len() == 4
-                && accent_button(
-                    ui,
-                    "4-Sided Square Coons Patch",
-                    GOLD,
-                    StudioTheme::contrast_ink(GOLD),
-                )
-                .clicked()
-            {
+            if curve_ids.len() == 4 && soft_button(ui, "4-Sided Square Coons Patch").clicked() {
                 self.run_action("square");
             }
             return true;
@@ -115,9 +100,7 @@ impl StudioApp {
                         egui::Slider::new(&mut self.params.curve_array_count, 2..=16)
                             .text("Instances"),
                     );
-                    if accent_button(ui, "Place Along 3D Curve", theme.accent, theme.accent_ink)
-                        .clicked()
-                    {
+                    if main_button(ui, "Place Along 3D Curve").clicked() {
                         self.run_action("array_curve");
                     }
                     return true;
@@ -142,16 +125,21 @@ impl StudioApp {
                                 RichText::new("[Target A]")
                                     .color(theme.accent)
                                     .strong()
-                                    .size(9.8),
+                                    .size(font::SMALL),
                             );
-                            ui.label(RichText::new(&a.name).size(10.0));
+                            ui.label(RichText::new(&a.name).size(font::SMALL));
                         });
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("[Slave B]").color(ORANGE).strong().size(9.8));
-                            ui.label(RichText::new(&b.name).size(10.0));
+                            ui.label(
+                                RichText::new("[Slave B]")
+                                    .color(ORANGE)
+                                    .strong()
+                                    .size(font::SMALL),
+                            );
+                            ui.label(RichText::new(&b.name).size(font::SMALL));
                         });
                     });
-                    ui.columns(4, |c| {
+                    button_row(ui, 4, |c| {
                         for (i, (lv, lbl)) in [
                             (Continuity::G0, "G0"),
                             (Continuity::G1, "G1"),
@@ -166,7 +154,6 @@ impl StudioApp {
                                 theme,
                                 lbl,
                                 self.eng.class_a.match_continuity == lv,
-                                ORANGE,
                             )
                             .clicked()
                             {
@@ -178,7 +165,7 @@ impl StudioApp {
                         egui::Slider::new(&mut self.eng.class_a.match_beta1, 0.0..=2.5)
                             .text("β₁ (0=Auto)"),
                     );
-                    ui.columns(2, |c| {
+                    button_row(ui, 2, |c| {
                         c[0].add(
                             egui::DragValue::new(&mut self.eng.class_a.match_beta2)
                                 .range(-1.5..=1.5)
@@ -196,18 +183,11 @@ impl StudioApp {
                         ui.checkbox(&mut self.eng.class_a.match_fair_interior, "Fair Interior");
                         ui.checkbox(&mut self.eng.class_a.match_lock_opposite, "Lock Opp Edge");
                     });
-                    ui.columns(2, |c| {
-                        if accent_button(
-                            &mut c[0],
-                            "Match [B] → [A]",
-                            ORANGE,
-                            StudioTheme::contrast_ink(ORANGE),
-                        )
-                        .clicked()
-                        {
+                    button_row(ui, 2, |c| {
+                        if soft_button(&mut c[0], "Match [B] → [A]").clicked() {
                             self.run_action("class_a_match");
                         }
-                        if soft_button(&mut c[1], "Analyze Seam", GREEN).clicked() {
+                        if soft_button(&mut c[1], "Analyze Seam").clicked() {
                             self.run_action("class_a_analyze");
                         }
                     });
@@ -237,7 +217,7 @@ impl StudioApp {
                             ui.label(
                                 RichText::new(format!("Center Δ = {:.3} {u_lbl}", cd * u_scale))
                                     .monospace()
-                                    .size(10.0),
+                                    .size(font::SMALL),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -249,7 +229,7 @@ impl StudioApp {
                                             format!("Gap = {:.3} {u_lbl}", gap * u_scale)
                                         })
                                         .monospace()
-                                        .size(10.0)
+                                        .size(font::SMALL)
                                         .color(if gap <= 1e-4 { GREEN } else { TEAL }),
                                     );
                                 },
@@ -262,7 +242,7 @@ impl StudioApp {
                         self.selected_ids.reverse();
                     }
                 });
-                if soft_button(ui, "Join Selected Bodies", TEAL).clicked() {
+                if soft_button(ui, "Join Selected Bodies").clicked() {
                     self.run_action("join");
                 }
                 return true;
@@ -306,24 +286,17 @@ impl StudioApp {
             });
             if editable {
                 let all_cv_json = Self::usize_json(&cv.all_indices());
-                if accent_button(
-                    ui,
-                    "Drag CV(s) Live in 3D (G)",
-                    theme.accent,
-                    theme.accent_ink,
-                )
-                .clicked()
-                {
+                if main_button(ui, "Drag CV(s) Live in 3D (G)").clicked() {
                     self.start_modal_move();
                 }
-                ui.columns(3, |c| {
+                button_row(ui, 3, |c| {
                     if c[0].button("+Z 0.35").clicked() {
                         self.exec_cmd(&format!(r#"{{"op":"move_cv","id":{},"cv_index":{},"cv_indices":{all_cv_json},"dx":0,"dy":0,"dz":0.35}}"#, b.id, cv.cv_index), false);
                     }
                     if c[1].button("−Z 0.35").clicked() {
                         self.exec_cmd(&format!(r#"{{"op":"move_cv","id":{},"cv_index":{},"cv_indices":{all_cv_json},"dx":0,"dy":0,"dz":-0.35}}"#, b.id, cv.cv_index), false);
                     }
-                    if soft_button(&mut c[2], "Combs", TEAL).clicked() {
+                    if soft_button(&mut c[2], "Combs").clicked() {
                         self.show_combs = !self.show_combs;
                     }
                 });
@@ -364,19 +337,15 @@ impl StudioApp {
                     ui.label(
                         RichText::new(format!("ΣL = {:.3} {u_lbl}", total_len * u_scale))
                             .monospace()
-                            .size(10.5),
+                            .size(font::TEXT),
                     );
                 });
             });
-            if accent_button(
-                ui,
-                "Extract as Curve",
-                TEAL,
-                StudioTheme::contrast_ink(TEAL),
-            )
-            .clicked()
-            {
+            if soft_button(ui, "Extract as Curve").clicked() {
                 self.run_action("extract_edge_curve");
+            }
+            if pe.edge_indices.len() >= 3 && soft_button(ui, "Energy Patch").clicked() {
+                self.run_action("tool_fill");
             }
             return true;
         }
@@ -397,7 +366,7 @@ impl StudioApp {
                 return true;
             }
             ui.horizontal(|ui| {
-                if soft_button(ui, "Construction Plane (␣)", TEAL).clicked() {
+                if soft_button(ui, "Construction Plane (␣)").clicked() {
                     self.toggle_construction_plane();
                 }
                 if ui.button("Its Edges (^2)").clicked() {
@@ -421,8 +390,8 @@ impl StudioApp {
                 self.clear_selection();
                 return true;
             }
-            ui.columns(3, |c| {
-                if accent_button(&mut c[0], "Move (G)", theme.accent, theme.accent_ink).clicked() {
+            button_row(ui, 3, |c| {
+                if main_button(&mut c[0], "Move (G)").clicked() {
                     self.start_modal_move();
                 }
                 if c[1].button("Rotate (R)").clicked() {
@@ -432,15 +401,15 @@ impl StudioApp {
                     self.start_modal_scale();
                 }
             });
-            ui.columns(2, |c| {
-                if soft_button(&mut c[0], "Join Bodies", TEAL).clicked() {
+            button_row(ui, 2, |c| {
+                if soft_button(&mut c[0], "Join Bodies").clicked() {
                     self.run_action("join");
                 }
                 if c[1].button("Mirror (Alt+X)").clicked() {
                     self.open_tool(CreateTool::Mirror);
                 }
             });
-            ui.columns(2, |c| {
+            button_row(ui, 2, |c| {
                 if c[0].button("Group (^G)").clicked() {
                     self.run_action("group");
                 }
@@ -448,14 +417,7 @@ impl StudioApp {
                     self.run_action("ungroup");
                 }
             });
-            if accent_button(
-                ui,
-                "Delete Selected",
-                Color32::from_rgba_unmultiplied(RED.r(), RED.g(), RED.b(), 36),
-                RED,
-            )
-            .clicked()
-            {
+            if danger_button(ui, "Delete Selected").clicked() {
                 self.run_action("delete");
             }
             return true;
@@ -492,21 +454,21 @@ impl StudioApp {
                  • 1 + G: Drag control points of curves and surfaces\n\
                  • G / R / S: Modal Transform (X/Y/Z lock, Tab, RMB OK)\n\
                  • B: Fillet two surfaces · E: Extrude · O: Offset\n\
-                 • L: Loft · ⇧P: Sweep · P: Pipe · Alt+X: Mirror\n\
-                 • F: All commands · ⇧Q: Pie Menu · [ / ]: Hide Panels",
+                 • L: Loft · Shift+P: Sweep · P: Pipe · Alt+X: Mirror\n\
+                 • F: All commands · Shift+Q: Pie Menu · [ / ]: Hide Panels",
             )
-            .size(10.3)
+            .size(font::SMALL)
             .color(theme.muted),
         );
-        ui.columns(2, |c| {
-            if accent_button(&mut c[0], "Draw a Curve", theme.accent, theme.accent_ink).clicked() {
+        button_row(ui, 2, |c| {
+            if main_button(&mut c[0], "Draw a Curve").clicked() {
                 self.open_tool(CreateTool::CurveSpline);
             }
-            if soft_button(&mut c[1], "xNURBS Patch", TEAL).clicked() {
-                self.open_tool(CreateTool::Xnurbs);
+            if soft_button(&mut c[1], "Energy Patch").clicked() {
+                self.open_tool(CreateTool::EnergyPatch);
             }
         });
-        ui.columns(2, |c| {
+        button_row(ui, 2, |c| {
             if c[0].button("Rep Colors (T)").clicked() {
                 self.run_action("toggle_rep");
             }

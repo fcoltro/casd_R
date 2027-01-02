@@ -1,5 +1,5 @@
 //! NURBS surface tools on the bodies of a document: surface fillet, freeform blend, tubular offset,
-//! corner blend and fill surface. They run as `StudioDoc` commands, so undo, the feature history
+//! corner blend and energy patch. They run as `StudioDoc` commands, so undo, the feature history
 //! and the command palette treat them like every other operation.
 
 use kernel_class_a::Continuity;
@@ -13,7 +13,7 @@ use crate::surfaces::blends::{
     run_corner_blend, run_freeform_blend, run_surface_fillet, run_tube_offset,
 };
 use crate::surfaces::edges::picked;
-use crate::surfaces::fill::run_fill_surface;
+use crate::surfaces::energy::run_energy_patch;
 
 /// Commands handled by [`run`].
 pub const OPS: [&str; 5] = [
@@ -60,7 +60,7 @@ pub fn run(doc: &mut StudioDoc, op: &str, json: &str) -> Result<String, String> 
         "freeform_blend" => run_freeform_blend(doc, &picks, json),
         "tube_offset" => run_tube_offset(doc, &picks, json),
         "corner_blend" => run_corner_blend(doc, &picks, json),
-        "fill_surface" => run_fill_surface(doc, &picks, json),
+        "fill_surface" => run_energy_patch(doc, &picks, json),
         _ => Err(format!("Unknown surface tool '{op}'")),
     }
 }

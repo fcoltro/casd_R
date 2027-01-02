@@ -9,6 +9,7 @@ use crate::app::state::{StudioApp, TimelineMode};
 use crate::document::features::FeatureStatus;
 use crate::ui::icons::studio::{StudioIcon, icon_for_body_kind, paint_studio_icon};
 use crate::ui::ribbon::tabs::{HISTORY_BAR_H, flat_svg_btn_enabled};
+use crate::ui::theme::font;
 use crate::ui::theme::{GOLD, GREEN, ORANGE, RED, TEAL, ThemeMode};
 
 pub(crate) fn icon_for_history_op(op: &str) -> StudioIcon {
@@ -37,12 +38,11 @@ pub(crate) fn icon_for_history_op(op: &str) -> StudioIcon {
         "trim_surface" => StudioIcon::SurfaceTrim,
         "rebuild_surface" => StudioIcon::SurfaceRebuild,
         "align_symmetry" => StudioIcon::SurfaceSymmetry,
-        "xnurbs_patch" | "update_multisided" => StudioIcon::Xnurbs,
         "surface_fillet" => StudioIcon::SurfFillet,
         "freeform_blend" => StudioIcon::FreeBlend,
         "tube_offset" => StudioIcon::TubeOffset,
         "corner_blend" => StudioIcon::CornerBlend,
-        "fill_surface" => StudioIcon::FillSurface,
+        "fill_surface" | "xnurbs_patch" | "update_multisided" => StudioIcon::EnergyPatch,
         "create_class_a" => StudioIcon::ClassA,
         "align_class_a" | "match_surface" => StudioIcon::SurfaceMatch,
         "fair_surface" => StudioIcon::SurfaceFair,
@@ -111,12 +111,12 @@ impl StudioApp {
                         // Features | Undo | Bodies mode switch pill
                         let mode_lbl = match self.timeline_mode {
                             TimelineMode::Features if feat_count > 0 => "Features",
-                            TimelineMode::Features => "Bodies",
+                            TimelineMode::Features => "Objects",
                             TimelineMode::Undo => "Undo",
-                            TimelineMode::Bodies => "Bodies",
+                            TimelineMode::Bodies => "Objects",
                         };
                         let m_btn = egui::Button::new(
-                            RichText::new(mode_lbl).size(9.8).strong().color(theme.accent),
+                            RichText::new(mode_lbl).size(font::SMALL).strong().color(theme.accent),
                         )
                         .fill(Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 22))
                         .stroke(Stroke::new(1.0, theme.divider))
@@ -124,7 +124,7 @@ impl StudioApp {
                         if ui
                             .add(m_btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Cycle Timeline mode: Parametric Features → Undo History → Scene Bodies")
+                            .on_hover_text("What this row shows. Click for the next: features, undo steps, objects")
                             .clicked()
                         {
                             self.timeline_mode = match self.timeline_mode {
@@ -139,7 +139,7 @@ impl StudioApp {
                             if ui
                                 .add_enabled(
                                     active_feat_limit > 0,
-                                    egui::Button::new(RichText::new("|◀").monospace().size(9.2)).corner_radius(CornerRadius::same(4)),
+                                    egui::Button::new(RichText::new("|◀").monospace().size(font::SMALL)).corner_radius(CornerRadius::same(4)),
                                 )
                                 .on_hover_text("Roll Back Feature Tree to Base Seed")
                                 .clicked()
@@ -149,7 +149,7 @@ impl StudioApp {
                         } else if ui
                             .add_enabled(
                                 cur_step > 0,
-                                egui::Button::new(RichText::new("|◀").monospace().size(9.2)).corner_radius(CornerRadius::same(4)),
+                                egui::Button::new(RichText::new("|◀").monospace().size(font::SMALL)).corner_radius(CornerRadius::same(4)),
                             )
                             .on_hover_text("Rollback to Start (Undo All)")
                             .clicked()
@@ -163,7 +163,7 @@ impl StudioApp {
                         if flat_svg_btn_enabled(
                             ui,
                             StudioIcon::FlatUndo,
-                            21.0,
+                            24.0,
                             false,
                             !past_ops.is_empty(),
                             is_dark,
@@ -181,7 +181,7 @@ impl StudioApp {
                         if flat_svg_btn_enabled(
                             ui,
                             StudioIcon::FlatRedo,
-                            21.0,
+                            24.0,
                             false,
                             !future_ops.is_empty(),
                             is_dark,
@@ -196,7 +196,7 @@ impl StudioApp {
                             if ui
                                 .add_enabled(
                                     self.doc.rollback_limit.is_some(),
-                                    egui::Button::new(RichText::new("▶|").monospace().size(9.2)).corner_radius(CornerRadius::same(4)),
+                                    egui::Button::new(RichText::new("▶|").monospace().size(font::SMALL)).corner_radius(CornerRadius::same(4)),
                                 )
                                 .on_hover_text("Roll Forward Feature Tree to End")
                                 .clicked()
@@ -206,14 +206,14 @@ impl StudioApp {
                             ui.label(
                                 RichText::new(format!("{active_feat_limit}/{feat_count}"))
                                     .monospace()
-                                    .size(9.4)
+                                    .size(font::SMALL)
                                     .color(if self.doc.rollback_limit.is_some() { theme.readable_accent(GOLD) } else { theme.muted }),
                             );
                         } else {
                             if ui
                                 .add_enabled(
                                     !future_ops.is_empty(),
-                                    egui::Button::new(RichText::new("▶|").monospace().size(9.2)).corner_radius(CornerRadius::same(4)),
+                                    egui::Button::new(RichText::new("▶|").monospace().size(font::SMALL)).corner_radius(CornerRadius::same(4)),
                                 )
                                 .on_hover_text("Roll Forward to Latest (Redo All)")
                                 .clicked()
@@ -223,7 +223,7 @@ impl StudioApp {
                             ui.label(
                                 RichText::new(format!("{cur_step}/{total_ops}"))
                                     .monospace()
-                                    .size(9.4)
+                                    .size(font::SMALL)
                                     .color(theme.muted),
                             );
                         }
@@ -243,7 +243,7 @@ impl StudioApp {
                                 ui.label(
                                     RichText::new(format!("+{start_idx}"))
                                         .monospace()
-                                        .size(9.0)
+                                        .size(font::SMALL)
                                         .color(theme.muted),
                                 );
                             }
@@ -495,7 +495,7 @@ impl StudioApp {
                                 ui.label(
                                     RichText::new(format!("+{}", self.doc.bodies.len() - max_tiles))
                                         .monospace()
-                                        .size(9.4)
+                                        .size(font::SMALL)
                                         .color(theme.muted),
                                 );
                             }
@@ -508,20 +508,20 @@ impl StudioApp {
                             let dirty = self.doc.undo_depth() > 0;
                             ui.label(
                                 RichText::new(if dirty { "● Modified" } else { "● Clean" })
-                                    .size(9.8)
+                                    .size(font::SMALL)
                                     .color(if dirty { GOLD } else { GREEN }),
                             );
                             ui.label(
                                 RichText::new(format!("{:.1} ms", self.doc.last_ms))
                                     .monospace()
-                                    .size(9.8)
+                                    .size(font::SMALL)
                                     .color(GREEN),
                             );
 
                             // Active workbench pill
                             let (wd, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                             ui.painter().circle_filled(wd.center(), 3.0, wb.accent());
-                            ui.label(RichText::new(wb.label()).size(10.0).strong().color(theme.text));
+                            ui.label(RichText::new(wb.label()).size(font::SMALL).strong().color(theme.text));
 
                             let coord_txt = if let Some(p) = cursor_3d {
                                 format!(
@@ -533,14 +533,14 @@ impl StudioApp {
                             } else {
                                 format!("X —  Y —  Z — {u_lbl}")
                             };
-                            ui.label(RichText::new(coord_txt).monospace().size(9.8).color(theme.muted));
+                            ui.label(RichText::new(coord_txt).monospace().size(font::SMALL).color(theme.muted));
 
                             if let Some(hid) = self.hover_body_id
                                 && let Some(hb) = self.doc.bodies.iter().find(|x| x.id == hid)
                             {
                                 ui.label(
                                     RichText::new(format!("Hover: {}", hb.name))
-                                        .size(9.8)
+                                        .size(font::SMALL)
                                         .color(TEAL),
                                 );
                             }

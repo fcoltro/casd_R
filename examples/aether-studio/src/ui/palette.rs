@@ -6,6 +6,7 @@ use crate::app::state::StudioApp;
 use crate::ui::icons::simple::{CadIcon, icon_button};
 use crate::ui::palette_commands::{PALETTE_CMDS, PaletteCmd};
 use crate::ui::ribbon::tabs::TOP_CHROME_H;
+use crate::ui::theme::font;
 use crate::ui::theme::{ThemeMode, hairline, kbd_badge, soft_button};
 
 impl StudioApp {
@@ -53,8 +54,9 @@ impl StudioApp {
             ThemeMode::Dark => Color32::from_black_alpha(105),
             ThemeMode::Light => Color32::from_black_alpha(48),
         };
+        // Above all panels, but below the window itself.
         ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
+            egui::Order::Middle,
             egui::Id::unique("aether_cmd_palette_scrim"),
         ))
         .rect_filled(ctx.content_rect(), CornerRadius::ZERO, scrim_col);
@@ -64,21 +66,20 @@ impl StudioApp {
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, TOP_CHROME_H + 14.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                theme.modal_frame(10).show(ui, |ui| {
+                theme.panel_frame(10).show(ui, |ui| {
                     ui.set_width(pal_w);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("COMMAND PALETTE")
-                                .size(9.5)
-                                .strong()
-                                .color(theme.muted),
+                            RichText::new("Commands")
+                                .size(font::HEADING)
+                                .color(theme.text),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(
                                 ui,
                                 &theme,
                                 CadIcon::Close,
-                                18.0,
+                                24.0,
                                 Some(theme.muted),
                                 false,
                                 "Close Command Palette (Esc)",
@@ -94,7 +95,7 @@ impl StudioApp {
                                     PALETTE_CMDS.len()
                                 ))
                                 .monospace()
-                                .size(9.4)
+                                .size(font::SMALL)
                                 .color(theme.accent),
                             );
                         });
@@ -106,9 +107,7 @@ impl StudioApp {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.palette_query)
                                 .desired_width(input_w)
-                                .hint_text(
-                                    "Search commands (trim, loft, fillet, step, formula)...",
-                                ),
+                                .hint_text("Type a few letters, such as trim, loft or fillet"),
                         );
                         resp.request_focus();
                         if has_q
@@ -116,7 +115,7 @@ impl StudioApp {
                                 ui,
                                 &theme,
                                 CadIcon::Close,
-                                20.0,
+                                24.0,
                                 Some(theme.muted),
                                 false,
                                 "Clear Search Query",
@@ -136,13 +135,13 @@ impl StudioApp {
                                         "No commands matching \"{}\"",
                                         self.palette_query.trim()
                                     ))
-                                    .size(10.8)
+                                    .size(font::TEXT)
                                     .color(theme.muted),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if soft_button(ui, "Clear Query", theme.accent).clicked() {
+                                        if soft_button(ui, "Clear Query").clicked() {
                                             self.palette_query.clear();
                                             self.palette_sel = 0;
                                         }
@@ -180,31 +179,23 @@ impl StudioApp {
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    RichText::new(c.cat.to_uppercase())
-                                                        .size(9.0)
-                                                        .color(theme.muted),
-                                                );
-                                                ui.label(
                                                     RichText::new(c.name)
-                                                        .strong()
-                                                        .size(11.3)
+                                                        .size(font::TEXT)
                                                         .color(theme.text),
                                                 );
-                                                if !c.kbd.is_empty() {
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            kbd_badge(
-                                                                ui,
-                                                                &theme,
-                                                                c.kbd,
-                                                                Some(theme.accent),
-                                                            );
-                                                        },
+                                                let right = egui::Layout::right_to_left(
+                                                    egui::Align::Center,
+                                                );
+                                                ui.with_layout(right, |ui| {
+                                                    if !c.kbd.is_empty() {
+                                                        kbd_badge(ui, &theme, c.kbd, None);
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(c.cat)
+                                                            .size(font::SMALL)
+                                                            .color(theme.muted),
                                                     );
-                                                }
+                                                });
                                             });
                                         })
                                         .response
@@ -225,17 +216,21 @@ impl StudioApp {
                     hairline(ui, &theme);
                     ui.horizontal(|ui| {
                         kbd_badge(ui, &theme, "↑↓", None);
-                        ui.label(RichText::new("Navigate").size(9.6).color(theme.muted));
+                        ui.label(
+                            RichText::new("Navigate")
+                                .size(font::SMALL)
+                                .color(theme.muted),
+                        );
                         ui.add_space(4.0);
                         kbd_badge(ui, &theme, "↵", None);
-                        ui.label(RichText::new("Run").size(9.6).color(theme.muted));
+                        ui.label(RichText::new("Run").size(font::SMALL).color(theme.muted));
                         ui.add_space(4.0);
                         kbd_badge(ui, &theme, "Esc", None);
-                        ui.label(RichText::new("Close").size(9.6).color(theme.muted));
+                        ui.label(RichText::new("Close").size(font::SMALL).color(theme.muted));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 RichText::new("Click outside to dismiss")
-                                    .size(9.4)
+                                    .size(font::SMALL)
                                     .color(theme.muted),
                             );
                         });

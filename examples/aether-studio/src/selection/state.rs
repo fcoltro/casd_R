@@ -219,7 +219,6 @@ impl StudioApp {
         self.picked_face = None;
         self.picked_edges = None;
         self.picked_cv = None;
-        self.sync_multisided_sliders();
     }
 
     pub fn selected_curve_ids(&self) -> Vec<u64> {

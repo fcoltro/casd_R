@@ -38,6 +38,8 @@ pub struct Param {
     /// Values offered as buttons.
     pub quick: &'static [f64],
     pub help: &'static str,
+    /// What 0 stands for, if not for the number.
+    pub zero: &'static str,
     /// Where something goes, which is different every time and so not kept.
     pub place: bool,
 }
@@ -59,6 +61,7 @@ impl Param {
             max,
             quick: &[],
             help: "",
+            zero: "",
             place: false,
         }
     }
@@ -77,6 +80,10 @@ impl Param {
 
     pub fn help(self, help: &'static str) -> Self {
         Self { help, ..self }
+    }
+
+    pub fn zero(self, zero: &'static str) -> Self {
+        Self { zero, ..self }
     }
 
     pub fn of_place(self) -> Self {
@@ -102,6 +109,9 @@ impl Param {
     }
 
     pub(crate) fn text(&self, unit: LengthUnit) -> String {
+        if self.value == 0.0 && !self.zero.is_empty() {
+            return self.zero.into();
+        }
         match self.kind {
             Kind::Length => length_text(self.value, unit),
             Kind::Angle => format!("{:.1}°", self.value),
@@ -154,12 +164,17 @@ pub struct CommandPrefs {
     /// Options of a tool from top to bottom, where changed.
     pub order: Vec<(String, Vec<String>)>,
     pub presets: Vec<Preset>,
+    /// Where the user has dragged the dialog to. Without it, a free place is looked for.
+    pub place: Option<[f32; 2]>,
 }
 
 impl CommandPrefs {
     /// Lines for the preferences file, each starting with `cmd.`.
     pub fn to_lines(&self) -> String {
         let mut out = String::new();
+        if let Some([x, y]) = self.place {
+            out += &format!("cmd.place={x}/{y}\n");
+        }
         for (t, p) in &self.hidden {
             out += &format!("cmd.hide={t}/{p}\n");
         }
@@ -180,6 +195,14 @@ impl CommandPrefs {
     pub fn read_line(&mut self, key: &str, value: &str) {
         let parts: Vec<&str> = value.split('/').collect();
         match (key, &parts[..]) {
+            ("cmd.place", [x, y]) => {
+                if let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>())
+                    && x.is_finite()
+                    && y.is_finite()
+                {
+                    self.place = Some([x, y]);
+                }
+            }
             ("cmd.hide", [t, p]) => self.hidden.push(((*t).into(), (*p).into())),
             ("cmd.key", [t, p, k]) => {
                 if let Some(k) = Key::from_name(k) {

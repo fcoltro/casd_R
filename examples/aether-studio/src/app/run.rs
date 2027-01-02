@@ -145,10 +145,13 @@ impl StudioApp {
         } else {
             Vec::new()
         };
+        self.params.surf.edges = self.edges_to_start_with(tool);
+        self.params.surf.edge_side = 0;
         self.start_changing_surface(tool);
         if tool.picks_bodies() {
             self.set_select_mode(SelectMode::Body);
             self.select_picked_faces();
+            self.select_picked_edges();
         }
     }
 

@@ -13,6 +13,7 @@ pub enum ActiveWorkbench {
 }
 
 impl ActiveWorkbench {
+    #[cfg(test)]
     pub const ALL: [Self; 2] = [Self::Modeling, Self::Inspect];
 
     pub fn label(self) -> &'static str {
@@ -33,13 +34,6 @@ impl ActiveWorkbench {
         match self {
             Self::Modeling => ACCENT,
             Self::Inspect => GREEN,
-        }
-    }
-
-    pub fn shortcut(self) -> &'static str {
-        match self {
-            Self::Modeling => "Alt+1",
-            Self::Inspect => "Alt+2",
         }
     }
 }

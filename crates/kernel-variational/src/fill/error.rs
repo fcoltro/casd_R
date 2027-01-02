@@ -22,13 +22,23 @@ pub enum FillError {
 impl fmt::Display for FillError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidInput(m) => write!(f, "invalid fill input: {m}"),
+            Self::InvalidInput(m) => write!(f, "{m}"),
             Self::OpenLoop { side, gap } => {
-                write!(f, "fill boundary is open after side {side} (gap {gap:.3e})")
+                write!(
+                    f,
+                    "the loop is open after side {} (gap {gap:.1e})",
+                    side + 1
+                )
             }
-            Self::DegenerateSide(s) => write!(f, "adjacent surface is degenerate along side {s}"),
-            Self::SolverFailed(m) => write!(f, "fill solver failed: {m}"),
-            Self::Geometry(e) => write!(f, "fill geometry error: {e}"),
+            Self::DegenerateSide(s) => write!(
+                f,
+                "the surface beside side {} has no clear direction there",
+                s + 1
+            ),
+            Self::SolverFailed(m) => {
+                write!(f, "there is no smooth surface for these settings ({m})")
+            }
+            Self::Geometry(e) => write!(f, "{e}"),
         }
     }
 }

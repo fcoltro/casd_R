@@ -148,63 +148,84 @@ pub fn sweep_two_rails<RA: ParametricCurve, RB: ParametricCurve, P: ParametricCu
             "2-rail profile start and end points coincide",
         ));
     }
-    let prof_x = prof_chord / prof_len;
-    // Decompose profile into normalized chord coordinate alpha in [0, 1] + transverse offset vector
-    let prof_local: Vec<(f64, f64, f64)> = {
-        let hint = if prof_x.z.abs() < 0.9 {
-            DVec3::Z
-        } else {
-            DVec3::Y
-        };
-        let prof_z = (hint - hint.dot(prof_x) * prof_x).normalize();
-        let prof_y = prof_z.cross(prof_x).normalize();
-        params_u
-            .iter()
-            .map(|&u| {
-                let d = profile.evaluate(p0 + u * (p1 - p0)).point - prof_start;
-                (
-                    d.dot(prof_x) / prof_len,
-                    d.dot(prof_y) / prof_len,
-                    d.dot(prof_z) / prof_len,
-                )
-            })
-            .collect()
+    // Rails that were drawn towards each other go the same way.
+    let apart = |ta: f64, tb: f64| (rail_a.evaluate(ta).point - rail_b.evaluate(tb).point).length();
+    let (b0, b1) = if apart(a0, b1) + apart(a1, b0) < apart(a0, b0) + apart(a1, b1) {
+        (b1, b0)
+    } else {
+        (b0, b1)
     };
-
-    let mut grid = vec![DVec3::ZERO; nu * nv];
-    let mut mid_spine = Vec::with_capacity(nv);
-    let mut prev_up: Option<DVec3> = None;
-
-    for j in 0..nv {
-        let s = j as f64 / (nv - 1) as f64;
+    // The place between the rails at a share of them: its origin, width and directions.
+    let station = |s: f64, before: Option<DVec3>| {
         let ea = rail_a.evaluate(a0 + s * (a1 - a0));
         let eb = rail_b.evaluate(b0 + s * (b1 - b0));
-        let span_vec = eb.point - ea.point;
-        let span_len = span_vec.length();
-        if span_len < 1e-12 {
+        let span = eb.point - ea.point;
+        let width = span.length();
+        if width < 1e-12 {
             return Err(GeomError::InvalidParameter(
                 "2-rail curves intersect/collapse",
             ));
         }
-        let x_ax = span_vec / span_len;
-        let tan_avg = (ea.d1.normalize() + eb.d1.normalize()).normalize();
-        let mut z_ax = x_ax.cross(tan_avg);
-        if z_ax.length_squared() < 1e-10 {
-            let hint = prev_up.unwrap_or(DVec3::Z);
-            z_ax = hint - hint.dot(x_ax) * x_ax;
+        let x = span / width;
+        let along = ea.d1.normalize() + eb.d1.normalize() * (b1 - b0).signum();
+        let mut z = x.cross(along);
+        if z.length_squared() < 1e-10 {
+            let hint = before.unwrap_or(DVec3::Z);
+            z = hint - hint.dot(x) * x;
         }
-        z_ax = z_ax.normalize();
-        if let Some(pu) = prev_up
-            && z_ax.dot(pu) < 0.0
-        {
-            z_ax = -z_ax;
+        z = z.normalize();
+        if before.is_some_and(|b| z.dot(b) < 0.0) {
+            z = -z;
         }
-        prev_up = Some(z_ax);
-        let y_ax = z_ax.cross(x_ax).normalize();
-        mid_spine.push((ea.point + eb.point) * 0.5);
+        Ok((ea.point, width, [x, z.cross(x).normalize(), z]))
+    };
+    // A profile that was drawn from one rail to the other, at an end of them, stays as it is. Any
+    // other one is set upright between them.
+    let near = 1e-3 * prof_len;
+    let mut drawn = None;
+    for s in [0.0, 1.0] {
+        let (origin, width, axes) = station(s, None)?;
+        let other = origin + axes[0] * width;
+        let meets =
+            |a: DVec3, b: DVec3| (a - origin).length() < near && (b - other).length() < near;
+        if meets(prof_start, prof_end) {
+            drawn = Some((s, axes, false));
+        } else if meets(prof_end, prof_start) {
+            drawn = Some((s, axes, true));
+        }
+        if drawn.is_some() {
+            break;
+        }
+    }
+    let (at_end, axes, back) = match drawn {
+        Some((s, axes, back)) => (s == 1.0, axes, back),
+        None => {
+            let x = prof_chord / prof_len;
+            let hint = if x.z.abs() < 0.9 { DVec3::Z } else { DVec3::Y };
+            let z = (hint - hint.dot(x) * x).normalize();
+            (false, [x, z.cross(x).normalize(), z], false)
+        }
+    };
+    let (from, to) = if back { (p1, p0) } else { (p0, p1) };
+    let start = if back { prof_end } else { prof_start };
+    let local: Vec<[f64; 3]> = (params_u.iter())
+        .map(|u| {
+            let d = profile.evaluate(from + u * (to - from)).point - start;
+            axes.map(|a| d.dot(a) / prof_len)
+        })
+        .collect();
 
-        for (i, &(lx, ly, lz)) in prof_local.iter().enumerate() {
-            grid[i * nv + j] = ea.point + span_len * (lx * x_ax + ly * y_ax + lz * z_ax);
+    let mut grid = vec![DVec3::ZERO; nu * nv];
+    let mut mid_spine = vec![DVec3::ZERO; nv];
+    let mut before = drawn.map(|d| d.1[2]);
+    for k in 0..nv {
+        // From the end where the profile is, so that its directions go on from there.
+        let j = if at_end { nv - 1 - k } else { k };
+        let (origin, width, axes) = station(j as f64 / (nv - 1) as f64, before)?;
+        before = Some(axes[2]);
+        mid_spine[j] = origin + axes[0] * (0.5 * width);
+        for (i, l) in local.iter().enumerate() {
+            grid[i * nv + j] = origin + width * (l[0] * axes[0] + l[1] * axes[1] + l[2] * axes[2]);
         }
     }
 

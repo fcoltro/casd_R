@@ -10,7 +10,6 @@ use kernel_geom::{
 };
 use kernel_math::{DVec2, DVec3};
 use kernel_mesh::compute_mass_properties;
-use kernel_variational::{MultiSidedPatch, tessellate_multi_sided};
 
 use crate::objects::combs::{compute_curve_combs, compute_surface_combs, control_net};
 use crate::objects::kind::BodyKind;
@@ -408,6 +407,18 @@ fn add_edges(c: &mut DisplayCache, faces: &[TrimmedNurbsSurface]) {
     c.closed = !faces.is_empty() && count.iter().all(|n| *n == 2);
 }
 
+/// The edge of a face that is the closest to a place, given as shares of the parameters. `cache` is
+/// that of its object.
+pub(crate) fn face_edge_at(
+    face: &TrimmedNurbsSurface,
+    at: DVec2,
+    cache: &DisplayCache,
+) -> Option<FaceEdge> {
+    let edges = face_edges(face, tolerance(cache.aabb_min, cache.aabb_max));
+    let far = |e: &FaceEdge| (place_on(&face.surface, &e.uv) - at).length();
+    edges.into_iter().min_by(|a, b| far(a).total_cmp(&far(b)))
+}
+
 /// The curve along an edge: exact for a side of a surface, or else through its points.
 pub(crate) fn edge_curve(
     faces: &[TrimmedNurbsSurface],
@@ -466,9 +477,6 @@ pub(crate) fn build_display_cache(kind: &BodyKind) -> DisplayCache {
             }
             c
         }
-        BodyKind::MultiSided {
-            patch, continuity, ..
-        } => build_multisided_cache(patch, continuity),
         BodyKind::PolygonMesh {
             positions,
             normals,
@@ -617,9 +625,8 @@ fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
         .cross(normal)
         .normalize();
         let y = normal.cross(x);
-        let flat: Vec<DVec2> = curve
-            .outline()
-            .iter()
+        // As fine as it is drawn, but for the end that is the start as well.
+        let flat: Vec<DVec2> = (pts.iter().take(pts.len() - 1))
             .map(|p| DVec2::new((*p - origin).dot(x), (*p - origin).dot(y)))
             .collect();
         let mesh = constrained_delaunay_2d(&flat, &[], &[], 0.0);
@@ -664,86 +671,4 @@ fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
         metrics,
         closed: false,
     }
-}
-
-/// Rings of triangles in a patch with many sides.
-pub const MULTI_SIDED_RINGS: usize = 40;
-
-fn build_multisided_cache(patch: &MultiSidedPatch, continuity: &str) -> DisplayCache {
-    let mut c = faces_cache(&[]);
-    let mesh = tessellate_multi_sided(patch, MULTI_SIDED_RINGS);
-    debug_assert_eq!(
-        mesh.triangles.len(),
-        patch.ribbons().len() * MULTI_SIDED_RINGS.pow(2)
-    );
-    let n_verts = mesh.positions.len();
-    // Estimate per-vertex Gaussian & Mean curvature via local neighbor quadratic Weingarten shape approximation
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
-    for &[a, b, c] in &mesh.triangles {
-        let (ia, ib, ic) = (a as usize, b as usize, c as usize);
-        adj[ia].push(ib);
-        adj[ia].push(ic);
-        adj[ib].push(ia);
-        adj[ib].push(ic);
-        adj[ic].push(ia);
-        adj[ic].push(ib);
-    }
-    for i in 0..n_verts {
-        let p = mesh.positions[i];
-        let n = mesh.normals[i].normalize();
-        let mut k_sum = 0.0;
-        let mut k_min = f64::INFINITY;
-        let mut k_max = f64::NEG_INFINITY;
-        let mut cnt = 0usize;
-        for &j in &adj[i] {
-            let dp = mesh.positions[j] - p;
-            let d2 = dp.length_squared();
-            if d2 > 1e-10 {
-                let dn = mesh.normals[j] - n;
-                let kn = dp.dot(dn) / d2;
-                k_sum += kn;
-                k_min = k_min.min(kn);
-                k_max = k_max.max(kn);
-                cnt += 1;
-            }
-        }
-        let (gk, mh) = if cnt >= 2 && k_min.is_finite() && k_max.is_finite() {
-            ((k_min * k_max) as f32, (k_sum / cnt as f64) as f32)
-        } else {
-            (0.0, 0.0)
-        };
-        c.positions.push(p);
-        c.normals.push(n);
-        c.curvatures_kh.push((gk, mh));
-    }
-    c.triangles.extend(&mesh.triangles);
-    c.tri_face_idx.resize(c.triangles.len(), -1);
-
-    // The only control point is the one in the middle.
-    c.cv_points = vec![patch.center_point];
-    c.cage_lines.clear();
-    for r in patch.ribbons() {
-        let points: Vec<DVec3> = (0..=20)
-            .map(|k| r.position.evaluate(f64::from(k) / 20.0).point)
-            .collect();
-        c.edge_lines.extend(points.windows(2).map(|w| [w[0], w[1]]));
-        c.cage_lines
-            .push([patch.center_point, r.position.evaluate(0.5).point]);
-    }
-    (c.aabb_min, c.aabb_max) = compute_aabb(&c.positions);
-    let size = (c.aabb_max - c.aabb_min).length().max(1.0);
-    for r in patch.ribbons() {
-        compute_curve_combs(
-            &NurbsCurve::from_bezier(&r.position),
-            size * 0.14,
-            &mut c.comb_lines,
-        );
-    }
-    c.closed = false;
-    c.metrics = vec![
-        ("Sides".into(), patch.sides().to_string()),
-        ("Continuity".into(), continuity.to_string()),
-        ("Fullness".into(), format!("{:.2}", patch.fullness)),
-    ];
-    c
 }

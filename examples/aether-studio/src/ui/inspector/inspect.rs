@@ -7,9 +7,11 @@ use eframe::egui::{
 use crate::analysis::inspect::turbo_rgba;
 use crate::app::state::StudioApp;
 use crate::app::workbench::ActiveWorkbench;
+use crate::ui::controls::button_row;
+use crate::ui::theme::font;
 use crate::ui::theme::{
-    ACCENT, GREEN, ORANGE, StudioTheme, TEAL, accent_button, card_header_band, hairline,
-    section_header, soft_button, toggle_button,
+    StudioTheme, TEAL, card_header_band, hairline, main_button, section_header, soft_button,
+    toggle_button,
 };
 
 impl StudioApp {
@@ -44,15 +46,8 @@ impl StudioApp {
             );
             ui.checkbox(&mut self.eng.inspect.show_principal_axes, "3D Axes");
         });
-        ui.columns(2, |c| {
-            if accent_button(
-                &mut c[0],
-                "Mass & Inertia",
-                GREEN,
-                StudioTheme::contrast_ink(GREEN),
-            )
-            .clicked()
-            {
+        button_row(ui, 2, |c| {
+            if main_button(&mut c[0], "Mass & Inertia").clicked() {
                 if let Some(id) = target_id
                     && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
                 {
@@ -62,7 +57,7 @@ impl StudioApp {
                     self.set_toast("Select a body first", true);
                 }
             }
-            if soft_button(&mut c[1], "Measure 2 Bodies", TEAL).clicked() {
+            if soft_button(&mut c[1], "Measure 2 Bodies").clicked() {
                 if self.selected_ids.len() >= 2
                     && let (Some(a), Some(b)) = (
                         self.doc
@@ -109,7 +104,7 @@ impl StudioApp {
                         mp.volume, mp.mass, mp.surface_area
                     ))
                     .monospace()
-                    .size(9.5),
+                    .size(font::SMALL),
                 );
                 ui.label(
                     RichText::new(format!(
@@ -117,7 +112,7 @@ impl StudioApp {
                         mp.centroid.x, mp.centroid.y, mp.centroid.z
                     ))
                     .monospace()
-                    .size(9.5),
+                    .size(font::SMALL),
                 );
                 ui.label(
                     RichText::new(format!(
@@ -125,7 +120,7 @@ impl StudioApp {
                         mp.principal_moments[0], mp.principal_moments[1], mp.principal_moments[2]
                     ))
                     .monospace()
-                    .size(9.5)
+                    .size(font::SMALL)
                     .color(theme.readable_accent(TEAL)),
                 );
             });
@@ -135,7 +130,7 @@ impl StudioApp {
         section_header(ui, "Draft", None);
         ui.horizontal(|ui| {
             let draft_on = self.shader_mode == 11;
-            if toggle_button(ui, theme, "Live GPU Draft (+Z)", draft_on, GREEN).clicked() {
+            if toggle_button(ui, theme, "Live GPU Draft (+Z)", draft_on).clicked() {
                 self.shader_mode = if draft_on { 0 } else { 11 };
             }
             ui.add(
@@ -148,7 +143,7 @@ impl StudioApp {
         });
         hairline(ui, theme);
         section_header(ui, "Mesh QEM Decimation, Remesh & Repair", None);
-        ui.columns(2, |c| {
+        button_row(ui, 2, |c| {
             c[0].add(
                 egui::DragValue::new(&mut self.eng.inspect.qem_keep_ratio)
                     .range(0.10..=0.90)
@@ -162,7 +157,7 @@ impl StudioApp {
                     .prefix("Edge: "),
             );
         });
-        ui.columns(3, |c| {
+        button_row(ui, 3, |c| {
             if c[0].button("Inspect").clicked()
                 && let Some(id) = target_id
                 && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
@@ -170,7 +165,7 @@ impl StudioApp {
                 let msg = self.eng.inspect.inspect_mesh_quality(&body);
                 self.set_toast(msg, false);
             }
-            if soft_button(&mut c[1], "QEM", ORANGE).clicked()
+            if soft_button(&mut c[1], "QEM").clicked()
                 && let Some(id) = target_id
             {
                 match self.eng.inspect.run_qem_decimate(&mut self.doc, id) {
@@ -181,7 +176,7 @@ impl StudioApp {
                     Err(e) => self.set_toast(e, true),
                 }
             }
-            if soft_button(&mut c[2], "Remesh", ACCENT).clicked()
+            if soft_button(&mut c[2], "Remesh").clicked()
                 && let Some(id) = target_id
             {
                 match self.eng.inspect.run_isotropic_remesh(&mut self.doc, id) {
@@ -211,7 +206,7 @@ impl StudioApp {
         theme.metric_frame().show(ui, |ui| {
             ui.label(
                 RichText::new(&self.eng.inspect.last_summary)
-                    .size(10.0)
+                    .size(font::SMALL)
                     .color(theme.muted),
             );
         });
@@ -257,7 +252,10 @@ impl StudioApp {
                                     ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                                 ui.painter().rect_filled(sw, CornerRadius::same(2), col);
                                 ui.label(
-                                    RichText::new(lbl).monospace().size(9.6).color(theme.text),
+                                    RichText::new(lbl)
+                                        .monospace()
+                                        .size(font::SMALL)
+                                        .color(theme.text),
                                 );
                             });
                         }
@@ -304,7 +302,7 @@ impl StudioApp {
                             ui.label(
                                 RichText::new(fmt_v(info.min_val))
                                     .monospace()
-                                    .size(9.2)
+                                    .size(font::SMALL)
                                     .color(theme.muted),
                             );
                             ui.with_layout(
@@ -318,14 +316,14 @@ impl StudioApp {
                                         ))
                                         .monospace()
                                         .strong()
-                                        .size(9.2)
+                                        .size(font::SMALL)
                                         .color(theme.text),
                                     );
                                     ui.add_space(16.0);
                                     ui.label(
                                         RichText::new(fmt_v(mid))
                                             .monospace()
-                                            .size(9.2)
+                                            .size(font::SMALL)
                                             .color(theme.muted),
                                     );
                                 },

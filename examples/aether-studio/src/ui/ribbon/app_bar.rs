@@ -4,17 +4,19 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, Frame, Margin, Pos2, RichText, Sense, Stroke, Vec2,
 };
 
-use crate::app::state::{StudioApp, TopPopover};
+use crate::app::state::StudioApp;
 use crate::app::workbench::LengthUnit;
+use crate::ui::controls::menu_row;
 use crate::ui::icons::studio::{IconAccent, StudioIcon, paint_studio_icon};
 use crate::ui::ribbon::tabs::{
     APP_BAR_H, dark_bar_menu_button, flat_svg_btn, flat_svg_btn_enabled,
 };
+use crate::ui::theme::font;
 use crate::ui::theme::{GOLD, GREEN, StudioTheme, TEAL, ThemePreset};
 
 fn scene_tab_title(preset: &str) -> &'static str {
     match preset {
-        "surfacing" => "Studio Surfacing & xNURBS",
+        "surfacing" => "Studio Surfacing",
         "class_a" => "Class-A G3 Fender",
         "surface_tools" => "Surface Tools",
         "empty" => "Untitled Part",
@@ -66,35 +68,47 @@ impl StudioApp {
                         // File Menu (styled cleanly for the dark App Bar across all 4 presets)
                         dark_bar_menu_button(
                             ui,
-                            RichText::new("File ▾").size(11.4).strong().color(bar_fg),
+                            RichText::new("File ▾").size(font::TEXT).strong().color(bar_fg),
                             bar_stroke,
                             |ui| {
-                                ui.set_min_width(238.0);
-                                if ui.button("New Document Tab                Ctrl+T").clicked() {
+                                ui.set_width(252.0);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                let menu = ui.style().clone();
+                                if menu_row(ui, &theme, "New", "Ctrl+T") {
                                     self.new_document_tab("empty");
                                     ui.close();
                                 }
-                                if ui.button("Close Document Tab              Ctrl+W").clicked() {
-                                    close_tab_id = Some(self.active_tab_id);
+                                if menu_row(ui, &theme, "Open...", "Ctrl+O") {
+                                    self.open_project_dialog();
                                     ui.close();
                                 }
-                                if ui.button("Clear to Empty Scene            Ctrl+N").clicked() {
-                                    self.preset_name = "empty".into();
-                                    self.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true);
-                                    ui.close();
+                                if !self.prefs.recent_files.is_empty() {
+                                    ui.menu_button("Open Recent", |ui| {
+                                        ui.set_style(menu.clone());
+                                        ui.set_width(232.0);
+                                        for rf in self.prefs.recent_files.clone() {
+                                            let short = std::path::Path::new(&rf)
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or(&rf);
+                                            if menu_row(ui, &theme, short, "") {
+                                                open_recent = Some(rf);
+                                                ui.close();
+                                            }
+                                        }
+                                    });
                                 }
-                                ui.menu_button("Load Sample Scene ▸", |ui| {
-                                    ui.set_min_width(216.0);
+                                ui.menu_button("Sample Scenes", |ui| {
+                                    ui.set_width(232.0);
                                     for (key, lbl) in [
-                                        ("starter", "Starter Mechanical"),
-                                        ("surfacing", "Studio Surfacing & xNURBS"),
+                                        ("starter", "Starter"),
+                                        ("surfacing", "Studio Surfacing"),
                                         ("class_a", "Class-A G3 Fender"),
                                         ("surface_tools", "Surface Tools: Blend & Fill"),
                                         ("empty", "Empty Canvas"),
                                     ] {
-                                        let active = self.preset_name == key;
-                                        let txt = if active { format!("● {lbl}") } else { format!("○ {lbl}") };
-                                        if ui.button(txt).clicked() {
+                                        let mark = if self.preset_name == key { "✓" } else { "" };
+                                        if menu_row(ui, &theme, lbl, mark) {
                                             self.preset_name = key.into();
                                             self.cancel_modal(true);
                                             self.rep_filter = crate::app::state::RepFilter::All;
@@ -103,99 +117,70 @@ impl StudioApp {
                                         }
                                     }
                                 });
-                                if !self.prefs.recent_files.is_empty() {
-                                    ui.separator();
-                                    ui.label(RichText::new("RECENT FILES").size(9.4).color(theme.muted));
-                                    for rf in self.prefs.recent_files.clone() {
-                                        let short = std::path::Path::new(&rf)
-                                            .file_name()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or(&rf);
-                                        if ui.button(short).on_hover_text(&rf).clicked() {
-                                            open_recent = Some(rf);
-                                            ui.close();
-                                        }
-                                    }
-                                }
                                 ui.separator();
-                                if ui.button("Open Project (.aetherproj)      Ctrl+O").clicked() {
-                                    self.open_project_dialog();
-                                    ui.close();
-                                }
-                                if ui.button("Save Project (.aetherproj)      Ctrl+S").clicked() {
+                                if menu_row(ui, &theme, "Save", "Ctrl+S") {
                                     self.save_project_quick();
                                     ui.close();
                                 }
-                                if ui.button("Save Project As...              Ctrl+⇧S").clicked() {
+                                if menu_row(ui, &theme, "Save As...", "Ctrl+Shift+S") {
                                     self.save_project_dialog();
                                     ui.close();
                                 }
                                 ui.separator();
-                                ui.label(RichText::new("IMPORT CAD / MESH").size(9.4).color(theme.muted));
-                                if ui.button("Import ISO STEP AP242 (.step)").clicked() {
-                                    self.import_dialog("step");
-                                    ui.close();
-                                }
-                                if ui.button("Import IGES 5.3 NURBS (.igs)").clicked() {
-                                    self.import_dialog("iges");
-                                    ui.close();
-                                }
-                                if ui.button("Import Drawing (.dxf, .svg)").clicked() {
-                                    self.import_dialog("drawing");
-                                    ui.close();
-                                }
-                                if ui.button("Import Wavefront OBJ (.obj)").clicked() {
-                                    self.import_dialog("obj");
-                                    ui.close();
-                                }
-                                if ui.button("Import Stanford PLY (.ply)").clicked() {
-                                    self.import_dialog("ply");
-                                    ui.close();
-                                }
-                                ui.separator();
-                                ui.label(RichText::new("EXPORT EXACT CAD / PRINT").size(9.4).color(theme.muted));
-                                for (lbl, ext) in [
-                                    ("Export ISO STEP AP242 (.step)", "step"),
-                                    ("Export IGES 5.3 NURBS (.igs)", "igs"),
-                                    ("Export 3MF Print Package (.3mf)", "3mf"),
-                                    ("Export glTF 2.0 (.glb)", "glb"),
-                                    ("Export Binary STL (.stl)", "stl"),
-                                    ("Export Wavefront OBJ (.obj)", "obj"),
-                                    ("Export Stanford PLY Binary (.ply)", "ply"),
-                                    ("Export 2D Technical SVG (.svg)", "svg"),
-                                ] {
-                                    if ui.button(lbl).clicked() {
-                                        self.export_file_dialog(ext);
-                                        ui.close();
+                                ui.menu_button("Import", |ui| {
+                                    ui.set_width(232.0);
+                                    for (lbl, ends, kind) in [
+                                        ("STEP", ".step", "step"),
+                                        ("IGES", ".igs", "iges"),
+                                        ("Drawing", ".dxf .svg", "drawing"),
+                                        ("OBJ mesh", ".obj", "obj"),
+                                        ("PLY mesh", ".ply", "ply"),
+                                    ] {
+                                        if menu_row(ui, &theme, lbl, ends) {
+                                            self.import_dialog(kind);
+                                            ui.close();
+                                        }
                                     }
+                                });
+                                ui.menu_button("Export", |ui| {
+                                    ui.set_width(232.0);
+                                    for (lbl, ext) in [
+                                        ("STEP", "step"),
+                                        ("IGES", "igs"),
+                                        ("3MF for printing", "3mf"),
+                                        ("STL mesh", "stl"),
+                                        ("OBJ mesh", "obj"),
+                                        ("PLY mesh", "ply"),
+                                        ("glTF mesh", "glb"),
+                                        ("SVG drawing", "svg"),
+                                    ] {
+                                        if menu_row(ui, &theme, lbl, &format!(".{ext}")) {
+                                            self.export_file_dialog(ext);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                ui.separator();
+                                if menu_row(ui, &theme, "Clear Scene", "Ctrl+N") {
+                                    self.preset_name = "empty".into();
+                                    self.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, true);
+                                    ui.close();
+                                }
+                                if menu_row(ui, &theme, "Close Tab", "Ctrl+W") {
+                                    close_tab_id = Some(self.active_tab_id);
+                                    ui.close();
                                 }
                             },
                         );
 
                         // Flat monochrome Quick I/O, Save, Undo & Redo buttons
-                        let file_pop_open = self.open_popover == Some(TopPopover::File);
-                        if flat_svg_btn(
-                            ui,
-                            StudioIcon::FlatFile,
-                            23.0,
-                            file_pop_open,
-                            true,
-                            TEAL,
-                            "Quick CAD / Mesh / Print I/O Panel",
-                        )
-                        .clicked()
-                        {
-                            self.open_popover = if file_pop_open { None } else { Some(TopPopover::File) };
-                            if self.open_popover.is_some() {
-                                self.open_ribbon_group = None;
-                                self.context_menu_pos = None;
-                                self.popover_opened_this_frame = true;
-                            }
+                        if flat_svg_btn(ui, StudioIcon::FlatFile, 24.0, false, true, theme.accent, "Open a project (Ctrl+O)").clicked() {
+                            self.open_project_dialog();
                         }
                         if flat_svg_btn(
                             ui,
                             StudioIcon::FlatSave,
-                            23.0,
+                            24.0,
                             false,
                             true,
                             theme.accent,
@@ -213,7 +198,7 @@ impl StudioApp {
                         if flat_svg_btn_enabled(
                             ui,
                             StudioIcon::FlatUndo,
-                            23.0,
+                            24.0,
                             false,
                             !past_ops_bar.is_empty(),
                             true,
@@ -231,7 +216,7 @@ impl StudioApp {
                         if flat_svg_btn_enabled(
                             ui,
                             StudioIcon::FlatRedo,
-                            23.0,
+                            24.0,
                             false,
                             !future_ops_bar.is_empty(),
                             true,
@@ -290,7 +275,7 @@ impl StudioApp {
                                                             Vec2::new(title_w, 16.0),
                                                             egui::Label::new(
                                                                 RichText::new(&tab.title)
-                                                                    .size(10.8)
+                                                                    .size(font::TEXT)
                                                                     .strong()
                                                                     .color(if tab.active { bar_fg } else { bar_muted }),
                                                             )
@@ -305,7 +290,7 @@ impl StudioApp {
                                                     if tab.active {
                                                         ui.label(
                                                             RichText::new(format!("· {}", tab.body_count))
-                                                                .size(9.4)
+                                                                .size(font::SMALL)
                                                                 .color(bar_muted),
                                                         );
                                                     }
@@ -313,7 +298,7 @@ impl StudioApp {
                                                         let x_resp = ui
                                                             .add(
                                                                 egui::Label::new(
-                                                                    RichText::new("×").size(11.0).color(bar_muted),
+                                                                    RichText::new("×").size(font::TEXT).color(bar_muted),
                                                                 )
                                                                 .sense(Sense::click()),
                                                             )
@@ -334,12 +319,12 @@ impl StudioApp {
                             let w = &mut ui.visuals_mut().widgets;
                             w.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
                             w.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
-                            let plus_btn = egui::Button::new(RichText::new("+").size(12.5).strong().color(bar_muted))
+                            let plus_btn = egui::Button::new(RichText::new("+").size(font::HEADING).strong().color(bar_muted))
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(5));
                             if ui
-                                .add_sized(Vec2::splat(22.0), plus_btn)
+                                .add_sized(Vec2::splat(24.0), plus_btn)
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .on_hover_text("Open New Part Document Tab (Ctrl+T)")
                                 .clicked()
@@ -355,7 +340,7 @@ impl StudioApp {
                             if flat_svg_btn(
                                 ui,
                                 StudioIcon::FlatHelp,
-                                23.0,
+                                24.0,
                                 self.eng.shortcuts_open,
                                 true,
                                 theme.accent,
@@ -370,7 +355,7 @@ impl StudioApp {
                                 let w = &mut ui.visuals_mut().widgets;
                                 w.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
                                 w.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
-                                let about_btn = egui::Button::new(RichText::new("About").size(10.2).color(bar_muted))
+                                let about_btn = egui::Button::new(RichText::new("About").size(font::SMALL).color(bar_muted))
                                     .fill(Color32::TRANSPARENT)
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(5));
@@ -388,12 +373,12 @@ impl StudioApp {
                             dark_bar_menu_button(
                                 ui,
                                 RichText::new(format!("{} ▾", self.theme_preset.label()))
-                                    .size(10.4)
+                                    .size(font::TEXT)
                                     .color(bar_fg),
                                 bar_stroke,
                                 |ui| {
                                     ui.set_min_width(172.0);
-                                    ui.label(RichText::new("STUDIO COLOR THEME").size(9.2).color(theme.muted));
+                                    ui.label(RichText::new("Studio Color Theme").size(font::SMALL).color(theme.muted));
                                     for preset in ThemePreset::ALL {
                                         let active = self.theme_preset == preset;
                                         let pt = StudioTheme::for_preset(preset);
@@ -414,12 +399,12 @@ impl StudioApp {
                                 ui,
                                 RichText::new(format!("{} ▾", self.eng.unit.suffix()))
                                     .monospace()
-                                    .size(10.4)
+                                    .size(font::TEXT)
                                     .color(bar_fg),
                                 bar_stroke,
                                 |ui| {
                                     ui.set_min_width(126.0);
-                                    ui.label(RichText::new("DISPLAY UNITS").size(9.2).color(theme.muted));
+                                    ui.label(RichText::new("Display Units").size(font::SMALL).color(theme.muted));
                                     for u in LengthUnit::ALL {
                                         let active = self.eng.unit == u;
                                         let lbl = format!("{} {}", if active { "●" } else { "○" }, u.suffix());
@@ -439,7 +424,7 @@ impl StudioApp {
                             let fx_open = self.eng.formulas.open;
                             let fx_btn = egui::Button::new(
                                 RichText::new("fx Params")
-                                    .size(10.4)
+                                    .size(font::TEXT)
                                     .strong()
                                     .color(if fx_open { StudioTheme::contrast_ink(TEAL) } else { TEAL }),
                             )
@@ -463,7 +448,7 @@ impl StudioApp {
                             let insp_vis = self.inspector_visible();
                             let insp_btn = egui::Button::new(
                                 RichText::new(if insp_vis { "Inspector ●" } else { "Inspector" })
-                                    .size(10.2)
+                                    .size(font::SMALL)
                                     .color(if insp_vis { bar_fg } else { bar_muted }),
                             )
                             .fill(if insp_vis {

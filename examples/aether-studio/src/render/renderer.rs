@@ -34,11 +34,13 @@ pub(crate) struct GpuBodyBuffers {
 }
 
 impl GpuBodyBuffers {
-    /// The part of the triangles that is drawn.
+    /// The triangles that are drawn: none of a body with exact surfaces.
     pub(crate) fn triangles(&self) -> std::ops::Range<u32> {
-        self.exact
-            .as_ref()
-            .map_or(0..self.tri_count, |e| e.rest.clone())
+        0..if self.exact.is_some() {
+            0
+        } else {
+            self.tri_count
+        }
     }
 }
 
@@ -46,8 +48,6 @@ impl GpuBodyBuffers {
 pub(crate) struct GpuExact {
     pub(crate) surfaces: Arc<ExactSurfaces>,
     group: wgpu::BindGroup,
-    /// The triangles that are still drawn.
-    rest: std::ops::Range<u32>,
 }
 
 /// Cells drawn with the same grid.
@@ -303,13 +303,9 @@ impl CadGpuRenderer {
                             layout: &pipes.layout,
                             entries: &entries,
                         }),
-                        rest: u.tri_count - 3 * surfaces.rest as u32..u.tri_count,
                     })
                 });
-            let wires = exact.as_ref().map(|e| {
-                let mesh = &u.wire_segs[u.wire_segs.len() - e.surfaces.rest * 72..];
-                [pack_segments(&e.surfaces.wires).as_slice(), mesh].concat()
-            });
+            let wires = exact.as_ref().map(|e| pack_segments(&e.surfaces.wires));
             let wires = wires.as_ref().unwrap_or(&u.wire_segs);
             self.bodies.insert(
                 u.id | flag,

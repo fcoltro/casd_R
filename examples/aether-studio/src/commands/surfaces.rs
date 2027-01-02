@@ -1,8 +1,8 @@
 //! Surfaces from curves, and joining surfaces.
 
 use kernel_geom::{
-    GeomError, NurbsCurve, ParametricSurface, TrimmedNurbsSurface, coons_patch, network_surface,
-    revolve_faces, sweep_two_rails,
+    GeomError, NurbsCurve, ParametricCurve, ParametricSurface, TrimmedNurbsSurface, coons_patch,
+    network_surface, revolve_faces, sweep_two_rails,
 };
 use kernel_math::DVec3;
 
@@ -13,7 +13,8 @@ use crate::document::json::{
 use crate::document::state::StudioDoc;
 use crate::objects::display::build_display_cache;
 use crate::objects::kind::BodyKind;
-use crate::surfaces::from_curves;
+use crate::surfaces::tools::verdict;
+use crate::surfaces::{energy, from_curves};
 
 impl StudioDoc {
     pub(crate) fn run_extrude_curve(&mut self, json: &str) -> Result<String, String> {
@@ -197,9 +198,12 @@ impl StudioDoc {
         let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
         let faces = match curves.as_slice() {
             [rail, profile] => from_curves::sweep(rail, profile),
-            [a, b, profile, ..] => sweep_two_rails(a, b, profile, 24, 24)
-                .map(|s| vec![TrimmedNurbsSurface::untrimmed(s)])
-                .map_err(|e| e.to_string()),
+            [a, b, profile, ..] => {
+                let along = from_curves::steps_along(a).max(from_curves::steps_along(b));
+                sweep_two_rails(a, b, profile, from_curves::steps_along(profile), along)
+                    .map(|s| vec![TrimmedNurbsSurface::untrimmed(s)])
+                    .map_err(|e| e.to_string())
+            }
             _ => {
                 return Err(
                     "Select a path and a profile, or two rails and then the profile".into(),
@@ -246,10 +250,36 @@ impl StudioDoc {
 
     pub(crate) fn run_square_patch(&mut self, json: &str) -> Result<String, String> {
         let curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
-        let [a, b, c, d] = curves.as_slice() else {
+        if curves.len() != 4 {
             return Err("Select the four curves around the patch".into());
-        };
-        let surface = coons_patch(a, b, c, d, 18, 18).map_err(|e| format!("Patch failed: {e}"))?;
+        }
+        // In any order and direction.
+        let (ring, gap) = shape::around(&curves);
+        let size: f64 = ring
+            .iter()
+            .map(|c| {
+                let b = c.bounding_box();
+                (b.max() - b.min()).length()
+            })
+            .sum();
+        if gap > 1e-2 * size {
+            return Err("The four curves have to meet at their ends".into());
+        }
+        if json_bool(json, "energy", false) {
+            let (kind, converged) = energy::inside_of(&curves, 0.0, 0.0, None)?;
+            self.push_undo();
+            let id = self.add_body(format!("Patch #{}", self.next_id), kind);
+            return Ok(format!(
+                "Created four-sided Patch #{id} of least bending{}",
+                verdict(converged)
+            ));
+        }
+        let [a, b, c, d] = [&ring[0], &ring[2].reverse(), &ring[3].reverse(), &ring[1]];
+        let surface = {
+            let steps = |p, q| from_curves::steps_along(p).max(from_curves::steps_along(q));
+            coons_patch(a, b, c, d, steps(a, b), steps(c, d))
+        }
+        .map_err(|e| format!("Patch failed: {e}"))?;
         self.push_undo();
         let id = self.add_body(
             format!("Patch #{}", self.next_id),

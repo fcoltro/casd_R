@@ -43,7 +43,7 @@ pub(crate) fn surface_tool(json: &str) -> Option<CreateTool> {
         "freeform_blend" => CreateTool::FreeformBlend,
         "tube_offset" => CreateTool::TubeOffset,
         "corner_blend" => CreateTool::CornerBlend,
-        "fill_surface" => CreateTool::FillSurface,
+        "fill_surface" => CreateTool::EnergyPatch,
         _ => return None,
     })
 }
@@ -647,7 +647,7 @@ mod tests {
             CreateTool::FreeformBlend,
             CreateTool::TubeOffset,
             CreateTool::CornerBlend,
-            CreateTool::FillSurface,
+            CreateTool::EnergyPatch,
         ];
         type Start = Box<dyn Fn(&mut StudioApp)>;
         let start: Vec<Start> = vec![
@@ -717,6 +717,7 @@ mod tests {
             name: "Soft = 1".into(),
             values: vec![("depth".into(), 0.75)],
         });
+        prefs.place = Some([412.5, 180.0]);
         let read = crate::app::preferences::StudioPrefs::from_text(&app.prefs.to_text());
         assert_eq!(read.commands, app.prefs.commands);
         let spec = app.live_spec().unwrap();
@@ -734,6 +735,7 @@ mod tests {
             ("cmd.key", "a/b"),
             ("cmd.key", "a/b/??"),
             ("cmd.preset", "a"),
+            ("cmd.place", "12/NaN"),
             ("cmd.what", "x/y"),
         ] {
             odd.read_line(k, v);

@@ -24,7 +24,16 @@ impl OffsetSteps {
         let closed = is_closed(curve);
         let straight = |c: &NurbsCurve| c.degree() == 1 && c.control_points_hom().len() == 2;
         let too_far = || Err("The distance is larger than a part of the curve".to_owned());
-        let from = plain_pieces(curve);
+        let mut from = plain_pieces(curve);
+        // One that closes with a corner needs another end for that to be between two parts.
+        if let ([one], true) = (&from[..], closed) {
+            let (a, b) = one.domain();
+            let [start, end] = [a, b].map(|t| one.evaluate(t).d1.normalize());
+            if start.dot(end) < 1.0 - 1e-12 {
+                let middle = 0.5 * (a + b);
+                from = vec![one.sub_curve(a, middle), one.sub_curve(middle, b)];
+            }
+        }
         let mut parts: Vec<NurbsCurve> = Vec::new();
         for c in &from {
             let [a, b] = ends(c);

@@ -487,7 +487,6 @@ fn themes_units_messages_and_dialogs_in_narrow_windows() {
         CreateTool::Loft,
         CreateTool::Sweep,
         CreateTool::Square,
-        CreateTool::Xnurbs,
         CreateTool::Network,
         CreateTool::ExtendSurface,
         CreateTool::RebuildSurface,
@@ -502,7 +501,7 @@ fn themes_units_messages_and_dialogs_in_narrow_windows() {
         CreateTool::FreeformBlend,
         CreateTool::TubeOffset,
         CreateTool::CornerBlend,
-        CreateTool::FillSurface,
+        CreateTool::EnergyPatch,
         CreateTool::Evaluate,
     ];
     for (idx, tool) in all_tools.into_iter().enumerate() {
@@ -661,7 +660,7 @@ fn contrast_ribbon_palette_empty_states_and_escape() {
     assert!(app.selected_ids.is_empty());
 
     // 3. Command Palette action enforces popover mutual exclusion & same-frame guard
-    app.open_popover = Some(TopPopover::File);
+    app.open_popover = Some(TopPopover::Snap);
     app.open_ribbon_group = Some("Create");
     app.run_action("search");
     assert!(app.palette_open);

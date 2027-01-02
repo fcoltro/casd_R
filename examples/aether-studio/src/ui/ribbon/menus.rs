@@ -1,16 +1,13 @@
 //! The menus that open from the ribbon.
 
-use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, RichText, Sense, Vec2,
-};
+use eframe::egui::{self, Pos2};
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
-use crate::app::workbench::ActiveWorkbench;
-use crate::ui::icons::studio::{StudioIcon, paint_studio_icon};
+use crate::ui::icons::studio::StudioIcon;
 use crate::ui::ribbon::bar::CURVE_TOOLS;
-use crate::ui::ribbon::tabs::{TOP_CHROME_H, dropdown_cmd_row, workbench_icon};
-use crate::ui::theme::{StudioTheme, ThemeMode, hairline};
+use crate::ui::ribbon::tabs::{TOP_CHROME_H, dropdown_cmd_row};
+use crate::ui::theme::{StudioTheme, hairline};
 
 impl StudioApp {
     pub(crate) fn show_ribbon_dropdown(
@@ -29,78 +26,14 @@ impl StudioApp {
             .ribbon_dropdown_x
             .clamp(screen.left() + 8.0, (screen.right() - 252.0).max(8.0));
         let mut close_now = false;
-        let is_dark = theme.mode == ThemeMode::Dark;
 
         let area_resp = egui::Area::new(egui::Id::unique("aether_sc_ribbon_dropdown"))
             .fixed_pos(Pos2::new(x, screen.top() + TOP_CHROME_H + 2.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                theme.modal_frame(6).show(ui, |ui| {
+                theme.panel_frame(6).show(ui, |ui| {
                     ui.set_width(244.0);
                     match group {
-                        "__workspace" => {
-                            ui.label(
-                                RichText::new("SWITCH WORKSPACE")
-                                    .size(9.4)
-                                    .strong()
-                                    .color(theme.muted),
-                            );
-                            hairline(ui, theme);
-                            for wb in ActiveWorkbench::ALL {
-                                let active = self.eng.workbench == wb;
-                                let w = ui.available_width();
-                                let (r, resp) =
-                                    ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
-                                let bg = if active {
-                                    Color32::from_rgba_unmultiplied(
-                                        wb.accent().r(),
-                                        wb.accent().g(),
-                                        wb.accent().b(),
-                                        34,
-                                    )
-                                } else if resp.hovered() {
-                                    theme.control_hover_fill
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                if bg != Color32::TRANSPARENT {
-                                    ui.painter().rect_filled(r, CornerRadius::same(5), bg);
-                                }
-                                paint_studio_icon(
-                                    ui,
-                                    Rect::from_min_size(
-                                        Pos2::new(r.left() + 6.0, r.top() + 5.0),
-                                        Vec2::splat(20.0),
-                                    ),
-                                    workbench_icon(wb),
-                                    None,
-                                    is_dark,
-                                    Color32::WHITE,
-                                );
-                                ui.painter().text(
-                                    Pos2::new(r.left() + 32.0, r.center().y),
-                                    Align2::LEFT_CENTER,
-                                    wb.title(),
-                                    egui::FontId::proportional(10.8),
-                                    if active {
-                                        theme.readable_accent(wb.accent())
-                                    } else {
-                                        theme.text
-                                    },
-                                );
-                                ui.painter().text(
-                                    Pos2::new(r.right() - 6.0, r.center().y),
-                                    Align2::RIGHT_CENTER,
-                                    wb.shortcut(),
-                                    egui::FontId::monospace(9.4),
-                                    theme.muted,
-                                );
-                                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    self.set_workbench(wb);
-                                    close_now = true;
-                                }
-                            }
-                        }
                         "Curves" => {
                             for (icon, label, action, _) in CURVE_TOOLS {
                                 if dropdown_cmd_row(ui, theme, *icon, label, "") {
@@ -127,7 +60,7 @@ impl StudioApp {
                                 theme,
                                 StudioIcon::Sweep,
                                 "1/2-Rail Sweep",
-                                "⇧P",
+                                "Shift+P",
                             ) {
                                 *pending_action = Some("sweep");
                             }
@@ -252,7 +185,7 @@ impl StudioApp {
                                 theme,
                                 StudioIcon::Sweep,
                                 "1/2-Rail Sweep Surface",
-                                "⇧P",
+                                "Shift+P",
                             ) {
                                 *pending_action = Some("sweep");
                             }
@@ -273,15 +206,6 @@ impl StudioApp {
                                 "",
                             ) {
                                 *pending_tool = Some(CreateTool::Network);
-                            }
-                            if dropdown_cmd_row(
-                                ui,
-                                theme,
-                                StudioIcon::Xnurbs,
-                                "xNURBS Multi-Sided (3–6)",
-                                "",
-                            ) {
-                                *pending_tool = Some(CreateTool::Xnurbs);
                             }
                             if dropdown_cmd_row(
                                 ui,
@@ -333,11 +257,11 @@ impl StudioApp {
                             if dropdown_cmd_row(
                                 ui,
                                 theme,
-                                StudioIcon::FillSurface,
-                                "Fill Surface",
+                                StudioIcon::EnergyPatch,
+                                "Energy Patch (3 or More Edges)",
                                 "",
                             ) {
-                                *pending_tool = Some(CreateTool::FillSurface);
+                                *pending_tool = Some(CreateTool::EnergyPatch);
                             }
                         }
                         "Reshape" => {
@@ -379,6 +303,18 @@ impl StudioApp {
                             }
                         }
                         "ClassA" => {
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
+                                StudioIcon::SurfaceMatch,
+                                "Match Surfaces (G0–G3)",
+                                "",
+                            ) {
+                                *pending_action = Some("class_a_match");
+                            }
+                            if dropdown_cmd_row(ui, theme, StudioIcon::SurfaceFair, "Fair", "") {
+                                *pending_action = Some("class_a_fair");
+                            }
                             if dropdown_cmd_row(
                                 ui,
                                 theme,

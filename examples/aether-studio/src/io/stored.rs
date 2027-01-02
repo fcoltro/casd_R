@@ -7,7 +7,6 @@ use kernel_geom::{
     BezierCurve, BezierSurface, NurbsCurve, NurbsSurface, TrimLoop2D, TrimmedNurbsSurface,
 };
 use kernel_math::{DVec2, DVec3, DVec4};
-use kernel_variational::{BoundaryRibbon, MultiSidedPatch};
 
 use crate::analysis::seams::{ClassADiagState, SeamCombMetric};
 use crate::app::workbench::{ActiveWorkbench, LengthUnit};
@@ -21,6 +20,7 @@ use crate::objects::display::build_display_cache;
 use crate::objects::kind::BodyKind;
 use crate::parameters::sheet::FormulaRow;
 use crate::parameters::variants::PartConfiguration;
+use crate::surfaces::energy;
 
 pub(crate) struct Reader<'a> {
     pub(crate) left: &'a [u8],
@@ -112,6 +112,35 @@ fn invalid(e: impl std::fmt::Display) -> String {
     format!("The project file has an impossible shape: {e}")
 }
 
+/// A side of a patch in older files.
+struct OldSide {
+    position: BezierCurve,
+    cross_d1: Option<BezierCurve>,
+    cross_d2: Option<BezierCurve>,
+    continuity: Continuity,
+}
+
+/// The surface of least bending inside of such sides, or as long as there is none, a strip from
+/// each of them to the middle.
+fn older_patch(sides: &[OldSide], middle: DVec3) -> Result<BodyKind, String> {
+    let curves: Vec<NurbsCurve> = (sides.iter())
+        .map(|s| NurbsCurve::from_bezier(&s.position))
+        .collect();
+    let kind = energy::inside_of(&curves, 0.0, 0.0, Some(middle))
+        .or_else(|_| energy::inside_of(&curves, 0.0, 0.0, None));
+    if let Ok((kind, _)) = kind {
+        return Ok(kind);
+    }
+    let strip = |s: &OldSide| {
+        let side = s.position.control_points();
+        let points = [vec![middle; side.len()], side.to_vec()].concat();
+        let strip = BezierSurface::new(1, side.len() - 1, points).map_err(invalid)?;
+        Ok(strip.to_nurbs())
+    };
+    let strips = sides.iter().map(strip).collect::<Result<_, String>>()?;
+    Ok(BodyKind::surfaces(strips))
+}
+
 stored_as! {
     bool: u8, |b| u8::from(*b), |k| Ok(k != 0);
     usize: u64, |n| *n as u64, |n| usize::try_from(n).map_err(invalid);
@@ -152,7 +181,7 @@ structs! {
     Inside { owners frame }
     StepEffect { ids made changed removed used }
     TrimmedNurbsSurface { surface outer_loop inner_loops }
-    BoundaryRibbon { position cross_d1 cross_d2 continuity }
+    OldSide { position cross_d1 cross_d2 continuity }
     PartConfiguration {
         id name part_number description formula_overrides suppressed_features
         cached_volume cached_mass_g cached_bodies cached_errors
@@ -344,13 +373,6 @@ impl Stored for BodyKind {
                 patches.put(out);
                 continuity.put(out);
             }
-            Self::MultiSided { patch, continuity } => {
-                3_u8.put(out);
-                put_all(patch.ribbons(), out);
-                [patch.fullness, patch.interior_strength].put(out);
-                patch.center_point.put(out);
-                continuity.put(out);
-            }
             Self::PolygonMesh {
                 positions,
                 normals,
@@ -380,13 +402,12 @@ impl Stored for BodyKind {
                 continuity: Stored::take(r)?,
             },
             3 => {
-                let mut patch = MultiSidedPatch::new(Stored::take(r)?, 1e-2).map_err(invalid)?;
-                [patch.fullness, patch.interior_strength] = Stored::take(r)?;
-                patch.center_point = Stored::take(r)?;
-                Self::MultiSided {
-                    patch,
-                    continuity: Stored::take(r)?,
-                }
+                // A patch with many sides, which older versions kept in another way.
+                let sides: Vec<OldSide> = Stored::take(r)?;
+                let _: [f64; 2] = Stored::take(r)?;
+                let middle: DVec3 = Stored::take(r)?;
+                let _: String = Stored::take(r)?;
+                older_patch(&sides, middle)?
             }
             4 => Self::PolygonMesh {
                 positions: Stored::take(r)?,
@@ -469,5 +490,53 @@ impl Stored for FeatureRecipe {
             },
             _ => return Err("The project file has an unknown kind of step".into()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel_geom::{NearestOn, ParametricCurve};
+
+    #[test]
+    fn patches_with_many_sides_of_older_files_become_surfaces() {
+        let corner = |k: usize| {
+            let a = std::f64::consts::TAU * (k % 5) as f64 / 5.0;
+            DVec3::new(2.0 * a.cos(), 2.0 * a.sin(), 0.2 * (k % 5 % 2) as f64)
+        };
+        let side = |k: usize| {
+            let (a, b) = (corner(k), corner(k + 1));
+            let middle = (a + b) * 0.55 + DVec3::new(0.0, 0.0, 0.3);
+            OldSide {
+                position: BezierCurve::new(vec![a, middle, b]).unwrap(),
+                cross_d1: Some(BezierCurve::new(vec![DVec3::Z, DVec3::Z]).unwrap()),
+                cross_d2: None,
+                continuity: Continuity::G1,
+            }
+        };
+        let sides: Vec<OldSide> = (0..5).map(side).collect();
+        // Far outside there is no smooth surface through the middle, but the file still opens.
+        for middle in [DVec3::new(0.0, 0.0, 0.9), DVec3::new(50.0, 0.0, 0.0)] {
+            let mut file = Vec::new();
+            3_u8.put(&mut file);
+            put_all(&sides, &mut file);
+            [0.5_f64, 0.4].put(&mut file);
+            middle.put(&mut file);
+            String::from("G1").put(&mut file);
+            7_u32.put(&mut file);
+            let mut r = Reader { left: &file };
+            let kind = BodyKind::take(&mut r).unwrap();
+            assert_eq!(u32::take(&mut r).unwrap(), 7);
+            let faces = kind.faces();
+            assert_eq!(faces.len(), 1);
+            let near = NearestOn::new(&faces[0].surface);
+            for s in &sides {
+                let p = s.position.evaluate(0.3).point;
+                assert!(near.distance(p) < 1e-3);
+            }
+            if middle.z > 0.5 {
+                assert!(near.distance(middle) < 1e-3);
+            }
+        }
     }
 }

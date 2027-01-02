@@ -255,12 +255,12 @@ impl FeatureRecipe {
             "rebuild_surface" => "Rebuild surface",
             "trim_surface" => "Trim surface",
             "align_symmetry" => "Symmetry",
-            "xnurbs_patch" => "xNURBS patch",
+            "xnurbs_patch" => "Energy patch",
             "surface_fillet" => "Fillet",
             "freeform_blend" => "Blend",
             "tube_offset" => "Tube offset",
             "corner_blend" => "Corner blend",
-            "fill_surface" => "Fill",
+            "fill_surface" => "Energy patch",
             _ => "Step",
         }
     }

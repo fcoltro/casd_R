@@ -4,6 +4,7 @@ use eframe::egui::{self, RichText, Vec2};
 use kernel_math::DVec3;
 
 use crate::app::state::StudioApp;
+use crate::ui::theme::font;
 use crate::ui::theme::{ACCENT, GOLD, GREEN, ORANGE, TEAL, VIOLET, hairline, kbd_badge};
 
 impl StudioApp {
@@ -39,7 +40,7 @@ impl StudioApp {
         if self.eng.shortcuts_open {
             let mut open = self.eng.shortcuts_open && !esc;
             let modal_w = (ctx.content_rect().width() - 48.0).clamp(440.0, 620.0);
-            egui::Window::new("Keyboard Shortcuts & Controls (F1)")
+            egui::Window::new("Keys and Mouse (F1)")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -48,8 +49,8 @@ impl StudioApp {
                 .show(ctx, |ui| {
                     ui.columns(2, |c| {
                         c[0].label(
-                            RichText::new("VIEWPORT & NAVIGATION")
-                                .size(9.8)
+                            RichText::new("Viewport & Navigation")
+                                .size(font::SMALL)
                                 .strong()
                                 .color(theme.readable_accent(ACCENT)),
                         );
@@ -59,7 +60,7 @@ impl StudioApp {
                             ("MMB Drag", "Orbit 3D Camera (or Alt+LMB)"),
                             ("RMB / Shift+MMB", "Pan 3D Camera"),
                             ("Scroll Wheel", "Smooth Zoom"),
-                            ("/ · Home · ⇧F", "Frame Scene / Selection (or MMB×2)"),
+                            ("/ · Home · Shift+F", "Frame Scene / Selection (or MMB×2)"),
                             ("V", "Box Select Lock (Ignore Gizmos)"),
                             ("M / N", "3D Caliper Measure / Toggle 3D Snaps"),
                             ("2×Click 3D", "Edit the Curves Inside an Object"),
@@ -74,13 +75,13 @@ impl StudioApp {
                         ] {
                             c[0].horizontal(|ui| {
                                 kbd_badge(ui, &theme, k, Some(GOLD));
-                                ui.label(RichText::new(v).size(10.3).color(theme.text));
+                                ui.label(RichText::new(v).size(font::SMALL).color(theme.text));
                             });
                         }
 
                         c[1].label(
-                            RichText::new("MODELING, ANALYSIS & PROJECT")
-                                .size(9.8)
+                            RichText::new("Modeling, Analysis & Project")
+                                .size(font::SMALL)
                                 .strong()
                                 .color(theme.readable_accent(TEAL)),
                         );
@@ -92,7 +93,7 @@ impl StudioApp {
                             ("Hold A  S  D", "Curve / Surface / Edit Tools Pie"),
                             ("Hold T  C", "What a Click Picks / Pivot Pie"),
                             ("B", "Fillet Between Two Surfaces"),
-                            ("L / ⇧P", "Loft / Sweep"),
+                            ("L / Shift+P", "Loft / Sweep"),
                             ("T / W", "Rep Colors / Wireframe Overlay"),
                             ("F2 / Dbl-Click", "Inline Rename Body"),
                             ("Alt+1 / Alt+2", "Curves & Surfaces / Inspect"),
@@ -102,7 +103,7 @@ impl StudioApp {
                         ] {
                             c[1].horizontal(|ui| {
                                 kbd_badge(ui, &theme, k, Some(ORANGE));
-                                ui.label(RichText::new(v).size(10.3).color(theme.text));
+                                ui.label(RichText::new(v).size(font::SMALL).color(theme.text));
                             });
                         }
                     });
@@ -114,7 +115,7 @@ impl StudioApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Tip: Press F or Ctrl+K anytime to search all CAD commands · Press Esc to close.")
-                                .size(10.0)
+                                .size(font::SMALL)
                                 .color(theme.muted),
                         );
                     });
@@ -133,13 +134,13 @@ impl StudioApp {
                 .show(ctx, |ui| {
                     ui.label(
                         RichText::new("Aether Studio · NURBS Curves & Surfaces")
-                            .size(14.5)
+                            .size(font::TITLE)
                             .strong()
                             .color(theme.accent),
                     );
                     ui.label(
                         RichText::new("Powered by aether-kernel (zero-dependency Rust CAD crates · #![forbid(unsafe_code)])")
-                            .size(10.6)
+                            .size(font::TEXT)
                             .color(theme.muted),
                     );
                     hairline(ui, &theme);
@@ -155,10 +156,10 @@ impl StudioApp {
                             ui.label(
                                 RichText::new(format!("{tag}:"))
                                     .strong()
-                                    .size(10.4)
+                                    .size(font::TEXT)
                                     .color(theme.readable_accent(col)),
                             );
-                            ui.label(RichText::new(desc).size(10.1).color(theme.text));
+                            ui.label(RichText::new(desc).size(font::SMALL).color(theme.text));
                         });
                     }
                 });

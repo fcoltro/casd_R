@@ -1,6 +1,9 @@
 //! Bézier curves of one span.
 
-use kernel_math::{DVec3, Interval, IntervalBox3, MAX_BEZIER_DEGREE, bernstein_all_derivs};
+use kernel_math::{
+    DVec3, Interval, IntervalBox3, MAX_BEZIER_DEGREE, bernstein_all_derivs, bernstein_values,
+    solve_dense,
+};
 
 use crate::curves::nurbs::NurbsCurve;
 use crate::traits::{CurveEval, GeomError, ParametricCurve};
@@ -28,6 +31,45 @@ impl BezierCurve {
             ));
         }
         Ok(Self { control_points })
+    }
+
+    /// The curve of the lowest degree from 3 up that follows another one as closely as `tolerance`,
+    /// or the closest one there is, and how far it is off.
+    pub fn following<C: ParametricCurve>(
+        curve: &C,
+        tolerance: f64,
+    ) -> Result<(Self, f64), GeomError> {
+        const CHECKS: u32 = 128;
+        let (t0, t1) = curve.domain();
+        let on = |t: f64| curve.evaluate(t0 + (t1 - t0) * t).point;
+        let mut best: Option<(Self, f64)> = None;
+        for degree in 3..=MAX_BEZIER_DEGREE {
+            // Through points that lie closer together at the ends, so that it does not swing.
+            let n = degree + 1;
+            let (mut a, mut b) = (Vec::with_capacity(n * n), Vec::with_capacity(3 * n));
+            for k in 0..n {
+                let t = 0.5 - 0.5 * (std::f64::consts::PI * k as f64 / degree as f64).cos();
+                a.extend_from_slice(&bernstein_values(degree, t)[..n]);
+                let p = on(t);
+                b.extend([p.x, p.y, p.z]);
+            }
+            if !solve_dense(n, &mut a, &mut b, 3, 1e-14) {
+                break;
+            }
+            let points = b.chunks(3).map(|p| DVec3::new(p[0], p[1], p[2])).collect();
+            let found = Self::new(points)?;
+            let off = (0..=CHECKS)
+                .map(|k| f64::from(k) / f64::from(CHECKS))
+                .map(|t| (found.evaluate(t).point - on(t)).length())
+                .fold(0.0, f64::max);
+            if best.as_ref().is_none_or(|b| off < b.1) {
+                best = Some((found, off));
+            }
+            if off <= tolerance {
+                break;
+            }
+        }
+        best.ok_or(GeomError::InvalidParameter("no curve follows this one"))
     }
 
     #[inline]

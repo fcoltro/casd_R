@@ -7,6 +7,7 @@ use eframe::egui::{
 
 use crate::app::state::StudioApp;
 use crate::ui::icons::simple::{CadIcon, paint_icon};
+use crate::ui::theme::font;
 use crate::ui::theme::{ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, VIOLET};
 use crate::view::camera::Camera;
 
@@ -63,12 +64,12 @@ pub fn show_viewport_status_pills(
                                 ui.painter().circle_filled(dot_r.center(), 3.0, pill.accent);
                                 ui.label(
                                     egui::RichText::new(&pill.label)
-                                        .size(10.4)
+                                        .size(font::TEXT)
                                         .strong()
                                         .color(theme.text),
                                 );
                                 let (x_rect, x_resp) =
-                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
+                                    ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
                                 let x_col = if x_resp.hovered() {
                                     theme.text
                                 } else {
@@ -167,7 +168,7 @@ pub fn show_viewport_scale_bar(
                 Pos2::new(xm, y_base - 11.0),
                 Align2::CENTER_CENTER,
                 lbl,
-                FontId::monospace(9.6),
+                FontId::monospace(font::SMALL),
                 ink,
             );
         });

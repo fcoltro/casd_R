@@ -7,6 +7,7 @@ use kernel_math::DVec3;
 
 use crate::app::state::StudioApp;
 use crate::selection::gizmo_pick::GizmoKind;
+use crate::ui::theme::font;
 use crate::ui::theme::{ACCENT, GREEN, RED, StudioTheme};
 use crate::view::camera::project_to_screen;
 use crate::view::matrix::Mat4;
@@ -330,14 +331,14 @@ pub fn paint_modern_3d_gizmo(
                         lbl_pos + Vec2::new(0.8, 0.8),
                         Align2::CENTER_CENTER,
                         h.axis_name,
-                        FontId::monospace(10.2),
+                        FontId::monospace(font::SMALL),
                         halo,
                     );
                     painter.text(
                         lbl_pos,
                         Align2::CENTER_CENTER,
                         h.axis_name,
-                        FontId::monospace(10.2),
+                        FontId::monospace(font::SMALL),
                         fg,
                     );
                 }
@@ -456,14 +457,14 @@ pub fn paint_modern_3d_gizmo(
                     lbl_pos + Vec2::new(0.8, 0.8),
                     Align2::CENTER_CENTER,
                     h.axis_name,
-                    FontId::monospace(9.8),
+                    FontId::monospace(font::SMALL),
                     halo,
                 );
                 painter.text(
                     lbl_pos,
                     Align2::CENTER_CENTER,
                     h.axis_name,
-                    FontId::monospace(9.8),
+                    FontId::monospace(font::SMALL),
                     fg,
                 );
             }
@@ -542,7 +543,7 @@ pub fn paint_live_viewport_hud(
             Pos2::new(mrect.left() + 6.0, mrect.top() - 9.0),
             Align2::LEFT_CENTER,
             lbl,
-            FontId::monospace(9.4),
+            FontId::monospace(font::SMALL),
             col,
         );
     }

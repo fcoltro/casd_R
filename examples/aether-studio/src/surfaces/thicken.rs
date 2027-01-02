@@ -1,8 +1,8 @@
 //! Gives surfaces a thickness: the two offset sides, and walls along the edges that are free.
 
 use kernel_geom::{
-    GeomError, NurbsSurface, ParametricSurface, TrimmedNurbsSurface, interpolate_surface_grid,
-    offset_surface_nurbs,
+    EdgeSide, GeomError, NurbsSurface, ParametricSurface, TrimmedNurbsSurface,
+    interpolate_surface_grid, offset_surface_nurbs,
 };
 use kernel_math::{DVec2, DVec3};
 
@@ -22,13 +22,16 @@ fn along(uv: &[DVec2], share: f64) -> DVec2 {
     uv[uv.len() - 1]
 }
 
+/// The side between two offset surfaces, that looks away from the face.
 fn wall(edge: &FaceEdge, sides: [&NurbsSurface; 2]) -> Result<NurbsSurface, GeomError> {
     const N: usize = 24;
     let at: Vec<f64> = (0..=N).map(|k| k as f64 / N as f64).collect();
+    // All edges go round the face to the left, but for two sides of an untrimmed one.
+    let back = matches!(edge.side, Some(EdgeSide::U0 | EdgeSide::V1));
     let points: Vec<DVec3> = at
         .iter()
         .flat_map(|t| {
-            let p = along(&edge.uv, *t);
+            let p = along(&edge.uv, if back { 1.0 - t } else { *t });
             sides.map(|s| s.evaluate(p.x, p.y).point)
         })
         .collect();
@@ -61,7 +64,7 @@ pub fn thicken(
             if free {
                 out.push(TrimmedNurbsSurface::untrimmed(wall(
                     edge,
-                    [&over.surface, &under.surface],
+                    [&under.surface, &over.surface],
                 )?));
             }
         }

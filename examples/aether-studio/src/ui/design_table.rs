@@ -4,9 +4,9 @@ use eframe::egui::{self, Pos2, RichText, Vec2};
 
 use crate::app::state::StudioApp;
 use crate::parameters::sheet::FormulaRow;
+use crate::ui::theme::font;
 use crate::ui::theme::{
-    ACCENT, GREEN, ORANGE, RED, StudioTheme, TEAL, accent_button, hairline, soft_button,
-    toggle_button,
+    GREEN, ORANGE, RED, StudioTheme, TEAL, hairline, main_button, soft_button, toggle_button,
 };
 
 impl StudioApp {
@@ -60,7 +60,7 @@ impl StudioApp {
             .collect();
         let active_id = self.eng.configs.active_id;
 
-        egui::Window::new("Design Configurations — Part Family Table")
+        egui::Window::new("Configurations")
             .open(&mut open)
             .default_width(820.0)
             .default_height(420.0)
@@ -73,16 +73,16 @@ impl StudioApp {
                             .desired_width(130.0)
                             .hint_text("New variant name..."),
                     );
-                    if accent_button(ui, "+ Add Variant", theme.accent, theme.accent_ink).clicked() {
+                    if main_button(ui, "+ Add Variant").clicked() {
                         add_new_cfg = true;
                     }
-                    if soft_button(ui, "3-Size Family", TEAL)
+                    if soft_button(ui, "3-Size Family")
                         .on_hover_text("Auto-generate Compact (0.75×), Default (1.0×), and Heavy-Duty (1.35×) variants")
                         .clicked()
                     {
                         do_gen_family = true;
                     }
-                    if soft_button(ui, "↻ Evaluate All", GREEN)
+                    if soft_button(ui, "↻ Evaluate All")
                         .on_hover_text("Rebuild every configuration and work out Mass/Volume telemetry")
                         .clicked()
                     {
@@ -95,13 +95,13 @@ impl StudioApp {
                     if ui.button("Import CSV").clicked() {
                         do_import_csv = true;
                     }
-                    if soft_button(ui, "Batch STEP", ACCENT)
+                    if soft_button(ui, "Batch STEP")
                         .on_hover_text("Export every configuration as a separate STEP AP242 file")
                         .clicked()
                     {
                         do_batch_step = true;
                     }
-                    if soft_button(ui, "Batch STL", ORANGE)
+                    if soft_button(ui, "Batch STL")
                         .on_hover_text("Export every configuration as a separate Binary STL file")
                         .clicked()
                     {
@@ -111,7 +111,7 @@ impl StudioApp {
 
                 // Material density selector for part-family mass calculation
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Material Density:").size(10.0).color(theme.muted));
+                    ui.label(RichText::new("Material Density:").size(font::SMALL).color(theme.muted));
                     for (lbl, d) in [
                         ("Al 6061 (2.70)", 2.70_f64),
                         ("Steel 1018 (7.85)", 7.85),
@@ -119,7 +119,7 @@ impl StudioApp {
                         ("ABS (1.05)", 1.05),
                     ] {
                         let sel = (self.eng.configs.density_g_cm3 - d).abs() < 0.05;
-                        if toggle_button(ui, theme, lbl, sel, theme.accent).clicked() {
+                        if toggle_button(ui, theme, lbl, sel).clicked() {
                             self.eng.configs.density_g_cm3 = d;
                         }
                     }
@@ -135,15 +135,15 @@ impl StudioApp {
                         .spacing(Vec2::new(8.0, 5.0))
                         .show(ui, |ui| {
                             // Header Row
-                            ui.label(RichText::new("Active").strong().size(9.8).color(theme.muted));
-                            ui.label(RichText::new("Configuration").strong().size(9.8).color(theme.muted));
-                            ui.label(RichText::new("Part Number").strong().size(9.8).color(theme.muted));
+                            ui.label(RichText::new("Active").strong().size(font::SMALL).color(theme.muted));
+                            ui.label(RichText::new("Configuration").strong().size(font::SMALL).color(theme.muted));
+                            ui.label(RichText::new("Part Number").strong().size(font::SMALL).color(theme.muted));
                             for vn in &var_names {
                                 ui.label(
                                     RichText::new(format!("${vn}"))
                                         .monospace()
                                         .strong()
-                                        .size(9.6)
+                                        .size(font::SMALL)
                                         .color(theme.readable_accent(TEAL)),
                                 );
                             }
@@ -153,14 +153,14 @@ impl StudioApp {
                                     RichText::new(format!("@F{fid}"))
                                         .monospace()
                                         .strong()
-                                        .size(9.4)
+                                        .size(font::SMALL)
                                         .color(theme.readable_accent(ORANGE)),
                                 )
                                 .on_hover_text(format!("Suppress/Unsuppress Feature #{fid}: {fname}"));
                                 let _ = short;
                             }
-                            ui.label(RichText::new("Mass / Status").strong().size(9.8).color(theme.muted));
-                            ui.label(RichText::new("Actions").strong().size(9.8).color(theme.muted));
+                            ui.label(RichText::new("Mass / Status").strong().size(font::SMALL).color(theme.muted));
+                            ui.label(RichText::new("Actions").strong().size(font::SMALL).color(theme.muted));
                             ui.end_row();
 
                             for cfg in &mut self.eng.configs.configs {
@@ -169,7 +169,7 @@ impl StudioApp {
                                     .selectable_label(
                                         is_act,
                                         RichText::new(if is_act { "●" } else { "○" })
-                                            .size(11.5)
+                                            .size(font::TEXT)
                                             .color(if is_act { theme.accent } else { theme.muted }),
                                     )
                                     .on_hover_text("Activate & Rebuild this Configuration")
@@ -249,18 +249,18 @@ impl StudioApp {
                                 } else {
                                     theme.muted
                                 };
-                                ui.label(RichText::new(status_txt).monospace().size(9.6).color(st_col));
+                                ui.label(RichText::new(status_txt).monospace().size(font::SMALL).color(st_col));
 
                                 ui.horizontal(|ui| {
-                                    if ui.small_button("Apply").on_hover_text("Activate & Rebuild").clicked() {
+                                    if ui.button("Apply").on_hover_text("Activate & Rebuild").clicked() {
                                         activate_id = Some(cfg.id);
                                     }
-                                    if ui.small_button("Dup").on_hover_text("Duplicate Variant").clicked() {
+                                    if ui.button("Dup").on_hover_text("Duplicate Variant").clicked() {
                                         duplicate_id = Some(cfg.id);
                                     }
                                     if cfg_len > 1
                                         && ui
-                                            .small_button(RichText::new("×").color(theme.readable_accent(RED)))
+                                            .button(RichText::new("×").color(theme.readable_accent(RED)))
                                             .on_hover_text("Delete Variant")
                                             .clicked()
                                     {
@@ -277,7 +277,7 @@ impl StudioApp {
                     ui.label(
                         RichText::new(&self.eng.configs.last_status)
                             .monospace()
-                            .size(9.6)
+                            .size(font::SMALL)
                             .color(theme.muted),
                     );
                 });
@@ -365,15 +365,15 @@ impl StudioApp {
             .filter(|f| f.has_fx_bindings())
             .count();
 
-        egui::Window::new("fx Symbolic Formula & Parameter Sheet")
+        egui::Window::new("Parameters (fx)")
             .open(&mut open)
             .resizable(true)
             .default_width(430.0)
-            .default_pos(Pos2::new(290.0, crate::ui::ribbon::tabs::TOP_CHROME_H + 14.0))
+            .default_pos(Pos2::new(330.0, crate::ui::ribbon::tabs::TOP_CHROME_H + 14.0))
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("Live equation solver (+, -, *, /, ^, sin/cos/tan/sqrt/min/max/rad/deg/pi) — click `fx` beside a number to use it")
-                        .size(9.8)
+                    RichText::new("Names for numbers, which can use each other: + - * / ^ sin cos tan sqrt min max rad deg pi. Click fx beside a number to use one.")
+                        .size(font::SMALL)
                         .color(theme.muted),
                 );
                 hairline(ui, theme);
@@ -394,8 +394,8 @@ impl StudioApp {
                                 .get(row.name.trim())
                                 .map(|v| format!("{v:.3}"))
                                 .unwrap_or_else(|| "ERR".into());
-                            ui.label(RichText::new(format!("→ {val_txt}")).monospace().size(10.2).color(theme.readable_accent(TEAL)));
-                            if ui.small_button("×").clicked() {
+                            ui.label(RichText::new(format!("→ {val_txt}")).monospace().size(font::SMALL).color(theme.readable_accent(TEAL)));
+                            if ui.button("×").clicked() {
                                 del_idx = Some(i);
                             }
                         });
@@ -411,7 +411,7 @@ impl StudioApp {
                     ui.add(egui::TextEdit::singleline(&mut self.eng.formulas.new_name).desired_width(92.0).hint_text("param_name"));
                     ui.label("=");
                     ui.add(egui::TextEdit::singleline(&mut self.eng.formulas.new_expr).desired_width(172.0).hint_text("e.g. base_w * 0.5"));
-                    if soft_button(ui, "+ Add", TEAL).clicked()
+                    if soft_button(ui, "+ Add").clicked()
                         && !self.eng.formulas.new_name.trim().is_empty()
                         && !self.eng.formulas.new_expr.trim().is_empty()
                     {
@@ -431,16 +431,14 @@ impl StudioApp {
                 }
 
                 if let Some(err) = &self.eng.formulas.error {
-                    ui.label(RichText::new(format!("⚠ {err}")).size(10.2).color(theme.readable_accent(RED)));
+                    ui.label(RichText::new(format!("⚠ {err}")).size(font::SMALL).color(theme.readable_accent(RED)));
                 } else {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("✓ All equations solved cleanly").size(10.0).color(theme.readable_accent(GREEN)));
+                        ui.label(RichText::new("✓ All equations solved cleanly").size(font::SMALL).color(theme.readable_accent(GREEN)));
                         if linked_feat_count > 0
                             && soft_button(
                                 ui,
-                                &format!("↻ Rebuild ({linked_feat_count} fx)"),
-                                TEAL,
-                            )
+                                &format!("↻ Rebuild ({linked_feat_count} fx)"))
                             .clicked()
                         {
                             rebuild_linked = true;

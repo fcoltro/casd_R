@@ -8,6 +8,7 @@ use crate::tools::reopen::{can_reopen, step_title};
 use crate::ui::icons::studio::StudioIcon;
 use crate::ui::ribbon::bar::CURVE_TOOLS;
 use crate::ui::ribbon::tabs::{HISTORY_BAR_H, TOP_CHROME_H, dropdown_cmd_row};
+use crate::ui::theme::font;
 use crate::ui::theme::{GOLD, ORANGE, TEAL, hairline};
 use crate::ui::timeline::icon_for_history_op;
 
@@ -52,7 +53,7 @@ impl StudioApp {
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                theme.modal_frame(6).show(ui, |ui| {
+                theme.panel_frame(6).show(ui, |ui| {
                     ui.set_width(menu_w);
                     if self
                         .picked_edges
@@ -60,8 +61,8 @@ impl StudioApp {
                         .is_some_and(|p| !p.edge_indices.is_empty())
                     {
                         ui.label(
-                            RichText::new("EDGE ACTIONS")
-                                .size(9.2)
+                            RichText::new("Edge Actions")
+                                .size(font::SMALL)
                                 .strong()
                                 .color(theme.readable_accent(GOLD)),
                         );
@@ -70,20 +71,25 @@ impl StudioApp {
                             ui,
                             &theme,
                             StudioIcon::Spline,
-                            "Extract Edge -> 3D Curve",
+                            "Make a Curve from the Edge",
                             "",
                         ) {
                             act = Some("extract_edge_curve");
                         }
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Box, "Select Parent Body", "^4")
-                        {
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::Box,
+                            "Select Parent Body",
+                            "Ctrl+4",
+                        ) {
                             act = Some("conv_body");
                         }
                     } else if self.picked_face.is_some() {
                         ui.label(
-                            RichText::new("FACE ACTIONS")
-                                .size(9.2)
+                            RichText::new("Face Actions")
+                                .size(font::SMALL)
                                 .strong()
                                 .color(theme.readable_accent(ORANGE)),
                         );
@@ -103,14 +109,14 @@ impl StudioApp {
                             &theme,
                             StudioIcon::Fillet,
                             "Select Boundary Edges",
-                            "^2",
+                            "Ctrl+2",
                         ) {
                             act = Some("conv_edge");
                         }
                     } else if self.selected_ids.len() == 2 {
                         ui.label(
-                            RichText::new("PAIR ACTIONS")
-                                .size(9.2)
+                            RichText::new("Pair Actions")
+                                .size(font::SMALL)
                                 .strong()
                                 .color(theme.readable_accent(ORANGE)),
                         );
@@ -134,13 +140,13 @@ impl StudioApp {
                     } else if !self.selected_ids.is_empty() {
                         let first_id = self.selected_ids[0];
                         ui.label(
-                            RichText::new("BODY ACTIONS")
-                                .size(9.2)
+                            RichText::new("Object")
+                                .size(font::SMALL)
                                 .strong()
                                 .color(theme.readable_accent(theme.accent)),
                         );
                         hairline(ui, &theme);
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::Move, "Move / Translate", "G") {
+                        if dropdown_cmd_row(ui, &theme, StudioIcon::Move, "Move", "G") {
                             act = Some("move");
                         }
                         if dropdown_cmd_row(ui, &theme, StudioIcon::Rotate, "Rotate", "R") {
@@ -169,8 +175,8 @@ impl StudioApp {
                         let steps: Vec<_> = steps.filter(|(_, f)| can_reopen(f)).take(4).collect();
                         if !steps.is_empty() {
                             ui.label(
-                                RichText::new("NODES")
-                                    .size(9.2)
+                                RichText::new("Nodes")
+                                    .size(font::SMALL)
                                     .strong()
                                     .color(theme.readable_accent(TEAL)),
                             );
@@ -214,7 +220,7 @@ impl StudioApp {
                             } else {
                                 "Duplicate"
                             },
-                            "⇧D",
+                            "Shift+D",
                         ) {
                             act = Some("duplicate");
                         }
@@ -246,8 +252,8 @@ impl StudioApp {
                         }
                     } else {
                         ui.label(
-                            RichText::new("VIEWPORT ACTIONS")
-                                .size(9.2)
+                            RichText::new("Viewport Actions")
+                                .size(font::SMALL)
                                 .strong()
                                 .color(theme.readable_accent(theme.accent)),
                         );

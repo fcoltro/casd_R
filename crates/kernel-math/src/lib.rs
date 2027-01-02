@@ -21,7 +21,7 @@ pub use exact::interval_box::IntervalBox3;
 pub use exact::predicates::{incircle_2d, incircle_2d_sign, orient_2d, orient_2d_sign};
 pub use linear::dense::{solve_dense, solve_spd_multi_rhs};
 pub use linear::sparse::{CsrMatrix, PcgResult, SparseTripletBuilder};
-pub use splines::bernstein::{MAX_BEZIER_DEGREE, bernstein_all_derivs};
+pub use splines::bernstein::{MAX_BEZIER_DEGREE, bernstein_all_derivs, bernstein_values};
 pub use splines::bspline::{bspline_basis_derivs, bspline_basis_derivs_stack, find_knot_span};
 pub use splines::rational::{rational_curve_derivs, rational_surface_derivs};
 pub use vectors::frame::LocalFrame;
