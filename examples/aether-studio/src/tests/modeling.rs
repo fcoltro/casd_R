@@ -9,7 +9,8 @@ use crate::selection::gizmo::GizmoDrag;
 use crate::selection::gizmo_pick::{GizmoKind, GizmoMode, pick_gizmo};
 use crate::selection::marquee::select_bodies_in_marquee;
 use crate::selection::modal::{ModalAxis, ModalKind};
-use crate::selection::state::SelectMode;
+use crate::selection::points::More;
+use crate::selection::state::{PickedCv, SelectMode};
 use crate::ui::theme::{ThemeMode, apply_theme, install_studio_fonts};
 use crate::view::camera::project_to_screen;
 use crate::view::paint::paint_live_viewport_hud;
@@ -697,4 +698,96 @@ fn a_box_selects_edges_faces_and_points() {
             b.z - a.z
         );
     }
+}
+
+/// Points go out of the surface, take their neighbours along and the step opens again.
+#[test]
+fn points_move_along_the_surface_and_the_step_opens_again() {
+    let mut app = StudioApp::new_headless();
+    app.exec_cmd(r#"{"op":"preset","preset":"surface_tools"}"#, true);
+    let id = (app.doc.bodies.iter())
+        .find(|b| b.name == "Panel A")
+        .unwrap()
+        .id;
+    app.set_select_mode(SelectMode::Cv);
+    let before = app.doc.body(id).unwrap().cache.cv_points.clone();
+    app.picked_cv = Some(PickedCv::single(id, 9, before[9]));
+    app.selected_ids = vec![id];
+    app.start_modal_move();
+    app.set_command_value("axis", 1.0);
+    app.set_command_value("soft", 2.0);
+    app.set_command_value("hold", 2.0);
+    app.set_command_value("distance", 0.4);
+    app.confirm_modal();
+    assert!(!app.toast_err, "{}", app.toast);
+    let after = app.doc.body(id).unwrap().cache.cv_points.clone();
+    let far = |k: usize| (after[k] - before[k]).length();
+    assert!((far(9) - 0.4).abs() < 1e-4, "{}", far(9));
+    let moved = (0..after.len()).filter(|k| far(*k) > 1e-6).count();
+    assert!(moved < after.len() && far(0) < 1e-9);
+
+    // The step has its dialog back, with the same values.
+    let step = app.doc.features.last().unwrap().id;
+    app.reopen_feature(step);
+    let spec = app.live_spec().unwrap();
+    assert_eq!(spec.tool, "move_cv");
+    for (key, value) in [
+        ("axis", 1.0),
+        ("soft", 2.0),
+        ("hold", 2.0),
+        ("distance", 0.4),
+    ] {
+        assert_eq!(spec.get(key).unwrap().value, value, "{key}");
+    }
+    app.set_command_value("distance", -0.2);
+    app.confirm_live_command();
+    assert!(!app.toast_err, "{}", app.toast);
+    let again = app.doc.body(id).unwrap().cache.cv_points[9];
+    assert!(((again - before[9]).length() - 0.2).abs() < 1e-4);
+
+    // The arrow keys go on from there; another way is another step.
+    app.picked_cv = Some(PickedCv::single(id, 9, again));
+    app.start_modal_move();
+    let steps = app.doc.features.len();
+    for key in [
+        egui::Key::ArrowUp,
+        egui::Key::ArrowUp,
+        egui::Key::ArrowRight,
+    ] {
+        app.step_points(key, false);
+    }
+    assert_eq!(app.doc.features.len(), steps + 1);
+    let Some(ModalKind::MoveCv { value, .. }) = app.modal.as_ref().map(|m| &m.kind) else {
+        panic!("the tool goes on");
+    };
+    assert!((value - app.snap.linear_step).abs() < 1e-9);
+    app.cancel_modal(true);
+
+    app.pick_more_points(More::AlongV);
+    let row = app.picked_cv.as_ref().unwrap().len();
+    app.pick_more_points(More::All);
+    assert!(row > 1 && app.picked_cv.as_ref().unwrap().len() == before.len());
+}
+
+/// With an object selected only its points are there, and a click changes to another object.
+#[test]
+fn only_the_selected_object_shows_its_points() {
+    let mut app = StudioApp::new_headless();
+    app.exec_cmd(r#"{"op":"preset","preset":"surface_tools"}"#, true);
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 920.0));
+    app.last_vp = app.cam.view_proj(rect.width() / rect.height());
+    app.set_select_mode(SelectMode::Cv);
+    let of = |app: &StudioApp, name: &str| {
+        let b = app.doc.bodies.iter().find(|b| b.name == name).unwrap();
+        let p = b.cache.cv_points[14];
+        (b.id, project_to_screen(p, &app.last_vp, rect).unwrap().0)
+    };
+    let (a, at_a) = of(&app, "Panel A");
+    let (b, at_b) = of(&app, "Panel B");
+    assert_eq!(app.point_at(rect, at_a).unwrap().0, a);
+    assert_eq!(app.point_at(rect, at_b).unwrap().0, b);
+    app.selected_ids = vec![a];
+    assert!(app.point_at(rect, at_a).is_some() && app.point_at(rect, at_b).is_none());
+    app.handle_viewport_click(rect, Pos2::new(3.0, 3.0), false);
+    assert!(app.selected_ids.is_empty() && app.point_at(rect, at_b).is_some());
 }

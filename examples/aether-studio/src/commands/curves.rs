@@ -16,6 +16,8 @@ use crate::document::json::{
 use crate::document::state::StudioDoc;
 use crate::objects::display::{build_display_cache, edge_curve};
 use crate::objects::kind::BodyKind;
+use crate::selection::modal::ModalAxis;
+use crate::selection::points::{PointField, Push};
 
 impl StudioDoc {
     /// The selected curves of a command, in its order.
@@ -481,36 +483,44 @@ impl StudioDoc {
             cv_indices.sort_unstable();
             cv_indices.dedup();
         }
-        let delta = DVec3::new(
-            json_f64(json, "dx", 0.0),
-            json_f64(json, "dy", 0.0),
-            json_f64(json, "dz", 0.0),
-        );
+        let push = Push::read(json);
         let idx = self.find_idx(id)?;
-        self.push_undo();
-        let mut moved = 0usize;
-        for &ci in &cv_indices {
-            match self.bodies[idx].kind.move_cv(ci, delta) {
-                Ok(()) => moved += 1,
-                Err(e) if moved == 0 => {
-                    self.undo_stack.pop();
-                    self.undo_ops.pop();
-                    return Err(e);
-                }
-                Err(_) => {}
+        let kind = &self.bodies[idx].kind;
+        if matches!(kind, BodyKind::PolygonMesh { .. }) {
+            return Err("A mesh has no control points".into());
+        }
+        let field = PointField::of(kind);
+        if let Some(none) = cv_indices.iter().find(|i| **i >= field.len()) {
+            return Err(format!("There is no control point {none}"));
+        }
+        if push.axis == ModalAxis::AlongV && !field.is_surface() {
+            return Err("A curve has no second direction".into());
+        }
+        let mut moves = field.moves(&cv_indices, &push);
+        let closed = matches!(kind, BodyKind::Curve3D { closed: true, .. });
+        if closed {
+            // Both ends of a closed curve go with one of them.
+            let last = field.len() - 1;
+            if moves.iter().any(|m| m.0 == 0) {
+                moves.retain(|m| m.0 != last || last == 0);
             }
         }
+        self.push_undo();
+        for (i, by) in &moves {
+            self.bodies[idx].kind.move_cv(*i, *by)?;
+        }
         self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
-        Ok(if moved == 1 {
-            format!(
-                "Moved CV #{} on #{id} by ({:.2}, {:.2}, {:.2})",
-                cv_indices[0], delta.x, delta.y, delta.z
-            )
+        let far = moves.iter().map(|m| m.1.length()).fold(0.0, f64::max);
+        let what = if cv_indices.len() == 1 {
+            format!("Moved point {}", cv_indices[0])
         } else {
-            format!(
-                "Moved {moved} CVs on #{id} by ({:.2}, {:.2}, {:.2})",
-                delta.x, delta.y, delta.z
-            )
+            format!("Moved {} points", cv_indices.len())
+        };
+        let with = moves.len().saturating_sub(cv_indices.len());
+        Ok(if with > 0 && push.soft > 0 {
+            format!("{what} by {far:.3}, {with} around go along")
+        } else {
+            format!("{what} by {far:.3}")
         })
     }
 }

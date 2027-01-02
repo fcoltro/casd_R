@@ -9,9 +9,10 @@ use kernel_math::DVec3;
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
 use crate::app::workbench::LengthUnit;
+use crate::selection::modal::ModalKind;
 use crate::tools::param::{Kind, Param, Preset, Spec};
 use crate::tools::preview::Status;
-use crate::ui::controls::{dialog_button, segmented, segments_fit, switch};
+use crate::ui::controls::{dialog_button, segmented, segments_fit, switch, two_rows};
 use crate::ui::icons::simple::{CadIcon, icon_button, paint_icon};
 use crate::ui::ribbon::tabs::TOP_CHROME_H;
 use crate::ui::theme::{
@@ -89,6 +90,19 @@ fn option_control(
             if let Some(i) = segmented(ui, theme, names, *value as usize, size.x) {
                 *value = i as f64;
             }
+        }
+        Kind::Choice(names) if two_rows(ui, names, size.x).is_some() => {
+            let at = two_rows(ui, names, size.x).unwrap_or(names.len());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                let now = *value as usize;
+                for (part, from) in [(&names[..at], 0), (&names[at..], at)] {
+                    let taken = now.checked_sub(from).unwrap_or(usize::MAX);
+                    if let Some(i) = segmented(ui, theme, part, taken, size.x) {
+                        *value = (from + i) as f64;
+                    }
+                }
+            });
         }
         Kind::Choice(names) => {
             egui::ComboBox::from_id_salt((spec.tool, p.id))
@@ -212,7 +226,12 @@ impl StudioApp {
                 p
             }
             None => {
-                let rows = spec.params.len() as f32;
+                // Long choices take two rows.
+                let long = |p: &&Param| match p.kind {
+                    Kind::Choice(names) => names.iter().map(|n| n.len() + 1).sum::<usize>() > 20,
+                    _ => false,
+                };
+                let rows = (spec.params.len() + spec.params.iter().filter(long).count()) as f32;
                 let size = Vec2::new(WIDTH + 24.0, 262.0 + 36.0 * rows);
                 let p = self.dialog_place(size, screen);
                 self.live.pos = Some((p, false));
@@ -469,27 +488,36 @@ impl StudioApp {
         self.dialog_presets(ui, theme, spec);
         let hidden = |p: &&Param| self.prefs.commands.is_hidden(spec.tool, p.id);
         let (more, shown): (Vec<&Param>, Vec<&Param>) = spec.params.iter().partition(hidden);
-        for p in shown {
-            self.option_row(ui, theme, spec, p);
-        }
-        if !more.is_empty() {
-            let text = if self.live.more {
-                "Fewer options ▴".into()
-            } else {
-                format!("{} more options ▾", more.len())
-            };
-            if ui
-                .add(egui::Button::new(RichText::new(text).size(font::SMALL)).frame(false))
-                .clicked()
-            {
-                self.live.more ^= true;
-            }
-            if self.live.more {
-                for p in more {
+        // In a low window the options scroll, and the buttons stay in sight.
+        const BELOW: f32 = 150.0;
+        let used = ui.cursor().top() - self.live.pos.map_or(0.0, |p| p.0.y);
+        let room = ui.ctx().content_rect().height() - TOP_CHROME_H - BELOW - used;
+        egui::ScrollArea::vertical()
+            .max_height(room.max(3.0 * CONTROL_H))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for p in shown {
                     self.option_row(ui, theme, spec, p);
                 }
-            }
-        }
+                if !more.is_empty() {
+                    let text = if self.live.more {
+                        "Fewer options ▴".into()
+                    } else {
+                        format!("{} more options ▾", more.len())
+                    };
+                    if ui
+                        .add(egui::Button::new(RichText::new(text).size(font::SMALL)).frame(false))
+                        .clicked()
+                    {
+                        self.live.more ^= true;
+                    }
+                    if self.live.more {
+                        for p in more {
+                            self.option_row(ui, theme, spec, p);
+                        }
+                    }
+                }
+            });
         self.dialog_look(ui, theme);
         hairline(ui, theme);
         let (mut ok, mut cancel) = (false, false);
@@ -517,10 +545,14 @@ impl StudioApp {
 
     /// How the result is shown, so that its quality can be seen while the options change.
     fn dialog_look(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
-        let Some(tool) = self.create_tool.filter(|t| t.shapes_surface()) else {
-            return;
+        let curve = match self.modal.as_ref().map(|m| &m.kind) {
+            Some(ModalKind::MoveCv { field, .. }) => !field.is_surface(),
+            Some(_) => return,
+            None => match self.create_tool.filter(|t| t.shapes_surface()) {
+                Some(tool) => tool == CreateTool::Smooth && !self.selected_curve_ids().is_empty(),
+                None => return,
+            },
         };
-        let curve = tool == CreateTool::Smooth && !self.selected_curve_ids().is_empty();
         hairline(ui, theme);
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(LABEL_W, CONTROL_H), Sense::hover());

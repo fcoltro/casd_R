@@ -256,9 +256,7 @@ impl StudioApp {
             self.picked_edges = None;
         }
         let msg = match mode {
-            SelectMode::Cv => {
-                "CV Mode (1): Click a control point of a curve or surface → press G to drag it"
-            }
+            SelectMode::Cv => "Points: drag one, or click several with Shift and press G",
             SelectMode::Edge => {
                 "Edge Mode (2): Click an edge → extract it as a curve, or use it for a blend"
             }

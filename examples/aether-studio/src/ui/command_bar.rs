@@ -300,8 +300,13 @@ impl StudioApp {
                                 format!("{} points", cv.len())
                             };
                             badge(ui, &cv_badge, VIOLET);
-                            if ctx_btn(ui, StudioIcon::Move, "Drag CV", "G", "Live 3D Control Vertex Drag (G)") { act = Some("move"); }
-                            if ctx_btn(ui, StudioIcon::Box, "Parent Body", "4", "Switch to Body selection mode (4)") { act = Some("mode_body"); }
+                            if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Move the points: free, out of the surface or along it (G)") { act = Some("move"); }
+                            if self.point_rows_differ() {
+                                if ctx_btn(ui, StudioIcon::IsoGrid, "Row U", "", "Pick the whole row along U") { act = Some("points_row_u"); }
+                                if ctx_btn(ui, StudioIcon::IsoGrid, "Row V", "", "Pick the whole row along V") { act = Some("points_row_v"); }
+                            }
+                            if ctx_btn(ui, StudioIcon::IsoGrid, "Around", "", "Pick the points next to them as well") { act = Some("points_around"); }
+                            if ctx_btn(ui, StudioIcon::Box, "Object", "4", "Back to whole objects (4)") { act = Some("mode_body"); }
                         } else if !sel_curves.is_empty() && sel_curves.len() == self.selected_ids.len() {
                             if sel_curves.len() >= 2 {
                                 badge(ui, &format!("{} curves", sel_curves.len()), TEAL);
@@ -316,7 +321,7 @@ impl StudioApp {
                                 if ctx_btn(ui, StudioIcon::Sweep, "Pipe", "P", "Sweep circular Pipe tube along Curve (P)") { act = Some("pipe"); }
                                 if ctx_btn(ui, StudioIcon::CurveOffset, "Offset", "O", "Offset 3D Curve (O)") { act = Some("offset_curve"); }
                                 if ctx_btn(ui, StudioIcon::Revolve, "Revolve", "", "Revolve Curve around Z axis") { act = Some("revolve_curve"); }
-                                if ctx_btn(ui, StudioIcon::CurvatureComb, "Edit CVs", "1", "Edit NURBS Control Vertices (1)") { act = Some("mode_cv"); }
+                                if ctx_btn(ui, StudioIcon::CurvatureComb, "Points", "1", "Change its control points (1)") { act = Some("mode_cv"); }
                             if self.changes_inside(&self.selected_ids)
                                 && ctx_btn(ui, StudioIcon::Box, "Take Out", "Shift+D", "Put a copy of this curve into the scene (Shift+D)")
                             {

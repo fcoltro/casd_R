@@ -1,13 +1,17 @@
 //! Editing one object on its own: a double-click opens it, fades everything else and shows the
 //! curves it is made from.
 
+use std::sync::Arc;
+
 use eframe::egui::{Pos2, Rect};
 use kernel_math::DVec3;
 
 use crate::app::state::StudioApp;
 use crate::document::state::SceneBody;
+use crate::objects::kind::BodyKind;
 use crate::selection::pick::{pick_curve_body, pick_cv_where, pick_surface};
-use crate::selection::state::PickedCv;
+use crate::selection::points::{More, PointField};
+use crate::selection::state::{PickedCv, SelectMode};
 
 impl StudioApp {
     /// Opens an object, or reports that it is open already.
@@ -139,15 +143,61 @@ impl StudioApp {
     /// The control point of a curve inside of the edited object under the cursor.
     pub(crate) fn inner_cv_at(&self, rect: Rect, pos: Pos2) -> Option<(u64, usize, DVec3)> {
         self.doc.editing?;
-        pick_cv_where(&self.doc, &self.last_vp, rect, pos, |b| b.inside.is_some())
+        pick_cv_where(&self.doc, &self.cam, &self.last_vp, rect, pos, |b| {
+            b.inside.is_some()
+        })
     }
 
-    /// Starts to drag a control point of a curve inside of the edited object.
+    /// The control points of an object, for moving them.
+    pub(crate) fn point_field(&self, body: u64) -> Arc<PointField> {
+        Arc::new(
+            (self.doc.body(body)).map_or_else(PointField::default, |b| PointField::of(&b.kind)),
+        )
+    }
+
+    /// Whether the picked points lie in rows of two directions.
+    pub(crate) fn point_rows_differ(&self) -> bool {
+        (self.picked_cv.as_ref())
+            .and_then(|cv| self.doc.body(cv.body_id))
+            .is_some_and(|b| !matches!(b.kind, BodyKind::Curve3D { .. }))
+    }
+
+    /// The control point under the cursor. With something selected, only its points are there.
+    pub(crate) fn point_at(&self, rect: Rect, pos: Pos2) -> Option<(u64, usize, DVec3)> {
+        let locked = self.doc.followers();
+        pick_cv_where(&self.doc, &self.cam, &self.last_vp, rect, pos, |b| {
+            !locked.contains(&b.id) && self.shows_points_of(b.id)
+        })
+    }
+
+    pub(crate) fn shows_points_of(&self, body: u64) -> bool {
+        self.selected_ids.is_empty() || self.selected_ids.contains(&body)
+    }
+
+    /// Adds points to the picked ones.
+    pub fn pick_more_points(&mut self, more: More) {
+        let Some(cv) = &self.picked_cv else {
+            self.set_toast("Pick a control point first", true);
+            return;
+        };
+        let (body, picked) = (cv.body_id, cv.all_indices());
+        let all = self.point_field(body).more(&picked, more);
+        let Some(b) = self.doc.body(body) else { return };
+        let at = |i: usize| Some((i, *b.cache.cv_points.get(i)?));
+        self.picked_cv = PickedCv::from_list(body, all.into_iter().filter_map(at).collect());
+    }
+
+    /// Starts to drag a control point. Those of curves inside of the edited object come first.
     pub(crate) fn drag_inner_cv(&mut self, rect: Rect, pos: Pos2) -> bool {
         if self.live_tool().is_some() {
             return false;
         }
-        let Some((body, index, at)) = self.inner_cv_at(rect, pos) else {
+        let seen = || {
+            (self.select_mode == SelectMode::Cv)
+                .then(|| self.point_at(rect, pos))
+                .flatten()
+        };
+        let Some((body, index, at)) = self.inner_cv_at(rect, pos).or_else(seen) else {
             return false;
         };
         let picked = self.picked_cv.as_ref().is_some_and(|c| {

@@ -3,6 +3,7 @@
 use crate::app::options::CreateTool;
 use crate::app::state::{OutlinerTab, StudioApp, TopPopover};
 use crate::app::workbench::ActiveWorkbench;
+use crate::selection::points::More;
 use crate::selection::state::SelectMode;
 
 impl StudioApp {
@@ -168,6 +169,10 @@ impl StudioApp {
             "mode_face" => self.set_select_mode(SelectMode::Face),
             "mode_body" => self.set_select_mode(SelectMode::Body),
             "mode_all" => self.set_select_mode(SelectMode::All),
+            "points_row_u" => self.pick_more_points(More::AlongU),
+            "points_row_v" => self.pick_more_points(More::AlongV),
+            "points_around" => self.pick_more_points(More::Around),
+            "points_all" => self.pick_more_points(More::All),
             "conv_edge" => self.convert_selection(SelectMode::Edge),
             "conv_body" => self.convert_selection(SelectMode::Body),
             "group" => {

@@ -528,7 +528,7 @@ pub fn paint_live_viewport_hud(
             );
         }
         let domain_tag = match app.select_mode {
-            crate::selection::state::SelectMode::Cv => "CVs",
+            crate::selection::state::SelectMode::Cv => "points",
             crate::selection::state::SelectMode::Edge => "Edges",
             crate::selection::state::SelectMode::Face => "Faces",
             crate::selection::state::SelectMode::Body

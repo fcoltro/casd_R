@@ -1,10 +1,15 @@
 //! The options of the changes that follow the pointer.
 
+use std::sync::Arc;
+
 use eframe::egui::Key;
 use kernel_math::DVec3;
 
-use crate::document::json::{json_bool, json_f64, json_str, json_u64};
+use crate::document::json::{
+    json_bool, json_f64, json_str, json_u64, json_usize, json_usize_array,
+};
 use crate::selection::modal::{ModalAxis, ModalKind};
+use crate::selection::points::Push;
 use crate::tools::param::{Kind, Param, Spec};
 
 const AXES: [ModalAxis; 7] = [
@@ -16,6 +21,33 @@ const AXES: [ModalAxis; 7] = [
     ModalAxis::Yz,
     ModalAxis::Xz,
 ];
+
+/// Those of control points. Curves have no second row.
+const POINT_AXES: [ModalAxis; 10] = [
+    ModalAxis::Free,
+    ModalAxis::Normal,
+    ModalAxis::AlongU,
+    ModalAxis::AlongV,
+    ModalAxis::X,
+    ModalAxis::Y,
+    ModalAxis::Z,
+    ModalAxis::Xy,
+    ModalAxis::Yz,
+    ModalAxis::Xz,
+];
+
+fn point_axes(surface: bool) -> (Vec<ModalAxis>, &'static [&'static str]) {
+    if surface {
+        let names = &["Free", "Normal", "U", "V", "X", "Y", "Z", "XY", "YZ", "XZ"];
+        (POINT_AXES.to_vec(), names)
+    } else {
+        let axes = (POINT_AXES.into_iter())
+            .filter(|a| *a != ModalAxis::AlongV)
+            .collect();
+        let names = &["Free", "Normal", "Along", "X", "Y", "Z", "XY", "YZ", "XZ"];
+        (axes, names)
+    }
+}
 
 const XYZ: [ModalAxis; 3] = [ModalAxis::X, ModalAxis::Y, ModalAxis::Z];
 
@@ -60,6 +92,39 @@ pub(crate) fn modal_from_json(json: &str) -> Option<ModalKind> {
             body_id,
             distance: num("distance"),
         },
+        "move_cv" => {
+            let push = Push::read(json);
+            let mut picked = json_usize_array(json, "cv_indices");
+            let first = json_usize(json, "cv_index", picked.first().copied().unwrap_or(0));
+            picked.retain(|i| *i != first);
+            let (by, near) = (push.by, |v: f64| v.abs() < 1e-9);
+            let axis = match (push.axis, near(by.x), near(by.y), near(by.z)) {
+                (ModalAxis::Free, false, true, true) => ModalAxis::X,
+                (ModalAxis::Free, true, false, true) => ModalAxis::Y,
+                (ModalAxis::Free, true, true, false) => ModalAxis::Z,
+                (axis, ..) => axis,
+            };
+            let value = match axis {
+                ModalAxis::X => by.x,
+                ModalAxis::Y => by.y,
+                ModalAxis::Z => by.z,
+                ModalAxis::Free => by.length(),
+                _ => push.value,
+            };
+            ModalKind::MoveCv {
+                body_id,
+                cv_index: first,
+                extra_indices: picked,
+                pivot: DVec3::ZERO,
+                axis,
+                vec: by,
+                value,
+                soft: push.soft,
+                hold: push.hold,
+                joined: push.joined,
+                field: Arc::default(),
+            }
+        }
         _ => return None,
     })
 }
@@ -68,18 +133,61 @@ impl ModalKind {
     pub(crate) fn spec(&self) -> Spec {
         use Kind::{Angle, Length, Number};
         let (tool, title, hint, apply, params): (_, String, _, _, _) = match self {
-            Self::Move { axis, value, .. } | Self::MoveCv { axis, value, .. } => {
-                let cv = matches!(self, Self::MoveCv { .. });
+            Self::Move { axis, value, .. } => (
+                "move",
+                "Move".into(),
+                "Follows the cursor. Click places it.",
+                "Move",
+                vec![
+                    Param::new("distance", "Distance", Key::D, Length, *value)
+                        .quick(&[-1.0, -0.5, 0.5, 1.0, 2.0]),
+                    axis_param(&AXES, &["Free", "X", "Y", "Z", "XY", "YZ", "XZ"], *axis),
+                ],
+            ),
+            Self::MoveCv {
+                axis,
+                value,
+                soft,
+                hold,
+                joined,
+                field,
+                extra_indices,
+                ..
+            } => {
+                let (axes, names) = point_axes(field.is_surface());
+                let mut params = vec![
+                    Param::new("distance", "Distance", Key::D, Length, *value)
+                        .quick(&[-0.1, -0.01, 0.01, 0.1]),
+                    axis_param(&axes, names, *axis).help(
+                        "N, U, V, X, Y and Z also work directly. Normal is out of the surface",
+                    ),
+                    Param::new("soft", "Soft", Key::S, Kind::Count, *soft as f64)
+                        .range(0.0, 50.0)
+                        .quick(&[0.0, 1.0, 2.0, 4.0])
+                        .help("So many rows around the points go a part of the way"),
+                ];
+                if *soft > 0 {
+                    let holds = Kind::Choice(&["No", "G0", "G1", "G2"]);
+                    params.push(
+                        Param::new("hold", "Hold edges", Key::H, holds, *hold as f64)
+                            .help("What the points around do not change at the edges"),
+                    );
+                }
+                params.push(
+                    Param::toggle("joined", "Stay joined", Key::J, *joined)
+                        .help("Edge points at the same place move together, so nothing opens"),
+                );
+                let many = 1 + extra_indices.len();
                 (
-                    if cv { "move_cv" } else { "move" },
-                    if cv { "Move Control Points" } else { "Move" }.into(),
-                    "Follows the cursor. Click places it.",
+                    "move_cv",
+                    if many == 1 {
+                        "Move Point".into()
+                    } else {
+                        format!("Move {many} Points")
+                    },
+                    "Follows the cursor. Click places it. The arrow keys step.",
                     "Move",
-                    vec![
-                        Param::new("distance", "Distance", Key::D, Length, *value)
-                            .quick(&[-1.0, -0.5, 0.5, 1.0, 2.0]),
-                        axis_param(&AXES, &["Free", "X", "Y", "Z", "XY", "YZ", "XZ"], *axis),
-                    ],
+                    params,
                 )
             }
             Self::Rotate { axis, deg, .. } => (
@@ -165,10 +273,42 @@ impl ModalKind {
     pub(crate) fn set(&mut self, id: &str, v: f64) {
         let at = v.max(0.0) as usize;
         match self {
-            Self::Move {
-                axis, vec, value, ..
+            Self::MoveCv {
+                axis,
+                vec,
+                value,
+                soft,
+                hold,
+                joined,
+                field,
+                cv_index,
+                extra_indices,
+                ..
+            } => {
+                match id {
+                    "soft" => *soft = at,
+                    "hold" => *hold = at,
+                    "joined" => *joined = v > 0.5,
+                    "axis" => {
+                        let (axes, _) = point_axes(field.is_surface());
+                        *axis = axes.get(at).copied().unwrap_or(ModalAxis::Free);
+                    }
+                    _ => *value = v,
+                }
+                if !matches!(id, "axis" | "distance") {
+                    return;
+                }
+                let mut picked = vec![*cv_index];
+                picked.extend_from_slice(extra_indices);
+                *vec = match field.common_way(*axis, &picked) {
+                    Some(way) => way * *value,
+                    None if *axis == ModalAxis::Free && vec.length() > 1e-9 => {
+                        vec.normalize() * *value
+                    }
+                    None => along(*axis, *value),
+                };
             }
-            | Self::MoveCv {
+            Self::Move {
                 axis, vec, value, ..
             } => {
                 if id == "axis" {

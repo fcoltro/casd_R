@@ -119,13 +119,7 @@ impl StudioApp {
                             }
                         }
                         "Arrange" => {
-                            if dropdown_cmd_row(
-                                ui,
-                                theme,
-                                StudioIcon::Move,
-                                "Move / Drag CV Live",
-                                "G",
-                            ) {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Move, "Move", "G") {
                                 *pending_action = Some("move");
                             }
                             if dropdown_cmd_row(

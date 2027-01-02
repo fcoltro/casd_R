@@ -248,6 +248,15 @@ impl StudioApp {
                 self.cam.frame_scene_animated(&self.doc, &self.selected_ids);
             }
             egui::Key::G => self.start_modal_move(),
+            egui::Key::ArrowUp
+            | egui::Key::ArrowDown
+            | egui::Key::ArrowLeft
+            | egui::Key::ArrowRight
+                if self.picked_cv.is_some() =>
+            {
+                self.start_modal_move();
+                self.step_points(key, mods.shift);
+            }
             egui::Key::R => {
                 if !self.selected_ids.is_empty() {
                     self.start_modal_rotate();

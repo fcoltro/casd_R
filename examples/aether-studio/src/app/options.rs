@@ -153,6 +153,10 @@ pub struct ToolParams {
     /// How far points may move. 0 is any way.
     pub smooth_most: f64,
     pub smooth_points: bool,
+    /// Rows around moved control points that go a part of the way.
+    pub point_soft: usize,
+    pub point_hold: usize,
+    pub point_joined: bool,
     pub grow_len: f64,
     pub grow_shape: String,
     pub fit_deg: [usize; 2],
@@ -236,6 +240,9 @@ impl Default for ToolParams {
             smooth_amount: 1.0,
             smooth_most: 0.0,
             smooth_points: false,
+            point_soft: 0,
+            point_hold: 0,
+            point_joined: true,
             grow_len: 1.0,
             grow_shape: "natural".into(),
             fit_deg: [3; 2],

@@ -206,6 +206,12 @@ impl StudioApp {
                 self.live.folded ^= true;
                 return true;
             }
+            Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight
+                if spec.tool == "move_cv" =>
+            {
+                self.step_points(key, mods.shift);
+                return true;
+            }
             Key::Num1 | Key::Num2 | Key::Num3 if self.axis_digits() => {
                 self.lock_axis(&spec, key as usize - Key::Num1 as usize, mods.shift);
                 return true;
@@ -215,6 +221,20 @@ impl StudioApp {
         if let Some(p) = spec.params.iter().find(|p| p.key == key) {
             self.use_param(p, mods.shift);
             return true;
+        }
+        // The directions of the surface itself.
+        if let (Some(Kind::Choice(names)), Key::N | Key::U | Key::V) =
+            (spec.get("axis").map(|p| p.kind), key)
+        {
+            let own: &[&str] = match key {
+                Key::N => &["Normal"],
+                Key::U => &["U", "Along"],
+                _ => &["V"],
+            };
+            if let Some(i) = names.iter().position(|n| own.contains(n)) {
+                self.set_command_value("axis", i as f64);
+                return true;
+            }
         }
         if let (Some(Kind::Choice(names)), Key::X | Key::Y | Key::Z) =
             (spec.get("axis").map(|p| p.kind), key)
@@ -262,6 +282,44 @@ impl StudioApp {
         if let Some(i) = place {
             self.set_command_value("axis", i as f64);
         }
+    }
+
+    /// Moves the points by a step of the grid, or a tenth of it: up and down out of the surface,
+    /// left and right along it.
+    pub(crate) fn step_points(&mut self, key: Key, fine: bool) {
+        let Some(spec) = self.live_spec() else { return };
+        let Some((axis, value)) = spec.get("axis").zip(spec.get("distance")) else {
+            return;
+        };
+        let (Kind::Choice(names), value) = (axis.kind, value.value) else {
+            return;
+        };
+        let now = names[axis.value as usize];
+        let across = matches!(key, Key::ArrowLeft | Key::ArrowRight);
+        let wanted = match (across, now) {
+            (false, "Free" | "U" | "V" | "Along") => "Normal",
+            (true, "Free" | "Normal") if names.contains(&"U") => "U",
+            (true, "Free" | "Normal") => "Along",
+            (_, now) => now,
+        };
+        // Another way is another step, and the first one stays.
+        let turns = wanted != now;
+        if turns && value != 0.0 {
+            self.confirm_modal();
+            self.start_modal_move();
+        }
+        let from = if turns { 0.0 } else { value };
+        let step = self.snap.linear_step.max(0.01) * if fine { 0.1 } else { 1.0 };
+        let sign = if matches!(key, Key::ArrowUp | Key::ArrowRight) {
+            1.0
+        } else {
+            -1.0
+        };
+        self.live.armed = None;
+        if let Some(i) = names.iter().position(|n| *n == wanted) {
+            self.set_command_value("axis", i as f64);
+        }
+        self.set_command_value("distance", from + sign * step);
     }
 
     /// Hands a number to the cursor, or steps a switch.

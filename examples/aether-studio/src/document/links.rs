@@ -104,14 +104,19 @@ fn undone(json: &str, id: u64) -> Option<String> {
             -get("dy"),
             -get("dz")
         ),
+        // Out of the surface is another way once the points have moved.
+        "move_cv" if !json_str(json, "along", "").is_empty() => return None,
         "move_cv" => {
             let cvs = json_usize_array(json, "cv_indices");
             format!(
-                r#"{{"op":"move_cv","id":{id},"cv_index":{},"cv_indices":{cvs:?},"dx":{:?},"dy":{:?},"dz":{:?}}}"#,
+                r#"{{"op":"move_cv","id":{id},"cv_index":{},"cv_indices":{cvs:?},"dx":{:?},"dy":{:?},"dz":{:?},"soft":{},"hold":{},"joined":{}}}"#,
                 json_u64(json, "cv_index", 0),
                 -get("dx"),
                 -get("dy"),
-                -get("dz")
+                -get("dz"),
+                json_u64(json, "soft", 0),
+                json_u64(json, "hold", 0),
+                json_bool(json, "joined", false)
             )
         }
         "rotate" => format!(

@@ -3,7 +3,7 @@
 use crate::app::state::StudioApp;
 use crate::document::features::ParametricFeature;
 use crate::document::nodes::Node;
-use crate::selection::modal::ModalOp;
+use crate::selection::modal::{ModalKind, ModalOp};
 use crate::tools::create::create_tool;
 use crate::tools::live::surface_tool;
 use crate::tools::modal_options::modal_from_json;
@@ -93,7 +93,19 @@ impl StudioApp {
         self.measure.active = false;
         self.editing_feature_id = None;
         self.live.tool = None;
-        if let Some(kind) = modal_from_json(&json) {
+        if let Some(mut kind) = modal_from_json(&json) {
+            if let ModalKind::MoveCv {
+                body_id,
+                field,
+                pivot,
+                cv_index,
+                ..
+            } = &mut kind
+            {
+                *field = self.point_field(*body_id);
+                let points = self.doc.body(*body_id).map(|b| &b.cache.cv_points);
+                *pivot = (points.and_then(|p| p.get(*cv_index).copied())).unwrap_or_default();
+            }
             self.modal = Some(ModalOp {
                 kind,
                 start_pos: self.last_pointer,

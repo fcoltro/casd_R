@@ -111,7 +111,7 @@ pub(crate) fn bodies_in(json: &str) -> Vec<u64> {
 }
 
 impl StudioDoc {
-    fn body(&self, id: u64) -> Option<&SceneBody> {
+    pub(crate) fn body(&self, id: u64) -> Option<&SceneBody> {
         self.bodies.iter().find(|b| b.id == id)
     }
 

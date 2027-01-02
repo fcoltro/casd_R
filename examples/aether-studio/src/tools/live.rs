@@ -123,7 +123,14 @@ impl StudioApp {
             return;
         }
         match &mut self.modal {
-            Some(m) => m.kind.set(id, value),
+            Some(m) => {
+                m.kind.set(id, value);
+                if let Some((_, push)) = m.kind.push() {
+                    self.params.point_soft = push.soft;
+                    self.params.point_hold = push.hold;
+                    self.params.point_joined = push.joined;
+                }
+            }
             None => {
                 if let Some(tool) = self.create_tool {
                     if self.params.surf.spec(tool).is_some() {

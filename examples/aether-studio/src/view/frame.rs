@@ -250,10 +250,12 @@ impl StudioApp {
                     });
                 }
             }
-            let draw_cvs =
-                (self.select_mode == SelectMode::Cv && in_edit && !locked.contains(&b.id))
-                    || inside
-                    || (is_curve && sel_curves.contains(&b.id));
+            let draw_cvs = (self.select_mode == SelectMode::Cv
+                && in_edit
+                && !locked.contains(&b.id)
+                && self.shows_points_of(b.id))
+                || inside
+                || (is_curve && sel_curves.contains(&b.id));
 
             bodies.push(BodyDrawCmd {
                 id: b.id,
@@ -552,7 +554,35 @@ impl StudioApp {
                     });
                 }
             }
-            if let ModalKind::MoveCv { pivot, vec, .. } = &m.kind {
+            if let ModalKind::MoveCv {
+                pivot,
+                vec,
+                body_id,
+                field,
+                ..
+            } = &m.kind
+            {
+                // Those that go along, the less the smaller.
+                if let (Some((picked, push)), Some(b)) = (m.kind.push(), self.doc.body(*body_id))
+                    && m.feature.is_none()
+                {
+                    let far = vec.length().max(1e-12);
+                    let moves = field.moves(&picked, &push);
+                    for part in [0.0, 1.0, 2.0, 3.0] {
+                        let points: Vec<DVec3> = (moves.iter())
+                            .filter(|m| !picked.contains(&m.0))
+                            .filter(|m| (m.1.length() / far * 3.999).floor() == part)
+                            .filter_map(|m| Some(*b.cache.cv_points.get(m.0)? + m.1))
+                            .collect();
+                        if !points.is_empty() {
+                            dyn_points.push(DynamicPointBatch {
+                                points,
+                                color: [1.0, 0.72, 0.3, 0.9],
+                                size_px: 6.0 + part as f32 * 1.6,
+                            });
+                        }
+                    }
+                }
                 dyn_lines.push(DynamicLineBatch {
                     segments: vec![[*pivot, *pivot + *vec]],
                     model: MAT4_IDENTITY,
@@ -565,14 +595,16 @@ impl StudioApp {
 
         // Picked CV(s) glowing golden dots
         if let Some(cv) = &self.picked_cv {
-            let shift = if let Some(m) = &self.modal
-                && let ModalKind::MoveCv { vec, .. } = &m.kind
+            let mut pts = cv.all_points();
+            if let Some(m) = &self.modal
+                && let ModalKind::MoveCv { vec, field, .. } = &m.kind
+                && let Some((picked, push)) = m.kind.push()
             {
-                *vec
-            } else {
-                DVec3::ZERO
-            };
-            let pts: Vec<DVec3> = cv.all_points().into_iter().map(|p| p + shift).collect();
+                let moves = field.moves(&picked, &push);
+                for (p, i) in pts.iter_mut().zip(cv.all_indices()) {
+                    *p += (moves.iter().find(|m| m.0 == i)).map_or(*vec, |m| m.1);
+                }
+            }
             dyn_points.push(DynamicPointBatch {
                 points: pts,
                 color: [1.0, 0.85, 0.22, 1.0],

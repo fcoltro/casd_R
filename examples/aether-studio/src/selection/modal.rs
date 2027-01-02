@@ -1,9 +1,12 @@
 //! Moving, turning, scaling and the other changes that follow the pointer.
 
+use std::sync::Arc;
+
 use eframe::egui::Pos2;
 use kernel_math::DVec3;
 
 use crate::app::state::StudioApp;
+use crate::selection::points::{PointField, Push};
 use crate::view::snap::snap_3d_object_point;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +19,23 @@ pub enum ModalAxis {
     Xz,
     Yz,
     Xyz,
+    /// Out of the surface, for control points.
+    Normal,
+    /// Along the rows of control points.
+    AlongU,
+    AlongV,
+}
+
+impl ModalAxis {
+    /// The name of a direction that follows the surface.
+    pub(crate) fn along(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => Some("normal"),
+            Self::AlongU => Some("u"),
+            Self::AlongV => Some("v"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +55,11 @@ pub enum ModalKind {
         axis: ModalAxis,
         vec: DVec3,
         value: f64,
+        soft: usize,
+        hold: usize,
+        joined: bool,
+        /// The points of the object before they move.
+        field: Arc<PointField>,
     },
     Rotate {
         ids: Vec<u64>,
@@ -75,6 +100,90 @@ pub struct ModalOp {
     pub feature: Option<u64>,
 }
 
+impl ModalKind {
+    /// How the points move, and which ones are picked.
+    pub(crate) fn push(&self) -> Option<(Vec<usize>, Push)> {
+        let Self::MoveCv {
+            cv_index,
+            extra_indices,
+            axis,
+            vec,
+            value,
+            soft,
+            hold,
+            joined,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let mut picked = vec![*cv_index];
+        picked.extend(extra_indices.iter().filter(|i| *i != cv_index));
+        let push = Push {
+            axis: *axis,
+            by: *vec,
+            value: *value,
+            soft: *soft,
+            hold: *hold,
+            joined: *joined,
+        };
+        Some((picked, push))
+    }
+}
+
+/// Where the cursor has dragged something: `w` in the plane of the screen, as seen along `fwd`.
+/// The thing stays under the cursor as well as the axis lets it. Returns also the distance.
+fn dragged(
+    axis: ModalAxis,
+    way: Option<DVec3>,
+    w: DVec3,
+    fwd: DVec3,
+    up: DVec3,
+    q: impl Fn(f64) -> f64,
+) -> (DVec3, f64) {
+    let flat = |d: DVec3| d - fwd * d.dot(fwd);
+    let plane = match axis {
+        ModalAxis::Xy => Some((DVec3::X, DVec3::Y)),
+        ModalAxis::Xz => Some((DVec3::X, DVec3::Z)),
+        ModalAxis::Yz => Some((DVec3::Y, DVec3::Z)),
+        _ => None,
+    };
+    if let Some((a, b)) = plane {
+        let (fa, fb) = (flat(a), flat(b));
+        let det = fa.dot(fa) * fb.dot(fb) - fa.dot(fb).powi(2);
+        // A plane seen from the side has no place under the cursor.
+        let (x, y) = if det > 0.02 {
+            (
+                (w.dot(fa) * fb.dot(fb) - w.dot(fb) * fa.dot(fb)) / det,
+                (w.dot(fb) * fa.dot(fa) - w.dot(fa) * fa.dot(fb)) / det,
+            )
+        } else {
+            (w.dot(a), w.dot(b))
+        };
+        let v = a * q(x) + b * q(y);
+        return (v, v.length());
+    }
+    let line = match axis {
+        ModalAxis::X => Some(DVec3::X),
+        ModalAxis::Y => Some(DVec3::Y),
+        ModalAxis::Z => Some(DVec3::Z),
+        _ => way,
+    };
+    let Some(line) = line else {
+        let v = DVec3::new(q(w.x), q(w.y), q(w.z));
+        return (v, v.length());
+    };
+    let seen = flat(line);
+    let seen2 = seen.dot(seen);
+    let value = q(if seen2 > 0.02 {
+        w.dot(seen) / seen2
+    } else {
+        // It points at the viewer: up is towards them.
+        -w.dot(up) * line.dot(fwd).signum()
+    });
+    (line * value, value)
+}
+
 impl StudioApp {
     pub fn start_modal_move(&mut self) {
         let ids = self
@@ -90,6 +199,7 @@ impl StudioApp {
             let pts = cv.all_points();
             let pivot = pts.iter().copied().fold(DVec3::ZERO, |a, b| a + b) / (pts.len() as f64);
             let extra_indices: Vec<usize> = cv.extra_cvs.iter().map(|&(i, _)| i).collect();
+            let field = self.point_field(cv.body_id);
             self.modal = Some(ModalOp {
                 kind: ModalKind::MoveCv {
                     body_id: cv.body_id,
@@ -99,6 +209,10 @@ impl StudioApp {
                     axis: ModalAxis::Free,
                     vec: DVec3::ZERO,
                     value: 0.0,
+                    soft: self.params.point_soft,
+                    hold: self.params.point_hold,
+                    joined: self.params.point_joined,
+                    field,
                 },
                 start_pos: self.last_pointer,
                 focus_num: false,
@@ -107,7 +221,7 @@ impl StudioApp {
             return;
         }
         if self.selected_ids.is_empty() {
-            self.set_toast("Select a body or control vertex first", true);
+            self.set_toast("Select an object or control points first", true);
             return;
         }
         self.create_tool = None;
@@ -278,21 +392,17 @@ impl StudioApp {
                     vec.z
                 )
             }),
-            ModalKind::MoveCv { body_id, cv_index, extra_indices, vec, .. } => (vec.length() >= 1e-4).then(|| {
-                let mut all_cvs = vec![*cv_index];
-                for idx in extra_indices {
-                    if !all_cvs.contains(idx) {
-                        all_cvs.push(*idx);
-                    }
-                }
-                format!(
-                    r#"{{"op":"move_cv","id":{body_id},"cv_index":{cv_index},"cv_indices":{},"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
-                    Self::usize_json(&all_cvs),
-                    vec.x,
-                    vec.y,
-                    vec.z
-                )
-            }),
+            ModalKind::MoveCv { body_id, cv_index, vec, value, axis, .. } => {
+                let far = axis.along().map_or(vec.length(), |_| value.abs());
+                let (picked, push) = kind.push()?;
+                (far >= 1e-4).then(|| {
+                    format!(
+                        r#"{{"op":"move_cv","id":{body_id},"cv_index":{cv_index},"cv_indices":{},{}}}"#,
+                        Self::usize_json(&picked),
+                        push.json()
+                    )
+                })
+            }
             ModalKind::Rotate { ids, axis, deg, .. } => (deg.abs() >= 0.05).then(|| {
                 format!(
                     r#"{{"op":"rotate","ids":{},"axis":"{}","deg":{deg:.3}}}"#,
@@ -327,7 +437,8 @@ impl StudioApp {
     /// Moves, turns or scales with the cursor. The other commands follow it in `live_command`.
     pub(crate) fn drive_modal_with_pointer(&mut self, pos: Pos2, fine: bool) {
         let basis = self.cam.basis();
-        let dist = self.cam.dist;
+        let (cam, height) = (self.cam.clone(), self.last_viewport_rect.height());
+        let px = move |at: DVec3| cam.world_length_of_px(at, height);
         let mut snap_cfg = self.snap.clone();
         snap_cfg.enabled ^= self.snap_switched;
         // Check 3D object snap when moving body(s) in Modal Move
@@ -409,77 +520,27 @@ impl StudioApp {
                     }
                     self.active_snap_pt = Some(sp);
                 } else {
-                    let scale = dist * 0.0022;
-                    let w = (basis.right * dx - basis.up * dy) * scale;
+                    let w = (basis.right * dx - basis.up * dy) * px(*pivot);
                     let q = |v: f64| snap_cfg.quantize_linear(v, fine);
-                    match *axis {
-                        ModalAxis::X => {
-                            *value = q(w.x);
-                            *vec = DVec3::new(*value, 0.0, 0.0);
-                        }
-                        ModalAxis::Y => {
-                            *value = q(w.y);
-                            *vec = DVec3::new(0.0, *value, 0.0);
-                        }
-                        ModalAxis::Z => {
-                            *value = q(w.z);
-                            *vec = DVec3::new(0.0, 0.0, *value);
-                        }
-                        ModalAxis::Yz => {
-                            *vec = DVec3::new(0.0, q(w.y), q(w.z));
-                            *value = vec.length();
-                        }
-                        ModalAxis::Xz => {
-                            *vec = DVec3::new(q(w.x), 0.0, q(w.z));
-                            *value = vec.length();
-                        }
-                        ModalAxis::Xy => {
-                            *vec = DVec3::new(q(w.x), q(w.y), 0.0);
-                            *value = vec.length();
-                        }
-                        _ => {
-                            *vec = DVec3::new(q(w.x), q(w.y), q(w.z));
-                            *value = vec.length();
-                        }
-                    }
+                    (*vec, *value) = dragged(*axis, None, w, basis.fwd, basis.up, q);
                 }
             }
             ModalKind::MoveCv {
-                axis, vec, value, ..
+                axis,
+                vec,
+                value,
+                pivot,
+                cv_index,
+                extra_indices,
+                field,
+                ..
             } => {
-                let scale = dist * 0.0022;
-                let w = (basis.right * dx - basis.up * dy) * scale;
+                let w = (basis.right * dx - basis.up * dy) * px(*pivot);
                 let q = |v: f64| snap_cfg.quantize_linear(v, fine);
-                match *axis {
-                    ModalAxis::X => {
-                        *value = q(w.x);
-                        *vec = DVec3::new(*value, 0.0, 0.0);
-                    }
-                    ModalAxis::Y => {
-                        *value = q(w.y);
-                        *vec = DVec3::new(0.0, *value, 0.0);
-                    }
-                    ModalAxis::Z => {
-                        *value = q(w.z);
-                        *vec = DVec3::new(0.0, 0.0, *value);
-                    }
-                    ModalAxis::Yz => {
-                        *vec = DVec3::new(0.0, q(w.y), q(w.z));
-                        *value = vec.length();
-                    }
-                    ModalAxis::Xz => {
-                        *vec = DVec3::new(q(w.x), 0.0, q(w.z));
-                        *value = vec.length();
-                    }
-                    ModalAxis::Xy => {
-                        *vec = DVec3::new(q(w.x), q(w.y), 0.0);
-                        *value = vec.length();
-                    }
-                    _ => {
-                        *vec = DVec3::new(q(w.x), q(w.y), q(w.z));
-                        *value = vec.length();
-                    }
-                }
+                let mut picked = vec![*cv_index];
+                picked.extend_from_slice(extra_indices);
+                let way = field.common_way(*axis, &picked);
+                (*vec, *value) = dragged(*axis, way, w, basis.fwd, basis.up, q);
             }
             ModalKind::Rotate { deg, .. } => {
                 *deg = snap_cfg

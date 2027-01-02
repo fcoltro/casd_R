@@ -202,6 +202,17 @@ impl Camera {
 
     /// Computes the exact world-space length at `origin` that projects to `target_px` logical
     /// screen pixels, keeping 3D gizmos sleek and constant-size at any zoom level.
+    /// The length of a pixel at `origin`.
+    pub fn world_length_of_px(&self, origin: DVec3, viewport_height_px: f32) -> f64 {
+        let depth = if self.ortho {
+            self.dist
+        } else {
+            let b = self.basis();
+            (origin - b.eye).dot(b.fwd).max(1e-6)
+        };
+        depth * (0.75_f64 * 0.5).tan() * 2.0 / f64::from(viewport_height_px.max(120.0))
+    }
+
     pub fn world_length_for_px(
         &self,
         origin: DVec3,

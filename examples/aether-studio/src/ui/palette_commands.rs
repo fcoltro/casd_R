@@ -10,7 +10,7 @@ pub(crate) struct PaletteCmd {
 pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd {
         cat: "Transform",
-        name: "Move / Drag Selected or CV (Modal)",
+        name: "Move Objects or Points",
         kbd: "G",
         action: "move",
     },
@@ -304,9 +304,33 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Select",
-        name: "Mode: Control Vertex / CV (Live 3D Drag)",
+        name: "Pick Control Points",
         kbd: "1",
         action: "mode_cv",
+    },
+    PaletteCmd {
+        cat: "Select",
+        name: "Pick Row of Points Along U",
+        kbd: "",
+        action: "points_row_u",
+    },
+    PaletteCmd {
+        cat: "Select",
+        name: "Pick Row of Points Along V",
+        kbd: "",
+        action: "points_row_v",
+    },
+    PaletteCmd {
+        cat: "Select",
+        name: "Pick Points Around",
+        kbd: "",
+        action: "points_around",
+    },
+    PaletteCmd {
+        cat: "Select",
+        name: "Pick All Points",
+        kbd: "",
+        action: "points_all",
     },
     PaletteCmd {
         cat: "Select",

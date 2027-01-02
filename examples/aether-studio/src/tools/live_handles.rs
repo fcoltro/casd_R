@@ -191,14 +191,16 @@ impl StudioApp {
     }
 
     pub(crate) fn moves_with_pointer(&self) -> bool {
+        // A step that is opened again keeps its values until they are changed.
         self.modal.as_ref().is_some_and(|m| {
-            matches!(
-                m.kind,
-                ModalKind::Move { .. }
-                    | ModalKind::MoveCv { .. }
-                    | ModalKind::Rotate { .. }
-                    | ModalKind::Scale { .. }
-            )
+            m.feature.is_none()
+                && matches!(
+                    m.kind,
+                    ModalKind::Move { .. }
+                        | ModalKind::MoveCv { .. }
+                        | ModalKind::Rotate { .. }
+                        | ModalKind::Scale { .. }
+                )
         })
     }
 

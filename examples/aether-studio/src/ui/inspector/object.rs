@@ -376,7 +376,7 @@ impl StudioApp {
             }
             BodyKind::Surfaces { .. } => {
                 button_row(ui, 2, |c| {
-                    if main_button(&mut c[0], "Drag CVs (1+G)").clicked() {
+                    if main_button(&mut c[0], "Points (1)").clicked() {
                         self.set_select_mode(SelectMode::Cv);
                     }
                     if soft_button(&mut c[1], "Thicken Sheet").clicked() {

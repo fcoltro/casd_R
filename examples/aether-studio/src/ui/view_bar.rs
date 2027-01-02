@@ -159,7 +159,7 @@ impl StudioApp {
 
                         // Responsive Selection Mode Segmented Pills (`1 CV`..`5 All`, compact `1`..`5` on <1180px)
                         let modes = [
-                            (SelectMode::Cv,   "1 CV",   "1", theme.accent, "Control Vertex Mode (1) — Select CV + G to drag live in 3D"),
+                            (SelectMode::Cv,   "1 Point",   "1", theme.accent, "Control points (1): drag one, or pick several and press G"),
                             (SelectMode::Edge, "2 Edge", "2", theme.accent,   "Edge Mode (2) — Edges become curves, or blend between them"),
                             (SelectMode::Face, "3 Face", "3", theme.accent, "Face Mode (3) — Fillet (B), CPlane (Space)"),
                             (SelectMode::Body, "4 Body", "4", theme.accent, "Body Mode (4) — Move (G), Rotate (R), Scale (S)"),

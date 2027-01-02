@@ -222,7 +222,7 @@ impl StudioApp {
                             if toggle_button(&mut c[2], &theme, "Wire", self.show_wire).clicked() {
                                 self.show_wire = !self.show_wire;
                             }
-                            if toggle_button(&mut c[3], &theme, "CVs", self.show_cage).clicked() {
+                            if toggle_button(&mut c[3], &theme, "Points", self.show_cage).clicked() {
                                 self.show_cage = !self.show_cage;
                             }
                             if toggle_button(&mut c[4], &theme, "Combs", self.show_combs).clicked() {
@@ -513,7 +513,7 @@ impl StudioApp {
                     action: "offset_curve",
                 },
                 PieItem {
-                    label: "Drag CVs",
+                    label: "Points",
                     kbd: "1",
                     action: "mode_cv",
                 },

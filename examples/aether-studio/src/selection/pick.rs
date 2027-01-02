@@ -19,13 +19,9 @@ pub(crate) fn dist_point_to_seg_2d(pos: Pos2, pa: Pos2, pb: Pos2, t_min: f32, t_
     (pos - (pa + v * t)).length()
 }
 
-pub fn pick_cv(doc: &StudioDoc, vp: &Mat4, rect: Rect, pos: Pos2) -> Option<(u64, usize, DVec3)> {
-    let locked = doc.followers();
-    pick_cv_where(doc, vp, rect, pos, |b| !locked.contains(&b.id))
-}
-
 pub fn pick_cv_where(
     doc: &StudioDoc,
+    cam: &Camera,
     vp: &Mat4,
     rect: Rect,
     pos: Pos2,
@@ -42,7 +38,12 @@ pub fn pick_cv_where(
             };
             let d = (pos - sp).length();
             if d <= 15.0 {
-                let score = d + depth * 5.0;
+                // One behind a surface has to be meant.
+                let hidden = is_point_occluded_by_scene(doc, cam, pt);
+                if hidden && d > 7.0 {
+                    continue;
+                }
+                let score = d + depth * 5.0 + if hidden { 20.0 } else { 0.0 };
                 if best.as_ref().is_none_or(|(bs, _, _, _)| score < *bs) {
                     best = Some((score, b.id, i, pt));
                 }
@@ -350,7 +351,7 @@ mod tests {
         let curve = doc.bodies.last().expect("curve body");
         let cv0 = curve.cache.cv_points[0];
         let (cvp, _) = project_to_screen(cv0, &vp, rect).expect("cv visible");
-        let cv_hit = pick_cv(&doc, &vp, rect, cvp);
+        let cv_hit = pick_cv_where(&doc, &cam, &vp, rect, cvp, |_| true);
         assert_eq!(cv_hit.map(|(bid, _, _)| bid), Some(curve.id));
         let curve_hit = pick_curve_body(&doc, &vp, rect, cvp);
         assert_eq!(curve_hit, Some(curve.id));

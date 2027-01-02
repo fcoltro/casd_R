@@ -87,7 +87,7 @@ impl StudioApp {
                         );
                         c[1].add_space(3.0);
                         for (k, v) in [
-                            ("1 / 2 / 3 / 4 / 5", "CV / Edge / Face / Body / All"),
+                            ("1 / 2 / 3 / 4 / 5", "Points / edges / faces / objects / all"),
                             ("E / P / O", "Extrude / Pipe / Offset a Curve"),
                             ("G / R / S", "Modal Move / Rotate / Scale"),
                             ("Hold A  S  D", "Curve / Surface / Edit Tools Pie"),

@@ -200,9 +200,9 @@ impl StudioApp {
             let rep = b.kind.rep_info();
             let editable = matches!(rep.category, "curve" | "nurbs");
             let cv_title = if cv.len() == 1 {
-                format!("Control Vertex #{}", cv.cv_index)
+                format!("Point {}", cv.cv_index)
             } else {
-                format!("{} Control Vertices Selected", cv.len())
+                format!("{} Points", cv.len())
             };
             if selection_banner(ui, theme, &cv_title, VIOLET) {
                 self.picked_cv = None;
@@ -224,23 +224,36 @@ impl StudioApp {
                 );
             });
             if editable {
-                let all_cv_json = Self::usize_json(&cv.all_indices());
-                if main_button(ui, "Drag CV(s) Live in 3D (G)").clicked() {
+                if main_button(ui, "Move (G)")
+                    .on_hover_text(
+                        "Or drag a point. The arrow keys step out of the surface and along it.",
+                    )
+                    .clicked()
+                {
                     self.start_modal_move();
                 }
-                button_row(ui, 3, |c| {
-                    if c[0].button("+Z 0.35").clicked() {
-                        self.exec_cmd(&format!(r#"{{"op":"move_cv","id":{},"cv_index":{},"cv_indices":{all_cv_json},"dx":0,"dy":0,"dz":0.35}}"#, b.id, cv.cv_index), false);
-                    }
-                    if c[1].button("−Z 0.35").clicked() {
-                        self.exec_cmd(&format!(r#"{{"op":"move_cv","id":{},"cv_index":{},"cv_indices":{all_cv_json},"dx":0,"dy":0,"dz":-0.35}}"#, b.id, cv.cv_index), false);
-                    }
-                    if soft_button(&mut c[2], "Combs").clicked() {
-                        self.show_combs = !self.show_combs;
+                let rows: &[(&str, &str, &str)] = if self.point_rows_differ() {
+                    &[
+                        ("Row U", "points_row_u", "The whole row along U"),
+                        ("Row V", "points_row_v", "The whole row along V"),
+                        ("Around", "points_around", "The points next to them as well"),
+                        ("All", "points_all", "All points of this surface"),
+                    ]
+                } else {
+                    &[
+                        ("Around", "points_around", "The points next to them as well"),
+                        ("All", "points_all", "All points of this curve"),
+                    ]
+                };
+                button_row(ui, rows.len(), |c| {
+                    for (c, (name, action, help)) in c.iter_mut().zip(rows) {
+                        if soft_button(c, name).on_hover_text(*help).clicked() {
+                            self.run_action(action);
+                        }
                     }
                 });
             }
-            if ui.button("Select Parent Body (Ctrl+4)").clicked() {
+            if ui.button("Select the Object (Ctrl+4)").clicked() {
                 self.convert_selection(SelectMode::Body);
             }
             return true;
@@ -389,7 +402,7 @@ impl StudioApp {
         );
         ui.label(
             RichText::new(
-                "• 1–5: CV / Edge / Face / Body / All · Space: CPlane\n\
+                "• 1–5: points / edges / faces / objects / all · Space: CPlane\n\
                  • 1 + G: Drag control points of curves and surfaces\n\
                  • G / R / S: Modal Transform (X/Y/Z lock, Tab, RMB OK)\n\
                  • B: Fillet two surfaces · E: Extrude · O: Offset\n\

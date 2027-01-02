@@ -17,8 +17,20 @@ fn text_width(ui: &egui::Ui, text: &str) -> f32 {
 
 /// Whether [`segmented`] has room for these names.
 pub(crate) fn segments_fit(ui: &egui::Ui, names: &[&str], width: f32) -> bool {
-    let widest = names.iter().map(|n| text_width(ui, n)).fold(0.0, f32::max);
-    (widest + 12.0) * names.len() as f32 <= width
+    let all: f32 = names.iter().map(|n| text_width(ui, n) + 10.0).sum();
+    all + 4.0 <= width
+}
+
+/// Where to break the choices so that they fit in two rows, as even as they can be.
+pub(crate) fn two_rows(ui: &egui::Ui, names: &[&str], width: f32) -> Option<usize> {
+    let half = names.len() as f32 / 2.0;
+    (1..names.len())
+        .filter(|k| segments_fit(ui, &names[..*k], width) && segments_fit(ui, &names[*k..], width))
+        .min_by(|a, b| {
+            (*a as f32 - half)
+                .abs()
+                .total_cmp(&(*b as f32 - half).abs())
+        })
 }
 
 /// A few choices side by side in one track, of which one is taken. Returns a newly clicked one.
@@ -37,11 +49,22 @@ pub(crate) fn segmented(
         Stroke::new(1.0, theme.control_border),
         StrokeKind::Inside,
     );
-    let w = (width - 4.0) / names.len() as f32;
+    // All equally wide, or as their names need it if one of them is too long for that.
+    let room = width - 4.0;
+    let equal = room / names.len() as f32;
+    let texts: Vec<f32> = names.iter().map(|n| text_width(ui, n)).collect();
+    let rest = ((room - texts.iter().sum::<f32>()) / names.len() as f32).max(0.0);
+    let widths: Vec<f32> = if texts.iter().all(|t| t + 8.0 <= equal) {
+        vec![equal; names.len()]
+    } else {
+        texts.iter().map(|t| t + rest).collect()
+    };
+    let mut left = track.left() + 2.0;
     let mut clicked = None;
     for (i, name) in names.iter().enumerate() {
-        let min = Pos2::new(track.left() + 2.0 + w * i as f32, track.top() + 2.0);
-        let rect = Rect::from_min_size(min, Vec2::new(w, CONTROL_H - 4.0));
+        let min = Pos2::new(left, track.top() + 2.0);
+        let rect = Rect::from_min_size(min, Vec2::new(widths[i], CONTROL_H - 4.0));
+        left += widths[i];
         let r = ui.interact(rect, whole.id.with(i), Sense::click());
         let on = i == taken;
         let (fill, ink) = match (on, r.hovered()) {

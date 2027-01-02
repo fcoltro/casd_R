@@ -10,7 +10,7 @@ use crate::selection::marquee::{
     select_bodies_in_marquee, select_cvs_in_marquee, select_edges_in_marquee,
     select_faces_in_marquee,
 };
-use crate::selection::pick::{pick_curve_body, pick_cv, pick_edge, pick_surface};
+use crate::selection::pick::{pick_curve_body, pick_edge, pick_surface};
 use crate::selection::state::{PickedCv, PickedEdges, PickedFace, SelectMode};
 use crate::view::camera::project_to_screen;
 use crate::view::snap::{MeasurePoint, snap_3d_object_point, snap_measure_point};
@@ -733,14 +733,14 @@ impl StudioApp {
                         self.picked_cv = Some(pcv);
                         self.set_toast(
                             format!(
-                                "{mode_name} selected {count} CV(s) on #{bid} — press G to drag"
+                                "{mode_name} picked {count} points. Drag one of them, or press G"
                             ),
                             false,
                         );
                     }
                 } else if !additive {
                     self.picked_cv = None;
-                    self.set_toast(format!("{mode_name} selected 0 CVs"), false);
+                    self.set_toast(format!("{mode_name} picked no points"), false);
                 }
             }
             SelectMode::Body | SelectMode::All => {
@@ -769,7 +769,7 @@ impl StudioApp {
         if self.select_mode == SelectMode::Cv || self.inner_cv_at(rect, pos).is_some() {
             if let Some((bid, idx, pt)) = self
                 .inner_cv_at(rect, pos)
-                .or_else(|| pick_cv(&self.doc, &self.last_vp, rect, pos))
+                .or_else(|| self.point_at(rect, pos))
             {
                 if shift
                     && let Some(prev) = &mut self.picked_cv
@@ -793,7 +793,11 @@ impl StudioApp {
                 }
                 self.selected_ids = vec![bid];
             } else if !shift {
+                // Another object shows its points instead, and nothing shows those of all.
                 self.picked_cv = None;
+                let hit = pick_curve_body(&self.doc, &self.last_vp, rect, pos)
+                    .or_else(|| pick_surface(&self.doc, &self.cam, rect, pos).map(|h| h.0));
+                self.selected_ids = hit.into_iter().collect();
             }
             return;
         }
