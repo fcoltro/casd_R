@@ -12,6 +12,7 @@ use crate::app::state::StudioApp;
 use crate::document::json::json_find_val;
 use crate::selection::pick::pick_surface_point;
 use crate::tools::param::length_text;
+use crate::ui::theme::font;
 use crate::ui::theme::{GOLD, StudioTheme};
 use crate::view::camera::project_to_screen;
 use crate::view::snap::{MeasurePoint, MeasureSnapKind, SnapSettings, snap_3d_object_point};
@@ -493,7 +494,7 @@ impl StudioApp {
                     .map_or_else(String::new, |t| len((t - from).length()))
             }
         };
-        let galley = painter.layout_no_wrap(text, egui::FontId::monospace(11.0), theme.text);
+        let galley = painter.layout_no_wrap(text, egui::FontId::monospace(font::TEXT), theme.text);
         let chip = Rect::from_min_size(
             to + Vec2::new(16.0, 12.0),
             galley.size() + Vec2::new(14.0, 8.0),

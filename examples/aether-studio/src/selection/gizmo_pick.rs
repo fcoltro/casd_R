@@ -37,8 +37,8 @@ impl GizmoMode {
         match self {
             Self::Universal => "All",
             Self::Translate => "Move",
-            Self::Rotate => "Rot",
-            Self::Scale => "Scl",
+            Self::Rotate => "Rotate",
+            Self::Scale => "Scale",
             Self::Off => "Off",
         }
     }

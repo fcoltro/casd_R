@@ -7,6 +7,7 @@ use kernel_math::DVec3;
 
 use crate::app::workbench::LengthUnit;
 use crate::render::uploads::{DynamicLineBatch, DynamicPointBatch};
+use crate::ui::theme::font;
 use crate::ui::theme::{GOLD, StudioTheme, TEAL};
 use crate::view::camera::project_to_screen;
 use crate::view::matrix::{MAT4_IDENTITY, Mat4};
@@ -257,7 +258,7 @@ pub fn paint_callout_pill(
         r.center(),
         Align2::CENTER_CENTER,
         text,
-        FontId::monospace(10.2),
+        FontId::monospace(font::SMALL),
         theme.text,
     );
 }

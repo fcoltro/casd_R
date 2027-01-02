@@ -4,11 +4,13 @@ use eframe::egui::{self, Align2, CornerRadius, RichText, Stroke, Vec2};
 
 use crate::app::state::StudioApp;
 use crate::app::workbench::ActiveWorkbench;
+use crate::ui::controls::button_row;
 use crate::ui::icons::simple::{CadIcon, icon_button, icon_label_button};
 use crate::ui::outliner::objects::panel_resize_footer;
 use crate::ui::ribbon::tabs::{HISTORY_BAR_H, TOP_CHROME_H};
+use crate::ui::theme::font;
 use crate::ui::theme::{
-    GOLD, GREEN, StudioTheme, TEAL, accent_button, card_header_band, hairline, section_header,
+    GOLD, StudioTheme, TEAL, card_header_band, hairline, main_button, section_header, soft_button,
 };
 
 impl StudioApp {
@@ -47,7 +49,7 @@ impl StudioApp {
         }
         let screen = ctx.content_rect();
         let max_insp_w = (screen.width() * 0.40).clamp(276.0, 460.0);
-        let default_insp_w = (screen.width() * 0.23).clamp(264.0, 296.0);
+        let default_insp_w = (screen.width() * 0.23).clamp(288.0, 312.0);
         let insp_w = self
             .insp_width
             .unwrap_or(default_insp_w)
@@ -82,17 +84,14 @@ impl StudioApp {
                     // Compact Inspector Utility Strip: Context Title · Pin Toggle · Collapse Button
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(ctx_title.to_uppercase())
-                                .size(9.4)
-                                .strong()
-                                .color(theme.muted),
+                            RichText::new(ctx_title).size(font::HEADING).color(theme.text),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(
                                 ui,
                                 &theme,
                                 CadIcon::ChevronRight,
-                                18.0,
+                                24.0,
                                 Some(theme.muted),
                                 false,
                                 "Collapse Inspector (])",
@@ -104,7 +103,7 @@ impl StudioApp {
                             let pin_lbl = if self.inspector_pinned { "Pinned" } else { "Auto" };
                             let pin_btn = egui::Button::new(
                                 RichText::new(pin_lbl)
-                                    .size(9.2)
+                                    .size(font::SMALL)
                                     .strong()
                                     .color(if self.inspector_pinned { theme.accent_ink } else { theme.muted }),
                             )
@@ -208,7 +207,7 @@ impl StudioApp {
             } else {
                 "Pinned 3D measurements stay visible while modeling. Press M to add more."
             })
-            .size(10.0)
+            .size(font::SMALL)
             .color(theme.muted),
         );
         ui.checkbox(
@@ -225,7 +224,7 @@ impl StudioApp {
                     RichText::new(format!("Live D = {dist:.3} {ul}"))
                         .monospace()
                         .strong()
-                        .size(12.2)
+                        .size(font::TEXT)
                         .color(GOLD),
                 );
                 ui.label(
@@ -234,7 +233,7 @@ impl StudioApp {
                         d.x, d.y, d.z
                     ))
                     .monospace()
-                    .size(9.8)
+                    .size(font::SMALL)
                     .color(theme.text),
                 );
                 ui.label(
@@ -243,7 +242,7 @@ impl StudioApp {
                         a.kind.label(),
                         h.kind.label()
                     ))
-                    .size(9.5)
+                    .size(font::SMALL)
                     .color(TEAL),
                 );
             });
@@ -266,21 +265,17 @@ impl StudioApp {
                             RichText::new(format!("M{}: {:.3} {ul}", i + 1, dist))
                                 .monospace()
                                 .strong()
-                                .size(10.8)
+                                .size(font::TEXT)
                                 .color(GOLD),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("Remove measurement")
-                                .clicked()
-                            {
+                            if ui.button("×").on_hover_text("Remove measurement").clicked() {
                                 del_idx = Some(i);
                             }
                             ui.label(
                                 RichText::new(format!("{elev:+.1}°"))
                                     .monospace()
-                                    .size(9.4)
+                                    .size(font::SMALL)
                                     .color(TEAL),
                             );
                         });
@@ -291,7 +286,7 @@ impl StudioApp {
                             d.x, d.y, d.z
                         ))
                         .monospace()
-                        .size(9.4)
+                        .size(font::SMALL)
                         .color(theme.muted),
                     );
                 });
@@ -302,30 +297,20 @@ impl StudioApp {
         }
 
         hairline(ui, theme);
-        ui.columns(2, |c| {
-            if accent_button(
+        button_row(ui, 2, |c| {
+            if main_button(
                 &mut c[0],
                 if self.measure.active {
                     "Done (Esc)"
                 } else {
                     "Measure (M)"
                 },
-                if self.measure.active {
-                    GREEN
-                } else {
-                    theme.accent
-                },
-                if self.measure.active {
-                    StudioTheme::contrast_ink(GREEN)
-                } else {
-                    theme.accent_ink
-                },
             )
             .clicked()
             {
                 self.measure.toggle();
             }
-            if accent_button(&mut c[1], "Clear All", theme.control_fill, theme.text).clicked() {
+            if soft_button(&mut c[1], "Clear All").clicked() {
                 self.measure.clear_all();
             }
         });

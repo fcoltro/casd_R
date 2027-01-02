@@ -7,6 +7,7 @@ use eframe::egui::{
 use kernel_math::DVec3;
 
 use crate::ui::icons::simple::{CadIcon, round_icon_chip};
+use crate::ui::theme::font;
 use crate::ui::theme::{StudioTheme, ThemeMode};
 use crate::view::camera::Camera;
 
@@ -108,7 +109,7 @@ pub fn show_view_navigator(
                 ui,
                 theme,
                 CadIcon::Home,
-                23.0,
+                24.0,
                 false,
                 "Home Isometric View & Frame Scene",
             )
@@ -120,7 +121,7 @@ pub fn show_view_navigator(
                 ui,
                 theme,
                 CadIcon::TurnAround,
-                23.0,
+                24.0,
                 false,
                 "Turn Camera Around 180°",
             )
@@ -132,7 +133,7 @@ pub fn show_view_navigator(
                 NavWidgetMode::Cube => (CadIcon::Compass, "Switch to 6-Axis View Compass"),
                 NavWidgetMode::Compass => (CadIcon::Cube, "Switch to 3D View Cube"),
             };
-            if round_icon_chip(ui, theme, toggle_ic, 23.0, false, toggle_tip).clicked() {
+            if round_icon_chip(ui, theme, toggle_ic, 24.0, false, toggle_tip).clicked() {
                 action = NavAction::ToggleMode;
             }
         });
@@ -193,7 +194,13 @@ pub fn show_view_cube(ui: &mut egui::Ui, cam: &mut Camera, theme: &StudioTheme) 
     for (p, col, lbl) in axes {
         let (p2, _) = proj(p);
         painter.line_segment([o2, p2], Stroke::new(1.5, col));
-        painter.text(p2, Align2::CENTER_CENTER, lbl, FontId::monospace(9.2), col);
+        painter.text(
+            p2,
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::monospace(font::SMALL),
+            col,
+        );
     }
 
     let pv: Vec<(Pos2, f64)> = CUBE_VERTS.iter().map(|&v| proj(v)).collect();
@@ -259,7 +266,8 @@ pub fn show_view_cube(ui: &mut egui::Ui, cam: &mut Camera, theme: &StudioTheme) 
             mid,
             Align2::CENTER_CENTER,
             f.label,
-            FontId::proportional(8.6),
+            // On the faces of a small cube, where longer names would touch.
+            FontId::proportional(8.5),
             if is_hov { theme.accent_ink } else { theme.text },
         );
     }
@@ -402,7 +410,7 @@ pub fn show_view_compass(ui: &mut egui::Ui, cam: &mut Camera, theme: &StudioThem
                 *pos,
                 Align2::CENTER_CENTER,
                 tip.label,
-                FontId::proportional(8.8),
+                FontId::proportional(font::SMALL),
                 Color32::WHITE,
             );
         } else {
@@ -414,7 +422,7 @@ pub fn show_view_compass(ui: &mut egui::Ui, cam: &mut Camera, theme: &StudioThem
                     *pos,
                     Align2::CENTER_CENTER,
                     tip.label,
-                    FontId::proportional(7.6),
+                    FontId::proportional(font::SMALL),
                     Color32::WHITE,
                 );
             }

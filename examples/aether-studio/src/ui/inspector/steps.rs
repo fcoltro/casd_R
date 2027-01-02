@@ -9,10 +9,12 @@ use crate::app::workbench::LengthUnit;
 use crate::document::features::FeatureStatus;
 use crate::parameters::sheet::FormulaSheetState;
 use crate::tools::reopen::can_reopen;
+use crate::ui::controls::button_row;
 use crate::ui::outliner::steps::number_label;
+use crate::ui::theme::font;
 use crate::ui::theme::{
-    GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, accent_button, card_header_band, dialog_footer,
-    hairline, prop_row, section_header, soft_button,
+    GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, card_header_band, dialog_footer, hairline,
+    main_button, prop_row, section_header, soft_button,
 };
 
 impl StudioApp {
@@ -60,20 +62,16 @@ impl StudioApp {
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(format!("⚠ {err}")).size(10.0).color(RED));
+                    ui.label(
+                        RichText::new(format!("⚠ {err}"))
+                            .size(font::SMALL)
+                            .color(RED),
+                    );
                 });
             ui.add_space(4.0);
         }
 
-        if can_reopen(&draft)
-            && accent_button(
-                ui,
-                "Reopen Tool with Live Preview",
-                theme.accent,
-                theme.accent_ink,
-            )
-            .clicked()
-        {
+        if can_reopen(&draft) && main_button(ui, "Reopen Tool with Live Preview").clicked() {
             self.reopen_feature(feat_id);
             return;
         }
@@ -100,7 +98,7 @@ impl StudioApp {
         if numbers.is_empty() {
             ui.label(
                 RichText::new("This step has no numbers.")
-                    .size(9.8)
+                    .size(font::SMALL)
                     .color(theme.muted),
             );
         }
@@ -121,24 +119,24 @@ impl StudioApp {
         }
 
         hairline(ui, theme);
-        ui.columns(3, |c| {
+        button_row(ui, 3, |c| {
             let sup_lbl = if draft.suppressed {
                 "Unsuppress"
             } else {
                 "Suppress"
             };
-            if soft_button(&mut c[0], sup_lbl, ORANGE).clicked() {
+            if soft_button(&mut c[0], sup_lbl).clicked() {
                 do_toggle_sup = true;
             }
-            if soft_button(&mut c[1], "Roll Here", GOLD).clicked() {
+            if soft_button(&mut c[1], "Roll Here").clicked() {
                 do_rollback_here = true;
             }
-            if soft_button(&mut c[2], "Delete", RED).clicked() {
+            if soft_button(&mut c[2], "Delete").clicked() {
                 do_delete = true;
             }
         });
 
-        let (do_rebuild_btn, cancel_btn) = dialog_footer(ui, theme, "Rebuild", theme.accent);
+        let (do_rebuild_btn, cancel_btn) = dialog_footer(ui, theme, "Rebuild");
         if cancel_btn {
             do_close = true;
         }
@@ -266,20 +264,20 @@ fn feature_fx_bind_popover(
         RichText::new("fx●")
             .monospace()
             .strong()
-            .size(9.2)
+            .size(font::SMALL)
             .color(fx_col)
     } else {
         RichText::new("fx")
             .monospace()
             .strong()
-            .size(9.2)
+            .size(font::SMALL)
             .color(fx_col)
     };
     let menu_resp = ui.menu_button(btn_txt, |ui| {
         ui.set_min_width(220.0);
         ui.label(
             RichText::new(format!("LIVE fx BINDING FOR '{param_key}'"))
-                .size(9.0)
+                .size(font::SMALL)
                 .strong()
                 .color(theme.muted),
         );
@@ -299,7 +297,7 @@ fn feature_fx_bind_popover(
             if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 apply_expr = true;
             }
-            if ui.small_button("Bind").clicked() {
+            if ui.button("Bind").clicked() {
                 apply_expr = true;
             }
         });
@@ -321,7 +319,7 @@ fn feature_fx_bind_popover(
         }
         if is_bound
             && ui
-                .small_button(RichText::new("× Unbind fx").color(ORANGE))
+                .button(RichText::new("× Unbind fx").color(ORANGE))
                 .clicked()
         {
             bindings.remove(param_key);
@@ -331,7 +329,7 @@ fn feature_fx_bind_popover(
             ui.close();
         }
         if let Some(ref e) = err_msg {
-            ui.label(RichText::new(e).size(9.2).color(RED));
+            ui.label(RichText::new(e).size(font::SMALL).color(RED));
         }
         ui.ctx().data_mut(|d| {
             d.insert_temp(expr_id, expr_buf);
@@ -353,7 +351,7 @@ fn feature_fx_bind_popover(
                         format!("{name}  =  {fv:.2}")
                     };
                     if ui
-                        .button(RichText::new(lbl).monospace().size(10.0))
+                        .button(RichText::new(lbl).monospace().size(font::SMALL))
                         .on_hover_text(format!(
                             "Bind '{param_key} = {name}' ({} = {})",
                             name, row.expr

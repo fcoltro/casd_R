@@ -104,7 +104,7 @@ Each crate builds only on those above it. The folders of a crate go by what the 
 | `parameters` | Formulas and variants |
 | `view` | Camera, pointer, snapping, and what is painted over the view |
 | `render` | The renderer, and its shaders in `render/shaders` |
-| `ui` | Ribbon, panels, windows, icons and colors |
+| `ui` | Ribbon, panels, windows, icons and colors. [How the interface is laid out](examples/aether-studio/INTERFACE.md) |
 | `io` | Project files, and import and export |
 | `tests` | Tests of the whole application, without a window |
 

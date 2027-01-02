@@ -8,7 +8,8 @@ use crate::app::state::{StudioApp, TopPopover};
 use crate::selection::state::SelectMode;
 use crate::ui::icons::studio::StudioIcon;
 use crate::ui::ribbon::tabs::{HISTORY_BAR_H, flat_svg_btn};
-use crate::ui::theme::{ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, VIOLET};
+use crate::ui::theme::font;
+use crate::ui::theme::{GOLD, GREEN, RED, TEAL, ThemeMode, VIOLET};
 
 impl StudioApp {
     /// Renders the Floating Bottom-Center Viewport Navigation Bar:
@@ -38,8 +39,13 @@ impl StudioApp {
                                 let (sw, _) =
                                     ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
                                 ui.painter().rect_filled(sw, CornerRadius::same(2), col);
-                                ui.label(RichText::new(k).strong().size(10.0).color(theme.text));
-                                ui.label(RichText::new(v).size(9.5).color(theme.muted));
+                                ui.label(
+                                    RichText::new(k)
+                                        .strong()
+                                        .size(font::SMALL)
+                                        .color(theme.text),
+                                );
+                                ui.label(RichText::new(v).size(font::SMALL).color(theme.muted));
                             });
                         }
                     });
@@ -110,7 +116,7 @@ impl StudioApp {
                             .gamma_multiply(toast_alpha);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&self.toast).size(10.4).color(msg_col),
+                                    RichText::new(&self.toast).size(font::TEXT).color(msg_col),
                                 )
                                 .wrap(),
                             );
@@ -118,7 +124,10 @@ impl StudioApp {
                                 && ui
                                     .add(
                                         egui::Label::new(
-                                            RichText::new("×").size(11.5).strong().color(msg_col),
+                                            RichText::new("×")
+                                                .size(font::TEXT)
+                                                .strong()
+                                                .color(msg_col),
                                         )
                                         .sense(Sense::click()),
                                     )
@@ -150,21 +159,21 @@ impl StudioApp {
 
                         // Responsive Selection Mode Segmented Pills (`1 CV`..`5 All`, compact `1`..`5` on <1180px)
                         let modes = [
-                            (SelectMode::Cv,   "1 CV",   "1", VIOLET, "Control Vertex Mode (1) — Select CV + G to drag live in 3D"),
-                            (SelectMode::Edge, "2 Edge", "2", GOLD,   "Edge Mode (2) — Edges become curves, or blend between them"),
-                            (SelectMode::Face, "3 Face", "3", ORANGE, "Face Mode (3) — Fillet (B), CPlane (Space)"),
-                            (SelectMode::Body, "4 Body", "4", ACCENT, "Body Mode (4) — Move (G), Rotate (R), Scale (S)"),
-                            (SelectMode::All,  "5 All",  "5", GREEN,  "Smart All Mode (5) — Auto-picks Edges, Curves, Faces & Bodies"),
+                            (SelectMode::Cv,   "1 CV",   "1", theme.accent, "Control Vertex Mode (1) — Select CV + G to drag live in 3D"),
+                            (SelectMode::Edge, "2 Edge", "2", theme.accent,   "Edge Mode (2) — Edges become curves, or blend between them"),
+                            (SelectMode::Face, "3 Face", "3", theme.accent, "Face Mode (3) — Fillet (B), CPlane (Space)"),
+                            (SelectMode::Body, "4 Body", "4", theme.accent, "Body Mode (4) — Move (G), Rotate (R), Scale (S)"),
+                            (SelectMode::All,  "5 All",  "5", theme.accent,  "Smart All Mode (5) — Auto-picks Edges, Curves, Faces & Bodies"),
                         ];
                         for (mode, lbl_full, lbl_short, col, tip) in modes {
                             let active = self.select_mode == mode;
                             let lbl = if compact_nav { lbl_short } else { lbl_full };
-                            let pill_w = if compact_nav { 26.0 } else { 48.0 };
+                            let pill_w = if compact_nav { 28.0 } else { 58.0 };
                             let btn = egui::Button::new(
                                 RichText::new(lbl)
-                                    .size(10.0)
+                                    .size(font::SMALL)
                                     .strong()
-                                    .color(if active { StudioTheme::contrast_ink(col) } else { theme.muted }),
+                                    .color(if active { theme.accent_ink } else { theme.text }),
                             )
                             .fill(if active { col } else { Color32::TRANSPARENT })
                             .stroke(Stroke::new(
@@ -184,18 +193,18 @@ impl StudioApp {
 
                         let box_btn = egui::Button::new(
                             RichText::new("Box")
-                                .size(10.0)
+                                .size(font::SMALL)
                                 .strong()
-                                .color(if self.box_select_mode { StudioTheme::contrast_ink(GREEN) } else { theme.muted }),
+                                .color(if self.box_select_mode { theme.accent_ink } else { theme.muted }),
                         )
-                        .fill(if self.box_select_mode { GREEN } else { Color32::TRANSPARENT })
+                        .fill(if self.box_select_mode { theme.accent } else { Color32::TRANSPARENT })
                         .stroke(Stroke::new(
                             1.0,
-                            if self.box_select_mode { GREEN } else { Color32::TRANSPARENT },
+                            if self.box_select_mode { theme.accent } else { Color32::TRANSPARENT },
                         ))
                         .corner_radius(CornerRadius::same(6));
                         if ui
-                            .add_sized(Vec2::new(if compact_nav { 30.0 } else { 36.0 }, 24.0), box_btn)
+                            .add_sized(Vec2::new(if compact_nav { 36.0 } else { 44.0 }, 24.0), box_btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text("Lock Marquee Box Select (V) — LMB Drag already box-selects off gizmos (L→R Window / R→L Crossing); MMB Drag orbits")
                             .clicked()
@@ -306,37 +315,32 @@ impl StudioApp {
                         } else {
                             self.snap.short_label(self.eng.unit)
                         };
-                        let snap_col = if self.snap.enabled { GREEN } else { theme.muted };
                         let snap_btn = egui::Button::new(
                             RichText::new(snap_lbl)
-                                .size(9.8)
+                                .size(font::SMALL)
                                 .strong()
                                 .color(if snap_open || self.snap.enabled {
-                                    StudioTheme::contrast_ink(if snap_open { theme.accent } else { GREEN })
+                                    theme.accent_ink
                                 } else {
                                     theme.muted
                                 }),
                         )
-                        .fill(if snap_open {
-                            theme.accent
-                        } else if self.snap.enabled {
-                            Color32::from_rgba_unmultiplied(snap_col.r(), snap_col.g(), snap_col.b(), 215)
-                        } else {
+                        .fill(if snap_open || self.snap.enabled {
+ theme.accent
+ } else {
                             Color32::TRANSPARENT
                         })
                         .stroke(Stroke::new(
                             1.0,
-                            if snap_open {
-                                theme.accent
-                            } else if self.snap.enabled {
-                                GREEN
-                            } else {
+                            if snap_open || self.snap.enabled {
+ theme.accent
+ } else {
                                 theme.divider
                             },
                         ))
                         .corner_radius(CornerRadius::same(6));
                         if ui
-                            .add_sized(Vec2::new(if compact_nav { 40.0 } else { 76.0 }, 24.0), snap_btn)
+                            .add_sized(Vec2::new(if compact_nav { 48.0 } else { 104.0 }, 24.0), snap_btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text("3D Object Snaps (Vertex/Midpoint/Center/Grid) & 3D Gizmo Mode (N to quick-toggle)")
                             .clicked()

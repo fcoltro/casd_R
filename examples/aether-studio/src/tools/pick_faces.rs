@@ -398,6 +398,7 @@ mod tests {
         assert!(app.params.surf.between[0] == two[1] && app.params.surf.between.len() == 2);
         assert!(app.pick_face_to_blend(rect, seen[2]));
         assert_eq!(app.params.surf.between, [two[1]]);
+        assert!(!app.selection_text().1);
         assert!(!app.pick_face_to_blend(rect, Pos2::new(2.0, 2.0)));
         assert!(app.pick_face_to_blend(rect, seen[0]));
         fillet(&mut app).unwrap();
@@ -425,6 +426,8 @@ mod tests {
             click(&mut app, *p);
             assert_eq!(app.params.surf.edges.len(), k + 1);
             assert_eq!(app.selected_ids, [id]);
+            // The dialog offers to make it from the third edge on.
+            assert_eq!(app.selection_text().1, k >= 2, "{k}");
         }
         // Each can have its own continuity, and a second click lets one go.
         app.set_command_value("continuity", 1.0);

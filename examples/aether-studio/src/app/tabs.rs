@@ -8,7 +8,8 @@ use crate::document::state::StudioDoc;
 use crate::io::project::NamedCameraView;
 use crate::selection::state::SelectMode;
 use crate::ui::ribbon::tabs::RibbonTab;
-use crate::ui::theme::{ORANGE, RED, ThemeMode, accent_button, card_header_band};
+use crate::ui::theme::font;
+use crate::ui::theme::{ThemeMode, danger_button, main_button, soft_button};
 use crate::view::camera::Camera;
 use crate::view::plane::ConstructionPlane;
 
@@ -193,7 +194,7 @@ impl StudioApp {
             self.pending_close_tab = None;
             return;
         }
-        let (title, body_count) = if tid == self.active_tab_id {
+        let (title, _body_count) = if tid == self.active_tab_id {
             (self.active_tab_title.clone(), self.doc.bodies.len())
         } else if let Some(t) = self.bg_tabs.iter().find(|t| t.id == tid) {
             (t.title.clone(), t.doc.bodies.len())
@@ -203,16 +204,15 @@ impl StudioApp {
         };
 
         let theme = self.theme();
-        let mut do_save = false;
-        let mut do_discard = false;
-        let mut do_cancel = false;
+        let (mut do_save, mut do_discard, mut do_cancel) = (false, false, false);
 
         let scrim_col = match theme.mode {
             ThemeMode::Dark => Color32::from_black_alpha(115),
             ThemeMode::Light => Color32::from_black_alpha(52),
         };
+        // Above all panels, but below the window itself.
         ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
+            egui::Order::Middle,
             egui::Id::unique("aether_close_tab_scrim"),
         ))
         .rect_filled(ctx.content_rect(), CornerRadius::ZERO, scrim_col);
@@ -221,36 +221,24 @@ impl StudioApp {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                theme.modal_frame(12).show(ui, |ui| {
+                theme.panel_frame(12).show(ui, |ui| {
                     ui.set_width(368.0);
-                    card_header_band(ui, &theme, "Unsaved Changes", Some(("MODIFIED", ORANGE)));
-                    ui.add_space(6.0);
+                    let question = format!("Save the changes to “{title}”?");
                     ui.label(
-                        RichText::new(format!(
-                            "Document '{title}' ({body_count} bodies) has unsaved edits. Save before closing?"
-                        ))
-                        .size(11.0)
-                        .color(theme.text),
+                        RichText::new(question)
+                            .size(font::HEADING)
+                            .color(theme.text),
                     );
+                    let note = "They are lost if the tab closes without saving.";
+                    ui.label(RichText::new(note).size(font::TEXT).color(theme.muted));
                     ui.add_space(10.0);
-                    let red_ink = theme.readable_accent(RED);
-                    ui.columns(3, |c| {
-                        if accent_button(&mut c[0], "Save Project…", theme.accent, theme.accent_ink).clicked() {
-                            do_save = true;
-                        }
-                        if accent_button(
-                            &mut c[1],
-                            "Discard & Close",
-                            Color32::from_rgba_unmultiplied(red_ink.r(), red_ink.g(), red_ink.b(), 30),
-                            red_ink,
-                        )
-                        .clicked()
-                        {
-                            do_discard = true;
-                        }
-                        if accent_button(&mut c[2], "Cancel", theme.control_fill, theme.text).clicked() {
-                            do_cancel = true;
-                        }
+                    // What loses work stands apart, and what is safe is the main button.
+                    ui.horizontal(|ui| {
+                        do_discard = danger_button(ui, "Do Not Save").clicked();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            do_save = main_button(ui, "Save").clicked();
+                            do_cancel = soft_button(ui, "Cancel").clicked();
+                        });
                     });
                 });
             });

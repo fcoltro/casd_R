@@ -2,6 +2,7 @@
 
 pub mod command_bar;
 pub mod context_menu;
+pub mod controls;
 pub mod design_table;
 pub mod evaluate;
 pub mod help;

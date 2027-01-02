@@ -6,9 +6,11 @@ use kernel_class_a::Continuity;
 use crate::analysis::evaluate::{Measurement, evaluate};
 use crate::app::state::StudioApp;
 use crate::tools::surface::choice;
+use crate::ui::controls::button_row;
+use crate::ui::theme::font;
 use crate::ui::theme::{
-    GREEN, ORANGE, StudioTheme, VIOLET, card_header_band, hairline, prop_row, soft_button,
-    toggle_button, unit_slider,
+    GREEN, ORANGE, StudioTheme, card_header_band, hairline, prop_row, soft_button, toggle_button,
+    unit_slider,
 };
 
 impl StudioApp {
@@ -16,17 +18,17 @@ impl StudioApp {
         card_header_band(ui, theme, "Evaluate", Some(("MEASURE", GREEN)));
         ui.label(
             RichText::new("Measures the selection, or everything visible if nothing is selected.")
-                .size(9.8)
+                .size(font::SMALL)
                 .color(theme.muted),
         );
-        self.selection_line(ui, theme);
+        self.dialog_selection(ui, theme);
         let unit = self.eng.unit;
         let active = self.eng.evaluate.current(self.doc_rev).map(|e| e.kind);
         let mut run = None;
         for row in Measurement::ALL.chunks(3) {
-            ui.columns(3, |c| {
+            button_row(ui, 3, |c| {
                 for (c, &m) in c.iter_mut().zip(row) {
-                    if toggle_button(c, theme, m.label(), active == Some(m), GREEN)
+                    if toggle_button(c, theme, m.label(), active == Some(m))
                         .on_hover_text(m.help())
                         .clicked()
                     {
@@ -48,7 +50,7 @@ impl StudioApp {
                     Continuity::G3,
                 ];
                 let levels = levels.map(|l| (l, ["G0", "G1", "G2", "G3"][l as usize]));
-                choice(ui, theme, "Wanted", &levels, &mut o.target, VIOLET);
+                choice(ui, theme, "Wanted", &levels, &mut o.target);
                 prop_row(ui, theme, "Search within", |ui| {
                     unit_slider(ui, &mut o.search_distance, 0.001..=1.0, unit)
                 });
@@ -66,7 +68,6 @@ impl StudioApp {
                     "Pull",
                     &[(0, "X"), (1, "Y"), (2, "Z")],
                     &mut o.pull_axis,
-                    GREEN,
                 );
                 prop_row(ui, theme, "Required", |ui| {
                     ui.add(egui::Slider::new(&mut o.draft_deg, 0.0..=30.0).suffix("°"))
@@ -90,8 +91,8 @@ impl StudioApp {
             run = run.or(active);
         }
         if let Some(m) = active {
-            ui.columns(2, |c| {
-                if soft_button(&mut c[0], "Measure Again", GREEN).clicked() {
+            button_row(ui, 2, |c| {
+                if soft_button(&mut c[0], "Measure Again").clicked() {
                     run = Some(m);
                 }
                 if c[1].button("Clear").clicked() {
@@ -111,15 +112,20 @@ impl StudioApp {
                         theme.readable_accent(Color32::from_rgb(c[0], c[1], c[2]))
                     });
                     ui.add(
-                        egui::Label::new(RichText::new(&r.text).monospace().size(9.6).color(color))
-                            .wrap(),
+                        egui::Label::new(
+                            RichText::new(&r.text)
+                                .monospace()
+                                .size(font::SMALL)
+                                .color(color),
+                        )
+                        .wrap(),
                     );
                 }
             });
         } else if self.eng.evaluate.result.is_some() {
             ui.label(
                 RichText::new("The model has changed since the last measurement.")
-                    .size(9.8)
+                    .size(font::SMALL)
                     .color(theme.readable_accent(ORANGE)),
             );
         }

@@ -3,7 +3,7 @@
 //! The name of an option is also its name in the document command, so that the same list makes
 //! the dialog, writes the command and reads it back from the history.
 
-use eframe::egui::{self, Key, RichText};
+use eframe::egui::Key;
 use kernel_math::DVec3;
 
 use crate::app::options::{CreateTool, ToolParams};
@@ -14,7 +14,6 @@ use crate::document::json::{
 };
 use crate::surfaces::trimming::WAYS;
 use crate::tools::param::{Kind, Param, Spec};
-use crate::ui::theme::{GOLD, StudioTheme, TEAL};
 
 /// How something goes on beyond its end.
 const SHAPES: &[&str] = &["natural", "line", "arc"];
@@ -108,7 +107,7 @@ impl CreateTool {
     }
 
     /// Whether the tool runs through the selected curves, or shows an example without them.
-    fn uses_curves(self) -> bool {
+    pub(crate) fn uses_curves(self) -> bool {
         matches!(self, Self::Loft | Self::Sweep | Self::Square)
     }
 
@@ -623,7 +622,7 @@ impl StudioApp {
                         Choice(&["Auto", "Nearest", "X", "Y", "Z"]),
                     )
                     .help("How curves get onto the surface. Auto: flat ones straight, others to the nearest points"),
-                    p("live", "Live", Key::L, Toggle)
+                    p("live", "Keep linked", Key::L, Toggle)
                         .help("Follows what cuts it when that moves later. Off keeps it as it is"),
                 ],
             ),
@@ -981,10 +980,9 @@ impl StudioApp {
     }
 
     /// What the tool has to work on, for the dialog.
-    pub fn create_selection_line(&self, ui: &mut egui::Ui, theme: &StudioTheme, tool: CreateTool) {
+    pub fn create_selection_text(&self, tool: CreateTool) -> Option<(String, bool)> {
         let ids = self.create_ids(tool);
-        let many =
-            |n: usize, one: &str| format!("Selected: {n} {one}{}", if n == 1 { "" } else { "s" });
+        let many = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
         let (note, can) = match self.trim_note() {
             Some((note, can)) if tool == CreateTool::TrimSurface => (note, can),
             _ => (String::new(), true),
@@ -1001,21 +999,16 @@ impl StudioApp {
                 let body = self.doc.bodies.iter().find(|b| b.id == ids[0]);
                 format!("On {}", body.map_or("", |b| b.name.as_str()))
             }
-            _ => return,
+            _ => return None,
         };
-        let color = if ids.is_empty() || !can { GOLD } else { TEAL };
-        ui.label(
-            RichText::new(text)
-                .size(9.8)
-                .color(theme.readable_accent(color)),
-        );
+        Some((text, can && !ids.is_empty()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::{Modifiers, Pos2, Rect};
+    use eframe::egui::{self, Modifiers, Pos2, Rect};
 
     use crate::tools::reopen::can_reopen;
 

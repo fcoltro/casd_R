@@ -5,14 +5,13 @@ use kernel_math::DVec3;
 
 use crate::app::state::{StudioApp, TopPopover};
 use crate::selection::gizmo_pick::GizmoMode;
+use crate::ui::controls::{button_row, switch};
 use crate::ui::icons::simple::{CadIcon, icon_label_button};
 use crate::ui::navigator::{NavAction, show_view_navigator};
 use crate::ui::pie::{PieItem, show_radial_pie_menu};
-use crate::ui::ribbon::tabs::{APP_BAR_H, HISTORY_BAR_H, TOP_CHROME_H};
-use crate::ui::theme::{
-    ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemePreset, VIOLET, accent_button,
-    card_header_band, hairline, section_header, soft_button, toggle_button,
-};
+use crate::ui::ribbon::tabs::{HISTORY_BAR_H, TOP_CHROME_H};
+use crate::ui::theme::font;
+use crate::ui::theme::{ORANGE, card_header_band, hairline, section_header, toggle_button};
 
 impl StudioApp {
     pub fn show_top_right_rig(&mut self, ctx: &egui::Context) {
@@ -52,59 +51,35 @@ impl StudioApp {
         let theme = self.theme();
         let u_scale = self.eng.unit.factor();
         let u_lbl = self.eng.unit.suffix();
-        let (anchor, offset) = match pop {
-            TopPopover::Shade | TopPopover::Snap => (
-                Align2::CENTER_BOTTOM,
-                Vec2::new(0.0, -(HISTORY_BAR_H + 48.0)),
-            ),
-            TopPopover::File => (Align2::LEFT_TOP, Vec2::new(12.0, APP_BAR_H + 6.0)),
-        };
+        // Beside the model, which shows at once what each click does.
+        let offset = Vec2::new(-12.0, -(HISTORY_BAR_H + 12.0));
         let area_resp = egui::Area::new(egui::Id::unique("aether_top_pop"))
-            .anchor(anchor, offset)
+            .anchor(Align2::RIGHT_BOTTOM, offset)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                theme.modal_frame(10).show(ui, |ui| match pop {
+                theme.panel_frame(12).show(ui, |ui| match pop {
                     TopPopover::Shade => {
-                        ui.set_width(270.0);
-                        card_header_band(ui, &theme, "Viewport Display & Theme", Some((self.theme_preset.label(), theme.accent)));
+                        ui.set_width(300.0);
+                        card_header_band(ui, &theme, "Display", None);
 
-                        // 4-Theme Commercial CAD Palette Switcher
-                        ui.columns(2, |c| {
-                            if toggle_button(&mut c[0], &theme, "Dark Slate", self.theme_preset == ThemePreset::DarkSlate, theme.accent).clicked() {
-                                self.set_theme_preset(ThemePreset::DarkSlate);
-                            }
-                            if toggle_button(&mut c[1], &theme, "Daylight Studio", self.theme_preset == ThemePreset::DaylightStudio, theme.accent).clicked() {
-                                self.set_theme_preset(ThemePreset::DaylightStudio);
-                            }
-                        });
-                        ui.columns(2, |c| {
-                            if toggle_button(&mut c[0], &theme, "Graphite Carbon", self.theme_preset == ThemePreset::Graphite, theme.accent).clicked() {
-                                self.set_theme_preset(ThemePreset::Graphite);
-                            }
-                            if toggle_button(&mut c[1], &theme, "CAD Blueprint", self.theme_preset == ThemePreset::Blueprint, theme.accent).clicked() {
-                                self.set_theme_preset(ThemePreset::Blueprint);
-                            }
-                        });
-                        hairline(ui, &theme);
-
-                        section_header(ui, "Shading & PBR MatCaps", None);
-                        ui.columns(3, |c| {
+                        section_header(ui, "Shading", None);
+                        button_row(ui, 3, |c| {
                             for (idx, (mode, lbl)) in [(0, "Studio PBR"), (7, "Ceramic"), (8, "Chrome")].into_iter().enumerate() {
-                                if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode, theme.accent).clicked() {
+                                if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode).clicked() {
                                     self.shader_mode = mode;
                                 }
                             }
                         });
-                        ui.columns(3, |c| {
+                        button_row(ui, 3, |c| {
                             for (idx, (mode, lbl)) in [(6, "Rep Type"), (1, "Zebra"), (5, "X-Ray")].into_iter().enumerate() {
-                                if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode, theme.accent).clicked() {
+                                if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode).clicked() {
                                     self.shader_mode = mode;
                                 }
                             }
                         });
 
                         if !self.selected_ids.is_empty() {
-                            section_header(ui, "Quick PBR Material (Selection)", None);
+                            section_header(ui, "Material of the Selection", None);
                             let cur_mat = self
                                 .doc
                                 .bodies
@@ -112,7 +87,7 @@ impl StudioApp {
                                 .find(|x| x.id == self.selected_ids[0])
                                 .map(|x| x.material);
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                ui.spacing_mut().item_spacing = Vec2::ZERO;
                                 for preset in crate::document::material::PbrMaterialPreset::ALL {
                                     let is_cur = cur_mat == Some(preset);
                                     let rgb = preset.swatch_rgb();
@@ -121,7 +96,7 @@ impl StudioApp {
                                         (rgb[1] * 255.0) as u8,
                                         (rgb[2] * 255.0) as u8,
                                     );
-                                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(17.5), egui::Sense::click());
+                                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
                                     ui.painter().circle(
                                         r.center(),
                                         7.2,
@@ -165,7 +140,7 @@ impl StudioApp {
                             });
                         }
 
-                        section_header(ui, "MatCap Tint", None);
+                        section_header(ui, "Tint", None);
                         ui.horizontal(|ui| {
                             let tints: [([f32; 3], Color32, &str); 6] = [
                                 ([1.0, 1.0, 1.0],  Color32::from_rgb(216, 225, 238), "Neutral Titanium"),
@@ -177,7 +152,7 @@ impl StudioApp {
                             ];
                             for (t, col, tip) in tints {
                                 let is_cur = (self.mat_tint[0] - t[0]).abs() < 0.02 && (self.mat_tint[1] - t[1]).abs() < 0.02;
-                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::click());
+                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
                                 ui.painter().circle(
                                     r.center(),
                                     8.0,
@@ -190,19 +165,17 @@ impl StudioApp {
                             }
                         });
 
-                        section_header(ui, "Class-A, Curvature & Draft", None);
-                        ui.columns(3, |c| {
+                        section_header(ui, "Analysis", None);
+                        button_row(ui, 3, |c| {
                             for (idx, (mode, lbl)) in [(12, "Isophotes"), (3, "Gauss K"), (9, "Mean H")].into_iter().enumerate() {
-                                let col = if mode == 12 { TEAL } else { VIOLET };
-                                if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode, col).clicked() {
+                                if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode).clicked() {
                                     self.shader_mode = if self.shader_mode == mode { 0 } else { mode };
                                 }
                             }
                         });
-                        ui.columns(3, |c| {
+                        button_row(ui, 3, |c| {
                             for (idx, (mode, lbl)) in [(10, "Max κ"), (11, "Draft"), (4, "Normals")].into_iter().enumerate() {
-                                let col = if mode == 11 { GREEN } else { theme.accent };
-                                if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode, col).clicked() {
+                                if toggle_button(&mut c[idx], &theme, lbl, self.shader_mode == mode).clicked() {
                                     self.shader_mode = if self.shader_mode == mode { 0 } else { mode };
                                 }
                             }
@@ -235,31 +208,31 @@ impl StudioApp {
                             );
                         }
 
-                        section_header(ui, "Overlays & Analysis", None);
-                        ui.columns(5, |c| {
-                            if toggle_button(&mut c[0], &theme, "Edges", self.show_edges, theme.accent).clicked() {
+                        section_header(ui, "Show", None);
+                        button_row(ui, 5, |c| {
+                            if toggle_button(&mut c[0], &theme, "Edges", self.show_edges).clicked() {
                                 self.show_edges = !self.show_edges;
                             }
-                            if toggle_button(&mut c[1], &theme, "Tan", self.show_tangent_edges, theme.accent)
+                            if toggle_button(&mut c[1], &theme, "Tan", self.show_tangent_edges)
                                 .on_hover_text("Toggle Smooth Tangent Seam Edges (Fillet & Curved Surface Boundaries)")
                                 .clicked()
                             {
                                 self.show_tangent_edges = !self.show_tangent_edges;
                             }
-                            if toggle_button(&mut c[2], &theme, "Wire", self.show_wire, theme.accent).clicked() {
+                            if toggle_button(&mut c[2], &theme, "Wire", self.show_wire).clicked() {
                                 self.show_wire = !self.show_wire;
                             }
-                            if toggle_button(&mut c[3], &theme, "CVs", self.show_cage, theme.accent).clicked() {
+                            if toggle_button(&mut c[3], &theme, "CVs", self.show_cage).clicked() {
                                 self.show_cage = !self.show_cage;
                             }
-                            if toggle_button(&mut c[4], &theme, "Combs", self.show_combs, TEAL).clicked() {
+                            if toggle_button(&mut c[4], &theme, "Combs", self.show_combs).clicked() {
                                 self.show_combs = !self.show_combs;
                             }
                         });
 
                         section_header(
                             ui,
-                            "Section Cutaway Plane",
+                            "Section Plane",
                             Some((
                                 &if self.section_axis == 0 {
                                     "Off".into()
@@ -275,10 +248,9 @@ impl StudioApp {
                                 ORANGE,
                             )),
                         );
-                        ui.columns(4, |c| {
+                        button_row(ui, 4, |c| {
                             for (ax, lbl) in [(0, "Off"), (1, "X"), (2, "Y"), (3, "Z")] {
-                                let col = if ax == 0 { theme.accent } else { ORANGE };
-                                if toggle_button(&mut c[ax as usize], &theme, lbl, self.section_axis == ax, col).clicked() {
+                                if toggle_button(&mut c[ax as usize], &theme, lbl, self.section_axis == ax).clicked() {
                                     let switched = self.section_axis != ax;
                                     self.section_axis = ax;
                                     if switched && ax != 0 {
@@ -307,124 +279,69 @@ impl StudioApp {
                                 }
                             }
                         });
+                        if self.section_axis != 0 {
                         ui.horizontal(|ui| {
                             ui.add(egui::Slider::new(&mut self.section_pos, -12.0..=12.0).show_value(false));
                             if icon_label_button(ui, &theme, CadIcon::Swap, "Flip", false, None).clicked() {
                                 self.section_sign *= -1.0;
                             }
                         });
-                        if self.section_axis != 0 {
                             ui.label(
-                                RichText::new("Tip: Drag the 3D orange arrow on canvas to slide · Click arrow to flip")
-                                    .size(9.0)
+                                RichText::new("The orange arrow in the view does the same: drag it to slide, click it to flip")
+                                    .size(font::SMALL)
                                     .color(theme.muted),
                             );
                         }
                     }
-                    TopPopover::File => {
-                        ui.set_width(252.0);
-                        card_header_band(ui, &theme, "Project & CAD / Mesh I/O", Some(("Pure Rust", TEAL)));
-                        ui.columns(2, |c| {
-                            if accent_button(&mut c[0], "Open .AETHERPROJ", theme.accent, theme.accent_ink).clicked() {
-                                self.open_project_dialog();
-                            }
-                            if soft_button(&mut c[1], "Save .AETHERPROJ", GOLD).clicked() {
-                                self.save_project_quick();
-                            }
-                        });
-                        section_header(ui, "Import Geometry", None);
-                        ui.columns(5, |c| {
-                            if c[0].button("STEP").clicked() { self.import_dialog("step"); }
-                            if c[1].button("IGES").clicked() { self.import_dialog("iges"); }
-                            if c[2].button("OBJ").clicked() { self.import_dialog("obj"); }
-                            if c[3].button("PLY").clicked() { self.import_dialog("ply"); }
-                            if c[4].button("DXF/SVG").clicked() { self.import_dialog("drawing"); }
-                        });
-                        section_header(ui, "Export Exact CAD & Vector", None);
-                        ui.columns(3, |c| {
-                            if soft_button(&mut c[0], ".STEP", TEAL).clicked() { self.export_file_dialog("step"); }
-                            if soft_button(&mut c[1], ".IGES", ACCENT).clicked() { self.export_file_dialog("igs"); }
-                            if accent_button(&mut c[2], ".SVG", GOLD, StudioTheme::contrast_ink(GOLD)).clicked() { self.export_file_dialog("svg"); }
-                        });
-                        section_header(ui, "Export Mesh & 3D Print", None);
-                        ui.columns(4, |c| {
-                            if c[0].button(".3MF").clicked() { self.export_file_dialog("3mf"); }
-                            if c[1].button(".GLB").clicked() { self.export_file_dialog("glb"); }
-                            if c[2].button(".STL").clicked() { self.export_file_dialog("stl"); }
-                            if c[3].button(".OBJ").clicked() { self.export_file_dialog("obj"); }
-                        });
-                        ui.columns(2, |c| {
-                            if c[0].button(".PLY Binary").clicked() { self.export_file_dialog("ply"); }
-                            if c[1].button("aether_kernel.h").clicked() { self.export_file_dialog("h"); }
-                        });
-                    }
                     TopPopover::Snap => {
-                        ui.set_width(276.0);
-                        let badge_txt = if self.snap.enabled { "ON" } else { "OFF" };
-                        let badge_col = if self.snap.enabled { GREEN } else { RED };
-                        card_header_band(ui, &theme, "3D Object Snaps & Gizmo", Some((badge_txt, badge_col)));
+                        ui.set_width(300.0);
+                        card_header_band(ui, &theme, "Snapping & Gizmo", None);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Snapping (N)").size(font::TEXT).color(theme.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if switch(ui, &theme, self.snap.enabled).clicked() {
+                                    self.snap.enabled = !self.snap.enabled;
+                                    self.active_snap_pt = None;
+                                }
+                            });
+                        });
 
-                        if toggle_button(
-                            ui,
-                            &theme,
-                            if self.snap.enabled {
-                                "3D Snapping Enabled (N)"
-                            } else {
-                                "3D Snapping Disabled — Click to Enable (N)"
-                            },
-                            self.snap.enabled,
-                            GREEN,
-                        )
-                        .clicked()
-                        {
-                            self.snap.enabled = !self.snap.enabled;
-                            self.active_snap_pt = None;
-                        }
-
-                        section_header(ui, "Object Snap Targets", None);
-                        ui.columns(2, |c| {
-                            if toggle_button(&mut c[0], &theme, "Vertex / CV (VTX)", self.snap.snap_vertex, GREEN).clicked() {
+                        section_header(ui, "Snap to", None);
+                        button_row(ui, 2, |c| {
+                            if toggle_button(&mut c[0], &theme, "Points", self.snap.snap_vertex).clicked() {
                                 self.snap.snap_vertex = !self.snap.snap_vertex;
                             }
-                            if toggle_button(&mut c[1], &theme, "Midpoint (MID)", self.snap.snap_midpoint, TEAL).clicked() {
+                            if toggle_button(&mut c[1], &theme, "Midpoints", self.snap.snap_midpoint).clicked() {
                                 self.snap.snap_midpoint = !self.snap.snap_midpoint;
                             }
                         });
-                        ui.columns(2, |c| {
-                            if toggle_button(&mut c[0], &theme, "Face Center (CTR)", self.snap.snap_center, ORANGE).clicked() {
+                        button_row(ui, 2, |c| {
+                            if toggle_button(&mut c[0], &theme, "Face centers", self.snap.snap_center).clicked() {
                                 self.snap.snap_center = !self.snap.snap_center;
                             }
-                            if toggle_button(&mut c[1], &theme, "Floor Grid (GRD)", self.snap.snap_grid, ACCENT).clicked() {
+                            if toggle_button(&mut c[1], &theme, "Grid", self.snap.snap_grid).clicked() {
                                 self.snap.snap_grid = !self.snap.snap_grid;
                             }
                         });
 
-                        section_header(
-                            ui,
-                            "Linear Step",
-                            Some((&format!("{:.2} {u_lbl}", self.snap.linear_step * u_scale), theme.accent)),
-                        );
-                        ui.columns(5, |c| {
+                        section_header(ui, &format!("Step ({u_lbl})"), None);
+                        button_row(ui, 5, |c| {
                             for (i, step) in [0.05_f64, 0.10, 0.25, 0.50, 1.00].into_iter().enumerate() {
                                 let lbl = format!("{:.2}", step * u_scale);
                                 let active = (self.snap.linear_step - step).abs() < 1e-4;
-                                if toggle_button(&mut c[i], &theme, &lbl, active, theme.accent).clicked() {
+                                if toggle_button(&mut c[i], &theme, &lbl, active).clicked() {
                                     self.snap.linear_step = step;
                                     self.snap.enabled = true;
                                 }
                             }
                         });
 
-                        section_header(
-                            ui,
-                            "Rotation Angle Step",
-                            Some((&format!("{:.0}°", self.snap.angle_step_deg), GOLD)),
-                        );
-                        ui.columns(4, |c| {
+                        section_header(ui, "Angle step", None);
+                        button_row(ui, 4, |c| {
                             for (i, deg) in [1.0_f64, 5.0, 15.0, 45.0].into_iter().enumerate() {
                                 let lbl = format!("{deg:.0}°");
                                 let active = (self.snap.angle_step_deg - deg).abs() < 0.1;
-                                if toggle_button(&mut c[i], &theme, &lbl, active, GOLD).clicked() {
+                                if toggle_button(&mut c[i], &theme, &lbl, active).clicked() {
                                     self.snap.angle_step_deg = deg;
                                     self.snap.enabled = true;
                                 }
@@ -432,12 +349,8 @@ impl StudioApp {
                         });
 
                         hairline(ui, &theme);
-                        section_header(
-                            ui,
-                            "3D Transform Gizmo Mode",
-                            Some((self.gizmo_mode.label(), theme.accent)),
-                        );
-                        ui.columns(5, |c| {
+                        section_header(ui, "Gizmo", None);
+                        button_row(ui, 5, |c| {
                             for (i, mode) in [
                                 GizmoMode::Universal,
                                 GizmoMode::Translate,
@@ -448,7 +361,7 @@ impl StudioApp {
                             .into_iter()
                             .enumerate()
                             {
-                                if toggle_button(&mut c[i], &theme, mode.short_label(), self.gizmo_mode == mode, theme.accent)
+                                if toggle_button(&mut c[i], &theme, mode.short_label(), self.gizmo_mode == mode)
                                     .on_hover_text(format!("3D Gizmo: {}", mode.label()))
                                     .clicked()
                                 {
@@ -459,8 +372,8 @@ impl StudioApp {
 
                         ui.add_space(2.0);
                         ui.label(
-                            RichText::new("Hold Shift for 5× fine step · Click any 3D handle to type exact values")
-                                .size(9.2)
+                            RichText::new("Hold Shift for a 5 times finer step. Click a handle to type a value.")
+                                .size(font::SMALL)
                                 .color(theme.muted),
                         );
                     }
@@ -503,7 +416,7 @@ impl StudioApp {
                 },
                 PieItem {
                     label: "Parent Body",
-                    kbd: "^4",
+                    kbd: "Ctrl+4",
                     action: "conv_body",
                 },
                 PieItem {
@@ -551,12 +464,12 @@ impl StudioApp {
                 },
                 PieItem {
                     label: "Edges",
-                    kbd: "^2",
+                    kbd: "Ctrl+2",
                     action: "conv_edge",
                 },
                 PieItem {
                     label: "Parent Body",
-                    kbd: "^4",
+                    kbd: "Ctrl+4",
                     action: "conv_body",
                 },
                 PieItem {
@@ -591,7 +504,7 @@ impl StudioApp {
                     } else {
                         "Pipe Tube"
                     },
-                    kbd: if curves.len() >= 2 { "⇧P" } else { "P" },
+                    kbd: if curves.len() >= 2 { "Shift+P" } else { "P" },
                     action: if curves.len() >= 2 { "sweep" } else { "pipe" },
                 },
                 PieItem {

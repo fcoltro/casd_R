@@ -23,7 +23,6 @@ pub enum IconAccent {
 pub enum StudioIcon {
     // Brand & Workspace marks
     AetherMark,
-    WorkspaceDesign,
     // Curves
     Spline,
     Circle,
@@ -104,9 +103,8 @@ pub enum StudioIcon {
 impl StudioIcon {
     /// All 94 original vector icons in the catalog (useful for prewarm/validation).
     #[cfg(test)]
-    pub const ALL: [Self; 71] = [
+    pub const ALL: [Self; 70] = [
         Self::AetherMark,
-        Self::WorkspaceDesign,
         Self::Spline,
         Self::Circle,
         Self::Slot,

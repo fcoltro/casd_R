@@ -5,10 +5,9 @@ use kernel_class_a::Continuity;
 
 use crate::analysis::seams::SeamCombMetric;
 use crate::app::state::StudioApp;
-use crate::ui::theme::{
-    ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, VIOLET, section_header, soft_button,
-    toggle_button,
-};
+use crate::ui::controls::button_row;
+use crate::ui::theme::font;
+use crate::ui::theme::{GREEN, RED, StudioTheme, TEAL, section_header, soft_button, toggle_button};
 
 impl StudioApp {
     /// Reusable Class-A Seam Continuity Diagnostics, Reflection Shaders & 3D Comb Cockpit.
@@ -22,7 +21,7 @@ impl StudioApp {
             "Class-A Seam Continuity & Reflection",
             Some(("Live 3D", TEAL)),
         );
-        ui.columns(4, |c| {
+        button_row(ui, 4, |c| {
             for (i, (lv, lbl)) in [
                 (Continuity::G0, "G0"),
                 (Continuity::G1, "G1"),
@@ -32,21 +31,15 @@ impl StudioApp {
             .into_iter()
             .enumerate()
             {
-                if toggle_button(
-                    &mut c[i],
-                    theme,
-                    lbl,
-                    self.eng.class_a.target_level == lv,
-                    TEAL,
-                )
-                .clicked()
+                if toggle_button(&mut c[i], theme, lbl, self.eng.class_a.target_level == lv)
+                    .clicked()
                 {
                     self.eng.class_a.target_level = lv;
                 }
             }
         });
-        ui.columns(2, |c| {
-            if soft_button(&mut c[0], "Analyze Seams", GREEN).clicked() {
+        button_row(ui, 2, |c| {
+            if soft_button(&mut c[0], "Analyze Seams").clicked() {
                 self.run_action("class_a_analyze");
             }
             if c[1].button("Clear Overlays").clicked() {
@@ -77,7 +70,10 @@ impl StudioApp {
                         if ui
                             .add(
                                 egui::Label::new(
-                                    RichText::new(lbl).strong().size(9.6).color(theme.text),
+                                    RichText::new(lbl)
+                                        .strong()
+                                        .size(font::SMALL)
+                                        .color(theme.text),
                                 )
                                 .sense(egui::Sense::click()),
                             )
@@ -100,7 +96,7 @@ impl StudioApp {
                                 RichText::new(format!("{lbl}{}", if ok { "✓" } else { "✗" }))
                                     .monospace()
                                     .strong()
-                                    .size(9.5)
+                                    .size(font::SMALL)
                                     .color(col),
                             );
                         }
@@ -114,7 +110,7 @@ impl StudioApp {
                             s.max_cross_curvature_rate_diff
                         ))
                         .monospace()
-                        .size(9.2)
+                        .size(font::SMALL)
                         .color(theme.muted),
                     );
                 });
@@ -127,14 +123,13 @@ impl StudioApp {
             ui.checkbox(&mut self.eng.class_a.show_seam_overlay, "3D Combs");
             ui.checkbox(&mut self.eng.class_a.show_iso_grid, "U/V Iso-Grid");
         });
-        ui.columns(4, |c| {
+        button_row(ui, 4, |c| {
             for (i, m) in SeamCombMetric::ALL.into_iter().enumerate() {
                 if toggle_button(
                     &mut c[i],
                     theme,
                     m.label(),
                     self.eng.class_a.comb_metric == m,
-                    ACCENT,
                 )
                 .clicked()
                 {
@@ -144,17 +139,17 @@ impl StudioApp {
         });
         ui.add(egui::Slider::new(&mut self.eng.class_a.comb_scale, 0.2..=4.0).text("Comb Scale"));
 
-        ui.columns(4, |c| {
-            if toggle_button(&mut c[0], theme, "Zebra", self.shader_mode == 1, VIOLET).clicked() {
+        button_row(ui, 4, |c| {
+            if toggle_button(&mut c[0], theme, "Zebra", self.shader_mode == 1).clicked() {
                 self.shader_mode = if self.shader_mode == 1 { 0 } else { 1 };
             }
-            if toggle_button(&mut c[1], theme, "Isophote", self.shader_mode == 12, TEAL).clicked() {
+            if toggle_button(&mut c[1], theme, "Isophote", self.shader_mode == 12).clicked() {
                 self.run_action("sh_12");
             }
-            if toggle_button(&mut c[2], theme, "Gauss K", self.shader_mode == 3, ORANGE).clicked() {
+            if toggle_button(&mut c[2], theme, "Gauss K", self.shader_mode == 3).clicked() {
                 self.shader_mode = if self.shader_mode == 3 { 0 } else { 3 };
             }
-            if toggle_button(&mut c[3], theme, "Mean H", self.shader_mode == 9, GOLD).clicked() {
+            if toggle_button(&mut c[3], theme, "Mean H", self.shader_mode == 9).clicked() {
                 self.shader_mode = if self.shader_mode == 9 { 0 } else { 9 };
             }
         });

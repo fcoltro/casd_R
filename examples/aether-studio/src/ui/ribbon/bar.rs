@@ -8,10 +8,11 @@ use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
 use crate::ui::icons::studio::{IconAccent, StudioIcon, paint_studio_icon};
 use crate::ui::ribbon::tabs::{
-    APP_BAR_H, RIBBON_H, RibbonTab, ribbon_group, ribbon_group_divider, ribbon_tool_btn,
-    workbench_icon, workbench_short,
+    APP_BAR_H, RIBBON_H, RibbonTab, fold_groups, ribbon_group, ribbon_group_divider,
+    ribbon_tool_btn,
 };
 use crate::ui::theme::ThemeMode;
+use crate::ui::theme::font;
 
 /// Icon, name, action and help of the tools that draw a curve.
 pub(crate) const CURVE_TOOLS: &[(StudioIcon, &str, &str, &str)] = &[
@@ -113,58 +114,7 @@ impl StudioApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
-                        // ===== Left Workspace Switcher Tile (74 × 76) =====
-                        let wb = self.eng.workbench;
-                        let wb_accent = wb.accent();
-                        let ws_open = open_group == Some("__workspace");
-                        let (ws_rect, ws_resp) =
-                            ui.allocate_exact_size(Vec2::new(74.0, 76.0), Sense::click());
-                        let ws_bg = if ws_open {
-                            Color32::from_rgba_unmultiplied(wb_accent.r(), wb_accent.g(), wb_accent.b(), 36)
-                        } else if ws_resp.hovered() {
-                            theme.control_hover_fill
-                        } else {
-                            theme.control_fill
-                        };
-                        ui.painter().rect(
-                            ws_rect,
-                            CornerRadius::same(7),
-                            ws_bg,
-                            Stroke::new(1.0, if ws_open { wb_accent } else { theme.divider }),
-                            egui::StrokeKind::Inside,
-                        );
-                        // Crisp top accent stripe on Workspace Tile
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(ws_rect.min + Vec2::new(8.0, 2.0), Vec2::new(ws_rect.width() - 16.0, 2.5)),
-                            CornerRadius::same(2),
-                            wb_accent,
-                        );
-                        let ws_ico = Rect::from_center_size(
-                            Pos2::new(ws_rect.center().x, ws_rect.top() + 31.0),
-                            Vec2::splat(30.0),
-                        );
-                        paint_studio_icon(ui, ws_ico, workbench_icon(wb), None, is_dark, Color32::WHITE);
-                        ui.painter().text(
-                            Pos2::new(ws_rect.center().x, ws_rect.bottom() - 14.0),
-                            Align2::CENTER_CENTER,
-                            format!("{} ▾", workbench_short(wb)),
-                            egui::FontId::proportional(10.6),
-                            theme.text,
-                        );
-                        if ws_resp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(format!("Switch Workspace ({})", wb.title()))
-                            .clicked()
-                        {
-                            if ws_open {
-                                open_group = None;
-                            } else {
-                                open_group = Some("__workspace");
-                                open_x = ws_rect.left();
-                            }
-                        }
-
-                        // ===== Right of Workspace Switcher: Tabs Row + Grouped Tools Strip =====
+                        // The tabs, and below them the tools in groups
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
 
@@ -177,11 +127,10 @@ impl StudioApp {
                                 ui.spacing_mut().item_spacing.x = if compact_tabs { 2.0 } else { 4.0 };
                                 for tab in RibbonTab::ALL {
                                     let active = self.ribbon_tab == tab;
-                                    let tab_acc = theme.readable_accent(tab.accent());
-                                    let lbl = tab.label();
+                                                                        let lbl = tab.label();
                                     let pad = if compact_tabs { 9.0 } else { 14.0 };
-                                    let tw = lbl.len() as f32 * 6.2 + pad;
-                                    let (tr, tresp) = ui.allocate_exact_size(Vec2::new(tw, 20.0), Sense::click());
+                                    let tw = lbl.len() as f32 * 7.0 + pad + 6.0;
+                                    let (tr, tresp) = ui.allocate_exact_size(Vec2::new(tw, 24.0), Sense::click());
                                     if tresp.hovered() && !active {
                                         ui.painter().rect_filled(tr, CornerRadius::same(4), theme.control_hover_fill);
                                     }
@@ -199,7 +148,7 @@ impl StudioApp {
                                                 Pos2::new(tr.right() - 4.0, tr.bottom()),
                                             ),
                                             CornerRadius::same(1),
-                                            tab_acc,
+                                            theme.accent,
                                         );
                                     }
                                     if tresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -224,7 +173,7 @@ impl StudioApp {
                                     } else {
                                         "Search commands..."
                                     };
-                                    let (sr, sresp) = ui.allocate_exact_size(Vec2::new(search_w, 20.0), Sense::click());
+                                    let (sr, sresp) = ui.allocate_exact_size(Vec2::new(search_w, 24.0), Sense::click());
                                     let sbg = if sresp.hovered() {
                                         theme.control_hover_fill
                                     } else {
@@ -232,14 +181,14 @@ impl StudioApp {
                                     };
                                     ui.painter().rect(
                                         sr,
-                                        CornerRadius::same(10),
+                                        CornerRadius::same(6),
                                         sbg,
                                         Stroke::new(1.0, if sresp.hovered() { theme.accent } else { theme.divider }),
                                         egui::StrokeKind::Inside,
                                     );
                                     paint_studio_icon(
                                         ui,
-                                        Rect::from_min_size(Pos2::new(sr.left() + 7.0, sr.top() + 3.0), Vec2::splat(13.0)),
+                                        Rect::from_min_size(Pos2::new(sr.left() + 7.0, sr.top() + 5.0), Vec2::splat(14.0)),
                                         StudioIcon::FlatSearch,
                                         None,
                                         is_dark,
@@ -249,10 +198,10 @@ impl StudioApp {
                                         Pos2::new(sr.left() + 23.0, sr.center().y),
                                         Align2::LEFT_CENTER,
                                         search_lbl,
-                                        egui::FontId::proportional(9.9),
+                                        egui::FontId::proportional(font::SMALL),
                                         theme.muted,
                                     );
-                                    let key_r = Rect::from_min_size(Pos2::new(sr.right() - 22.0, sr.top() + 2.5), Vec2::new(16.0, 15.0));
+                                    let key_r = Rect::from_min_size(Pos2::new(sr.right() - 24.0, sr.top() + 4.0), Vec2::new(17.0, 16.0));
                                     ui.painter().rect(
                                         key_r,
                                         CornerRadius::same(4),
@@ -264,7 +213,7 @@ impl StudioApp {
                                         key_r.center(),
                                         Align2::CENTER_CENTER,
                                         "F",
-                                        egui::FontId::monospace(9.4),
+                                        egui::FontId::monospace(font::SMALL),
                                         theme.accent,
                                     );
                                     if sresp
@@ -286,6 +235,12 @@ impl StudioApp {
                                 .id_salt("aether_sc_ribbon_scroll")
                                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                                 .show(ui, |ui| {
+                                    let groups: &[&'static str] = match self.ribbon_tab {
+                                        RibbonTab::Model => &["Curves", "Create", "Edit Curves", "Arrange", "Parametric"],
+                                        RibbonTab::Surface => &["Freeform", "Blend & Fill", "Reshape", "Class-A", "Analyze"],
+                                        RibbonTab::Inspect => &[],
+                                    };
+                                    fold_groups(ui, groups);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 2.0;
                                         match self.ribbon_tab {

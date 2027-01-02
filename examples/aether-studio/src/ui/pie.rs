@@ -4,6 +4,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Sense, Shape, Stroke};
 
+use crate::ui::theme::font;
 use crate::ui::theme::{StudioTheme, ThemeMode};
 
 /// One slice in the context-aware 8-wedge Radial Pie Menu (`Shift+Q`).
@@ -137,7 +138,7 @@ pub fn radial_pie(
                     Pos2::new(lx, ly + dy),
                     Align2::CENTER_CENTER,
                     item.label,
-                    FontId::proportional(10.5),
+                    FontId::proportional(font::TEXT),
                     if is_hov { theme.accent_ink } else { theme.text },
                 );
                 if !item.kbd.is_empty() {
@@ -145,7 +146,7 @@ pub fn radial_pie(
                         Pos2::new(lx, ly + 8.0),
                         Align2::CENTER_CENTER,
                         item.kbd,
-                        FontId::monospace(8.5),
+                        FontId::monospace(font::SMALL),
                         if is_hov {
                             theme.accent_ink
                         } else {
@@ -167,14 +168,14 @@ pub fn radial_pie(
                     c,
                     Align2::CENTER_CENTER,
                     "ESC",
-                    FontId::monospace(9.5),
+                    FontId::monospace(font::SMALL),
                     theme.muted,
                 ),
                 Some(title) => painter.text(
                     c,
                     Align2::CENTER_CENTER,
                     title,
-                    FontId::proportional(9.5),
+                    FontId::proportional(font::SMALL),
                     theme.text,
                 ),
             };

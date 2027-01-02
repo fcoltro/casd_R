@@ -51,14 +51,6 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
                 c.stroke_path_color(&bar, white, 3.2, None);
             }
         }
-        StudioIcon::WorkspaceDesign => {
-            // Distinct Design Workspace badge: solid cube perched on a drafting grid corner
-            c.ground_shadow(32.0, 52.0, 19.0, 6.5);
-            c.iso_box(
-                -11.0, 11.0, -11.0, 11.0, -10.0, -6.5, 1.05, 32.0, 42.0, false,
-            );
-            c.iso_box(-7.5, 7.5, -7.5, 7.5, -6.5, 11.0, 1.05, 32.0, 42.0, true);
-        }
 
         // ===================== Curves =====================
         StudioIcon::Spline => {

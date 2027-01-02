@@ -9,11 +9,27 @@ use eframe::egui::{
 
 use crate::app::workbench::LengthUnit;
 use crate::objects::kind::RepInfo;
+use crate::ui::controls::dialog_button;
 use crate::ui::icons::simple::{CadIcon, icon_button};
 
 /// Temporary `egui::Context` key caching the active `ThemePreset` so helper widgets
 /// (`StudioTheme::from_ctx`) stay faithful in Dark Slate, Daylight, Graphite & Blueprint.
 const THEME_PRESET_CTX_KEY: &str = "aether_studio_theme_preset";
+
+/// The sizes of text. Nothing is smaller than `SMALL`, and nothing else is in between.
+pub mod font {
+    /// Names of windows.
+    pub const TITLE: f32 = 16.0;
+    /// Names of dialogs and panels.
+    pub const HEADING: f32 = 14.0;
+    /// Names, values and buttons.
+    pub const TEXT: f32 = 12.5;
+    /// Hints, captions and keys.
+    pub const SMALL: f32 = 11.0;
+}
+
+/// Height of everything that can be clicked in a panel. 24 is the least that is easy to hit.
+pub const CONTROL_H: f32 = 26.0;
 
 /// Embedded IBM Plex Sans Variable font (SIL Open Font License 1.1).
 const IBM_PLEX_SANS: &[u8] =
@@ -353,23 +369,23 @@ pub fn apply_studio_preset(ctx: &egui::Context, preset: ThemePreset) {
     let mut style = (*ctx.global_style()).clone();
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::proportional(12.0));
+        .insert(TextStyle::Body, FontId::proportional(font::TEXT));
     style
         .text_styles
-        .insert(TextStyle::Button, FontId::proportional(11.3));
+        .insert(TextStyle::Button, FontId::proportional(font::TEXT));
     style
         .text_styles
-        .insert(TextStyle::Small, FontId::proportional(10.0));
+        .insert(TextStyle::Small, FontId::proportional(font::SMALL));
     style
         .text_styles
-        .insert(TextStyle::Monospace, FontId::monospace(10.8));
+        .insert(TextStyle::Monospace, FontId::monospace(font::TEXT));
     style
         .text_styles
-        .insert(TextStyle::Heading, FontId::proportional(13.0));
+        .insert(TextStyle::Heading, FontId::proportional(font::HEADING));
 
-    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
-    style.spacing.button_padding = egui::vec2(8.0, 4.5);
-    style.spacing.interact_size.y = 24.0;
+    style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 4.0);
+    style.spacing.interact_size.y = CONTROL_H;
     style.spacing.slider_width = 148.0;
     style.spacing.tooltip_width = 320.0;
     style.spacing.scroll.floating = true;
@@ -453,60 +469,25 @@ pub fn hairline(ui: &mut egui::Ui, theme: &StudioTheme) {
     );
 }
 
-/// A tinted panel header band with crisp title & optional right badge.
+/// The name of a panel, and at the right a short note about its state.
 pub fn card_header_band(
     ui: &mut egui::Ui,
     theme: &StudioTheme,
     title: &str,
     badge: Option<(&str, Color32)>,
 ) {
-    Frame::NONE
-        .fill(theme.panel_header)
-        .stroke(Stroke::new(1.0, theme.divider))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 5))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(title)
-                        .strong()
-                        .size(11.6)
-                        .color(theme.text),
-                );
-                if let Some((tag, col)) = badge {
-                    let ink = theme.readable_accent(col);
-                    let fill_alpha = if theme.mode == ThemeMode::Light {
-                        24
-                    } else {
-                        30
-                    };
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(
-                                ink.r(),
-                                ink.g(),
-                                ink.b(),
-                                fill_alpha,
-                            ))
-                            .stroke(Stroke::new(
-                                1.0,
-                                Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 115),
-                            ))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(5, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(tag)
-                                        .monospace()
-                                        .strong()
-                                        .size(9.4)
-                                        .color(ink),
-                                );
-                            });
-                    });
-                }
+    ui.horizontal(|ui| {
+        ui.set_min_height(CONTROL_H);
+        let title = egui::RichText::new(title).size(font::HEADING);
+        ui.label(title.color(theme.text));
+        if let Some((tag, col)) = badge {
+            let tag = egui::RichText::new(tag).size(font::SMALL);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(tag.color(theme.readable_accent(col)));
             });
-        });
+        }
+    });
+    hairline(ui, theme);
 }
 
 /// Compact Selection Action Banner:
@@ -539,7 +520,7 @@ pub fn selection_banner(
                 ui.label(
                     egui::RichText::new(label)
                         .strong()
-                        .size(10.8)
+                        .size(font::TEXT)
                         .color(theme.text),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -547,7 +528,7 @@ pub fn selection_banner(
                         ui,
                         theme,
                         CadIcon::Close,
-                        18.0,
+                        24.0,
                         Some(theme.muted),
                         false,
                         "Clear Selection (Esc)",
@@ -589,88 +570,64 @@ pub fn rep_pill(ui: &mut egui::Ui, rep: RepInfo) {
                 egui::RichText::new(rep.pill)
                     .monospace()
                     .strong()
-                    .size(8.8)
+                    .size(font::SMALL)
                     .color(text_col),
             )
             .on_hover_text(format!("{}\n{}", rep.title, rep.ops));
         });
 }
 
-/// Accent filled button helper with automatic readable foreground contrast.
-pub fn accent_button(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32) -> egui::Response {
+/// The button for what one most likely wants to do here. A panel has one of them at most.
+pub fn main_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let theme = StudioTheme::from_ctx(ui.ctx());
-    let is_neutral = bg == theme.control_fill;
-    let stroke_col = if is_neutral { theme.control_border } else { bg };
-    let text_col = if is_neutral { theme.text } else { fg };
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new(label)
-                .strong()
-                .size(11.0)
-                .color(text_col),
-        )
-        .fill(bg)
-        .stroke(Stroke::new(1.0, stroke_col))
-        .corner_radius(CornerRadius::same(6)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    filled_button(ui, label, true, theme.accent, theme.accent_ink)
 }
 
-/// Toggle pill/segmented button that adapts cleanly to Dark & Light themes.
+/// A choice that is on or off. Only what is on has the accent color.
 pub fn toggle_button(
     ui: &mut egui::Ui,
     theme: &StudioTheme,
     label: &str,
     active: bool,
-    active_bg: Color32,
 ) -> egui::Response {
-    let bg = if active {
-        active_bg
+    let (fill, ink) = if active {
+        (theme.accent, theme.accent_ink)
     } else {
-        theme.control_fill
+        (theme.control_fill, theme.text)
     };
-    let fg = if active {
-        StudioTheme::contrast_ink(active_bg)
-    } else {
-        theme.text
-    };
-    let border = if active {
-        active_bg
-    } else {
-        theme.control_border
-    };
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).strong().size(10.8).color(fg))
-            .fill(bg)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(6)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    filled_button(ui, label, active, fill, ink)
 }
 
-/// Subtle tinted pill button (contextual bottom action bar & inspector quick actions).
-pub fn soft_button(ui: &mut egui::Ui, label: &str, accent: Color32) -> egui::Response {
+/// Any other button.
+pub fn soft_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let theme = StudioTheme::from_ctx(ui.ctx());
-    let ink = theme.readable_accent(accent);
-    let alpha = if theme.mode == ThemeMode::Light {
-        24
+    filled_button(ui, label, false, theme.control_fill, theme.text)
+}
+
+/// A button that takes something away.
+pub fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let theme = StudioTheme::from_ctx(ui.ctx());
+    let red = theme.readable_accent(RED);
+    filled_button(ui, label, false, theme.control_fill, red)
+}
+
+fn filled_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    filled: bool,
+    fill: Color32,
+    ink: Color32,
+) -> egui::Response {
+    let text = egui::RichText::new(label).size(font::TEXT).color(ink);
+    let button = egui::Button::new(text).corner_radius(CornerRadius::same(6));
+    // The others keep the look that changes under the cursor.
+    let button = if filled {
+        button.fill(fill).stroke(Stroke::new(1.0, fill))
     } else {
-        34
+        button
     };
-    let bg = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), alpha);
-    let border = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 128);
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new(label)
-                .strong()
-                .size(10.8)
-                .color(theme.text),
-        )
-        .fill(bg)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(6)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    ui.add(button)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Crisp section header row (`LEFT LABEL` + optional right accent tag), theme-aware.
@@ -679,21 +636,15 @@ pub fn section_header(ui: &mut egui::Ui, title: &str, right: Option<(&str, Color
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new(title.to_uppercase())
-                .size(9.4)
+            egui::RichText::new(title)
+                .size(font::SMALL)
                 .strong()
                 .color(theme.muted),
         );
         if let Some((tag, col)) = right {
             let ink = theme.readable_accent(col);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(tag)
-                        .monospace()
-                        .size(9.8)
-                        .strong()
-                        .color(ink),
-                );
+                ui.label(egui::RichText::new(tag).size(font::SMALL).color(ink));
             });
         }
     });
@@ -714,7 +665,7 @@ pub fn kbd_badge(ui: &mut egui::Ui, theme: &StudioTheme, keys: &str, accent: Opt
                 egui::RichText::new(keys)
                     .monospace()
                     .strong()
-                    .size(9.6)
+                    .size(font::SMALL)
                     .color(fg),
             );
         });
@@ -730,39 +681,27 @@ pub fn prop_row<R>(
     ui.horizontal(|ui| {
         ui.add_sized(
             egui::Vec2::new(96.0, 20.0),
-            egui::Label::new(egui::RichText::new(label).size(10.6).color(theme.muted)),
+            egui::Label::new(
+                egui::RichText::new(label)
+                    .size(font::TEXT)
+                    .color(theme.muted),
+            ),
         );
         add_control(ui)
     })
     .inner
 }
 
-/// Sticky CAD Tool Dialog footer (`Cancel | Apply`).
-pub fn dialog_footer(
-    ui: &mut egui::Ui,
-    theme: &StudioTheme,
-    apply_label: &str,
-    apply_accent: Color32,
-) -> (bool, bool) {
+/// The last row of a dialog. Returns whether Cancel and whether the main button were clicked.
+pub fn dialog_footer(ui: &mut egui::Ui, theme: &StudioTheme, apply: &str) -> (bool, bool) {
     hairline(ui, theme);
-    let mut cancel = false;
-    let mut apply = false;
-    ui.columns(2, |c| {
-        if accent_button(&mut c[0], "Cancel", theme.control_fill, theme.text).clicked() {
-            cancel = true;
-        }
-        if accent_button(
-            &mut c[1],
-            apply_label,
-            apply_accent,
-            StudioTheme::contrast_ink(apply_accent),
-        )
-        .clicked()
-        {
-            apply = true;
-        }
-    });
-    (cancel, apply)
+    ui.horizontal(|ui| {
+        let room = ui.available_width() - ui.spacing().item_spacing.x;
+        let cancel = dialog_button(ui, theme, "Cancel", false, room * 0.36).clicked();
+        let apply = dialog_button(ui, theme, apply, true, room * 0.64).clicked();
+        (cancel, apply)
+    })
+    .inner
 }
 
 /// Unit-aware CAD slider: displays `kernel_val * unit.factor()` with the active `LengthUnit`
@@ -786,42 +725,6 @@ pub fn unit_slider(
     );
     if resp.changed() {
         *kernel_val = (disp / f).clamp(k_lo, k_hi);
-    }
-    resp
-}
-
-/// Unit-aware CAD `DragValue`: displays `kernel_val * unit.factor()` with optional prefix & unit
-/// suffix, writing edits cleanly back into kernel units.
-pub fn unit_drag(
-    ui: &mut egui::Ui,
-    kernel_val: &mut f64,
-    speed_kernel: f64,
-    kernel_range: Option<std::ops::RangeInclusive<f64>>,
-    prefix: &str,
-    unit: LengthUnit,
-    show_suffix: bool,
-) -> egui::Response {
-    let f = unit.factor().max(1e-9);
-    let mut disp = *kernel_val * f;
-    let mut dv = egui::DragValue::new(&mut disp)
-        .speed((speed_kernel * f).max(1e-4))
-        .max_decimals(3);
-    if !prefix.is_empty() {
-        dv = dv.prefix(prefix);
-    }
-    if show_suffix {
-        dv = dv.suffix(format!(" {}", unit.suffix()));
-    }
-    if let Some(ref r) = kernel_range {
-        dv = dv.range((*r.start() * f)..=(*r.end() * f));
-    }
-    let resp = ui.add(dv);
-    if resp.changed() {
-        let mut next = disp / f;
-        if let Some(ref r) = kernel_range {
-            next = next.clamp(*r.start(), *r.end());
-        }
-        *kernel_val = next;
     }
     resp
 }

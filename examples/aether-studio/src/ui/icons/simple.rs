@@ -5,6 +5,7 @@ use std::f32::consts::PI;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke, Vec2};
 
 use crate::ui::theme::StudioTheme;
+use crate::ui::theme::font;
 
 /// Pure-Rust geometric vector CAD icons rendered crisply via `egui::Painter`
 /// at any HiDPI scale without font or emoji inconsistencies.
@@ -356,7 +357,7 @@ pub fn icon_label_button(
     let text_color = if active { theme.accent_ink } else { theme.text };
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
-        egui::FontId::proportional(11.2),
+        egui::FontId::proportional(font::TEXT),
         text_color,
     );
     let icon_sz = 13.0;

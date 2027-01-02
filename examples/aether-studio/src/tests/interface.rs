@@ -660,7 +660,7 @@ fn contrast_ribbon_palette_empty_states_and_escape() {
     assert!(app.selected_ids.is_empty());
 
     // 3. Command Palette action enforces popover mutual exclusion & same-frame guard
-    app.open_popover = Some(TopPopover::File);
+    app.open_popover = Some(TopPopover::Snap);
     app.open_ribbon_group = Some("Create");
     app.run_action("search");
     assert!(app.palette_open);

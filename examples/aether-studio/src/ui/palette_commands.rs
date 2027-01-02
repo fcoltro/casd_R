@@ -53,7 +53,7 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd {
         cat: "Transform",
         name: "Duplicate Selected",
-        kbd: "⇧D",
+        kbd: "Shift+D",
         action: "duplicate",
     },
     PaletteCmd {
@@ -184,7 +184,7 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Curves",
-        name: "Join Touching Curves -> Single Curve",
+        name: "Join Touching Curves → Single Curve",
         kbd: "",
         action: "join_curves",
     },
@@ -202,14 +202,14 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Surfacing",
-        name: "Loft Curves -> NURBS Surface",
+        name: "Loft Curves → NURBS Surface",
         kbd: "L",
         action: "loft",
     },
     PaletteCmd {
         cat: "Surfacing",
         name: "Sweep (1-Rail Bishop RMF / 2-Rail)",
-        kbd: "⇧P",
+        kbd: "Shift+P",
         action: "sweep",
     },
     PaletteCmd {
@@ -335,7 +335,7 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd {
         cat: "Outliner",
         name: "Group Selected Bodies",
-        kbd: "^G",
+        kbd: "Ctrl+G",
         action: "group",
     },
     PaletteCmd {
@@ -418,7 +418,7 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Analysis",
-        name: "Promote NURBS Surface -> Class-A Bézier",
+        name: "Promote NURBS Surface → Class-A Bézier",
         kbd: "",
         action: "class_a_promote",
     },
@@ -569,13 +569,13 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd {
         cat: "File",
         name: "Open Full Project (.aetherproj)",
-        kbd: "^O",
+        kbd: "Ctrl+O",
         action: "open_project",
     },
     PaletteCmd {
         cat: "File",
         name: "Save Full Project (.aetherproj)",
-        kbd: "^S",
+        kbd: "Ctrl+S",
         action: "save_project",
     },
     PaletteCmd {
@@ -791,13 +791,13 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     PaletteCmd {
         cat: "Edit",
         name: "Undo",
-        kbd: "^Z",
+        kbd: "Ctrl+Z",
         action: "undo",
     },
     PaletteCmd {
         cat: "Edit",
         name: "Redo",
-        kbd: "^Y",
+        kbd: "Ctrl+Y",
         action: "redo",
     },
     PaletteCmd {

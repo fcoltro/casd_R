@@ -1,6 +1,6 @@
 //! The options of the surface tools.
 
-use eframe::egui::{self, Color32, Key, RichText};
+use eframe::egui::{self, Key};
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
@@ -9,7 +9,8 @@ use crate::objects::kind::BodyKind;
 use crate::surfaces::blends::faces_between;
 use crate::surfaces::energy::EdgePick;
 use crate::tools::param::{Kind, Param, Spec};
-use crate::ui::theme::{GOLD, StudioTheme, TEAL, prop_row, toggle_button};
+use crate::ui::controls::segmented;
+use crate::ui::theme::{StudioTheme, prop_row};
 
 #[derive(Debug, Clone)]
 pub struct SurfaceToolParams {
@@ -221,7 +222,8 @@ impl SurfaceToolParams {
                         1,
                         Param::new("side", "Edge", Key::E, Count, self.edge_side as f64)
                             .range(0.0, self.edges.len() as f64)
-                            .help("The edge that the continuity is set for, white in the view. 0 is all"),
+                            .help("The edge that the continuity is set for, white in the view")
+                            .zero("All"),
                     );
                 }
                 (
@@ -234,9 +236,11 @@ impl SurfaceToolParams {
             }
             _ => return None,
         };
-        params.push(Param::toggle("live", "Live", Key::L, self.live).help(
-            "Follows the surfaces when they are moved or reshaped later. Off keeps it as it is",
-        ));
+        params.push(
+            Param::toggle("live", "Keep linked", Key::L, self.live).help(
+                "Follows the surfaces when they are moved or reshaped later. Off keeps it as it is",
+            ),
+        );
         Some(Spec {
             tool,
             title: title.into(),
@@ -411,21 +415,20 @@ pub(crate) fn choice<T: Copy + PartialEq>(
     label: &str,
     options: &[(T, &str)],
     value: &mut T,
-    color: Color32,
 ) {
     prop_row(ui, theme, label, |ui| {
-        ui.columns(options.len(), |c| {
-            for (c, &(v, text)) in c.iter_mut().zip(options) {
-                if toggle_button(c, theme, text, *value == v, color).clicked() {
-                    *value = v;
-                }
-            }
-        });
+        let names: Vec<&str> = options.iter().map(|o| o.1).collect();
+        let taken = options.iter().position(|o| o.0 == *value);
+        let room = ui.available_width();
+        if let Some(i) = segmented(ui, theme, &names, taken.unwrap_or(usize::MAX), room) {
+            *value = options[i].0;
+        }
     });
 }
 
 impl StudioApp {
-    pub fn selection_line(&self, ui: &mut egui::Ui, theme: &StudioTheme) {
+    /// What is picked for the command, and whether that will do.
+    pub fn selection_text(&self) -> (String, bool) {
         let (mut surfaces, mut curves, mut other) = (0, 0, 0);
         for b in self
             .doc
@@ -454,22 +457,29 @@ impl StudioApp {
         let mut text = between.map_or_else(
             || {
                 let what = if clicked { "edge" } else { "surface" };
-                format!("Selected: {surfaces} {what}(s), {curves} curve(s)")
+                let of =
+                    |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+                match (surfaces, curves) {
+                    (0, 0) => "Nothing picked yet".into(),
+                    (n, 0) => of(n, what),
+                    (0, n) => of(n, "curve"),
+                    (n, m) => format!("{}, {}", of(n, what), of(m, "curve")),
+                }
             },
             str::to_owned,
         );
         if other > 0 {
             text += &format!(", {other} unsuitable");
         }
-        let color = if surfaces + curves == 0 || other > 0 {
-            GOLD
+        // A fillet needs the second surface, and a patch at least three sides.
+        let enough = if clicked {
+            edges + curves >= 3
         } else {
-            TEAL
+            between.is_none() || self.params.surf.between.len() != 1
         };
-        ui.label(
-            RichText::new(text)
-                .size(9.8)
-                .color(theme.readable_accent(color)),
-        );
+        if clicked && !enough {
+            text += ", three or more needed";
+        }
+        (text, enough && surfaces + curves > 0 && other == 0)
     }
 }

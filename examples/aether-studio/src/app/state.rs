@@ -57,7 +57,6 @@ pub enum RepFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopPopover {
     Shade,
-    File,
     Snap,
 }
 
@@ -139,6 +138,8 @@ pub struct StudioApp {
     pub insp_collapsed: bool,
     pub ol_height: Option<f32>,
     pub ol_width: Option<f32>,
+    /// Right edge of the browser, as last drawn.
+    pub ol_right: f32,
     pub insp_height: Option<f32>,
     pub insp_width: Option<f32>,
     pub browser_doc_nodes_open: bool,
@@ -265,6 +266,7 @@ impl StudioApp {
             insp_collapsed: false,
             ol_height: None,
             ol_width: None,
+            ol_right: 300.0,
             insp_height: None,
             insp_width: None,
             browser_doc_nodes_open: false,

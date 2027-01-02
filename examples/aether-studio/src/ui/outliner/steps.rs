@@ -8,6 +8,7 @@ use crate::document::nodes::{Node, is_fixed_shape};
 use crate::tools::reopen::{can_reopen, step_title};
 use crate::ui::icons::simple::{CadIcon, icon_button};
 use crate::ui::icons::studio::paint_studio_icon;
+use crate::ui::theme::font;
 use crate::ui::theme::{
     ACCENT, GOLD, GREEN, ORANGE, RED, StudioTheme, TEAL, ThemeMode, section_header, soft_button,
 };
@@ -49,7 +50,7 @@ impl StudioApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .small_button("↻ Rebuild")
+                    .button("↻ Rebuild")
                     .on_hover_text("Replay all active features & re-evaluate fx formulas")
                     .clicked()
                 {
@@ -57,7 +58,7 @@ impl StudioApp {
                 }
                 if self.doc.rollback_limit.is_some()
                     && ui
-                        .small_button(RichText::new("Roll End").color(GOLD))
+                        .button(RichText::new("Roll End").color(GOLD))
                         .on_hover_text("Roll forward past all features")
                         .clicked()
                 {
@@ -75,14 +76,14 @@ impl StudioApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Config:")
-                        .size(9.8)
+                        .size(font::SMALL)
                         .strong()
                         .color(theme.muted),
                 );
                 egui::ComboBox::from_id_salt("aether_browser_cfg_combo")
                     .selected_text(
                         RichText::new(&active_cfg_name)
-                            .size(10.0)
+                            .size(font::SMALL)
                             .strong()
                             .color(theme.readable_accent(ACCENT)),
                     )
@@ -99,7 +100,7 @@ impl StudioApp {
                         }
                     });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if soft_button(ui, &format!("Table ({cfg_count})"), TEAL)
+                    if soft_button(ui, &format!("Table ({cfg_count})"))
                         .on_hover_text(
                             "Open Multi-Variant Design Configurations / Part Family Table",
                         )
@@ -120,14 +121,14 @@ impl StudioApp {
                             "Base Seed · {} body(s)",
                             self.doc.feature_seed_bodies.len()
                         ))
-                        .size(10.2)
+                        .size(font::SMALL)
                         .strong()
                         .color(theme.muted),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if feat_count > 0
                             && ui
-                                .small_button("|◀")
+                                .button("|◀")
                                 .on_hover_text("Roll back before Feature #1")
                                 .clicked()
                         {
@@ -144,7 +145,7 @@ impl StudioApp {
             ui.add_space(6.0);
             ui.label(
                 RichText::new("This object was there from the start, so it has no steps yet. What you do to it is listed here.")
-                    .size(10.2)
+                    .size(font::SMALL)
                     .color(theme.muted),
             );
         } else if feat_count == 0 {
@@ -154,7 +155,7 @@ impl StudioApp {
                     RichText::new(
                         "No steps yet.\n\nEvery curve you draw and every surface you make appears here. The numbers of a step can be changed later, or follow a formula.",
                     )
-                    .size(10.2)
+                    .size(font::SMALL)
                     .color(theme.muted),
                 );
             });
@@ -242,7 +243,7 @@ impl StudioApp {
                                     theme.text
                                 };
                                 let mut rt = RichText::new(format!("{}. {}", n + 1, step_title(feat)))
-                                    .size(10.5)
+                                    .size(font::TEXT)
                                     .color(name_col);
                                 if is_sup {
                                     rt = rt.strikethrough();
@@ -269,7 +270,7 @@ impl StudioApp {
                                         RichText::new("fx")
                                             .monospace()
                                             .strong()
-                                            .size(9.0)
+                                            .size(font::SMALL)
                                             .color(theme.readable_accent(TEAL)),
                                     )
                                     .on_hover_text("Driven by live fx Formula Sheet binding(s)");
@@ -287,7 +288,7 @@ impl StudioApp {
                                             _ => "Remove this step. The later ones run again without it",
                                         };
                                         let removable = ui.add_enabled_ui(fixed || !node.first, |ui| {
-                                            icon_button(ui, theme, CadIcon::Close, 17.0, Some(theme.muted), false, tip)
+                                            icon_button(ui, theme, CadIcon::Close, 24.0, Some(theme.muted), false, tip)
                                                 .on_disabled_hover_text(tip)
                                         });
                                         if removable.inner.clicked() {
@@ -299,7 +300,7 @@ impl StudioApp {
                                                 ui,
                                                 theme,
                                                 CadIcon::Check,
-                                                17.0,
+                                                24.0,
                                                 Some(theme.muted),
                                                 false,
                                                 "Apply: keep the shape up to here and forget how it was made",
@@ -322,7 +323,7 @@ impl StudioApp {
                                             ui,
                                             theme,
                                             eye_ic,
-                                            17.0,
+                                            24.0,
                                             eye_tint,
                                             false,
                                             if is_sup {
@@ -340,12 +341,12 @@ impl StudioApp {
                             });
                             // Compact parameter summary / error line
                             if let Some(err) = feat.status.error_msg() {
-                                ui.label(RichText::new(format!("⚠ {err}")).size(9.2).color(RED));
+                                ui.label(RichText::new(format!("⚠ {err}")).size(font::SMALL).color(RED));
                             } else {
                                 ui.label(
                                     RichText::new(feat.summary_text())
                                         .monospace()
-                                        .size(9.1)
+                                        .size(font::SMALL)
                                         .color(theme.muted),
                                 );
                             }
@@ -391,7 +392,7 @@ impl StudioApp {
     pub(crate) fn show_assets_tab(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, body_h: f32) {
         let tab_top = ui.cursor().top();
         section_header(ui, "Saved Objects", None);
-        if soft_button(ui, "+ Save Selected Body as Asset", TEAL).clicked() {
+        if soft_button(ui, "+ Save Selected Body as Asset").clicked() {
             self.save_selected_asset();
         }
         let mut spawn_key: Option<String> = None;
@@ -407,7 +408,7 @@ impl StudioApp {
                     if self.doc.custom_assets.is_empty() {
                         ui.label(
                             RichText::new("Nothing is saved yet.")
-                                .size(10.2)
+                                .size(font::SMALL)
                                 .color(theme.muted),
                         );
                     }
@@ -415,7 +416,7 @@ impl StudioApp {
                         theme.metric_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 if ui
-                                    .button(RichText::new(&a.name).size(11.0).strong())
+                                    .button(RichText::new(&a.name).size(font::TEXT).strong())
                                     .clicked()
                                 {
                                     spawn_key = Some(a.key.clone());
@@ -427,7 +428,7 @@ impl StudioApp {
                                             ui,
                                             theme,
                                             CadIcon::Close,
-                                            18.0,
+                                            24.0,
                                             Some(theme.muted),
                                             false,
                                             "Delete Custom Asset",
@@ -439,11 +440,13 @@ impl StudioApp {
                                         ui.label(
                                             RichText::new(a.kind.rep_info().pill)
                                                 .monospace()
-                                                .size(8.8)
+                                                .size(font::SMALL)
                                                 .color(TEAL),
                                         );
                                         ui.label(
-                                            RichText::new(&a.category).size(9.5).color(theme.muted),
+                                            RichText::new(&a.category)
+                                                .size(font::SMALL)
+                                                .color(theme.muted),
                                         );
                                     },
                                 );
@@ -489,7 +492,7 @@ fn draw_rollback_divider(ui: &mut egui::Ui, color: Color32, label: &str) {
             r.center(),
             Align2::CENTER_CENTER,
             label,
-            egui::FontId::proportional(8.8),
+            egui::FontId::proportional(font::SMALL),
             Color32::from_rgb(18, 22, 28),
         );
     });
