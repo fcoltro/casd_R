@@ -86,8 +86,10 @@ impl CreateTool {
 
     /// Whether the tool changes or copies bodies, so that it does nothing without one.
     pub fn needs_body(self) -> bool {
-        matches!(self, Self::Mirror | Self::Array | Self::Thicken)
-            || self.changes_surface()
+        matches!(
+            self,
+            Self::Mirror | Self::Array | Self::Thicken | Self::OffsetSurface
+        ) || self.changes_surface()
             || self.changes_curves()
     }
 
@@ -144,6 +146,7 @@ impl CreateTool {
             "mirror" if PLANES.contains(&json_str(json, "plane", "yz").as_str()) => Self::Mirror,
             "array_linear" | "array_radial" => Self::Array,
             "thicken" => Self::Thicken,
+            "offset_surface" => Self::OffsetSurface,
             _ => return None,
         })
     }
@@ -233,6 +236,10 @@ impl ToolParams {
             (T::Array, "dy") => Number(&mut self.array_dy),
             (T::Array, "dz") => Number(&mut self.array_dz),
             (T::Thicken, "thickness") => Number(&mut self.thicken_val),
+            (T::Thicken, "side") => Word(&mut self.thicken_side, &["both", "front", "back"]),
+            (T::Thicken, "keep") => Switch(&mut self.thicken_keep),
+            (T::OffsetSurface, "distance") => Number(&mut self.offset_by),
+            (T::OffsetSurface, "keep") => Switch(&mut self.offset_keep),
             (T::Revolve, "axis") => Word(&mut self.rev_axis, XYZ),
             (T::Revolve, "angle_deg") => Number(&mut self.rev_deg),
             (T::Revolve, "solid") => Switch(&mut self.rev_ends),
@@ -277,9 +284,10 @@ impl StudioApp {
                     .flat_map(|p| [p.id].into_iter().chain(p.by.clone()))
                     .collect()
             }
-            _ if tool == CreateTool::Thicken || tool.changes_surface() => {
+            CreateTool::Thicken | CreateTool::OffsetSurface => {
                 self.selected_ids.first().copied().into_iter().collect()
             }
+            _ if tool.changes_surface() => self.selected_ids.first().copied().into_iter().collect(),
             CreateTool::Revolve | CreateTool::ExtendCurve => {
                 self.selected_curve_ids().into_iter().take(1).collect()
             }
@@ -832,9 +840,29 @@ impl StudioApp {
             T::Thicken => (
                 "thicken",
                 "Thicken",
-                "Select an open surface.",
+                "Makes a closed shape of even thickness from a surface.",
                 "Thicken",
-                vec![len("thickness", "Thickness", Key::D, 0.03, 3.0).quick(&[0.1, 0.2, 0.5, 1.0])],
+                vec![
+                    len("thickness", "Thickness", Key::D, 0.03, 3.0).quick(&[0.1, 0.2, 0.5, 1.0]),
+                    p(
+                        "side",
+                        "Side",
+                        Key::S,
+                        Choice(&["Both", "Front", "Back"]),
+                    )
+                    .help("On which side of the surface the thickness lies"),
+                    p("keep", "Keep original", Key::K, Toggle),
+                ],
+            ),
+            T::OffsetSurface => (
+                "offset_surface",
+                "Offset Surface",
+                "The same surface at an even distance. Below zero is the other side.",
+                "Offset",
+                vec![
+                    len("distance", "Distance", Key::D, -HUGE, HUGE).quick(&[-1.0, -0.5, 0.5, 1.0]),
+                    p("keep", "Keep original", Key::K, Toggle),
+                ],
             ),
             _ => return None,
         };
@@ -949,6 +977,7 @@ impl StudioApp {
             CreateTool::Array if p.array_radial => "array_radial",
             CreateTool::Array => "array_linear",
             CreateTool::Thicken => "thicken",
+            CreateTool::OffsetSurface => "offset_surface",
             CreateTool::TrimCurve => return self.trim_json(),
             CreateTool::ExtendCurve => "extend_curve",
             CreateTool::RoundCurves => "round_curves",
@@ -999,9 +1028,10 @@ impl StudioApp {
             }
         } else {
             match tool {
-                CreateTool::Thicken | CreateTool::Revolve | CreateTool::ExtendCurve => {
-                    add("id", ids[0].to_string())
-                }
+                CreateTool::Thicken
+                | CreateTool::OffsetSurface
+                | CreateTool::Revolve
+                | CreateTool::ExtendCurve => add("id", ids[0].to_string()),
                 CreateTool::TrimSurface => {
                     let piece = p.trim_piece.as_ref()?;
                     add("id", piece.id.to_string());
@@ -1050,6 +1080,7 @@ impl StudioApp {
         let (mut standard, op) = (ToolParams::default(), json_str(json, "op", ""));
         // There was no choice before.
         standard.sweep_seat = "path".into();
+        standard.thicken_keep = true;
         let from = &mut self.params;
         from.array_radial = op == "array_radial";
         from.edge_at = json_vec2_array(json, "edge_at").first().map(|p| [p.x, p.y]);
@@ -1112,7 +1143,7 @@ impl StudioApp {
             _ if tool.changes_curves() => many(ids.len(), "curve"),
             _ if tool.needs_body() && ids.is_empty() => "Nothing picked yet".into(),
             CreateTool::Mirror | CreateTool::Array => many(ids.len(), "object"),
-            _ if tool == CreateTool::Thicken || tool.changes_surface() => {
+            _ if tool.needs_body() => {
                 let body = self.doc.bodies.iter().find(|b| b.id == ids[0]);
                 format!("On {}", body.map_or("", |b| b.name.as_str()))
             }
@@ -1628,6 +1659,7 @@ mod tests {
             CreateTool::TubeOffset,
             CreateTool::Symmetry,
             CreateTool::Thicken,
+            CreateTool::OffsetSurface,
         ];
         for (at, tool) in TOOLS.into_iter().chain(surface_tools).enumerate() {
             let mut dice = Dice(0x9E37_79B9_7F4A_7C15 ^ (at as u64 + 1) << 17);
@@ -1640,7 +1672,8 @@ mod tests {
                     CreateTool::ExtendSurface
                     | CreateTool::RebuildSurface
                     | CreateTool::Symmetry
-                    | CreateTool::Thicken => &["Panel A"],
+                    | CreateTool::Thicken
+                    | CreateTool::OffsetSurface => &["Panel A"],
                     CreateTool::EnergyPatch => &["Frame 1", "Frame 2", "Frame 3", "Frame 4"],
                     _ => &["Panel A", "Panel B"],
                 };

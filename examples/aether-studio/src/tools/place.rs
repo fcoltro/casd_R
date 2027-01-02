@@ -1,7 +1,9 @@
 //! Placing new things in the view, and the handles to change them.
 
 use eframe::egui::{self, CursorIcon, Modifiers, Pos2, Rect};
-use kernel_geom::{EdgeSide, NurbsSurface, ParametricCurve, ParametricSurface};
+use kernel_geom::{
+    EdgeSide, NurbsSurface, ParametricCurve, ParametricSurface, TrimmedNurbsSurface,
+};
 use kernel_math::{DVec2, DVec3};
 
 use crate::app::options::CreateTool;
@@ -13,6 +15,18 @@ use crate::selection::pick::{pick_curve_body, pick_surface_point};
 use crate::tools::live_handles::Handle;
 use crate::view::camera::project_to_screen;
 use crate::view::snap::{MeasurePoint, MeasureSnapKind, snap_3d_object_point};
+
+/// A place on a face that no trim cuts away, near its middle, and the normal there.
+fn middle_of(face: &TrimmedNurbsSurface) -> Option<(DVec3, DVec3)> {
+    let ((u0, u1), (v0, v1)) = (face.surface.domain_u(), face.surface.domain_v());
+    let places = [0.5, 0.35, 0.65, 0.2, 0.8, 0.05, 0.95];
+    let at = (places.iter())
+        .flat_map(|s| places.map(|t| DVec2::new(u0 + (u1 - u0) * s, v0 + (v1 - v0) * t)))
+        .find(|uv| face.contains_uv(uv.x, uv.y))?;
+    let e = face.surface.evaluate(at.x, at.y);
+    let normal = e.du.cross(e.dv);
+    (normal.length() > 1e-12).then(|| (e.point, normal.normalize()))
+}
 
 /// The middle of an edge, and the direction in which the surface goes on there.
 fn way_out(s: &NurbsSurface, side: EdgeSide) -> Option<(DVec3, DVec3)> {
@@ -136,6 +150,31 @@ impl StudioApp {
                         foot: Some(at),
                         ..out("length", at + way * p.grow_len, way)
                     })
+                });
+                handle.into_iter().collect()
+            }
+            CreateTool::Thicken | CreateTool::OffsetSurface => {
+                let body = self.create_ids(tool).first().copied();
+                let faces = body.and_then(|id| Some(self.doc.body(id)?.kind.faces()));
+                let middle = faces.and_then(|f| middle_of(f.first()?));
+                let handle = middle.map(|(at, normal)| {
+                    let (id, value, tip, scale) = match (tool, p.thicken_side.as_str()) {
+                        (CreateTool::OffsetSurface, _) => {
+                            ("distance", p.offset_by, normal * p.offset_by, 1.0)
+                        }
+                        (_, "front") => ("thickness", p.thicken_val, normal * p.thicken_val, 1.0),
+                        (_, "back") => ("thickness", p.thicken_val, -normal * p.thicken_val, 1.0),
+                        // Both sides move, so that the measure grows twice as fast.
+                        _ => {
+                            let half = normal * (0.5 * p.thicken_val);
+                            ("thickness", p.thicken_val, half, 2.0)
+                        }
+                    };
+                    let dir = if value < 0.0 { -tip } else { tip };
+                    Handle {
+                        foot: Some(at),
+                        ..Handle::along(id, at + tip, dir, scale)
+                    }
                 });
                 handle.into_iter().collect()
             }

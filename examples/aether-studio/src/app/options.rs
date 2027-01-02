@@ -21,6 +21,7 @@ pub enum CreateTool {
     Mirror,
     Array,
     Thicken,
+    OffsetSurface,
     SurfaceFillet,
     FreeformBlend,
     TubeOffset,
@@ -48,6 +49,7 @@ impl CreateTool {
                     | Self::Sweep
                     | Self::Square
                     | Self::Network
+                    | Self::OffsetSurface
             )
     }
 
@@ -72,7 +74,11 @@ impl CreateTool {
 
     /// Whether the tool works on one object, so that a click on another one changes over to it.
     pub(crate) fn picks_one(self) -> bool {
-        self.changes_surface() || matches!(self, Self::Revolve | Self::ExtendCurve | Self::Thicken)
+        self.changes_surface()
+            || matches!(
+                self,
+                Self::Revolve | Self::ExtendCurve | Self::Thicken | Self::OffsetSurface
+            )
     }
 
     /// Whether the tool works on selected bodies, so that selecting one must not close it.
@@ -98,6 +104,7 @@ impl CreateTool {
                 | Self::Mirror
                 | Self::Array
                 | Self::Thicken
+                | Self::OffsetSurface
                 | Self::Revolve
                 | Self::ExtendCurve
                 | Self::RoundCurves
@@ -143,6 +150,12 @@ pub struct ToolParams {
     pub array_count: usize,
     pub array_step: f64,
     pub thicken_val: f64,
+    /// Where the thickness goes: to "both" sides, the "front" or the "back".
+    pub thicken_side: String,
+    pub thicken_keep: bool,
+    pub offset_by: f64,
+    /// Whether the surface itself stays too.
+    pub offset_keep: bool,
     pub curve_array_count: usize,
     pub rect_w: f64,
     pub rect_h: f64,
@@ -241,6 +254,10 @@ impl Default for ToolParams {
             array_count: 6,
             array_step: 3.8,
             thicken_val: 0.25,
+            thicken_side: "both".into(),
+            thicken_keep: false,
+            offset_by: 0.5,
+            offset_keep: true,
             curve_array_count: 5,
             rect_w: 3.6,
             rect_h: 2.4,

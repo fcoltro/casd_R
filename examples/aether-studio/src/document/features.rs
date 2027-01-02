@@ -153,6 +153,7 @@ impl ParametricFeature {
                     json_f64(json, "total_deg", 360.0)
                 )
             }
+            "offset_surface" => format!("{} · {:.2}", of(), n("distance")),
             "thicken" => format!("{} · t={:.2}", of(), n("thickness")),
             "pipe" => format!("{} · R={:.2}", of(), n("radius")),
             "extrude_curve" => format!("{} · d={:.2}", of(), n("depth")),

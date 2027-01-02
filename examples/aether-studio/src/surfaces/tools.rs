@@ -43,6 +43,16 @@ pub(crate) fn positive(json: &str, key: &str, default: f64) -> Result<f64, Strin
     }
 }
 
+/// A distance or an angle that should be nothing, for a message.
+pub(crate) fn off(value: f64) -> String {
+    match value.abs() {
+        x if x < 1e-6 => "0".into(),
+        x if x < 1e-3 => format!("{value:.6}"),
+        x if x < 1.0 => format!("{value:.4}"),
+        _ => format!("{value:.2}"),
+    }
+}
+
 /// Said after the message when a result misses its tolerances.
 pub(crate) fn verdict(converged: bool) -> &'static str {
     if converged {

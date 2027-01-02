@@ -13,6 +13,7 @@ use crate::document::json::{
 use crate::document::state::StudioDoc;
 use crate::objects::display::build_display_cache;
 use crate::objects::kind::BodyKind;
+use crate::surfaces::thicken::{offset, thicken};
 use crate::surfaces::tools::verdict;
 use crate::surfaces::{energy, from_curves};
 
@@ -92,14 +93,51 @@ impl StudioDoc {
         if faces.is_empty() {
             return Err("Select a surface to thicken".into());
         }
-        let faces = crate::surfaces::thicken::thicken(&faces, thickness)
-            .map_err(|e| format!("Thicken failed: {e}"))?;
-        let name = format!("{} Thickened", self.bodies[idx].name);
+        let (low, high) = match json_str(json, "side", "both").as_str() {
+            "front" => (0.0, thickness),
+            "back" => (-thickness, 0.0),
+            _ => (-0.5 * thickness, 0.5 * thickness),
+        };
+        let faces = thicken(&faces, low, high).map_err(|e| format!("Thicken failed: {e}"))?;
         self.push_undo();
-        let new_id = self.add_body(name, BodyKind::Surfaces { faces });
-        Ok(format!(
-            "Thickened Surface #{id} (t={thickness:.2}) -> #{new_id}"
-        ))
+        if json_bool(json, "keep", true) {
+            let name = format!("{} Thickened", self.bodies[idx].name);
+            self.add_body(name, BodyKind::Surfaces { faces });
+        } else {
+            self.set_faces(idx, faces);
+        }
+        Ok(format!("Thickened #{id} by {thickness:.2}"))
+    }
+
+    pub(crate) fn run_offset_surface(&mut self, json: &str) -> Result<String, String> {
+        let id = json_u64(json, "id", 0);
+        let distance = json_f64(json, "distance", 0.5).clamp(-1e4, 1e4);
+        let idx = self.find_idx(id)?;
+        let faces = self.bodies[idx].kind.faces();
+        if faces.is_empty() {
+            return Err("Select a surface to offset".into());
+        }
+        if distance.abs() < 1e-6 {
+            return Err("The distance is zero".into());
+        }
+        let r = offset(&faces, distance).map_err(|e| format!("Offset failed: {e}"))?;
+        let points: usize = (r.faces.iter())
+            .map(|f| f.surface.nu() * f.surface.nv())
+            .sum();
+        self.push_undo();
+        if json_bool(json, "keep", true) {
+            let name = format!("{} Offset", self.bodies[idx].name);
+            self.add_body(name, BodyKind::Surfaces { faces: r.faces });
+        } else {
+            self.set_faces(idx, r.faces);
+        }
+        let mut text = format!("Offset #{id} by {distance:.3} · {points} points");
+        if r.folds {
+            text += " · WARNING: it folds, because the surface bends more tightly than that";
+        } else if r.open_edges > 0 {
+            text += " · WARNING: the surfaces come apart where they met at an angle";
+        }
+        Ok(text)
     }
 
     pub(crate) fn run_join_bodies(&mut self, json: &str) -> Result<String, String> {

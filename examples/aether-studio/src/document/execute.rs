@@ -57,6 +57,7 @@ impl StudioDoc {
             "array_curve" => self.run_array_curve(json)?,
             "pipe" => self.run_pipe(json)?,
             "thicken" => self.run_thicken(json)?,
+            "offset_surface" => self.run_offset_surface(json)?,
             "join_bodies" => self.run_join_bodies(json)?,
             "unjoin_body" => self.run_unjoin_body(json)?,
             "loft" => self.run_loft(json)?,

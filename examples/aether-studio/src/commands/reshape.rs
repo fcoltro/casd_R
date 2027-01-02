@@ -14,7 +14,7 @@ use crate::document::state::StudioDoc;
 use crate::objects::display::build_display_cache;
 use crate::objects::kind::BodyKind;
 use crate::surfaces::edges::{edge_point, edges, parse_edge};
-use crate::surfaces::tools::{parse_continuity, positive};
+use crate::surfaces::tools::{off, parse_continuity, positive};
 
 const SIDES: [EdgeSide; 4] = [EdgeSide::U0, EdgeSide::U1, EdgeSide::V0, EdgeSide::V1];
 
@@ -139,22 +139,23 @@ impl StudioDoc {
         if only > faces.len() {
             return Err(format!("There is no surface {only} in this object"));
         }
-        let mut off = 0.0_f64;
+        let mut far = 0.0_f64;
         for (i, face) in faces.iter_mut().enumerate() {
             if only == 0 || only == i + 1 {
                 let new = rebuild_surface(&face.surface, control)
                     .map_err(|e| format!("Rebuild failed: {e}"))?;
-                off = off.max(new.max_position_deviation);
+                far = far.max(new.max_position_deviation);
                 *face = with_trims_of(face, new.surface)?;
             }
         }
         self.push_undo();
         self.set_faces(idx, faces);
         Ok(format!(
-            "Rebuilt {} · {} × {} points · off by at most {off:.5}",
+            "Rebuilt {} · {} × {} points · off by at most {}",
             self.bodies[idx].name,
             control.nu(),
-            control.nv()
+            control.nv(),
+            off(far)
         ))
     }
 
@@ -229,11 +230,11 @@ impl StudioDoc {
             self.add_body(name, kind);
         }
         Ok(format!(
-            "Aligned {} to {} with {continuity:?} · gap {:.1e} · normals {:.1e}°",
+            "{} runs into its mirror image across {} with {continuity:?} · gap {} · angle {}°",
             self.bodies[idx].name,
             name.to_uppercase(),
-            result.max_position_gap,
-            result.max_normal_angle_deg
+            off(result.max_position_gap),
+            off(result.max_normal_angle_deg)
         ))
     }
 }

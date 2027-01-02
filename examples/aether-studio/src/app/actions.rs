@@ -158,6 +158,7 @@ impl StudioApp {
             "tool_extend_surface" => self.open_tool(CreateTool::ExtendSurface),
             "tool_rebuild_surface" => self.open_tool(CreateTool::RebuildSurface),
             "tool_symmetry" => self.open_tool(CreateTool::Symmetry),
+            "tool_offset_surface" => self.open_tool(CreateTool::OffsetSurface),
             "tool_thicken" => self.open_tool(CreateTool::Thicken),
             "tool_blend" => self.open_tool(CreateTool::FreeformBlend),
             "tool_tube" => self.open_tool(CreateTool::TubeOffset),
@@ -287,14 +288,9 @@ impl StudioApp {
             }
             "class_a_fair" => self.open_tool(CreateTool::Smooth),
             "class_a_promote" => {
-                if let Some(id) = self.active_target_body_id() {
-                    self.exec_cmd(
-                        &format!(r#"{{"op":"promote_to_class_a","id":{id},"deg_u":5,"deg_v":5}}"#),
-                        false,
-                    );
-                } else {
-                    self.set_toast("Select a NURBS surface first", true);
-                }
+                self.params.fit_spans = [1; 2];
+                self.params.fit_deg = [5; 2];
+                self.open_tool(CreateTool::RebuildSurface);
             }
             "class_a_match" => self.open_tool(CreateTool::Match),
             "toggle_rep" => self.shader_mode = if self.shader_mode == 6 { 0 } else { 6 },

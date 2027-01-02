@@ -727,6 +727,21 @@ pub fn rasterize_icon(icon: StudioIcon, accent: IconAccent, dark: bool, px: u32)
             c.circle(42.0, 26.0, 12.0, Some(Role::A1), Some((Role::Outline, 3.0)));
             c.line((50.5, 35.0), (59.0, 45.0), Role::Line, 5.0);
         }
+        StudioIcon::SurfaceOffset => {
+            c.ground_shadow(32.0, 56.0, 19.0, 4.0);
+            c.fill_stroke_poly(
+                &[(10.0, 42.0), (32.0, 30.0), (54.0, 42.0), (32.0, 54.0)],
+                Role::P2,
+                Role::Outline,
+                2.0,
+            );
+            c.fill_stroke_poly(
+                &[(10.0, 20.0), (32.0, 8.0), (54.0, 20.0), (32.0, 32.0)],
+                Role::A1,
+                Role::Outline,
+                2.0,
+            );
+        }
         StudioIcon::Thicken => {
             c.ground_shadow(32.0, 54.0, 19.0, 5.0);
             c.fill_stroke_poly(

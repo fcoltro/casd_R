@@ -48,6 +48,7 @@ pub(crate) fn icon_for_history_op(op: &str) -> StudioIcon {
         "align_class_a" | "match_class_a_pair" | "match_surface" => StudioIcon::SurfaceMatch,
         "smooth" | "fair_class_a" => StudioIcon::SurfaceFair,
         "fair_surface" => StudioIcon::SurfaceFair,
+        "offset_surface" => StudioIcon::SurfaceOffset,
         "thicken" => StudioIcon::Thicken,
         "polygon_mesh" => StudioIcon::Remesh,
         "import_step" => StudioIcon::ExportFile,

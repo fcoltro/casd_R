@@ -157,6 +157,28 @@ fn free_place(size: Vec2, area: Rect, used: Rect, others: &[Rect]) -> Pos2 {
     best.1
 }
 
+/// Shows the control points of the result or hides them.
+fn points_button(ui: &mut egui::Ui, theme: &StudioTheme, on: bool) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(CONTROL_H), Sense::click());
+    let (fill, ink) = match (on, r.hovered()) {
+        (true, _) => (theme.accent, theme.accent_ink),
+        (_, true) => (theme.control_hover_fill, theme.text),
+        _ => (Color32::TRANSPARENT, theme.muted),
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(5), fill);
+    let at = |x: f32, y: f32| rect.center() + Vec2::new(x, y) * 5.0;
+    for k in [-1.0, 0.0, 1.0] {
+        let line = egui::Stroke::new(1.0, ink.gamma_multiply(0.6));
+        p.line_segment([at(-1.0, k), at(1.0, k)], line);
+        p.line_segment([at(k, -1.0), at(k, 1.0)], line);
+        for l in [-1.0, 0.0, 1.0] {
+            p.circle_filled(at(k, l), 1.6, ink);
+        }
+    }
+    r.on_hover_text("Control points of the result. Few and even ones make it smooth")
+}
+
 impl StudioApp {
     /// The part of the window without bars and panels.
     pub(crate) fn free_area(&self, screen: Rect) -> Rect {
@@ -575,8 +597,19 @@ impl StudioApp {
             const MODES: [i32; 4] = [0, 1, 12, 9];
             let now = MODES.iter().position(|m| *m == self.shader_mode);
             let names = ["Plain", "Zebra", "Lines", "Bend"];
+            // A point of the result is moved with its points in view already.
+            let points = self.modal.is_none();
+            let gap = ui.spacing().item_spacing.x;
+            let width = if points {
+                width - CONTROL_H - gap
+            } else {
+                width
+            };
             if let Some(at) = segmented(ui, theme, &names, now.unwrap_or(usize::MAX), width) {
                 self.shader_mode = MODES[at];
+            }
+            if points && points_button(ui, theme, self.show_new_points).clicked() {
+                self.show_new_points = !self.show_new_points;
             }
         });
     }

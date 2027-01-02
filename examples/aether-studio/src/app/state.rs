@@ -164,6 +164,8 @@ pub struct StudioApp {
     pub show_wire: bool,
     pub show_cage: bool,
     pub show_combs: bool,
+    /// Whether the dialogs show the control points of what they make.
+    pub show_new_points: bool,
     pub section_axis: i32, // 0=Off, 1=X, 2=Y, 3=Z
     pub section_pos: f32,
     pub section_sign: f32,
@@ -297,6 +299,7 @@ impl StudioApp {
             show_wire: false,
             show_cage: true,
             show_combs: false,
+            show_new_points: false,
             section_axis: 0,
             section_pos: 0.0,
             section_sign: 1.0,

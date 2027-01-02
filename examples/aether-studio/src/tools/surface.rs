@@ -601,7 +601,7 @@ impl StudioApp {
         };
         if blends && !enough && surfaces + curves == 1 {
             text += ", click the second side";
-        } else if self.create_tool == Some(CreateTool::CornerBlend) && surfaces == 1 {
+        } else if self.create_tool == Some(CreateTool::CornerBlend) && matches!(surfaces, 1 | 2) {
             text += ", click the next fillet";
         } else if surfaces + curves > 0
             && !enough

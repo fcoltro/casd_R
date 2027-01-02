@@ -343,7 +343,7 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::FreeBlend, Some(IconAccent::Teal), "Blend", self.create_tool == Some(CreateTool::FreeformBlend), "Blend between two surface edges or curves (G0–G3)").clicked() {
                                                         pending_tool = Some(CreateTool::FreeformBlend);
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::TubeOffset, Some(IconAccent::Blue), "Tube Off.", self.create_tool == Some(CreateTool::TubeOffset), "Rails at a fixed distance on both sides of a curve on a surface").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::TubeOffset, Some(IconAccent::Blue), "Tube", self.create_tool == Some(CreateTool::TubeOffset), "Rails at a fixed distance on both sides of a curve on a surface").clicked() {
                                                         pending_tool = Some(CreateTool::TubeOffset);
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::CornerBlend, Some(IconAccent::Orange), "Corner", self.create_tool == Some(CreateTool::CornerBlend), "Close the corner where three or more fillets meet").clicked() {
@@ -364,15 +364,15 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceRebuild, Some(IconAccent::Blue), "Rebuild", self.create_tool == Some(CreateTool::RebuildSurface), "New control points for a surface: degree and spans as you choose").clicked() {
                                                         pending_tool = Some(CreateTool::RebuildSurface);
                                                     }
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceOffset, Some(IconAccent::Blue), "Offset", self.create_tool == Some(CreateTool::OffsetSurface), "The same surface at an even distance").clicked() {
+                                                        pending_tool = Some(CreateTool::OffsetSurface);
+                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Thicken, Some(IconAccent::Orange), "Thicken", self.create_tool == Some(CreateTool::Thicken), "Give a surface a thickness").clicked() {
                                                         pending_tool = Some(CreateTool::Thicken);
                                                     }
                                                 });
                                                 ribbon_group_divider(ui, &theme);
                                                 ribbon_group(ui, &theme, Some("ClassA"), "Class-A", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ClassA, Some(IconAccent::Orange), "Class-A", self.create_tool == Some(CreateTool::ClassA), "Example of two surfaces that meet G3").clicked() {
-                                                        pending_tool = Some(CreateTool::ClassA);
-                                                    }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceMatch, Some(IconAccent::Teal), "Match", self.create_tool == Some(CreateTool::Match), "Let an edge of a surface run smoothly into another one (G0–G3)").clicked() {
                                                         pending_tool = Some(CreateTool::Match);
                                                     }

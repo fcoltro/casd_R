@@ -499,6 +499,7 @@ fn themes_units_messages_and_dialogs_in_narrow_windows() {
         CreateTool::Mirror,
         CreateTool::Array,
         CreateTool::Thicken,
+        CreateTool::OffsetSurface,
         CreateTool::SurfaceFillet,
         CreateTool::FreeformBlend,
         CreateTool::TubeOffset,

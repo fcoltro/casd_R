@@ -38,22 +38,90 @@ fn wall(edge: &FaceEdge, sides: [&NurbsSurface; 2]) -> Result<NurbsSurface, Geom
     interpolate_surface_grid(N + 1, 2, 3, 1, &at, &[0.0, 1.0], &points)
 }
 
-/// Puts half of the thickness on both sides of the faces of an object.
+/// The same faces at a distance.
+#[derive(Debug)]
+pub struct Offset {
+    pub faces: Vec<TrimmedNurbsSurface>,
+    /// Edges that met before and no longer do.
+    pub open_edges: usize,
+    /// Whether a surface bends more tightly than the distance somewhere, so that it runs back.
+    pub folds: bool,
+}
+
+/// Whether the surface at a distance runs backwards somewhere.
+fn folds_back(from: &NurbsSurface, to: &NurbsSurface) -> bool {
+    const N: usize = 32;
+    let (u, v) = (from.domain_u(), from.domain_v());
+    let at = |d: (f64, f64), k: usize| d.0 + (d.1 - d.0) * (k as f64 + 0.5) / N as f64;
+    (0..N * N).any(|k| {
+        let (s, t) = (at(u, k / N), at(v, k % N));
+        let (a, b) = (from.evaluate(s, t), to.evaluate(s, t));
+        // Where both ways run back, the normal is the same again.
+        a.du.cross(a.dv).dot(b.du.cross(b.dv)) < 0.0 || a.du.dot(b.du) < 0.0 && a.dv.dot(b.dv) < 0.0
+    })
+}
+
+/// The faces of an object at a distance, along their normals.
+pub fn offset(faces: &[TrimmedNurbsSurface], distance: f64) -> Result<Offset, GeomError> {
+    // A far copy is a large one.
+    let far = distance.abs();
+    let tolerance = (1e-3 * far).clamp(1e-5, 1e-3).max(1e-5 * far);
+    let mut folds = false;
+    let moved = faces
+        .iter()
+        .map(|f| {
+            let r = offset_surface_nurbs(&f.surface, distance, tolerance, None)?;
+            folds |= folds_back(&f.surface, &r.surface);
+            Ok(TrimmedNurbsSurface {
+                surface: r.surface,
+                ..f.clone()
+            })
+        })
+        .collect::<Result<Vec<_>, GeomError>>()?;
+    let near = 10.0 * tolerance;
+    let edges = |faces: &[TrimmedNurbsSurface]| -> Vec<Vec<FaceEdge>> {
+        faces.iter().map(|f| face_edges(f, tolerance)).collect()
+    };
+    let (before, after) = (edges(faces), edges(&moved));
+    let mut open_edges = 0;
+    for (i, mine) in before.iter().enumerate() {
+        for (j, others) in before.iter().enumerate().skip(i + 1) {
+            for (k, edge) in mine.iter().enumerate() {
+                for (l, other) in others.iter().enumerate() {
+                    let still = (after[i].get(k).zip(after[j].get(l)))
+                        .is_some_and(|(a, b)| a.meets(b, near));
+                    open_edges += usize::from(edge.meets(other, near) && !still);
+                }
+            }
+        }
+    }
+    Ok(Offset {
+        faces: moved,
+        open_edges,
+        folds,
+    })
+}
+
+/// Gives the faces of an object a thickness, from `low` to `high` along their normals.
 pub fn thicken(
     faces: &[TrimmedNurbsSurface],
-    thickness: f64,
+    low: f64,
+    high: f64,
 ) -> Result<Vec<TrimmedNurbsSurface>, GeomError> {
-    let tolerance = 1e-3 * thickness.abs();
+    let tolerance = 1e-3 * (high - low).abs();
     let edges: Vec<Vec<FaceEdge>> = faces.iter().map(|f| face_edges(f, tolerance)).collect();
     let mut out = Vec::new();
     for (i, f) in faces.iter().enumerate() {
         let side = |d: f64| -> Result<TrimmedNurbsSurface, GeomError> {
+            if d == 0.0 {
+                return Ok(f.clone());
+            }
             Ok(TrimmedNurbsSurface {
                 surface: offset_surface_nurbs(&f.surface, d, tolerance, None)?.surface,
                 ..f.clone()
             })
         };
-        let (over, under) = (side(0.5 * thickness)?, side(-0.5 * thickness)?);
+        let (over, under) = (side(high)?, side(low)?);
         for (k, edge) in edges[i].iter().enumerate() {
             let free = edges.iter().enumerate().all(|(j, others)| {
                 others

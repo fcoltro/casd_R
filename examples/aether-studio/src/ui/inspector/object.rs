@@ -310,7 +310,7 @@ impl StudioApp {
                     .unwrap_or((0, 0));
                 section_header(
                     ui,
-                    "Class-A Continuity & Edge Align",
+                    "How the two meet",
                     Some((&format!("Deg {du}×{dv}"), ORANGE)),
                 );
                 button_row(ui, 5, |c| {
@@ -324,9 +324,9 @@ impl StudioApp {
                 });
                 button_row(ui, 3, |c| {
                     for (i, (m, lbl)) in [
-                        ("asymmetric", "Asym"),
-                        ("symmetric", "Symmetric"),
-                        ("collinear", "Collinear"),
+                        ("asymmetric", "Move one"),
+                        ("symmetric", "Move both"),
+                        ("collinear", "Even points"),
                     ]
                     .into_iter()
                     .enumerate()
@@ -393,7 +393,7 @@ impl StudioApp {
                 });
                 button_row(ui, 2, |c| {
                     if soft_button(&mut c[0], "Single Span")
-                        .on_hover_text("One polynomial piece with few control points, the base of Class A work")
+                        .on_hover_text("Rebuilds it as one piece with few control points, the base of Class A work")
                         .clicked() {
                         self.run_action("class_a_promote");
                     }

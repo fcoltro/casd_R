@@ -93,7 +93,7 @@ fn something(app: &mut StudioApp, dice: &mut Dice) -> Option<String> {
         12 => format!(r#"{{"op":"unjoin_body","id":{id}}}"#),
         13 => format!(r#"{{"op":"group","ids":[{id},{other}]}}"#),
         _ => {
-            const TOOLS: [CreateTool; 11] = [
+            const TOOLS: [CreateTool; 12] = [
                 CreateTool::SurfaceFillet,
                 CreateTool::FreeformBlend,
                 CreateTool::Match,
@@ -103,6 +103,7 @@ fn something(app: &mut StudioApp, dice: &mut Dice) -> Option<String> {
                 CreateTool::RebuildSurface,
                 CreateTool::Symmetry,
                 CreateTool::Thicken,
+                CreateTool::OffsetSurface,
                 CreateTool::TubeOffset,
                 CreateTool::TrimSurface,
             ];

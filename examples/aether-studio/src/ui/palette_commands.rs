@@ -250,6 +250,12 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Surfacing",
+        name: "Offset Surface",
+        kbd: "",
+        action: "tool_offset_surface",
+    },
+    PaletteCmd {
+        cat: "Surfacing",
         name: "Thicken Surface",
         kbd: "",
         action: "tool_thicken",
@@ -441,8 +447,8 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
         action: "class_a_fair",
     },
     PaletteCmd {
-        cat: "Analysis",
-        name: "Convert Surface to Single Span (Bézier)",
+        cat: "Surface",
+        name: "Rebuild Surface as a Single Span",
         kbd: "",
         action: "class_a_promote",
     },

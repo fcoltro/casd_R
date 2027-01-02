@@ -69,6 +69,7 @@ pub enum StudioIcon {
     SurfaceMatch,
     SurfaceFair,
     Thicken,
+    SurfaceOffset,
     ContinuityCheck,
     ZebraStripes,
     Isophotes,
@@ -103,7 +104,7 @@ pub enum StudioIcon {
 impl StudioIcon {
     /// All 94 original vector icons in the catalog (useful for prewarm/validation).
     #[cfg(test)]
-    pub const ALL: [Self; 70] = [
+    pub const ALL: [Self; 71] = [
         Self::AetherMark,
         Self::Spline,
         Self::Circle,
@@ -147,6 +148,7 @@ impl StudioIcon {
         Self::SurfaceMatch,
         Self::SurfaceFair,
         Self::Thicken,
+        Self::SurfaceOffset,
         Self::ContinuityCheck,
         Self::ZebraStripes,
         Self::Isophotes,
@@ -209,6 +211,7 @@ impl StudioIcon {
             | Self::EnergyPatch
             | Self::ClassA
             | Self::Thicken
+            | Self::SurfaceOffset
             | Self::CurvatureComb
             | Self::CurveTrim
             | Self::CurveExtend => IconAccent::Orange,

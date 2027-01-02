@@ -271,6 +271,15 @@ impl StudioApp {
                             if dropdown_cmd_row(
                                 ui,
                                 theme,
+                                StudioIcon::SurfaceOffset,
+                                "Offset Surface",
+                                "",
+                            ) {
+                                *pending_tool = Some(CreateTool::OffsetSurface);
+                            }
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
                                 StudioIcon::Thicken,
                                 "Thicken Surface",
                                 "",
@@ -294,8 +303,17 @@ impl StudioApp {
                             if dropdown_cmd_row(
                                 ui,
                                 theme,
+                                StudioIcon::SurfaceRebuild,
+                                "Rebuild as a Single Span",
+                                "",
+                            ) {
+                                *pending_action = Some("class_a_promote");
+                            }
+                            if dropdown_cmd_row(
+                                ui,
+                                theme,
                                 StudioIcon::ClassA,
-                                "Class-A G3 Fender Pair",
+                                "Example: Two Matched Surfaces",
                                 "",
                             ) {
                                 *pending_tool = Some(CreateTool::ClassA);

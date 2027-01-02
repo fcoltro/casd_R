@@ -12,7 +12,7 @@ use crate::document::state::StudioDoc;
 use crate::objects::display::{build_display_cache, edge_curve, face_edge_at};
 use crate::objects::kind::BodyKind;
 use crate::surfaces::edges::{Picked, edges};
-use crate::surfaces::tools::{parse_continuity, positive, verdict};
+use crate::surfaces::tools::{off, parse_continuity, positive, verdict};
 
 const LEVELS: [Continuity; 4] = [
     Continuity::G0,
@@ -424,7 +424,7 @@ pub(crate) fn run_energy_patch(
             .filter(|s| s.requested >= Continuity::G1)
             .map(|s| s.seam.max_normal_angle_deg)
             .fold(0.0, f64::max);
-        format!(", angle {angle:.1e}°{}", verdict(r.converged))
+        format!(", angle {}°{}", off(angle), verdict(r.converged))
     };
     let gap = (r.sides.iter())
         .map(|s| s.seam.max_position_gap)
@@ -434,9 +434,10 @@ pub(crate) fn run_energy_patch(
     doc.push_undo();
     let id = doc.add_body("Energy Patch", kind);
     Ok(format!(
-        "Energy Patch #{id} ({n} sides, loop {} of {}) · gap {gap:.1e}{text}",
+        "Energy Patch #{id} ({n} sides, loop {} of {}) · gap {}{text}",
         which + 1,
-        loops.len()
+        loops.len(),
+        off(gap)
     ))
 }
 

@@ -386,3 +386,84 @@ fn a_pipe_follows_a_line_with_many_turns() {
         );
     }
 }
+
+#[test]
+fn an_offset_has_the_same_distance_everywhere() {
+    for s in [saddle(), hills()] {
+        let mut doc = empty();
+        let id = put(&mut doc, "Sheet", vec![s.clone()]);
+        let on = NearestOn::new(&s);
+        for d in [0.15, -0.15] {
+            run(
+                &mut doc,
+                &format!(r#"{{"op":"offset_surface","id":{id},"distance":{d}}}"#),
+            );
+            let all = faces(&doc, last(&doc));
+            assert_eq!(all.len(), 1);
+            let (n, e) = (s.evaluate(0.5, 0.5), all[0].surface.evaluate(0.5, 0.5));
+            assert!((e.point - n.point).dot(n.du.cross(n.dv)) * d > 0.0);
+            for p in all[0].tessellate(14, 14).positions {
+                assert!((on.distance(p) - d.abs()).abs() < 2e-3);
+            }
+        }
+        assert_eq!(doc.bodies.len(), 3);
+        run(
+            &mut doc,
+            &format!(r#"{{"op":"offset_surface","id":{id},"distance":0.1,"keep":false}}"#),
+        );
+        assert_eq!(doc.bodies.len(), 3, "in its own place");
+    }
+    // Inwards, a ball of radius 1 has no surface at a distance of 1.5.
+    let mut doc = empty();
+    run(&mut doc, r#"{"op":"create_sphere","r":1}"#);
+    let id = last(&doc);
+    let mut say = |d: f64| {
+        let json = format!(r#"{{"op":"offset_surface","id":{id},"distance":{d}}}"#);
+        doc.execute_command(&json).unwrap()
+    };
+    let (outside, near, far) = (say(1.5), say(-0.5), say(-1.5));
+    assert!(
+        !outside.contains("folds") && !near.contains("folds"),
+        "{outside} {near}"
+    );
+    assert!(far.contains("folds"), "{far}");
+    // The sides of a box come apart, and that is said.
+    let mut doc = empty();
+    run(&mut doc, r#"{"op":"create_box","w":1,"d":1,"h":1}"#);
+    let id = last(&doc);
+    let said = doc
+        .execute_command(&format!(
+            r#"{{"op":"offset_surface","id":{id},"distance":0.2}}"#
+        ))
+        .unwrap();
+    assert!(said.contains("come apart"), "{said}");
+}
+
+#[test]
+fn a_thickness_goes_to_the_chosen_side() {
+    let s = saddle();
+    for (side, low, high) in [
+        ("front", 0.0, 0.2),
+        ("back", -0.2, 0.0),
+        ("both", -0.1, 0.1),
+    ] {
+        let mut doc = empty();
+        let id = put(&mut doc, "Sheet", vec![s.clone()]);
+        run(
+            &mut doc,
+            &format!(r#"{{"op":"thicken","id":{id},"thickness":0.2,"side":"{side}"}}"#),
+        );
+        let e = s.evaluate(0.5, 0.5);
+        let normal = e.du.cross(e.dv).normalize();
+        let heights: Vec<f64> = faces(&doc, last(&doc))
+            .iter()
+            .map(|f| (f.surface.evaluate(0.5, 0.5).point - e.point).dot(normal))
+            .collect();
+        for wanted in [low, high] {
+            assert!(
+                heights.iter().any(|h| (h - wanted).abs() < 1e-3),
+                "{side}: {heights:?}"
+            );
+        }
+    }
+}

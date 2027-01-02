@@ -18,6 +18,7 @@ use crate::objects::display::{build_display_cache, edge_curve};
 use crate::objects::kind::BodyKind;
 use crate::selection::modal::ModalAxis;
 use crate::selection::points::{PointField, Push};
+use crate::surfaces::tools::off;
 
 impl StudioDoc {
     /// The selected curves of a command, in its order.
@@ -454,8 +455,8 @@ impl StudioDoc {
         self.set_curve(idx, r.curve);
         let name = &self.bodies[idx].name;
         Ok(format!(
-            "Rebuilt {name} (degree {degree}, {spans} spans, off by {:.1e})",
-            r.max_position_deviation
+            "Rebuilt {name} (degree {degree}, {spans} spans, off by {})",
+            off(r.max_position_deviation)
         ))
     }
 

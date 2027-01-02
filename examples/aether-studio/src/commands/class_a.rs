@@ -12,6 +12,7 @@ use crate::document::presets::build_fender_patch;
 use crate::document::state::StudioDoc;
 use crate::objects::display::build_display_cache;
 use crate::objects::kind::BodyKind;
+use crate::surfaces::tools::off;
 
 impl StudioDoc {
     pub(crate) fn run_create_class_a(&mut self, json: &str) -> Result<String, String> {
@@ -32,8 +33,10 @@ impl StudioDoc {
             },
         );
         Ok(format!(
-            "Created Class-A {cont} Seam #{id} (G0={:.1e}, G1={:.1e}°, G2={:.1e})",
-            rep.max_position_gap, rep.max_normal_angle_deg, rep.max_cross_curvature_diff
+            "Created #{id} · gap {} · angle {}° · curvature off by {}",
+            off(rep.max_position_gap),
+            off(rep.max_normal_angle_deg),
+            off(rep.max_cross_curvature_diff)
         ))
     }
 
@@ -84,8 +87,9 @@ impl StudioDoc {
                 *continuity = cont.clone();
                 self.bodies[idx].cache = build_display_cache(&self.bodies[idx].kind);
                 format!(
-                    "Aligned Class-A seam #{id} ({mode}, {cont}: G1={:.2e}°, G2={:.2e})",
-                    rep.max_normal_angle_deg, rep.max_cross_curvature_diff
+                    "#{id} meets with {cont} · angle {}° · curvature off by {}",
+                    off(rep.max_normal_angle_deg),
+                    off(rep.max_cross_curvature_diff)
                 )
             } else {
                 return Err("Selected object is not a Class-A patch pair".into());

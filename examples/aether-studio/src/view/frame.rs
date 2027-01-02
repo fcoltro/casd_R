@@ -674,6 +674,8 @@ impl StudioApp {
             for b in bodies.iter_mut().filter(|b| ghost.changed.contains(&b.id)) {
                 b.id |= PREVIEW_ID;
                 b.model = MAT4_IDENTITY;
+                b.draw_cage = self.show_new_points && !b.is_curve;
+                b.draw_cvs = b.draw_cage;
             }
             for &(id, is_curve) in &ghost.added {
                 bodies.push(BodyDrawCmd {
@@ -700,9 +702,9 @@ impl StudioApp {
                     tan_edge_width: 1.05,
                     draw_tangent_edges: self.show_edges && self.show_tangent_edges && !is_curve,
                     draw_wire: false,
-                    draw_cage: false,
+                    draw_cage: self.show_new_points && !is_curve,
                     draw_combs: self.show_combs,
-                    draw_cvs: false,
+                    draw_cvs: self.show_new_points && !is_curve,
                     cv_size: 6.5,
                 });
             }
