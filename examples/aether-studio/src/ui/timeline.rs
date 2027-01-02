@@ -36,7 +36,7 @@ pub(crate) fn icon_for_history_op(op: &str) -> StudioIcon {
         "square_patch" => StudioIcon::CoonsSquare,
         "network_surface" => StudioIcon::CurveNetwork,
         "flat_surface" => StudioIcon::FlatSurface,
-        "surface_curves" => StudioIcon::SurfaceCurve,
+        "surface_curves" | "extract_edge_curve" => StudioIcon::SurfaceCurve,
         "divide_surface" => StudioIcon::SurfaceSplit,
         "untrim" => StudioIcon::SurfaceTrim,
         "extend_surface" => StudioIcon::SurfaceExtend,

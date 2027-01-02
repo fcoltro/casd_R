@@ -86,6 +86,14 @@ impl CreateTool {
             )
     }
 
+    /// Whether an edge of a surface does as a curve for the tool.
+    pub(crate) fn takes_edges_as_curves(self) -> bool {
+        matches!(
+            self,
+            Self::Loft | Self::Sweep | Self::Square | Self::Network | Self::Flat
+        )
+    }
+
     /// Whether a click on a surface says where a line on it goes.
     pub(crate) fn takes_place(self) -> bool {
         matches!(self, Self::SurfaceCurves | Self::DivideSurface)
@@ -198,6 +206,9 @@ pub struct ToolParams {
     pub ext_len: f64,
     pub loft_between: String,
     pub loft_around: bool,
+    /// How smoothly a loft leaves the surfaces under its first and last curve, and how strongly.
+    pub loft_ends: [String; 2],
+    pub loft_pull: [f64; 2],
     pub sweep_seat: String,
     pub sweep_turn: String,
     pub sweep_twist: f64,
@@ -308,6 +319,8 @@ impl Default for ToolParams {
             ext_len: 1.0,
             loft_between: "smooth".into(),
             loft_around: false,
+            loft_ends: ["free".into(), "free".into()],
+            loft_pull: [1.0; 2],
             sweep_seat: "auto".into(),
             sweep_turn: "follow".into(),
             sweep_twist: 0.0,

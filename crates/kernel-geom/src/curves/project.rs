@@ -170,6 +170,25 @@ fn nearest_from<S: ParametricSurface>(
     let Some(mut found) = of(&mut best(&|_| true).into_iter().chain(before)) else {
         return (DVec2::ZERO, target);
     };
+    // From the nearest place it can go down the wrong side of a crest, so that the next ones count
+    // too, unless the point is on the surface anyway.
+    if far(found.1) > 1e-20 {
+        let mut close: [Option<(f64, DVec2)>; 6] = [None; 6];
+        for (q, p) in seeds {
+            let d = far(*p);
+            let at = close.iter().position(|c| c.is_none_or(|c| d < c.0));
+            if let Some(k) = at {
+                close[k..].rotate_right(1);
+                close[k] = Some((d, *q));
+            }
+        }
+        let others = close.iter().skip(1).flatten().map(|c| c.1);
+        if let Some(other) = of(&mut others.into_iter())
+            && far(other.1) < far(found.1) * (1.0 - 1e-9)
+        {
+            found = other;
+        }
+    }
     // The search ends at a side, but the surface may go on behind it: at a seam on the other side,
     // and at a pole in another direction. So it starts again from the lines beside those sides.
     let (u, v) = (surf.domain_u(), surf.domain_v());

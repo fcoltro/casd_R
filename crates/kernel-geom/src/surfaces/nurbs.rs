@@ -220,6 +220,8 @@ impl NurbsSurface {
         let mut best_u = u_mid;
         let mut best_v = v_mid;
         let mut best_d2 = f64::INFINITY;
+        // The next ones too: from the best it can go down the wrong side of a crest.
+        let mut close: [Option<(f64, f64, f64)>; 6] = [None; 6];
         for iu in 0..=nu_g {
             let u = u0 + (u1 - u0) * (iu as f64) / (nu_g as f64);
             for iv in 0..=nv_g {
@@ -229,6 +231,10 @@ impl NurbsSurface {
                     best_d2 = d2;
                     best_u = u;
                     best_v = v;
+                }
+                if let Some(k) = close.iter().position(|c| c.is_none_or(|c| d2 < c.0)) {
+                    close[k..].rotate_right(1);
+                    close[k] = Some((d2, u, v));
                 }
             }
         }
@@ -272,7 +278,12 @@ impl NurbsSurface {
         let mut final_pt = self.evaluate(best_u, best_v).point;
         let mut final_d2 = best_d2;
 
-        for (seed_u, seed_v) in seeds {
+        let first = seeds.len();
+        seeds.extend(close.iter().skip(1).flatten().map(|c| (c.1, c.2)));
+        for (k, (seed_u, seed_v)) in seeds.into_iter().enumerate() {
+            if k >= first && final_d2 <= 1e-20 * geom_scale * geom_scale {
+                break;
+            }
             let mut u = seed_u;
             let mut v = seed_v;
             for _ in 0..32 {
@@ -332,7 +343,9 @@ impl NurbsSurface {
             }
             let pt = self.evaluate(u, v).point;
             let d2 = (pt - target).length_squared();
-            if d2 < final_d2 {
+            // The further ones only count if they are really nearer.
+            let least = if k < first { 1.0 } else { 1.0 - 1e-9 };
+            if d2 < final_d2 * least {
                 final_d2 = d2;
                 final_u = u;
                 final_v = v;

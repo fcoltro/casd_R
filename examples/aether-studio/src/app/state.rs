@@ -127,6 +127,8 @@ pub struct StudioApp {
     pub hover_body_id: Option<u64>,
     pub hover_face: Option<(u64, usize)>,
     pub hover_edge: Option<(u64, usize)>,
+    /// The curves that were made from edges for the running tool. They go if it is cancelled.
+    pub edge_curves: Vec<u64>,
     /// The line that a click would put on the surface under the cursor.
     pub hover_lines: Vec<[DVec3; 2]>,
     pub context_menu_pos: Option<Pos2>,
@@ -269,6 +271,7 @@ impl StudioApp {
             hover_face: None,
             hover_edge: None,
             hover_lines: Vec::new(),
+            edge_curves: Vec::new(),
             context_menu_pos: None,
             renaming_body_id: None,
             rename_buf: String::new(),

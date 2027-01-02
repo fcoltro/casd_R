@@ -117,6 +117,12 @@ impl LivePreview {
             Some(_) => doc.without_history(),
             // It looks for the surfaces beside the fillets by itself.
             None if wanted.tool == "corner_blend" => doc.without_history(),
+            // The same for those that its ends lie on.
+            None if wanted.json.contains(r#""start":"G"#)
+                || wanted.json.contains(r#""end":"G"#) =>
+            {
+                doc.without_history()
+            }
             None if doc.editing.is_some() || doc.leads(&wanted.ids) => doc.without_history(),
             None => doc.with_only(&wanted.ids),
         };

@@ -196,6 +196,9 @@ impl StudioApp {
         let own = tool == CreateTool::SurfaceFillet
             || matches!(tool, CreateTool::Match | CreateTool::FreeformBlend);
         let Some(id) = (self.object_under(tool, rect, pos)).filter(|_| !own) else {
+            if tool.takes_edges_as_curves() {
+                self.pick_edge_as_curve(rect, pos);
+            }
             return true;
         };
         if tool.picks_one() {
@@ -205,8 +208,44 @@ impl StudioApp {
                 self.selected_ids.truncate(1);
             }
             self.select_body(id, true);
+            if self.selected_ids.last() == Some(&id) {
+                self.loft_goes_on_from(id);
+            }
         }
         true
+    }
+
+    /// A loft from an edge or to one runs on from the surface there, unless this was chosen.
+    fn loft_goes_on_from(&mut self, curve: u64) {
+        if self.create_tool != Some(CreateTool::Loft) {
+            return;
+        }
+        let from_edge = self.edge_curves.contains(&curve);
+        let end = &mut self.params.loft_ends[usize::from(self.selected_ids.len() > 1)];
+        if from_edge && end == "free" {
+            *end = "G1".into();
+        } else if !from_edge && self.selected_ids.len() > 1 {
+            // What was the last curve is one in the middle now.
+            *end = "free".into();
+        }
+    }
+
+    /// Makes a curve from the edge that was clicked, and takes it for the running tool.
+    fn pick_edge_as_curve(&mut self, rect: Rect, pos: Pos2) {
+        let Some((id, edge)) = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos) else {
+            return;
+        };
+        let picked = self.selected_ids.clone();
+        let json = format!(r#"{{"op":"extract_edge_curve","id":{id},"edges":[{edge}]}}"#);
+        if self.exec_cmd(&json, false)
+            && let Some(new) = self.doc.bodies.last().map(|b| b.id)
+        {
+            self.edge_curves.push(new);
+            self.selected_ids = picked;
+            self.select_body(new, true);
+            self.set_toast("The edge is taken as a curve", false);
+            self.loft_goes_on_from(new);
+        }
     }
 
     /// Lights up what a click takes for the running tool. `false` if that is a whole object.
@@ -228,6 +267,9 @@ impl StudioApp {
         }
         if let Some(tool) = self.create_tool.filter(|t| t.picks_curves_only()) {
             self.hover_body_id = self.object_under(tool, rect, pos);
+            if self.hover_body_id.is_none() && tool.takes_edges_as_curves() {
+                self.hover_edge = pick_edge(&self.doc, &self.cam, &self.last_vp, rect, pos);
+            }
             return true;
         }
         if !self.picks_edges() && !self.is_at_edge() {
@@ -843,6 +885,71 @@ mod tests {
         app.open_tool(CreateTool::ExtendCurve);
         app.handle_viewport_click(rect, at(&app, 3), false);
         assert_eq!(app.selected_ids, [ids[3]]);
+    }
+
+    #[test]
+    fn a_loft_takes_edges_and_runs_on_from_their_surfaces() {
+        let mut app = StudioApp::new_headless();
+        app.doc.load_preset("surface_tools").unwrap();
+        app.sync_doc_changed();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        app.cam.frame_scene(&app.doc, &[]);
+        app.build_viewport_frame(rect);
+        // The edges of the two panels that face each other.
+        let edges = ["Panel A", "Panel B"].map(|n| {
+            let body = app.doc.bodies.iter().find(|b| b.name == n).unwrap();
+            (body.id, body.cache.edges_meta.clone())
+        });
+        let middle = |e: &EdgeMeta| e.points[e.points.len() / 2];
+        let pairs = edges[0]
+            .1
+            .iter()
+            .flat_map(|a| edges[1].1.iter().map(move |b| (a, b)));
+        let (a, b) = pairs
+            .min_by(|p, q| {
+                let far = |(a, b): &(&EdgeMeta, &EdgeMeta)| (middle(a) - middle(b)).length();
+                far(p).total_cmp(&far(q))
+            })
+            .unwrap();
+        let clicks = [a, b].map(|e| project_to_screen(middle(e), &app.last_vp, rect).unwrap().0);
+        let (n, steps) = (app.doc.bodies.len(), app.doc.features.len());
+        app.open_tool(CreateTool::Loft);
+        for c in clicks {
+            app.handle_viewport_click(rect, c, false);
+        }
+        assert_eq!((app.selected_ids.len(), app.doc.bodies.len()), (2, n + 2));
+        // They go again when it is cancelled.
+        app.cancel_live_command();
+        assert_eq!((app.doc.bodies.len(), app.doc.features.len()), (n, steps));
+        app.open_tool(CreateTool::Loft);
+        for c in clicks {
+            app.handle_viewport_click(rect, c, false);
+        }
+        assert_eq!(app.params.loft_ends, ["G1", "G1"]);
+        app.set_command_value("start", 2.0);
+        app.set_command_value("end", 2.0);
+        app.confirm_live_command();
+        assert!(
+            !app.toast_err && !app.toast.contains("WARNING"),
+            "{}",
+            app.toast
+        );
+        let loft = app.doc.bodies.last().unwrap();
+        assert_eq!(
+            app.doc
+                .bodies
+                .iter()
+                .filter(|b| b.is_inside(loft.id))
+                .count(),
+            2
+        );
+        let s = loft.kind.faces()[0].surface.clone();
+        // One span across, as Class A surfaces have.
+        assert_eq!((s.deg_v(), s.nv()), (5, 6));
+        // Opened again it knows its ends.
+        let step = app.doc.features.last().unwrap().id;
+        app.reopen_feature(step);
+        assert_eq!(app.params.loft_ends, ["G2", "G2"]);
     }
 
     #[test]

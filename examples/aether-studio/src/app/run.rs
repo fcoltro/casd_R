@@ -211,6 +211,9 @@ impl StudioApp {
 
     pub fn open_tool(&mut self, tool: CreateTool) {
         self.modal = None;
+        self.edge_curves.clear();
+        // These depend on what is picked.
+        self.params.loft_ends = ["free".into(), "free".into()];
         self.create_tool = Some(tool);
         self.tool_feature = None;
         // New ones are linked, whatever the step has that was open before.

@@ -49,6 +49,9 @@ const SIDES: &[&str] = &["auto", "u0", "u1", "v0", "v1"];
 
 const GROWING_SIDES: &[&str] = &["u0", "u1", "v0", "v1", "all", "click"];
 
+/// How a loft goes on from a surface.
+pub(crate) const LEAVING: &[&str] = &["free", "G1", "G2"];
+
 const LEVELS: &[&str] = &["RAW", "G0", "G1", "G2", "G3"];
 
 /// Options that only exist in the dialog.
@@ -212,6 +215,10 @@ impl ToolParams {
             (T::Sphere, "r") => Number(&mut self.sph_r),
             (T::Loft, "between") => Word(&mut self.loft_between, &["smooth", "straight"]),
             (T::Loft, "around") => Switch(&mut self.loft_around),
+            (T::Loft, "start") => Word(&mut self.loft_ends[0], LEAVING),
+            (T::Loft, "end") => Word(&mut self.loft_ends[1], LEAVING),
+            (T::Loft, "start_pull") => Number(&mut self.loft_pull[0]),
+            (T::Loft, "end_pull") => Number(&mut self.loft_pull[1]),
             (T::Loft, "solid") => Switch(&mut self.loft_solid),
             (T::Sweep, "seat") => Word(&mut self.sweep_seat, &["auto", "drawn", "path"]),
             (T::Sweep, "turn") => Word(&mut self.sweep_turn, &["follow", "upright", "parallel"]),
@@ -564,19 +571,53 @@ impl StudioApp {
                 "Create Sphere",
                 vec![len("r", "Radius", Key::R, 0.2, 15.0).quick(&[0.5, 1.0, 2.0, 5.0])],
             ),
-            T::Loft => (
-                "loft",
-                "Loft",
-                "Click two or more curves in order. Without them it shows an example.",
-                "Create Loft",
-                vec![
-                    p("between", "Between", Key::B, Choice(&["Smooth", "Straight"]))
-                        .help("Straight goes the shortest way from each curve to the next"),
-                    p("around", "Back to first", Key::R, Toggle)
-                        .help("Goes on from the last curve to the first, for three or more"),
-                    p("solid", "Close ends", Key::E, Toggle).help("Closed curves only"),
-                ],
-            ),
+            T::Loft => {
+                let free = now.loft_ends == ["free", "free"];
+                let plain = now.loft_between == "smooth" && !now.loft_around;
+                let mut params = Vec::new();
+                if free {
+                    params.push(
+                        p("between", "Between", Key::B, Choice(&["Smooth", "Straight"]))
+                            .help("Straight goes the shortest way from each curve to the next"),
+                    );
+                }
+                if plain {
+                    for (k, [id, label, pull, strength], key, more) in [
+                        (0, ["start", "First curve", "start_pull", "Pull"], Key::F, Key::P),
+                        (1, ["end", "Last curve", "end_pull", "Pull"], Key::L, Key::O),
+                    ] {
+                        params.push(p(id, label, key, Choice(&["Free", "G1", "G2"])).help(
+                            "Runs on smoothly from the surface that this curve lies on, as from \
+                             an edge. G2 also bends like it there",
+                        ));
+                        if now.loft_ends[k] != "free" {
+                            params.push(
+                                p(pull, strength, more, Number)
+                                    .range(0.1, 5.0)
+                                    .quick(&[0.5, 1.0, 1.5, 2.0])
+                                    .help("How far it goes that way before it turns"),
+                            );
+                        }
+                    }
+                }
+                if free {
+                    params.push(
+                        p("around", "Back to first", Key::R, Toggle).help(
+                            "Goes on from the last curve to the first, for three or more",
+                        ),
+                    );
+                    params.push(
+                        p("solid", "Close ends", Key::E, Toggle).help("Closed curves only"),
+                    );
+                }
+                (
+                    "loft",
+                    "Loft",
+                    "Click two or more curves or surface edges in order. Without them it shows an example.",
+                    "Create Loft",
+                    params,
+                )
+            }
             T::Sweep => {
                 let gap = len("tolerance", "Gap allowed", Key::G, 1e-6, 0.1)
                     .help("A larger one needs fewer control points along the path");

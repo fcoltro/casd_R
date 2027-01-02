@@ -1,8 +1,8 @@
 //! Surfaces from curves, and joining surfaces.
 
 use kernel_geom::{
-    GeomError, NurbsCurve, ParametricCurve, ParametricSurface, SweepTurn, coons_patch,
-    network_surface, revolve_faces,
+    GeomError, LoftEnd, NurbsCurve, ParametricCurve, ParametricSurface, SweepTurn, coons_patch,
+    loft_leaving, network_surface, revolve_faces,
 };
 use kernel_math::DVec3;
 
@@ -219,6 +219,18 @@ impl StudioDoc {
         if curves.len() < 2 {
             return Err("Select two or more curves in order".into());
         }
+        let ends = ["start", "end"].map(|k| {
+            let bends = match json_str(json, k, "free").as_str() {
+                "G1" => false,
+                "G2" => true,
+                _ => return None,
+            };
+            let pull = json_f64(json, &format!("{k}_pull"), 1.0).clamp(0.05, 20.0);
+            Some((bends, pull))
+        });
+        if ends.iter().any(Option::is_some) {
+            return self.loft_from_surfaces(&curves, ends);
+        }
         let wishes = from_curves::LoftWishes {
             straight: json_str(json, "between", "smooth") == "straight",
             around: json_bool(json, "around", false),
@@ -231,6 +243,51 @@ impl StudioDoc {
             "Created Loft #{id} through {} curves",
             curves.len()
         ))
+    }
+
+    /// A loft that runs on from the surfaces that its first or last curve lies on. `ends` say for
+    /// each whether it bends like the surface, and how strongly it goes its way.
+    fn loft_from_surfaces(
+        &mut self,
+        curves: &[NurbsCurve],
+        ends: [Option<(bool, f64)>; 2],
+    ) -> Result<String, String> {
+        /// In degrees.
+        const ANGLE: f64 = 0.05;
+        if curves.iter().any(|c| c.smooth_pieces().len() > 1) {
+            return Err("Only curves without corners can run on from a surface".into());
+        }
+        let bodies = self.bodies.iter().filter(|b| b.inside.is_none());
+        let faces: Vec<_> = bodies.flat_map(|b| b.kind.faces()).collect();
+        let ends = ends.map(|e| {
+            e.map(|(bends, pull)| LoftEnd {
+                faces: faces.clone(),
+                bends,
+                pull,
+            })
+        });
+        let refs: Vec<&NurbsCurve> = curves.iter().collect();
+        let loft = loft_leaving(
+            &refs,
+            [ends[0].as_ref(), ends[1].as_ref()],
+            ANGLE.to_radians(),
+        )
+        .map_err(|e| match e {
+            GeomError::InvalidParameter(why) => format!("No loft: {why}"),
+            e => format!("No loft: {e}"),
+        })?;
+        let (nu, nv) = (loft.surface.nu(), loft.surface.nv());
+        let angle = loft.angle[0].max(loft.angle[1]).to_degrees();
+        let mut note = format!(" · {nu} × {nv} points · angle {}°", off(angle));
+        if ends.iter().flatten().any(|e| e.bends) {
+            note += &format!(" · bend off by {}", off(loft.bend[0].max(loft.bend[1])));
+        }
+        if angle > ANGLE {
+            note += " · WARNING: it does not run on smoothly everywhere";
+        }
+        self.push_undo();
+        let id = self.add_body("Loft", BodyKind::surface(loft.surface));
+        Ok(format!("Created Loft #{id}{note}"))
     }
 
     pub(crate) fn run_sweep(&mut self, json: &str) -> Result<String, String> {

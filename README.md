@@ -25,6 +25,7 @@ Each curve is an object of its own, drawn straight into the view. There is no sk
 
 - **From curves:** extrude, revolve, loft, sweep along one or two rails, pipe, a patch inside of four curves, a surface through a **network** of curves that cross each other, and an **Energy Patch** inside of three or more edges or curves: of all surfaces that meet each side as you ask, from G0 to G3, the one that bends the least.
 - **Fillets** are blends between two surfaces. Click the two surfaces, or pick the edge between them first. The section is linear, an arc, a chord, `G1`, `G2` or `G3`, with one size or two, and the surfaces are trimmed back to it.
+- **Lofts** go through curves and surface edges. From an edge they run on smoothly, `G1` or `G2`, as strongly as you set.
 - **Flat:** a flat surface inside of closed curves, or of curves that close together. Curves inside of others make holes.
 - **Curves from surfaces:** click a place for the lines along U or V, a second surface for where the two cross, or a curve to put it onto the surface. They can stay linked and follow later changes.
 - **Split:** cut a surface along U or V at the clicked place, or only give it more control points there. **Offset** and **Thicken** go to the side you choose, **Untrim** brings the whole surface back, and **Turn Over** swaps front and back.

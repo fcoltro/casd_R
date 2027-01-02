@@ -316,6 +316,19 @@ impl StudioApp {
             self.create_tool = None;
             self.place_on_canvas = false;
             self.active_snap_pt = None;
+            self.give_edges_back();
+        }
+    }
+
+    /// Takes back the curves that the running tool has made from edges, if nothing came after.
+    fn give_edges_back(&mut self) {
+        for id in std::mem::take(&mut self.edge_curves).into_iter().rev() {
+            let last = self.doc.features.last();
+            let made = last.is_some_and(|f| f.op == "extract_edge_curve");
+            if !made || self.doc.bodies.last().is_none_or(|b| b.id != id) {
+                return;
+            }
+            self.exec_cmd(r#"{"op":"undo"}"#, false);
         }
     }
 
