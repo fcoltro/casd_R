@@ -66,6 +66,8 @@ impl StudioDoc {
             "extend_surface" => self.run_extend_surface(json)?,
             "rebuild_surface" => self.run_rebuild_surface(json)?,
             "align_symmetry" => self.run_align_symmetry(json)?,
+            "match_surface" => self.run_match_surface(json)?,
+            "smooth" => self.run_smooth(json)?,
             "trim_surface" => self.run_trim_surface(json)?,
             "xnurbs_patch" => self.run_older_patch(json)?,
             "update_multisided" => self.run_older_bulge(json)?,

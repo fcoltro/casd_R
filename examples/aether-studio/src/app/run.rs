@@ -147,6 +147,7 @@ impl StudioApp {
         };
         self.params.surf.edges = self.edges_to_start_with(tool);
         self.params.surf.edge_side = 0;
+        self.params.surf.start_matching(tool);
         self.start_changing_surface(tool);
         if tool.picks_bodies() {
             self.set_select_mode(SelectMode::Body);

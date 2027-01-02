@@ -373,11 +373,11 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::ClassA, Some(IconAccent::Orange), "Class-A", self.create_tool == Some(CreateTool::ClassA), "Class-A G3 Fender Surface Pair").clicked() {
                                                         pending_tool = Some(CreateTool::ClassA);
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceMatch, Some(IconAccent::Teal), "Match", false, "Match Selected Class-A / NURBS Surface Seam (G0–G3)").clicked() {
-                                                        pending_action = Some("class_a_match");
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceMatch, Some(IconAccent::Teal), "Match", self.create_tool == Some(CreateTool::Match), "Let an edge of a surface run smoothly into another one (G0–G3)").clicked() {
+                                                        pending_tool = Some(CreateTool::Match);
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceFair, Some(IconAccent::Green), "Fair", false, "Variational Thin-Plate Energy Fairing (Locks G2 Boundaries)").clicked() {
-                                                        pending_action = Some("class_a_fair");
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceFair, Some(IconAccent::Green), "Smooth", self.create_tool == Some(CreateTool::Smooth), "Take the waves out of a surface or a curve, and hold its edges").clicked() {
+                                                        pending_tool = Some(CreateTool::Smooth);
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceSymmetry, Some(IconAccent::Blue), "Symmetry", self.create_tool == Some(CreateTool::Symmetry), "Let a surface run smoothly into its mirror image (G0–G3)").clicked() {
                                                         pending_tool = Some(CreateTool::Symmetry);

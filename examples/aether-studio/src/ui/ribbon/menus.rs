@@ -307,12 +307,12 @@ impl StudioApp {
                                 ui,
                                 theme,
                                 StudioIcon::SurfaceMatch,
-                                "Match Surfaces (G0–G3)",
+                                "Match Edges (G0–G3)",
                                 "",
                             ) {
                                 *pending_action = Some("class_a_match");
                             }
-                            if dropdown_cmd_row(ui, theme, StudioIcon::SurfaceFair, "Fair", "") {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::SurfaceFair, "Smooth", "") {
                                 *pending_action = Some("class_a_fair");
                             }
                             if dropdown_cmd_row(

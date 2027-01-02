@@ -27,7 +27,7 @@ Each curve is an object of its own, drawn straight into the view. There is no sk
 - **Fillets** are blends between two surfaces. Click the two surfaces, or pick the edge between them first. The section is linear, an arc, a chord, `G1`, `G2` or `G3`, with one size or two, and the surfaces are trimmed back to it.
 - **More blends:** freeform blend between two edges or curves, tubular offset along a curve, and corner blend between three or more fillets.
 - **Reshape:** trim surfaces with curves and with each other by pointing at the piece to cut off, keep or split; extend a surface at any edge, also where a trim has cut it, rebuild it with other degrees and spans, give it a thickness.
-- **Class A:** single-span Bézier surfaces, matching up to `G3`, fairing, promoting a NURBS surface to one span, and **symmetry**, which lets a surface run smoothly into its mirror image.
+- **Class A:** **match** moves an edge of a surface onto another edge, trimmed ones too, and lets it run on up to `G3`; **smooth** takes the waves out of surfaces and curves and holds their edges; single-span Bézier surfaces; and **symmetry**, which lets a surface run smoothly into its mirror image.
 - **Ready-made:** box, cylinder and sphere, as groups of surfaces.
 - **Evaluate:** continuity (`G0` to `G3`), deviation, curvature combs, smallest radius, draft and highlight lines. The view also shows zebra stripes, isophotes and curvature in colors.
 

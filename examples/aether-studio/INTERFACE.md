@@ -34,6 +34,7 @@ The rules below come from a study of the window as it was, measured on screensho
 - One line that says what to click.
 - What is picked: a green tick when it will do, yellow when something is missing, and a cross to start over.
 - The options. Names at the left, controls in one column, and at the right the key that reaches the option. Two to five short choices lie side by side, longer lists open, yes or no is a switch.
+- For surfaces, how they are shown: plain, zebra stripes, highlight lines or curvature. Quality is judged while the options change, not after.
 - Cancel and the main button. The main one is wider, always at the right, and pale until enough is picked.
 - The result or the reason why there is none. It is below the buttons, so that they do not move.
 

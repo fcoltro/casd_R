@@ -23,6 +23,7 @@ use crate::document::nodes::is_fixed_shape;
 use crate::document::state::{SceneBody, StudioDoc};
 use crate::objects::kind::BodyKind;
 use crate::parameters::sheet::FormulaSheetState;
+use crate::surfaces::energy::EdgePick;
 use crate::surfaces::tools::OPS;
 
 /// A step whose result follows the objects it was made from.
@@ -83,7 +84,11 @@ fn reshaped(json: &str) -> Vec<u64> {
         "move_cv" | "fair_class_a" | "align_class_a" | "elevate_class_a" | "promote_to_class_a" => {
             vec![json_u64(json, "id", 0)]
         }
+        "smooth" => target_ids_from_json(json),
         "match_class_a_pair" => vec![json_u64(json, "slave_id", 0)],
+        "match_surface" => (EdgePick::read(json).first().map(|e| e.body))
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -535,7 +540,7 @@ impl StudioDoc {
         const LOOKS: [&str; 5] = ["rename", "set_color", "set_material", "group", "ungroup"];
         let f = &self.features[at];
         !LOOKS.contains(&f.op.as_str())
-            && (f.op == "match_class_a_pair"
+            && (matches!(f.op.as_str(), "match_class_a_pair" | "match_surface")
                 || command_of(f, formulas).is_none_or(|json| reshaped(&json).is_empty()))
     }
 

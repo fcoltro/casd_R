@@ -19,14 +19,14 @@ use crate::surfaces::tools::{parse_continuity, positive};
 const SIDES: [EdgeSide; 4] = [EdgeSide::U0, EdgeSide::U1, EdgeSide::V0, EdgeSide::V1];
 
 /// Whether no trim cuts a piece of this side off.
-fn is_side_whole(face: &TrimmedNurbsSurface, side: EdgeSide) -> bool {
+pub(super) fn is_side_whole(face: &TrimmedNurbsSurface, side: EdgeSide) -> bool {
     edges(face)
         .iter()
         .any(|e| e.side == side && e.from < 1e-6 && e.to > 1.0 - 1e-6)
 }
 
 /// The same trims on a surface with the same range of parameters.
-fn with_trims_of(
+pub(super) fn with_trims_of(
     face: &TrimmedNurbsSurface,
     surface: NurbsSurface,
 ) -> Result<TrimmedNurbsSurface, String> {
@@ -37,12 +37,13 @@ fn with_trims_of(
         .map_err(|e| format!("The trims do not fit the new surface: {e}"))
 }
 
-/// The surface with enough rows of points across `side` for `continuity`, one for the opposite
-/// side to stay, and one between them that gives way. Its shape is the same.
-fn with_rows_for(
+/// The surface with enough rows of points across `side` for `continuity`, `keep` more for the
+/// opposite side to stay, and one between them that gives way. Its shape is the same.
+pub(super) fn with_rows_for(
     mut surface: NurbsSurface,
     side: EdgeSide,
     continuity: Continuity,
+    keep: usize,
 ) -> Result<NurbsSurface, String> {
     let along_u = matches!(side, EdgeSide::U0 | EdgeSide::U1);
     let needed = continuity.locked_rows();
@@ -52,7 +53,7 @@ fn with_rows_for(
         } else {
             (surface.deg_v(), surface.nv())
         };
-        if degree >= needed.saturating_sub(1).max(1) && rows > needed + 1 {
+        if degree >= needed.saturating_sub(1).max(1) && rows > needed + keep {
             return Ok(surface);
         }
         surface = if along_u {
@@ -205,7 +206,7 @@ impl StudioDoc {
                 name.to_uppercase()
             ));
         }
-        let source = with_rows_for(faces[at].surface.clone(), edge, continuity)?;
+        let source = with_rows_for(faces[at].surface.clone(), edge, continuity, 1)?;
         let result = align_surface_symmetry(
             &source,
             &SurfaceSymmetryOptions {

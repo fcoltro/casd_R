@@ -4,6 +4,7 @@ use eframe::egui::{self, Key};
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
+use crate::commands::matching::FAR;
 use crate::document::json::{json_bool, json_f64, json_str};
 use crate::objects::kind::BodyKind;
 use crate::surfaces::blends::faces_between;
@@ -49,6 +50,14 @@ pub struct SurfaceToolParams {
     fill_loop: usize,
     patches: bool,
     tolerance: f64,
+    match_cont: &'static str,
+    /// Whether the edges to match have been swapped.
+    swapped: bool,
+    flow: f64,
+    reach: f64,
+    far: &'static str,
+    part: &'static str,
+    points: bool,
 }
 
 impl Default for SurfaceToolParams {
@@ -83,9 +92,19 @@ impl Default for SurfaceToolParams {
             fill_loop: 0,
             patches: false,
             tolerance: 1e-3,
+            match_cont: "G2",
+            swapped: false,
+            flow: 1.0,
+            reach: 1.0,
+            far: "G0",
+            part: "whole",
+            points: true,
         }
     }
 }
+
+/// How much of an edge another one is matched to.
+const PARTS: [&str; 2] = ["whole", "beside"];
 
 const LEVELS: &[&str] = &["G0", "G1", "G2", "G3"];
 
@@ -104,6 +123,14 @@ impl SurfaceToolParams {
     /// The continuity that an edge gets when it is clicked, as its place in the list.
     pub(crate) fn patch_level(&self) -> usize {
         place(LEVELS, self.fill_cont) as usize
+    }
+
+    /// Forgets how the last two edges had to be turned.
+    pub(crate) fn start_matching(&mut self, tool: CreateTool) {
+        if tool == CreateTool::Match {
+            (self.swapped, self.flip) = (false, false);
+            self.edges.truncate(2);
+        }
     }
 
     /// The dialog of `tool`, or `None` if it is not one of the surface tools.
@@ -234,13 +261,40 @@ impl SurfaceToolParams {
                     params,
                 )
             }
+            CreateTool::Match => (
+                "match_surface",
+                "Match",
+                "Click the edge to move, then the edge it goes to. The first one is white.",
+                "Match",
+                vec![
+                    Param::new("flow", "Flow", Key::D, Number, self.flow)
+                        .range(0.1, 3.0)
+                        .quick(&[0.5, 1.0, 1.5, 2.0])
+                        .help("How far the surface goes on straight before it turns"),
+                    level("continuity", "Continuity", Key::C, self.match_cont),
+                    Param::new("reach", "Reach", Key::R, Number, self.reach)
+                        .range(0.0, 1.0)
+                        .quick(&[0.0, 0.5, 1.0])
+                        .help("How far the change runs into the surface"),
+                    Param::new("far", "Far edge", Key::F, Choice(FAR), place(FAR, self.far))
+                        .help("What stays as it is at the opposite edge"),
+                    Param::new("part", "Goes to", Key::A, Choice(&["Whole edge", "Nearest part"]), place(&PARTS, self.part))
+                        .help("All of the other edge, or only what lies beside this one"),
+                    Param::toggle("swap", "Swap", Key::S, self.swapped).help("Moves the other edge instead"),
+                    Param::toggle("flip", "Untwist", Key::U, self.flip).help("Runs the other edge backwards"),
+                    Param::toggle("add_points", "Add points", Key::P, self.points)
+                        .help("Adds control points along the edge until it fits. Off keeps their number"),
+                    Param::new("tolerance", "Gap allowed", Key::G, Length, self.tolerance).range(1e-6, 0.1),
+                ],
+            ),
             _ => return None,
         };
-        params.push(
-            Param::toggle("live", "Keep linked", Key::L, self.live).help(
+        // What changes a surface is a step of it, and follows nothing.
+        if tool != "match_surface" {
+            params.push(Param::toggle("live", "Keep linked", Key::L, self.live).help(
                 "Follows the surfaces when they are moved or reshaped later. Off keeps it as it is",
-            ),
-        );
+            ));
+        }
         Some(Spec {
             tool,
             title: title.into(),
@@ -295,7 +349,20 @@ impl SurfaceToolParams {
             (CreateTool::EnergyPatch, "tension") => self.tension = v,
             (CreateTool::EnergyPatch, "patches") => self.patches = on,
             (CreateTool::EnergyPatch, "loop") => self.fill_loop = at.max(1) - 1,
-            (CreateTool::EnergyPatch, "tolerance") => self.tolerance = v,
+            (CreateTool::EnergyPatch | CreateTool::Match, "tolerance") => self.tolerance = v,
+            (CreateTool::Match, "flow") => self.flow = v,
+            (CreateTool::Match, "continuity") => self.match_cont = pick(LEVELS),
+            (CreateTool::Match, "reach") => self.reach = v,
+            (CreateTool::Match, "far") => self.far = pick(FAR),
+            (CreateTool::Match, "part") => self.part = pick(&PARTS),
+            (CreateTool::Match, "swap") => {
+                if on != self.swapped && self.edges.len() == 2 {
+                    self.edges.swap(0, 1);
+                }
+                self.swapped = on;
+            }
+            (CreateTool::Match, "flip") => self.flip = on,
+            (CreateTool::Match, "add_points") => self.points = on,
             _ => {}
         }
     }
@@ -348,6 +415,18 @@ impl SurfaceToolParams {
                 self.edges = EdgePick::read(json);
                 self.edge_side = 0;
             }
+            CreateTool::Match => {
+                self.match_cont = name("continuity", LEVELS, self.match_cont);
+                self.flow = num("flow", self.flow);
+                self.reach = num("reach", self.reach);
+                self.far = name("far", FAR, self.far);
+                self.part = name("part", &PARTS, self.part);
+                self.flip = on("flip", false);
+                self.points = on("add_points", self.points);
+                self.tolerance = num("tolerance", self.tolerance);
+                self.edges = EdgePick::read(json);
+                self.swapped = false;
+            }
             _ => {}
         }
     }
@@ -399,6 +478,23 @@ impl SurfaceToolParams {
                 }
                 ("fill_surface", options)
             }
+            CreateTool::Match => {
+                if p.edges.len() != 2 {
+                    return None;
+                }
+                return Some(format!(
+                    r#"{{"op":"match_surface","ids":{ids},"edges":{},"continuity":"{}","flow":{:.4},"reach":{:.4},"far":"{}","part":"{}","flip":{},"add_points":{},"tolerance":{:.8}}}"#,
+                    EdgePick::write(&p.edges),
+                    p.match_cont,
+                    p.flow,
+                    p.reach,
+                    p.far,
+                    p.part,
+                    p.flip,
+                    p.points,
+                    p.tolerance
+                ));
+            }
             _ => return None,
         };
         Some(format!(
@@ -429,6 +525,14 @@ pub(crate) fn choice<T: Copy + PartialEq>(
 impl StudioApp {
     /// What is picked for the command, and whether that will do.
     pub fn selection_text(&self) -> (String, bool) {
+        if self.create_tool == Some(CreateTool::Match) {
+            let text = match self.params.surf.edges.len() {
+                0 => "Nothing picked yet",
+                1 => "One edge picked, click the one it goes to",
+                _ => "Two edges picked",
+            };
+            return (text.into(), self.params.surf.edges.len() == 2);
+        }
         let (mut surfaces, mut curves, mut other) = (0, 0, 0);
         for b in self
             .doc

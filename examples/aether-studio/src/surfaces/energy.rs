@@ -187,7 +187,7 @@ fn clicked(doc: &StudioDoc, pick: &EdgePick, tol: f64) -> Result<Segment, String
     let (first, last) = (edge.points[0], edge.points[edge.points.len() - 1]);
     if (first - last).length() <= tol {
         return Err(format!(
-            "An edge of '{}' goes all around by itself. The patch goes inside of three or more edges",
+            "An edge of '{}' goes all around by itself. Pick edges that have two ends",
             body.name
         ));
     }
@@ -242,6 +242,15 @@ fn clicked(doc: &StudioDoc, pick: &EdgePick, tol: f64) -> Result<Segment, String
     };
     segment.level = Some(LEVELS[pick.level]);
     Ok(segment)
+}
+
+/// The edge that was clicked, with the surface beside it.
+pub(crate) fn boundary_at(
+    doc: &StudioDoc,
+    pick: &EdgePick,
+    tol: f64,
+) -> Result<FillBoundary, String> {
+    clicked(doc, pick, tol).map(|s| s.boundary)
 }
 
 /// What the selected objects offer: curves, and of each surface one of its edges.

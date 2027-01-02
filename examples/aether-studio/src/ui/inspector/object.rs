@@ -268,7 +268,14 @@ impl StudioApp {
                         self.exec_cmd(&format!(r#"{{"op":"flip_curve","ids":[{}]}}"#, b.id), false);
                     }
                 });
-                button_row(ui, 2, |c| {
+                button_row(ui, 3, |c| {
+                    if c[2]
+                        .button("Smooth…")
+                        .on_hover_text("Takes the waves out, as far as you say")
+                        .clicked()
+                    {
+                        self.open_tool(CreateTool::Smooth);
+                    }
                     if c[0].button("Rebuild Deg-3").clicked() {
                         self.exec_cmd(
                             &format!(
@@ -336,59 +343,15 @@ impl StudioApp {
                     }
                 });
 
-                section_header(ui, "Variational Fairing & Degree", None);
-                button_row(ui, 5, |c| {
-                    for (i, lbl) in ["Free", "G0", "G1", "G2", "G3"].into_iter().enumerate() {
-                        if toggle_button(
-                            &mut c[i],
-                            theme,
-                            lbl,
-                            self.eng.class_a.fair_lock_rows == i,
-                        )
-                        .clicked()
-                        {
-                            self.eng.class_a.fair_lock_rows = i;
-                        }
-                    }
-                });
                 button_row(ui, 2, |c| {
-                    if main_button(&mut c[0], "Fair Surface").clicked() {
-                        self.run_action("class_a_fair");
+                    if main_button(&mut c[0], "Smooth…").clicked() {
+                        self.open_tool(CreateTool::Smooth);
                     }
-                    if soft_button(&mut c[1], "Analyze Seam").clicked() {
-                        self.run_action("class_a_analyze");
-                    }
-                });
-                button_row(ui, 4, |c| {
-                    if c[0].button("+1 U").clicked() {
-                        self.exec_cmd(
-                            &format!(r#"{{"op":"elevate_class_a","id":{},"add_u":1}}"#, b.id),
-                            false,
-                        );
-                    }
-                    if c[1].button("+1 V").clicked() {
-                        self.exec_cmd(
-                            &format!(r#"{{"op":"elevate_class_a","id":{},"add_v":1}}"#, b.id),
-                            false,
-                        );
-                    }
-                    if c[2].button("5×5").clicked() {
-                        self.exec_cmd(
-                            &format!(
-                                r#"{{"op":"elevate_class_a","id":{},"deg_u":5,"deg_v":5}}"#,
-                                b.id
-                            ),
-                            false,
-                        );
-                    }
-                    if c[3].button("7×5").clicked() {
-                        self.exec_cmd(
-                            &format!(
-                                r#"{{"op":"elevate_class_a","id":{},"deg_u":7,"deg_v":5}}"#,
-                                b.id
-                            ),
-                            false,
-                        );
+                    if soft_button(&mut c[1], "Rebuild…")
+                        .on_hover_text("Other degrees and numbers of control points")
+                        .clicked()
+                    {
+                        self.open_tool(CreateTool::RebuildSurface);
                     }
                 });
                 button_row(ui, 2, |c| {
@@ -418,6 +381,14 @@ impl StudioApp {
                     }
                     if soft_button(&mut c[1], "Thicken Sheet").clicked() {
                         self.open_tool(CreateTool::Thicken);
+                    }
+                });
+                button_row(ui, 2, |c| {
+                    if soft_button(&mut c[0], "Smooth…").clicked() {
+                        self.open_tool(CreateTool::Smooth);
+                    }
+                    if soft_button(&mut c[1], "Rebuild…").clicked() {
+                        self.open_tool(CreateTool::RebuildSurface);
                     }
                 });
                 button_row(ui, 2, |c| {

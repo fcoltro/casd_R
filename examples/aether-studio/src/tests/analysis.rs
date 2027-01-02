@@ -210,8 +210,13 @@ fn continuity_is_measured_matched_and_faired() {
             > 0.2,
         "Offset patch pair must initially have a measurable gap"
     );
-    app.eng.class_a.match_continuity = Continuity::G2;
     app.run_action("class_a_match");
+    app.confirm_live_command();
+    assert!(app.create_tool.is_none(), "{}", app.toast);
+    app.eng
+        .class_a
+        .analyze_selection(&app.doc, &app.selected_ids)
+        .expect("the gap is checked again");
     assert!(
         app.eng.class_a.seam_reports[0]
             .report

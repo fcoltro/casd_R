@@ -255,6 +255,8 @@ impl FeatureRecipe {
             "rebuild_surface" => "Rebuild surface",
             "trim_surface" => "Trim surface",
             "align_symmetry" => "Symmetry",
+            "match_surface" => "Match",
+            "smooth" => "Smooth",
             "xnurbs_patch" => "Energy patch",
             "surface_fillet" => "Fillet",
             "freeform_blend" => "Blend",

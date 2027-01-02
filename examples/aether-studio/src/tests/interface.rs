@@ -504,6 +504,8 @@ fn themes_units_messages_and_dialogs_in_narrow_windows() {
         CreateTool::TubeOffset,
         CreateTool::CornerBlend,
         CreateTool::EnergyPatch,
+        CreateTool::Match,
+        CreateTool::Smooth,
         CreateTool::Evaluate,
     ];
     for (idx, tool) in all_tools.into_iter().enumerate() {

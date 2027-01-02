@@ -26,6 +26,8 @@ pub enum CreateTool {
     TubeOffset,
     CornerBlend,
     EnergyPatch,
+    Match,
+    Smooth,
     TrimCurve,
     TrimSurface,
     ExtendCurve,
@@ -34,6 +36,27 @@ pub enum CreateTool {
 }
 
 impl CreateTool {
+    /// Whether it is worth looking at the reflections on what the tool makes.
+    pub(crate) fn shapes_surface(self) -> bool {
+        self.picks_edges()
+            || self.changes_surface()
+            || matches!(
+                self,
+                Self::SurfaceFillet
+                    | Self::FreeformBlend
+                    | Self::CornerBlend
+                    | Self::Loft
+                    | Self::Sweep
+                    | Self::Square
+                    | Self::Network
+            )
+    }
+
+    /// Whether the tool works on edges that are clicked one after the other.
+    pub(crate) fn picks_edges(self) -> bool {
+        matches!(self, Self::EnergyPatch | Self::Match)
+    }
+
     /// Whether the tool works on selected bodies, so that selecting one must not close it.
     pub fn picks_bodies(self) -> bool {
         matches!(
@@ -43,6 +66,8 @@ impl CreateTool {
                 | Self::TubeOffset
                 | Self::CornerBlend
                 | Self::EnergyPatch
+                | Self::Match
+                | Self::Smooth
                 | Self::Evaluate
                 | Self::Loft
                 | Self::Sweep
@@ -122,6 +147,12 @@ pub struct ToolParams {
     /// The surface of an object that a tool changes, counted from 1. 0 leaves it to the tool.
     pub face: usize,
     pub side: String,
+    /// What a smoothing holds at the edges, across them and along them.
+    pub smooth_hold: [String; 2],
+    pub smooth_amount: f64,
+    /// How far points may move. 0 is any way.
+    pub smooth_most: f64,
+    pub smooth_points: bool,
     pub grow_len: f64,
     pub grow_shape: String,
     pub fit_deg: [usize; 2],
@@ -201,6 +232,10 @@ impl Default for ToolParams {
             ext_end: "end".into(),
             face: 0,
             side: "auto".into(),
+            smooth_hold: ["G1".into(), "G1".into()],
+            smooth_amount: 1.0,
+            smooth_most: 0.0,
+            smooth_points: false,
             grow_len: 1.0,
             grow_shape: "natural".into(),
             fit_deg: [3; 2],

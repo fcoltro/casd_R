@@ -1,7 +1,5 @@
 //! The actions that buttons, menus and the palette run by name.
 
-use kernel_class_a::Continuity;
-
 use crate::app::options::CreateTool;
 use crate::app::state::{OutlinerTab, StudioApp, TopPopover};
 use crate::app::workbench::ActiveWorkbench;
@@ -290,24 +288,7 @@ impl StudioApp {
                     Err(e) => self.set_toast(e, true),
                 }
             }
-            "class_a_fair" => {
-                let target_id = self.active_target_body_id();
-                if let Some(id) = target_id {
-                    let lock = self.eng.class_a.fair_lock_rows;
-                    if self.exec_cmd(
-                        &format!(r#"{{"op":"fair_class_a","id":{id},"lock_rows":{lock}}}"#),
-                        false,
-                    ) && !self.eng.class_a.seam_reports.is_empty()
-                    {
-                        let _ = self
-                            .eng
-                            .class_a
-                            .analyze_selection(&self.doc, &self.selected_ids);
-                    }
-                } else {
-                    self.set_toast("Select a Class-A Bézier surface first", true);
-                }
-            }
+            "class_a_fair" => self.open_tool(CreateTool::Smooth),
             "class_a_promote" => {
                 if let Some(id) = self.active_target_body_id() {
                     self.exec_cmd(
@@ -318,45 +299,7 @@ impl StudioApp {
                     self.set_toast("Select a NURBS surface first", true);
                 }
             }
-            "class_a_match" => {
-                let lv = match self.eng.class_a.match_continuity {
-                    Continuity::G0 => "G0",
-                    Continuity::G1 => "G1",
-                    Continuity::G2 => "G2",
-                    Continuity::G3 => "G3",
-                };
-                if self.selected_ids.len() >= 2 {
-                    let a = self.selected_ids[0];
-                    let b = self.selected_ids[1];
-                    let cmd = format!(
-                        r#"{{"op":"match_class_a_pair","target_id":{a},"slave_id":{b},"continuity":"{lv}","beta1":{:.4},"beta2":{:.4},"beta3":{:.4},"fair":{},"lock_opposite":{}}}"#,
-                        self.eng.class_a.match_beta1,
-                        self.eng.class_a.match_beta2,
-                        self.eng.class_a.match_beta3,
-                        self.eng.class_a.match_fair_interior,
-                        self.eng.class_a.match_lock_opposite
-                    );
-                    if self.exec_cmd(&cmd, false) {
-                        let _ = self
-                            .eng
-                            .class_a
-                            .analyze_selection(&self.doc, &self.selected_ids);
-                    }
-                } else if let Some(id) = self.active_target_body_id() {
-                    let cmd = format!(
-                        r#"{{"op":"align_class_a","id":{id},"continuity":"{lv}","mode":"asymmetric","fair":{},"beta1":{:.4}}}"#,
-                        self.eng.class_a.match_fair_interior, self.eng.class_a.match_beta1
-                    );
-                    if self.exec_cmd(&cmd, false) {
-                        let _ = self
-                            .eng
-                            .class_a
-                            .analyze_selection(&self.doc, &self.selected_ids);
-                    }
-                } else {
-                    self.set_toast("Select a Class-A seam or 2 surface patches first", true);
-                }
-            }
+            "class_a_match" => self.open_tool(CreateTool::Match),
             "toggle_rep" => self.shader_mode = if self.shader_mode == 6 { 0 } else { 6 },
             "toggle_wire" => self.show_wire = !self.show_wire,
             "toggle_tan_edges" => {

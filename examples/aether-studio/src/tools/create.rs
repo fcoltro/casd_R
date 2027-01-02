@@ -8,6 +8,7 @@ use kernel_math::DVec3;
 
 use crate::app::options::{CreateTool, ToolParams};
 use crate::app::state::StudioApp;
+use crate::commands::smooth::HOLDS;
 use crate::document::json::{
     json_bool, json_f64, json_fields, json_find_val, json_str, json_vec2_array,
     target_ids_from_json,
@@ -94,7 +95,7 @@ impl CreateTool {
     pub(crate) fn changes_surface(self) -> bool {
         matches!(
             self,
-            Self::ExtendSurface | Self::RebuildSurface | Self::Symmetry
+            Self::ExtendSurface | Self::RebuildSurface | Self::Symmetry | Self::Smooth
         )
     }
 
@@ -134,6 +135,7 @@ impl CreateTool {
             "extend_surface" => Self::ExtendSurface,
             "rebuild_surface" => Self::RebuildSurface,
             "align_symmetry" => Self::Symmetry,
+            "smooth" => Self::Smooth,
             "trim_surface" => Self::TrimSurface,
             "revolve_curve" => Self::Revolve,
             "extend_curve" => Self::ExtendCurve,
@@ -187,7 +189,9 @@ impl ToolParams {
             (T::Sphere, "r") => Number(&mut self.sph_r),
             (T::Loft, "solid") => Switch(&mut self.loft_solid),
             (T::Square, "energy") => Switch(&mut self.square_energy),
-            (T::ExtendSurface | T::RebuildSurface | T::Symmetry, "face") => Count(&mut self.face),
+            (T::ExtendSurface | T::RebuildSurface | T::Symmetry | T::Smooth, "face") => {
+                Count(&mut self.face)
+            }
             (T::ExtendSurface, "edge") => Word(&mut self.side, GROWING_SIDES),
             (T::ExtendSurface, "length") => Number(&mut self.grow_len),
             (T::ExtendSurface, "shape") => Word(&mut self.grow_shape, SHAPES),
@@ -200,6 +204,11 @@ impl ToolParams {
             (T::Symmetry, "continuity") => Word(&mut self.sym_cont, &LEVELS[1..]),
             (T::Symmetry, "reach") => Number(&mut self.sym_reach),
             (T::Symmetry, "copy") => Switch(&mut self.sym_copy),
+            (T::Smooth, "amount") => Number(&mut self.smooth_amount),
+            (T::Smooth, "most") => Number(&mut self.smooth_most),
+            (T::Smooth, "hold_u") => Word(&mut self.smooth_hold[0], HOLDS),
+            (T::Smooth, "hold_v") => Word(&mut self.smooth_hold[1], HOLDS),
+            (T::Smooth, "add_points") => Switch(&mut self.smooth_points),
             (T::TrimSurface, "keep") => Word(&mut self.trim_keep, KEEPS),
             (T::TrimSurface, "live") => Switch(&mut self.trim_live),
             (T::TrimSurface, "along") => Word(&mut self.trim_along, WAYS),
@@ -600,6 +609,49 @@ impl StudioApp {
                     params,
                 )
             }
+            T::Smooth => {
+                let hold = |id, label, key| p(id, label, key, Choice(HOLDS));
+                let mut params = vec![
+                    p("amount", "Amount", Key::D, Number)
+                        .range(0.0, 1.0)
+                        .quick(&[0.25, 0.5, 0.75, 1.0])
+                        .help("1 bends as little as possible"),
+                    len("most", "Move at most", Key::M, 0.0, HUGE)
+                        .quick(&[0.0, 0.01, 0.1, 0.5])
+                        .zero("No limit")
+                        .help("No control point goes further than this"),
+                ];
+                if faces == 0 {
+                    params.push(
+                        hold("hold_u", "Hold ends", Key::E).help("What stays as it is at both ends"),
+                    );
+                } else {
+                    params.extend([
+                        hold("hold_u", "Hold U edges", Key::U)
+                            .help("What stays as it is at the start and end of U"),
+                        hold("hold_v", "Hold V edges", Key::V)
+                            .help("What stays as it is at the start and end of V"),
+                    ]);
+                }
+                params.push(
+                    p("add_points", "Add points", Key::P, Toggle)
+                        .help("Gives it more control points if all of them are held"),
+                );
+                if faces > 1 {
+                    params.push(
+                        p("face", "Surface", Key::F, Count)
+                            .range(0.0, faces as f64)
+                            .zero("All"),
+                    );
+                }
+                (
+                    "smooth",
+                    "Smooth",
+                    "Select a surface or a curve. It loses its waves, and its edges stay as you say.",
+                    "Smooth",
+                    params,
+                )
+            }
             T::TrimCurve => (
                 "trim",
                 "Trim",
@@ -839,6 +891,7 @@ impl StudioApp {
             CreateTool::ExtendSurface => "extend_surface",
             CreateTool::RebuildSurface => "rebuild_surface",
             CreateTool::Symmetry => "align_symmetry",
+            CreateTool::Smooth => "smooth",
             CreateTool::TrimSurface => "trim_surface",
             CreateTool::Revolve => "revolve_curve",
             CreateTool::ClassA => "create_class_a",
@@ -1014,7 +1067,7 @@ mod tests {
 
     use eframe::egui::{Event, PointerButton};
 
-    const TOOLS: [CreateTool; 20] = [
+    const TOOLS: [CreateTool; 21] = [
         CreateTool::CurveSpline,
         CreateTool::CurveCircle,
         CreateTool::CurveSlot,
@@ -1029,6 +1082,7 @@ mod tests {
         CreateTool::ExtendSurface,
         CreateTool::RebuildSurface,
         CreateTool::Symmetry,
+        CreateTool::Smooth,
         CreateTool::ClassA,
         CreateTool::Mirror,
         CreateTool::Array,
@@ -1077,6 +1131,20 @@ mod tests {
             }
             CreateTool::Revolve => vec![line([1.0, 0.0, 0.0], [2.0, 0.0, 3.0])],
             CreateTool::ExtendCurve => vec![line(a, b)],
+            CreateTool::Smooth => {
+                let points = [
+                    [0, 0, 0],
+                    [1, 2, 0],
+                    [2, -2, 1],
+                    [3, 2, 0],
+                    [4, -2, 0],
+                    [5, 0, 0],
+                ];
+                let points = points.concat();
+                vec![format!(
+                    r#"{{"op":"create_curve","kind":"spline","points3":{points:?}}}"#
+                )]
+            }
             CreateTool::RoundCurves => {
                 vec![r#"{"op":"create_curve","kind":"rect","w":4,"h":3}"#.to_owned()]
             }

@@ -44,6 +44,7 @@ pub(crate) fn surface_tool(json: &str) -> Option<CreateTool> {
         "tube_offset" => CreateTool::TubeOffset,
         "corner_blend" => CreateTool::CornerBlend,
         "fill_surface" => CreateTool::EnergyPatch,
+        "match_surface" => CreateTool::Match,
         _ => return None,
     })
 }
@@ -250,6 +251,8 @@ impl StudioApp {
                             | CreateTool::ExtendSurface
                             | CreateTool::RebuildSurface
                             | CreateTool::Symmetry
+                            | CreateTool::Match
+                            | CreateTool::Smooth
                             | CreateTool::RoundCurves
                     )
                 )
@@ -648,6 +651,8 @@ mod tests {
             CreateTool::TubeOffset,
             CreateTool::CornerBlend,
             CreateTool::EnergyPatch,
+            CreateTool::Match,
+            CreateTool::Smooth,
         ];
         type Start = Box<dyn Fn(&mut StudioApp)>;
         let start: Vec<Start> = vec![

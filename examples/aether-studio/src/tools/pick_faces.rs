@@ -119,11 +119,48 @@ impl StudioApp {
         })
     }
 
+    fn picks_edges(&self) -> bool {
+        self.create_tool.is_some_and(CreateTool::picks_edges)
+    }
+
+    /// The edges of two objects that lie closest together, those of the first one first.
+    fn nearest_edges(&self) -> Vec<EdgePick> {
+        let [a, b] = self.selected_ids[..] else {
+            return Vec::new();
+        };
+        let of = |id: u64| {
+            let body = self.doc.bodies.iter().filter(move |b| b.id == id);
+            body.flat_map(|b| b.cache.edges_meta.iter())
+        };
+        let gap = |x: &EdgeMeta, y: &EdgeMeta| {
+            let far = |p: DVec3| {
+                (y.points.windows(2))
+                    .map(|w| distance(p, [w[0], w[1]]))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            [x.start(), x.points[x.points.len() / 2], x.end()]
+                .map(far)
+                .iter()
+                .sum::<f64>()
+        };
+        // Only a whole side can move.
+        let pairs = of(a)
+            .filter(|x| x.side.is_some())
+            .flat_map(|x| of(b).map(move |y| (gap(x, y), x.edge_index, y.edge_index)));
+        pairs
+            .min_by(|p, q| p.0.total_cmp(&q.0))
+            .and_then(|(_, x, y)| Some(vec![self.edge_to_patch(a, x)?, self.edge_to_patch(b, y)?]))
+            .unwrap_or_default()
+    }
+
     /// The edges picked already when the tool opens.
     pub(crate) fn edges_to_start_with(&self, tool: CreateTool) -> Vec<EdgePick> {
+        if tool == CreateTool::Match && self.picked_edges.is_none() {
+            return self.nearest_edges();
+        }
         let picked = self.picked_edges.iter();
         picked
-            .filter(|_| tool == CreateTool::EnergyPatch)
+            .filter(|_| tool.picks_edges())
             .flat_map(|p| p.edge_indices.iter().map(|i| (p.body_id, *i)))
             .filter_map(|(body, i)| self.edge_to_patch(body, i))
             .collect()
@@ -133,10 +170,14 @@ impl StudioApp {
     /// made of.
     pub(crate) fn select_picked_edges(&mut self) {
         let edges = &self.params.surf.edges;
-        if self.create_tool != Some(CreateTool::EnergyPatch) || edges.is_empty() {
+        if !self.picks_edges() || edges.is_empty() {
             return;
         }
-        self.selected_ids = self.selected_curve_ids();
+        self.selected_ids = if self.create_tool == Some(CreateTool::Match) {
+            Vec::new()
+        } else {
+            self.selected_curve_ids()
+        };
         for e in edges {
             if !self.selected_ids.contains(&e.body) {
                 self.selected_ids.push(e.body);
@@ -147,10 +188,12 @@ impl StudioApp {
     /// A click on an edge or a curve takes it for the patch, and a second one lets it go. `false`
     /// where there is neither, or only a surface to select as a whole.
     pub(crate) fn pick_edge_to_patch(&mut self, rect: Rect, pos: Pos2) -> bool {
-        if self.create_tool != Some(CreateTool::EnergyPatch) || self.changed_feature().is_some() {
+        let matches = self.create_tool == Some(CreateTool::Match);
+        if !self.picks_edges() || self.changed_feature().is_some() {
             return false;
         }
-        if let Some(id) = pick_curve_body(&self.doc, &self.last_vp, rect, pos) {
+        if let Some(id) = pick_curve_body(&self.doc, &self.last_vp, rect, pos).filter(|_| !matches)
+        {
             match self.selected_ids.iter().position(|i| *i == id) {
                 Some(k) => {
                     self.selected_ids.remove(k);
@@ -163,7 +206,7 @@ impl StudioApp {
             .and_then(|(body, index)| self.edge_to_patch(body, index))
         else {
             // A click beside the edges does not lose them.
-            return !self.params.surf.edges.is_empty()
+            return (matches || !self.params.surf.edges.is_empty())
                 && pick_face_hit(&self.doc, &self.cam, rect, pos).is_some();
         };
         let surf = &mut self.params.surf;
@@ -171,6 +214,10 @@ impl StudioApp {
         if let Some(k) = surf.edges.iter().position(same) {
             surf.edges.remove(k);
         } else {
+            // A third edge to match takes the place of the one that the first goes to.
+            if matches {
+                surf.edges.truncate(1);
+            }
             surf.edges.push(edge);
         }
         surf.edge_side = 0;
@@ -183,9 +230,10 @@ impl StudioApp {
 
     /// The edges of this object that the patch goes to, and whether the dialog sets that one.
     pub(crate) fn patch_edges<'a>(&'a self, body: &'a SceneBody) -> Vec<(&'a EdgeMeta, bool)> {
-        if self.create_tool != Some(CreateTool::EnergyPatch) {
+        if !self.picks_edges() {
             return Vec::new();
         }
+        let matches = self.create_tool == Some(CreateTool::Match);
         let surf = &self.params.surf;
         (surf.edges.iter().enumerate())
             .filter(|(_, p)| p.body == body.id)
@@ -195,7 +243,7 @@ impl StudioApp {
                     let far = |e: &EdgeMeta| (e.at - p.at).length();
                     far(a).total_cmp(&far(b))
                 })?;
-                Some((edge, k + 1 == surf.edge_side))
+                Some((edge, k + 1 == if matches { 1 } else { surf.edge_side }))
             })
             .collect()
     }
@@ -402,6 +450,74 @@ mod tests {
         assert!(!app.pick_face_to_blend(rect, Pos2::new(2.0, 2.0)));
         assert!(app.pick_face_to_blend(rect, seen[0]));
         fillet(&mut app).unwrap();
+    }
+
+    #[test]
+    fn two_surfaces_are_matched_at_their_nearest_edges_and_clicks_change_that() {
+        let mut app = StudioApp::new_headless();
+        app.doc.load_preset("surface_tools").unwrap();
+        app.sync_doc_changed();
+        let panels: Vec<u64> = (app.doc.bodies.iter())
+            .filter(|b| b.name.starts_with("Panel"))
+            .map(|b| b.id)
+            .collect();
+        app.doc.bodies.retain(|b| panels.contains(&b.id));
+        app.sync_doc_changed();
+        app.selected_ids = vec![panels[1], panels[0]];
+        app.open_tool(CreateTool::Match);
+        let edges = app.params.surf.edges.clone();
+        assert_eq!(edges.len(), 2);
+        assert!(edges[0].body == panels[1] && edges[1].body == panels[0]);
+        assert!(app.selection_text().1);
+        // The one that moves is marked.
+        let marked = |app: &StudioApp, id: u64| {
+            let body = app.doc.bodies.iter().find(|b| b.id == id).unwrap();
+            app.patch_edges(body)
+                .iter()
+                .map(|e| e.1)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&app, panels[1]), [true]);
+        app.set_command_value("swap", 1.0);
+        assert_eq!(app.params.surf.edges, [edges[1], edges[0]]);
+        assert_eq!(marked(&app, panels[1]), [false]);
+        app.set_command_value("swap", 0.0);
+        app.confirm_live_command();
+        assert!(app.create_tool.is_none() && !app.toast_err, "{}", app.toast);
+        assert!(app.toast.starts_with("G2 reached"), "{}", app.toast);
+
+        // The step opens again with the same edges.
+        let step = app.doc.features.last().unwrap().id;
+        app.reopen_feature(step);
+        assert_eq!(app.create_tool, Some(CreateTool::Match));
+        assert_eq!(app.params.surf.edges, edges);
+        app.set_command_value("continuity", 3.0);
+        app.confirm_live_command();
+        assert!(!app.toast_err, "{}", app.toast);
+        assert_eq!(app.doc.nodes_of(panels[1]).len(), 1);
+
+        // With nothing selected, clicks pick them one by one.
+        app.selected_ids.clear();
+        app.open_tool(CreateTool::Match);
+        assert!(app.params.surf.edges.is_empty() && !app.selection_text().1);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        app.cam.frame_scene(&app.doc, &[]);
+        app.build_viewport_frame(rect);
+        let seen = |app: &StudioApp, id: u64, k: usize| {
+            let body = app.doc.bodies.iter().find(|b| b.id == id).unwrap();
+            let e = &body.cache.edges_meta[k];
+            let p = e.points[e.points.len() / 2];
+            project_to_screen(p, &app.last_vp, rect).unwrap().0
+        };
+        for (n, (id, k)) in [(panels[0], 0), (panels[1], 1), (panels[1], 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let at = seen(&app, id, k);
+            assert!(app.pick_edge_to_patch(rect, at));
+            assert_eq!(app.params.surf.edges.len(), (n + 1).min(2));
+        }
+        assert_eq!(app.params.surf.edges[0].body, panels[0]);
     }
 
     #[test]

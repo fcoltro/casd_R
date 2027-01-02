@@ -6,6 +6,7 @@ use eframe::egui::{
 };
 use kernel_math::DVec3;
 
+use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
 use crate::app::workbench::LengthUnit;
 use crate::tools::param::{Kind, Param, Preset, Spec};
@@ -42,6 +43,11 @@ fn option_control(
                 .range(p.min * f..=p.max * f)
                 .max_decimals(3)
                 .suffix(format!(" {}", unit.suffix()));
+            let field = if p.zero.is_empty() || *value != 0.0 {
+                field
+            } else {
+                field.custom_formatter(|_, _| p.zero.into()).suffix("")
+            };
             if ui.add_sized(size, field).changed() {
                 *value = (shown / f).clamp(p.min, p.max);
             }
@@ -207,7 +213,7 @@ impl StudioApp {
             }
             None => {
                 let rows = spec.params.len() as f32;
-                let size = Vec2::new(WIDTH + 24.0, 222.0 + 36.0 * rows);
+                let size = Vec2::new(WIDTH + 24.0, 262.0 + 36.0 * rows);
                 let p = self.dialog_place(size, screen);
                 self.live.pos = Some((p, false));
                 p
@@ -239,6 +245,15 @@ impl StudioApp {
                     }
                 });
             });
+        // It may have grown, or be higher than thought.
+        let low = area.response.rect.bottom() - self.free_area(screen).bottom();
+        if let Some((p, false)) = &mut self.live.pos
+            && low > 0.5
+            && p.y > screen.top() + TOP_CHROME_H
+        {
+            p.y = (p.y - low).max(screen.top() + TOP_CHROME_H);
+            ctx.request_repaint();
+        }
         if area.response.contains_pointer() {
             self.unplace();
         }
@@ -475,6 +490,7 @@ impl StudioApp {
                 }
             }
         }
+        self.dialog_look(ui, theme);
         hairline(ui, theme);
         let (mut ok, mut cancel) = (false, false);
         ui.horizontal(|ui| {
@@ -497,6 +513,39 @@ impl StudioApp {
         }
         // Below the buttons, so that they stay in place while the message changes.
         self.show_preview_status(ui, theme);
+    }
+
+    /// How the result is shown, so that its quality can be seen while the options change.
+    fn dialog_look(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        let Some(tool) = self.create_tool.filter(|t| t.shapes_surface()) else {
+            return;
+        };
+        let curve = tool == CreateTool::Smooth && !self.selected_curve_ids().is_empty();
+        hairline(ui, theme);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(LABEL_W, CONTROL_H), Sense::hover());
+            ui.painter().text(
+                rect.left_center() + Vec2::new(4.0, 0.0),
+                Align2::LEFT_CENTER,
+                "Show",
+                FontId::proportional(font::TEXT),
+                theme.muted,
+            );
+            let width = ui.available_width();
+            if curve {
+                let now = usize::from(self.show_combs);
+                if let Some(at) = segmented(ui, theme, &["Plain", "Comb"], now, width) {
+                    self.show_combs = at == 1;
+                }
+                return;
+            }
+            const MODES: [i32; 4] = [0, 1, 12, 9];
+            let now = MODES.iter().position(|m| *m == self.shader_mode);
+            let names = ["Plain", "Zebra", "Lines", "Bend"];
+            if let Some(at) = segmented(ui, theme, &names, now.unwrap_or(usize::MAX), width) {
+                self.shader_mode = MODES[at];
+            }
+        });
     }
 
     fn option_row(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, spec: &Spec, p: &Param) {

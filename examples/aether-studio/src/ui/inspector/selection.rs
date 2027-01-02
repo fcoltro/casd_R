@@ -1,7 +1,6 @@
 //! What the panel shows for several objects, and for points, edges and faces.
 
 use eframe::egui::{self, RichText};
-use kernel_class_a::Continuity;
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
@@ -12,7 +11,7 @@ use crate::ui::icons::simple::{CadIcon, icon_label_button};
 use crate::ui::theme::font;
 use crate::ui::theme::{
     GOLD, GREEN, ORANGE, StudioTheme, TEAL, VIOLET, card_header_band, danger_button, hairline,
-    main_button, rep_pill, section_header, selection_banner, soft_button, toggle_button,
+    main_button, rep_pill, section_header, selection_banner, soft_button,
 };
 
 impl StudioApp {
@@ -114,81 +113,21 @@ impl StudioApp {
                     BodyKind::BezierGroup { .. } | BodyKind::Surfaces { .. }
                 );
                 if a_is_surf && b_is_surf {
-                    section_header(
-                        ui,
-                        "Cross-Body Class-A Surface Match",
-                        Some(("G0–G3", ORANGE)),
-                    );
-                    theme.metric_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("[Target A]")
-                                    .color(theme.accent)
-                                    .strong()
-                                    .size(font::SMALL),
-                            );
-                            ui.label(RichText::new(&a.name).size(font::SMALL));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("[Slave B]")
-                                    .color(ORANGE)
-                                    .strong()
-                                    .size(font::SMALL),
-                            );
-                            ui.label(RichText::new(&b.name).size(font::SMALL));
-                        });
-                    });
-                    button_row(ui, 4, |c| {
-                        for (i, (lv, lbl)) in [
-                            (Continuity::G0, "G0"),
-                            (Continuity::G1, "G1"),
-                            (Continuity::G2, "G2"),
-                            (Continuity::G3, "G3"),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            if toggle_button(
-                                &mut c[i],
-                                theme,
-                                lbl,
-                                self.eng.class_a.match_continuity == lv,
+                    section_header(ui, "Two Surfaces", None);
+                    button_row(ui, 2, |c| {
+                        if main_button(&mut c[0], "Match…")
+                            .on_hover_text(
+                                "Lets an edge of the first one run smoothly into the second one",
                             )
                             .clicked()
-                            {
-                                self.eng.class_a.match_continuity = lv;
-                            }
-                        }
-                    });
-                    ui.add(
-                        egui::Slider::new(&mut self.eng.class_a.match_beta1, 0.0..=2.5)
-                            .text("β₁ (0=Auto)"),
-                    );
-                    button_row(ui, 2, |c| {
-                        c[0].add(
-                            egui::DragValue::new(&mut self.eng.class_a.match_beta2)
-                                .range(-1.5..=1.5)
-                                .speed(0.05)
-                                .prefix("β₂: "),
-                        );
-                        c[1].add(
-                            egui::DragValue::new(&mut self.eng.class_a.match_beta3)
-                                .range(-1.5..=1.5)
-                                .speed(0.05)
-                                .prefix("β₃: "),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.eng.class_a.match_fair_interior, "Fair Interior");
-                        ui.checkbox(&mut self.eng.class_a.match_lock_opposite, "Lock Opp Edge");
-                    });
-                    button_row(ui, 2, |c| {
-                        if soft_button(&mut c[0], "Match [B] → [A]").clicked() {
+                        {
                             self.run_action("class_a_match");
                         }
-                        if soft_button(&mut c[1], "Analyze Seam").clicked() {
-                            self.run_action("class_a_analyze");
+                        if soft_button(&mut c[1], "Blend…")
+                            .on_hover_text("A new surface between the two")
+                            .clicked()
+                        {
+                            self.open_tool(CreateTool::FreeformBlend);
                         }
                     });
                     hairline(ui, theme);
