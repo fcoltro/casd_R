@@ -32,7 +32,8 @@ impl StudioDoc {
         let user_curves: Vec<NurbsCurve> = self.curves_of(json).into_iter().map(|c| c.1).collect();
         Ok(if (3..=6).contains(&user_curves.len()) {
             let n_c = user_curves.len();
-            let patch = build_multisided_patch_from_curves(&user_curves, &cont, bubble, tension)?;
+            let (patch, off) =
+                build_multisided_patch_from_curves(&user_curves, &cont, bubble, tension)?;
             self.push_undo();
             let new_id = self.add_body(
                 format!("xNURBS {n_c}-Curve {cont} #{}", self.next_id),
@@ -42,7 +43,7 @@ impl StudioDoc {
                 },
             );
             format!(
-                "Fitted Genuine {n_c}-Sided xNURBS {cont} Patch #{new_id} across {n_c} user boundary curves (bubble={bubble:+.2})"
+                "Fitted Genuine {n_c}-Sided xNURBS {cont} Patch #{new_id} across {n_c} user boundary curves (bubble={bubble:+.2}) · off by at most {off:.1e}"
             )
         } else if sides == 4 {
             let res = build_adaptive_xnurbs_patch(origin, &cont, bubble, tension)?;
@@ -269,69 +270,39 @@ fn build_multisided_patch_from_curves(
     continuity: &str,
     bubble: f64,
     tension: f64,
-) -> Result<MultiSidedPatch, String> {
+) -> Result<(MultiSidedPatch, f64), String> {
     let n = curves.len();
     if !(3..=6).contains(&n) {
         return Err("Multi-sided xNURBS curve fit requires 3 to 6 boundary curves".into());
     }
-    // Order curves into a continuous closed loop
-    let mut remaining: Vec<NurbsCurve> = curves.to_vec();
-    let mut ordered: Vec<NurbsCurve> = vec![remaining.remove(0)];
-    while !remaining.is_empty() {
-        let cur_end = {
-            let c = ordered.last().unwrap();
-            c.evaluate(c.domain().1).point
-        };
-        let mut best: Option<(usize, bool, f64)> = None;
-        for (i, cand) in remaining.iter().enumerate() {
-            let (t0, t1) = cand.domain();
-            let d_fwd = (cur_end - cand.evaluate(t0).point).length();
-            let d_rev = (cur_end - cand.evaluate(t1).point).length();
-            if best.is_none_or(|b| d_fwd < b.2) {
-                best = Some((i, false, d_fwd));
-            }
-            if best.is_none_or(|b| d_rev < b.2) {
-                best = Some((i, true, d_rev));
-            }
-        }
-        let (idx, flip, _) = best.unwrap();
-        let mut seg = remaining.remove(idx);
-        if flip {
-            seg = seg.reverse();
-        }
-        ordered.push(seg);
-    }
-
-    // Fit exact cubic Bezier curve to each ordered boundary curve, snapping corners cleanly
-    let mut bezs: Vec<[DVec3; 4]> = Vec::with_capacity(n);
+    let (ordered, _) = shape::around(curves);
+    let mut bezs: Vec<BezierCurve> = Vec::with_capacity(n);
+    let mut off = 0.0_f64;
     for c in &ordered {
-        let (t0, t1) = c.domain();
-        let q0 = c.evaluate(t0).point;
-        let q1 = c.evaluate(t0 + (t1 - t0) / 3.0).point;
-        let q2 = c.evaluate(t0 + 2.0 * (t1 - t0) / 3.0).point;
-        let q3 = c.evaluate(t1).point;
-        // Exact cubic Bezier interpolating q0, q1, q2, q3 at t = 0, 1/3, 2/3, 1
-        let b1 = (-5.0 * q0 + 18.0 * q1 - 9.0 * q2 + 2.0 * q3) / 6.0;
-        let b2 = (2.0 * q0 - 9.0 * q1 + 18.0 * q2 - 5.0 * q3) / 6.0;
-        bezs.push([q0, b1, b2, q3]);
+        let size = c.bounding_box().diagonal_len();
+        let (b, far) = BezierCurve::following(c, 1e-5 * size).map_err(shape::failed)?;
+        off = off.max(far);
+        bezs.push(b);
     }
     // Snap consecutive corners to shared exact midpoint for airtight G0 loop closure
     for i in 0..n {
         let next = (i + 1) % n;
-        let shared = (bezs[i][3] + bezs[next][0]) * 0.5;
-        bezs[i][3] = shared;
-        bezs[next][0] = shared;
+        let last = bezs[i].degree();
+        let shared = (bezs[i].control_points()[last] + bezs[next].control_points()[0]) * 0.5;
+        bezs[i].control_points_mut()[last] = shared;
+        bezs[next].control_points_mut()[0] = shared;
     }
 
-    let corners: Vec<DVec3> = bezs.iter().map(|b| b[0]).collect();
+    let corners: Vec<DVec3> = bezs.iter().map(|b| b.control_points()[0]).collect();
     let center = corners.iter().copied().fold(DVec3::ZERO, |a, b| a + b) / (n as f64);
     let loop_n = shape::plane_normal(&corners);
 
     let mut ribbons = Vec::with_capacity(n);
-    for b in &bezs {
-        let pos = BezierCurve::new(b.to_vec()).map_err(|e| format!("{e:?}"))?;
+    for pos in bezs {
         let mid = pos.evaluate(0.5).point;
-        let chord = (b[3] - b[0]).length().max(0.1);
+        let chord = (pos.evaluate(1.0).point - pos.evaluate(0.0).point)
+            .length()
+            .max(0.1);
         let to_center = center - mid;
         let inward_dir = if to_center.length_squared() > 1e-10 {
             to_center.normalize()
@@ -359,5 +330,5 @@ fn build_multisided_patch_from_curves(
     let mut patch = MultiSidedPatch::new(ribbons, 1e-2).map_err(|e| format!("{e}"))?;
     patch.fullness = tension.clamp(0.15, 1.3);
     patch.center_point += loop_n * bubble;
-    Ok(patch)
+    Ok((patch, off))
 }

@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use kernel_geom::{
-    DividedFace, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, TrimmedNurbsSurface,
-    nearest_on_surface,
+    DividedFace, NearestOn, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface,
+    TrimmedNurbsSurface, nearest_on_surface,
 };
 use kernel_math::{DVec2, DVec3};
 use kernel_ssi::{cuts_by_curve, cuts_by_face};
@@ -19,9 +19,10 @@ pub(crate) fn lies_on(curve: &NurbsCurve, surface: &NurbsSurface) -> bool {
     let (from, to) = curve.domain();
     let size = curve.bounding_box();
     let near = 1e-4 * (size.max() - size.min()).length().max(1e-6);
+    let places = NearestOn::new(surface);
     let on = (0..33).filter(|k| {
         let p = curve.evaluate(from + (to - from) * (f64::from(*k) + 0.5) / 33.0);
-        (nearest_on_surface(surface, p.point).1 - p.point).length() < near
+        places.distance(p.point) < near
     });
     // One that only goes through it is near once.
     on.count() >= 2

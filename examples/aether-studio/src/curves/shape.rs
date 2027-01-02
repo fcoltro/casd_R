@@ -56,6 +56,28 @@ pub fn is_closed(curve: &NurbsCurve) -> bool {
     (a - b).length() < CLOSE
 }
 
+/// Curves in the order and direction in which each goes on where the one before it ends, and the
+/// largest gap between two of them.
+pub fn around(curves: &[NurbsCurve]) -> (Vec<NurbsCurve>, f64) {
+    let mut left = curves.to_vec();
+    let mut out: Vec<NurbsCurve> = left.drain(..left.len().min(1)).collect();
+    let mut gap = 0.0_f64;
+    while let Some(end) = out.last().map(|c| ends(c)[1]) {
+        let far = |c: &NurbsCurve| ends(c).map(|p| (p - end).length());
+        let near = |c: &NurbsCurve| far(c)[0].min(far(c)[1]);
+        let next = (0..left.len()).min_by(|a, b| near(&left[*a]).total_cmp(&near(&left[*b])));
+        let Some(k) = next else {
+            gap = gap.max((ends(&out[0])[0] - end).length());
+            break;
+        };
+        let c = left.swap_remove(k);
+        let [first, last] = far(&c);
+        gap = gap.max(first.min(last));
+        out.push(if last < first { c.reverse() } else { c });
+    }
+    (out, gap)
+}
+
 /// Changes all control points, which changes the exact curve as they say.
 pub fn mapped(curve: &NurbsCurve, map: impl Fn(DVec3) -> DVec3) -> NurbsCurve {
     let mut out = curve.clone();

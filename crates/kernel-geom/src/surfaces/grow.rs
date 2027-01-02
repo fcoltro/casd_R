@@ -13,6 +13,8 @@ const SIDES: [EdgeSide; 4] = [EdgeSide::U0, EdgeSide::U1, EdgeSide::V0, EdgeSide
 const STEPS: usize = 16;
 /// Lines shorter than this share of the domain do not show where an edge goes.
 const NOISE: f64 = 5e-3;
+/// Areas smaller than this share of the face are not parts of it.
+const SPECK: f64 = 1e-7;
 /// Parts that an edge is at least divided into.
 const PARTS: f64 = 48.0;
 
@@ -48,11 +50,21 @@ fn side_of(s: &NurbsSurface, a: DVec2, b: DVec2) -> Option<usize> {
 /// The corners of a loop, as places in its list of points. `points` are the same ones in space.
 pub fn loop_corners(surface: &NurbsSurface, uv: &[DVec2], points: &[DVec3]) -> Vec<usize> {
     let n = uv.len();
+    let lies_on = |k: usize| side_of(surface, uv[k % n], uv[(k + 1) % n]);
+    let length = |k: usize| (points[(k + 1) % n] - points[k % n]).length();
+    // A round line that touches a side may have one of its short lines on it, which is no edge.
+    let side = |k: usize| {
+        lies_on(k).filter(|s| {
+            let beside = [k + n - 1, k + 1];
+            beside.iter().any(|b| lies_on(*b) == Some(*s))
+                || length(k) > 3.0 * beside.map(length).into_iter().fold(0.0, f64::max)
+        })
+    };
     (0..n)
         .filter(|&k| {
             let (before, after) = ((k + n - 1) % n, (k + 1) % n);
             // Where the loop comes to a side of the surface or leaves it.
-            if side_of(surface, uv[before], uv[k]) != side_of(surface, uv[k], uv[after]) {
+            if side(before) != side(k) {
                 return true;
             }
             let (a, b) = (points[k] - points[before], points[after] - points[k]);
@@ -250,15 +262,22 @@ fn paths(s: &NurbsSurface, edge: &Edge, length: f64) -> Result<Vec<Path>, GeomEr
         .collect()
 }
 
-/// Goes along the surface. Where that ends, the side and what is left to go.
-fn walk(s: &NurbsSurface, path: &Path) -> Result<Vec<DVec2>, (usize, f64)> {
+/// Goes along the surface. Where that ends, the side and what is left to go. It does not go over
+/// the sides `stop`, but along them.
+fn walk(s: &NurbsSurface, path: &Path, stop: [bool; 4]) -> Result<Vec<DVec2>, (usize, f64)> {
     let (u, v) = (s.domain_u(), s.domain_v());
     let size = DVec2::new(u.1 - u.0, v.1 - v.0);
     let one = path.way.length() / STEPS as f64;
     let (mut at, mut way) = (path.from, path.way);
     let mut out = vec![at];
     for k in 0..STEPS {
-        let Some(mut d) = unit(way).and_then(|w| step(s, at, w * one)) else {
+        // As the surface is in the middle of the step, or it goes too far where that stretches.
+        let over = |at: DVec2| unit(way).and_then(|w| step(s, at, w * one));
+        let half = |d: DVec2| {
+            let p = at + d * 0.5;
+            DVec2::new(p.x.clamp(u.0, u.1), p.y.clamp(v.0, v.1))
+        };
+        let Some(mut d) = over(at).and_then(|d| over(half(d)).or(Some(d))) else {
             out.push(at);
             continue;
         };
@@ -267,7 +286,15 @@ fn walk(s: &NurbsSurface, path: &Path) -> Result<Vec<DVec2>, (usize, f64)> {
             Some(_) => d.y = 0.0,
             None => {}
         }
-        let next = at + d;
+        let mut next = at + d;
+        if stop[0] || stop[1] {
+            let low = if stop[0] { u.0 } else { f64::MIN };
+            next.x = next.x.clamp(low, if stop[1] { u.1 } else { f64::MAX });
+        }
+        if stop[2] || stop[3] {
+            let low = if stop[2] { v.0 } else { f64::MIN };
+            next.y = next.y.clamp(low, if stop[3] { v.1 } else { f64::MAX });
+        }
         let left = one * (STEPS - k) as f64;
         let over = [u.0 - next.x, next.x - u.1, v.0 - next.y, next.y - v.1];
         let shares = [size.x, size.x, size.y, size.y];
@@ -446,9 +473,11 @@ impl TrimmedNurbsSurface {
         } else {
             for e in &edges {
                 let paths = paths(&self.surface, e, length)?;
+                // The edges beside it stay borders of the face.
+                let stop = [0, 1, 2, 3].map(|k| paths.iter().any(|p| p.fixed == Some(k)));
                 let mut tries = 0;
                 let strip = loop {
-                    let found: Vec<_> = paths.iter().map(|p| walk(&longer, p)).collect();
+                    let found: Vec<_> = paths.iter().map(|p| walk(&longer, p, stop)).collect();
                     let mut needed = [0.0_f64; 4];
                     for (side, left) in found.iter().filter_map(|f| f.as_ref().err()) {
                         needed[*side] = needed[*side].max(*left);
@@ -512,6 +541,13 @@ impl TrimmedNurbsSurface {
                     hole.is_none_or(|h| holes[h].contains_point(p)) && is_in(strip, p)
                 })
         })?;
+        // Lines that nearly meet can leave specks between them.
+        let size = |f: &Self| f.outer_loop.signed_area().abs();
+        let speck = SPECK * faces.iter().map(size).fold(0.0, f64::max);
+        faces.retain(|f| size(f) > speck);
+        for f in &mut faces {
+            f.inner_loops.retain(|l| l.signed_area().abs() > speck);
+        }
         match (faces.pop(), faces.is_empty()) {
             (Some(face), true) => Ok(face),
             _ => Err(GeomError::InvalidParameter("the longer face falls apart")),
@@ -576,6 +612,28 @@ mod tests {
     }
 
     const NATURAL: SurfaceExtendMode = SurfaceExtendMode::Natural;
+
+    #[test]
+    fn a_round_line_that_touches_the_sides_has_no_corners() {
+        let disc = |n: i32| -> Vec<DVec2> {
+            // Turned by half a step, so that a line lies flat on each side.
+            (0..n)
+                .map(|k| (f64::from(k) + 0.5) * std::f64::consts::TAU / f64::from(n))
+                .map(|t| DVec2::new(t.cos(), t.sin()))
+                .collect()
+        };
+        for n in [60, 120] {
+            let uv = disc(n);
+            let r = uv.iter().map(|p| p.x).fold(0.0, f64::max);
+            let knots = vec![-r, -r, r, r];
+            let points: Vec<DVec3> = [(-r, -r), (-r, r), (r, -r), (r, r)]
+                .map(|(x, y)| DVec3::new(x, y, 0.0))
+                .to_vec();
+            let s = NurbsSurface::new(1, 1, knots.clone(), knots, 2, 2, &points, &[1.0; 4]);
+            let at: Vec<DVec3> = uv.iter().map(|p| DVec3::new(p.x, p.y, 0.0)).collect();
+            assert!(loop_corners(&s.unwrap(), &uv, &at).is_empty());
+        }
+    }
 
     #[test]
     fn a_cut_edge_goes_on_with_its_neighbours() {

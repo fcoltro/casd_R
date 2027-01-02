@@ -42,6 +42,19 @@ impl NurbsCurve {
         out
     }
 
+    /// How many chords of two degrees at most a part of the curve needs.
+    fn steps_over(&self, from: f64, to: f64) -> u32 {
+        if self.degree() == 1 {
+            return 1;
+        }
+        let way = |k: u32| self.evaluate(from + (to - from) * f64::from(k) / 12.0).d1;
+        let turn: f64 = (0..12)
+            .map(|k| (way(k), way(k + 1)))
+            .map(|(a, b)| a.cross(b).length().atan2(a.dot(b)))
+            .sum();
+        ((turn.to_degrees() / 1.9).ceil() as u32).clamp(4, 48)
+    }
+
     /// Points along the curve whose chords turn by a few degrees at most.
     pub fn outline(&self) -> Vec<DVec3> {
         let mut at: Vec<f64> = Vec::new();
@@ -53,7 +66,7 @@ impl NurbsCurve {
                 continue;
             };
             if k - last > 1e-12 * (b - a) {
-                let n = if self.degree() == 1 { 1 } else { 48 };
+                let n = self.steps_over(last, k);
                 at.extend((1..=n).map(|i| last + (k - last) * f64::from(i) / f64::from(n)));
             }
         }

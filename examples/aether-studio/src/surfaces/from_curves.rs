@@ -2,12 +2,12 @@
 
 use kernel_geom::{
     Axis3, NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface, TrimmedNurbsSurface,
-    extrude_faces, flat_face, loft_curves, sweep_one_rail,
+    extrude_faces, flat_face, interpolate_surface_grid, loft_curves, sweep_one_rail,
 };
 use kernel_math::DVec3;
 
 use crate::curves::offset::OffsetSteps;
-use crate::curves::shape::{is_closed, mapped, plane_normal};
+use crate::curves::shape::{circle_of, ends, is_closed, mapped, normal_of, plane_normal};
 
 fn failed(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -79,6 +79,21 @@ pub fn loft(curves: &[NurbsCurve], ends: bool) -> Result<Vec<TrimmedNurbsSurface
     with_ends(faces, [first, last], ways)
 }
 
+/// Steps along a curve that are enough for a surface to follow its bends.
+pub fn steps_along(curve: &NurbsCurve) -> usize {
+    let n = 8 * curve.control_points_hom().len().max(32);
+    let (a, b) = curve.domain();
+    let ways: Vec<DVec3> = (0..=n)
+        .map(|k| curve.evaluate(a + (b - a) * k as f64 / n as f64).d1)
+        .filter(|d| d.length() > 1e-12)
+        .map(|d| d.normalize())
+        .collect();
+    let turn: f64 = (ways.windows(2))
+        .map(|w| w[0].cross(w[1]).length().atan2(w[0].dot(w[1])))
+        .sum();
+    ((turn.to_degrees() / 12.0) as usize).clamp(24, 400)
+}
+
 /// A profile where its middle is the origin and its plane that of x and y.
 fn at_origin(profile: &NurbsCurve) -> Result<NurbsCurve, String> {
     let frame =
@@ -97,7 +112,7 @@ fn at_origin(profile: &NurbsCurve) -> Result<NurbsCurve, String> {
 pub fn sweep(rail: &NurbsCurve, profile: &NurbsCurve) -> Result<Vec<TrimmedNurbsSurface>, String> {
     let pieces = at_origin(profile)?.smooth_pieces();
     let face = |p| {
-        sweep_one_rail(rail, p, 24, 24)
+        sweep_one_rail(rail, p, steps_along(p), steps_along(rail))
             .map(TrimmedNurbsSurface::untrimmed)
             .map_err(failed)
     };
@@ -111,7 +126,7 @@ pub fn pipe(
     ends: bool,
 ) -> Result<Vec<TrimmedNurbsSurface>, String> {
     let circle = NurbsCurve::circle(Axis3::world(DVec3::ZERO), radius).map_err(failed)?;
-    let tube = sweep_one_rail(rail, &circle, 24, 24).map_err(failed)?;
+    let tube = sweep_one_rail(rail, &circle, 24, steps_along(rail)).map_err(failed)?;
     if !ends || is_closed(rail) {
         return Ok(vec![TrimmedNurbsSurface::untrimmed(tube)]);
     }
@@ -129,15 +144,47 @@ pub fn pipe(
     )
 }
 
+/// A wall from a bent curve straight up and inwards, so that it leans equally everywhere. `None` if
+/// it does not end at `ends`, as where it is cut off at a corner, or if the curve is a plain one.
+fn leaning_wall(
+    low: &NurbsCurve,
+    out: DVec3,
+    way: DVec3,
+    ends: [DVec3; 2],
+) -> Result<Option<NurbsSurface>, String> {
+    let (a, b) = low.domain();
+    let high = |t: f64| {
+        let e = low.evaluate(t);
+        e.point - e.d1.normalize().cross(out)
+    };
+    let same = |p: DVec3, q: DVec3| (p - q).length() < 1e-3 * out.length();
+    if low.degree() == 1
+        || circle_of(low).is_some()
+        || !same(high(a), ends[0])
+        || !same(high(b), ends[1])
+    {
+        return Ok(None);
+    }
+    let n = 4 * steps_along(low);
+    let at: Vec<f64> = (0..=n).map(|k| k as f64 / n as f64).collect();
+    let points: Vec<DVec3> = (at.iter())
+        .map(|t| a + (b - a) * t)
+        .flat_map(|t| [low.evaluate(t).point, high(t) + way])
+        .collect();
+    interpolate_surface_grid(n + 1, 2, 3, 1, &at, &[0.0, 1.0], &points)
+        .map(Some)
+        .map_err(failed)
+}
+
 /// Pulls a curve straight up into faces that lean inwards by an angle, if it is closed.
 pub fn extrude(
     curve: &NurbsCurve,
     way: DVec3,
     lean: f64,
-    ends: bool,
+    closed_ends: bool,
 ) -> Result<Vec<TrimmedNurbsSurface>, String> {
     if lean.abs() < 1e-9 {
-        return extrude_faces(curve, way, ends).map_err(failed);
+        return extrude_faces(curve, way, closed_ends).map_err(failed);
     }
     let steps = OffsetSteps::of(curve, -way.length() * lean.tan())?;
     if steps.corners.iter().any(|c| !c.is_empty()) {
@@ -147,12 +194,15 @@ pub fn extrude(
     }
     let up = |c: &NurbsCurve| mapped(c, |p| p + way);
     let mut faces = Vec::new();
+    let out = normal_of(curve) * (way.length() * lean.tan());
     for (low, high) in steps.from.iter().zip(&steps.parts) {
-        faces.push(TrimmedNurbsSurface::untrimmed(
-            loft_curves(&[low, &up(high)], 1).map_err(failed)?,
-        ));
+        let wall = match leaning_wall(low, out, way, ends(high))? {
+            Some(wall) => wall,
+            None => loft_curves(&[low, &up(high)], 1).map_err(failed)?,
+        };
+        faces.push(TrimmedNurbsSurface::untrimmed(wall));
     }
-    if !(ends && is_closed(curve)) {
+    if !(closed_ends && is_closed(curve)) {
         return Ok(faces);
     }
     with_ends(faces, [curve, &up(&steps.joined()?)], [-way, way])

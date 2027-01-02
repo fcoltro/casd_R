@@ -617,9 +617,8 @@ fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
         .cross(normal)
         .normalize();
         let y = normal.cross(x);
-        let flat: Vec<DVec2> = curve
-            .outline()
-            .iter()
+        // As fine as it is drawn, but for the end that is the start as well.
+        let flat: Vec<DVec2> = (pts.iter().take(pts.len() - 1))
             .map(|p| DVec2::new((*p - origin).dot(x), (*p - origin).dot(y)))
             .collect();
         let mesh = constrained_delaunay_2d(&flat, &[], &[], 0.0);

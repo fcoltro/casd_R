@@ -97,52 +97,20 @@ pub fn project_curve_onto_surface<C: ParametricCurve, S: ParametricSurface>(
     let (u0, u1) = surf.domain_u();
     let (v0, v1) = surf.domain_v();
 
-    // Precompute coarse 17x17 surface seed table for reliable global closest-point initialization
-    const SEED_N: usize = 17;
-    let mut seed_uv = Vec::with_capacity(SEED_N * SEED_N);
-    let mut seed_pt = Vec::with_capacity(SEED_N * SEED_N);
-    for i in 0..SEED_N {
-        let u = u0 + (u1 - u0) * (i as f64) / ((SEED_N - 1) as f64);
-        for j in 0..SEED_N {
-            let v = v0 + (v1 - v0) * (j as f64) / ((SEED_N - 1) as f64);
-            seed_uv.push((u, v));
-            seed_pt.push(surf.evaluate(u, v).point);
-        }
-    }
-
+    let seeds = seeds(surf);
     let mut pcurve_uv = Vec::with_capacity(n);
     let mut points_3d = Vec::with_capacity(n);
     let mut max_dist = 0.0_f64;
     let mut max_ortho_err = 0.0_f64;
-    let mut prev_uv: Option<(f64, f64)> = None;
+    let mut before = None;
 
     for k in 0..n {
         let t = t0 + (t1 - t0) * (k as f64) / ((n - 1) as f64);
         let target = curve.evaluate(t).point;
 
-        // Best coarse grid seed
-        let mut best_seed = seed_uv[0];
-        let mut best_d2 = f64::INFINITY;
-        for (&uv, &sp) in seed_uv.iter().zip(seed_pt.iter()) {
-            let d2 = (sp - target).length_squared();
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_seed = uv;
-            }
-        }
-        // Also try warm-start from previous point and pick whichever converges closer
-        let cand_grid = project_point_newton(surf, target, best_seed.0, best_seed.1);
-        let (u, v, pt) = if let Some((pu, pv)) = prev_uv {
-            let cand_warm = project_point_newton(surf, target, pu, pv);
-            if (cand_warm.2 - target).length_squared() <= (cand_grid.2 - target).length_squared() {
-                cand_warm
-            } else {
-                cand_grid
-            }
-        } else {
-            cand_grid
-        };
-        prev_uv = Some((u, v));
+        let (uv, pt) = nearest_from(surf, &seeds, before, target);
+        let (u, v) = (uv.x, uv.y);
+        before = Some(uv);
 
         let dist = (pt - target).length();
         max_dist = max_dist.max(dist);
@@ -156,7 +124,7 @@ pub fn project_curve_onto_surface<C: ParametricCurve, S: ParametricSurface>(
             max_ortho_err = max_ortho_err.max(ou).max(ov);
         }
 
-        pcurve_uv.push(DVec2::new(u, v));
+        pcurve_uv.push(uv);
         points_3d.push(pt);
     }
 
@@ -168,13 +136,15 @@ pub fn project_curve_onto_surface<C: ParametricCurve, S: ParametricSurface>(
     }
 }
 
+/// Steps across a surface for the points to start from.
+const SEEDS: u32 = 24;
+
 /// Points all over a surface, to start from.
 fn seeds<S: ParametricSurface>(surf: &S) -> Vec<(DVec2, DVec3)> {
-    const N: u32 = 24;
     let (u, v) = (surf.domain_u(), surf.domain_v());
-    let at = |d: (f64, f64), k: u32| d.0 + (d.1 - d.0) * f64::from(k) / f64::from(N);
-    (0..=N)
-        .flat_map(|i| (0..=N).map(move |j| (i, j)))
+    let at = |d: (f64, f64), k: u32| d.0 + (d.1 - d.0) * f64::from(k) / f64::from(SEEDS);
+    (0..=SEEDS)
+        .flat_map(|i| (0..=SEEDS).map(move |j| (i, j)))
         .map(|(i, j)| DVec2::new(at(u, i), at(v, j)))
         .map(|q| (q, surf.evaluate(q.x, q.y).point))
         .collect()
@@ -187,16 +157,70 @@ fn nearest_from<S: ParametricSurface>(
     target: DVec3,
 ) -> (DVec2, DVec3) {
     let far = |p: DVec3| (p - target).length_squared();
-    let seed = (seeds.iter()).min_by(|a, b| far(a.1).total_cmp(&far(b.1)));
-    (seed.map(|s| s.0).into_iter().chain(before))
-        .map(|q| project_point_newton(surf, target, q.x, q.y))
-        .min_by(|a, b| far(a.2).total_cmp(&far(b.2)))
-        .map_or((DVec2::ZERO, target), |(u, v, p)| (DVec2::new(u, v), p))
+    let of = |from: &mut dyn Iterator<Item = DVec2>| {
+        from.map(|q| project_point_newton(surf, target, q.x, q.y))
+            .map(|(u, v, p)| (DVec2::new(u, v), p))
+            .min_by(|a, b| far(a.1).total_cmp(&far(b.1)))
+    };
+    let best = |keep: &dyn Fn(DVec2) -> bool| {
+        (seeds.iter().filter(|s| keep(s.0)))
+            .min_by(|a, b| far(a.1).total_cmp(&far(b.1)))
+            .map(|s| s.0)
+    };
+    let Some(mut found) = of(&mut best(&|_| true).into_iter().chain(before)) else {
+        return (DVec2::ZERO, target);
+    };
+    // The search ends at a side, but the surface may go on behind it: at a seam on the other side,
+    // and at a pole in another direction. So it starts again from the lines beside those sides.
+    let (u, v) = (surf.domain_u(), surf.domain_v());
+    let on = |x: f64, d: (f64, f64)| (x - d.0).min(d.1 - x) <= 1e-9 * (d.1 - d.0);
+    let beside = |x: f64, d: (f64, f64), side: f64| {
+        let step = (d.1 - d.0) / f64::from(SEEDS);
+        (x - (side + if side == d.0 { step } else { -step })).abs() < 0.5 * step
+    };
+    let (in_u, in_v) = (on(found.0.x, u), on(found.0.y, v));
+    if (in_u || in_v) && far(found.1) > 1e-20 {
+        let lines = [
+            in_u.then(|| best(&|q| beside(q.x, u, u.0))),
+            in_u.then(|| best(&|q| beside(q.x, u, u.1))),
+            in_v.then(|| best(&|q| beside(q.y, v, v.0))),
+            in_v.then(|| best(&|q| beside(q.y, v, v.1))),
+        ];
+        if let Some(other) = of(&mut lines.into_iter().flatten().flatten())
+            && far(other.1) < far(found.1) * (1.0 - 1e-9)
+        {
+            found = other;
+        }
+    }
+    found
 }
 
 /// The parameters of the point of a surface that is nearest to `target`, and the point.
 pub fn nearest_on_surface<S: ParametricSurface>(surf: &S, target: DVec3) -> (DVec2, DVec3) {
-    nearest_from(surf, &seeds(surf), None, target)
+    NearestOn::new(surf).find(target)
+}
+
+/// Finds the nearest points of one surface for many others.
+#[derive(Debug, Clone)]
+pub struct NearestOn<'a, S: ParametricSurface> {
+    surface: &'a S,
+    seeds: Vec<(DVec2, DVec3)>,
+}
+
+impl<'a, S: ParametricSurface> NearestOn<'a, S> {
+    pub fn new(surface: &'a S) -> Self {
+        let seeds = seeds(surface);
+        Self { surface, seeds }
+    }
+
+    /// The parameters of the nearest point, and the point.
+    pub fn find(&self, target: DVec3) -> (DVec2, DVec3) {
+        nearest_from(self.surface, &self.seeds, None, target)
+    }
+
+    pub fn distance(&self, target: DVec3) -> f64 {
+        (self.find(target).1 - target).length()
+    }
 }
 
 /// The parts of a smooth curve that lie over a surface, each point moved to the nearest one on it.
