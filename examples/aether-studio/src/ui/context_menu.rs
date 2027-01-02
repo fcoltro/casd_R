@@ -81,7 +81,7 @@ impl StudioApp {
                             ui,
                             &theme,
                             StudioIcon::Box,
-                            "Select Parent Body",
+                            "Select Parent Object",
                             "Ctrl+4",
                         ) {
                             act = Some("conv_body");
@@ -175,7 +175,7 @@ impl StudioApp {
                         let steps: Vec<_> = steps.filter(|(_, f)| can_reopen(f)).take(4).collect();
                         if !steps.is_empty() {
                             ui.label(
-                                RichText::new("Nodes")
+                                RichText::new("Steps")
                                     .size(font::SMALL)
                                     .strong()
                                     .color(theme.readable_accent(TEAL)),
@@ -198,7 +198,7 @@ impl StudioApp {
                                 ui,
                                 &theme,
                                 StudioIcon::FlatDisplay,
-                                "All Nodes...",
+                                "All Steps…",
                                 "",
                             ) {
                                 self.ol_tab = OutlinerTab::Features;
@@ -207,8 +207,13 @@ impl StudioApp {
                             }
                             hairline(ui, &theme);
                         }
-                        if dropdown_cmd_row(ui, &theme, StudioIcon::FormulaFx, "Rename Body", "F2")
-                        {
+                        if dropdown_cmd_row(
+                            ui,
+                            &theme,
+                            StudioIcon::FormulaFx,
+                            "Rename Object",
+                            "F2",
+                        ) {
                             rename_id = Some(first_id);
                         }
                         if dropdown_cmd_row(

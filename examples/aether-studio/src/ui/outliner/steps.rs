@@ -42,7 +42,7 @@ impl StudioApp {
         ui.horizontal(|ui| {
             match &nodes {
                 Some(_) => {
-                    section_header(ui, &format!("Nodes · {}", self.selected_name()), None);
+                    section_header(ui, &format!("Steps · {}", self.selected_name()), None);
                 }
                 None => {
                     section_header(ui, "All Steps", None);
@@ -51,15 +51,15 @@ impl StudioApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("↻ Rebuild")
-                    .on_hover_text("Replay all active features & re-evaluate fx formulas")
+                    .on_hover_text("Runs all steps again")
                     .clicked()
                 {
                     do_rebuild = true;
                 }
                 if self.doc.rollback_limit.is_some()
                     && ui
-                        .button(RichText::new("Roll End").color(GOLD))
-                        .on_hover_text("Roll forward past all features")
+                        .button(RichText::new("To the End").color(GOLD))
+                        .on_hover_text("Use all steps again")
                         .clicked()
                 {
                     set_rollback = Some(None);
@@ -118,7 +118,7 @@ impl StudioApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "Base Seed · {} body(s)",
+                            "Start · {} objects",
                             self.doc.feature_seed_bodies.len()
                         ))
                         .size(font::SMALL)
@@ -129,7 +129,7 @@ impl StudioApp {
                         if feat_count > 0
                             && ui
                                 .button("|◀")
-                                .on_hover_text("Roll back before Feature #1")
+                                .on_hover_text("Back to before the first step")
                                 .clicked()
                         {
                             set_rollback = Some(Some(0));
@@ -200,6 +200,11 @@ impl StudioApp {
                         Stroke::new(1.0, theme.divider)
                     };
 
+                    // All of the row takes the click, except for its buttons.
+                    let sense = egui::UiBuilder::new()
+                        .id_salt(("aether_step_row", feat.id, n))
+                        .sense(egui::Sense::click());
+                    let row = ui.scope_builder(sense, |ui| {
                     egui::Frame::NONE
                         .fill(row_bg)
                         .stroke(row_stroke)
@@ -225,10 +230,10 @@ impl StudioApp {
 
                                 // Status dot
                                 let (dot_col, dot_tip) = match &feat.status {
-                                    FeatureStatus::Ok => (GREEN, "Active — regenerated cleanly".to_string()),
-                                    FeatureStatus::Suppressed => (ORANGE, "Suppressed — skipped during replay".to_string()),
-                                    FeatureStatus::RolledBack => (GOLD, "Rolled Back — after active rollback bar".to_string()),
-                                    FeatureStatus::Error(e) => (RED, format!("Rebuild Error: {e}")),
+                                    FeatureStatus::Ok => (GREEN, "Works".to_string()),
+                                    FeatureStatus::Suppressed => (ORANGE, "Left out".to_string()),
+                                    FeatureStatus::RolledBack => (GOLD, "Behind the rollback bar".to_string()),
+                                    FeatureStatus::Error(e) => (RED, e.clone()),
                                 };
                                 let (dr, dresp) =
                                     ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
@@ -248,22 +253,12 @@ impl StudioApp {
                                 if is_sup {
                                     rt = rt.strikethrough();
                                 }
-                                let lbl_r = ui
-                                    .add_sized(
-                                        Vec2::new(if nodes.is_some() { 99.0 } else { 118.0 }, 17.0),
-                                        egui::Label::new(rt).truncate().sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(format!(
-                                        "{}\n{}\nClick to edit its values · Double-click to reopen its tool",
-                                        feat.name,
-                                        feat.summary_text()
-                                    ));
-                                if lbl_r.double_clicked() && can_reopen(feat) {
-                                    reopen = Some(feat.id);
-                                } else if lbl_r.clicked() {
-                                    open_edit = Some(feat.id);
-                                }
+                                let room = Vec2::new(if nodes.is_some() { 99.0 } else { 118.0 }, 17.0);
+                                let left = egui::Layout::left_to_right(egui::Align::Center);
+                                ui.allocate_ui_with_layout(room, left, |ui| {
+                                    ui.set_min_size(room);
+                                    ui.add(egui::Label::new(rt).truncate().selectable(false));
+                                });
 
                                 if has_fx {
                                     ui.label(
@@ -327,9 +322,9 @@ impl StudioApp {
                                             eye_tint,
                                             false,
                                             if is_sup {
-                                                "Unsuppress Feature"
+                                                "Use this step again"
                                             } else {
-                                                "Suppress Feature"
+                                                "Leave this step out for now"
                                             },
                                         )
                                         .clicked()
@@ -343,14 +338,23 @@ impl StudioApp {
                             if let Some(err) = feat.status.error_msg() {
                                 ui.label(RichText::new(format!("⚠ {err}")).size(font::SMALL).color(RED));
                             } else {
-                                ui.label(
+                                ui.add(egui::Label::new(
                                     RichText::new(feat.summary_text())
                                         .monospace()
                                         .size(font::SMALL)
                                         .color(theme.muted),
-                                );
+                                ).selectable(false));
                             }
                         });
+                    });
+                    let row = row.response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Click to see its values · Double-click to open its tool again");
+                    if row.double_clicked() && can_reopen(feat) {
+                        reopen = Some(feat.id);
+                    } else if row.clicked() {
+                        open_edit = Some(feat.id);
+                    }
 
                     if nodes.is_none() && self.doc.rollback_limit.is_some() && idx + 1 == active_limit {
                         draw_rollback_divider(ui, GOLD, "Rollback Bar");
@@ -392,7 +396,7 @@ impl StudioApp {
     pub(crate) fn show_assets_tab(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, body_h: f32) {
         let tab_top = ui.cursor().top();
         section_header(ui, "Saved Objects", None);
-        if soft_button(ui, "+ Save Selected Body as Asset").clicked() {
+        if soft_button(ui, "+ Save Selected Object as Asset").clicked() {
             self.save_selected_asset();
         }
         let mut spawn_key: Option<String> = None;

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
+use crate::document::state::StudioDoc;
 use crate::render::uploads::build_doc_uploads;
 use crate::selection::state::SelectMode;
 
@@ -14,6 +15,31 @@ pub struct FailFlash {
     pub edges: Vec<usize>,
     pub face: Option<usize>,
     pub until: Instant,
+}
+
+/// A message with the names of objects in place of their numbers, such as `#4`.
+fn with_names(message: &str, docs: [&StudioDoc; 2]) -> String {
+    let message = message.replace(" -> ", " → ");
+    let mut parts = message.split('#');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let end = part
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(part.len());
+        let (number, rest) = part.split_at(end);
+        let id = number.parse::<u64>().ok();
+        let name = id.and_then(|id| docs.iter().find_map(|d| Some(&d.body(id)?.name)));
+        match name {
+            // "Box #4" is its name already.
+            Some(name) if name.contains('#') && out.ends_with(name.split('#').next().unwrap()) => {
+                out += &format!("#{number}");
+            }
+            Some(name) => out += &format!("“{name}”"),
+            None => out += &format!("#{number}"),
+        }
+        out += rest;
+    }
+    out
 }
 
 impl StudioApp {
@@ -92,7 +118,7 @@ impl StudioApp {
                     self.cached_uploads.as_deref().map_or(&[], |u| u),
                 ));
                 self.fail_flash = None;
-                self.set_toast(msg, false);
+                self.set_toast(with_names(&msg, [&self.doc, &old]), false);
                 self.reconcile_selection();
                 if reframe {
                     self.cam.frame_scene(&self.doc, &self.selected_ids);
@@ -100,7 +126,7 @@ impl StudioApp {
                 true
             }
             Ok(Err(e)) => {
-                self.set_toast(e, true);
+                self.set_toast(with_names(&e, [&self.doc, &self.doc]), true);
                 self.trigger_fail_flash_from_selection();
                 false
             }
@@ -177,5 +203,30 @@ impl StudioApp {
                 self.apply_node(step, id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_say_names() {
+        let mut app = StudioApp::new_headless();
+        app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false);
+        app.exec_cmd(r#"{"op":"create_box","w":1,"h":1,"d":1}"#, false);
+        let id = app.doc.bodies[0].id;
+        assert!(app.toast.contains(&format!("Box #{id} (")), "{}", app.toast);
+        app.exec_cmd(
+            &format!(r#"{{"op":"rename","id":{id},"name":"Roof"}}"#),
+            false,
+        );
+        app.exec_cmd(
+            &format!(r#"{{"op":"translate","id":{id},"dx":1,"dy":0,"dz":0}}"#),
+            false,
+        );
+        assert!(app.toast.starts_with("Moved “Roof” by"), "{}", app.toast);
+        app.exec_cmd(&format!(r#"{{"op":"delete","ids":[{id}]}}"#), false);
+        assert_eq!(app.toast, "Deleted “Roof”");
     }
 }

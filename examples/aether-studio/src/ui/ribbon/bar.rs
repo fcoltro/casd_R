@@ -476,7 +476,7 @@ impl StudioApp {
                     let msg = self.eng.inspect.compute_mass(&body);
                     self.set_toast(msg, false);
                 } else {
-                    self.set_toast("Create or select a 3D body first", true);
+                    self.set_toast("Create or select a 3D object first", true);
                 }
             }
             "insp_dist" => {
@@ -499,7 +499,7 @@ impl StudioApp {
                         Err(e) => self.set_toast(e, true),
                     }
                 } else {
-                    self.set_toast("Shift-click 2 bodies to measure shortest distance", true);
+                    self.set_toast("Shift-click 2 objects to measure shortest distance", true);
                 }
             }
             "insp_remesh" => {
@@ -512,7 +512,7 @@ impl StudioApp {
                         Err(e) => self.set_toast(e, true),
                     }
                 } else {
-                    self.set_toast("Select a body to remesh", true);
+                    self.set_toast("Select an object to remesh", true);
                 }
             }
             _ => {}

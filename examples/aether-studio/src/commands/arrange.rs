@@ -21,7 +21,7 @@ impl StudioDoc {
             json_f64(json, "dz", 0.0),
         );
         if ids.is_empty() {
-            return Err("No body id provided for move".into());
+            return Err("No object id provided for move".into());
         }
         let mut indices = Vec::with_capacity(ids.len());
         for id in &ids {
@@ -40,7 +40,7 @@ impl StudioDoc {
             )
         } else {
             format!(
-                "Moved {} bodies by ({:.2}, {:.2}, {:.2})",
+                "Moved {} objects by ({:.2}, {:.2}, {:.2})",
                 ids.len(),
                 delta.x,
                 delta.y,
@@ -55,7 +55,7 @@ impl StudioDoc {
         let deg = json_f64(json, "deg", 90.0).clamp(-360.0, 360.0);
         let axis = json_axis(&axis_str);
         if ids.is_empty() {
-            return Err("No body id provided for rotate".into());
+            return Err("No object id provided for rotate".into());
         }
         let mut indices = Vec::with_capacity(ids.len());
         let mut pivot_sum = DVec3::ZERO;
@@ -84,7 +84,7 @@ impl StudioDoc {
             )
         } else {
             format!(
-                "Rotated {} bodies by {deg:+.1}° around {}",
+                "Rotated {} objects by {deg:+.1}° around {}",
                 ids.len(),
                 axis_str.to_uppercase()
             )
@@ -99,7 +99,7 @@ impl StudioDoc {
             json_f64(json, "sz", 1.0).clamp(0.05, 20.0),
         );
         if ids.is_empty() {
-            return Err("No body id provided for scale".into());
+            return Err("No object id provided for scale".into());
         }
         let mut indices = Vec::with_capacity(ids.len());
         let mut pivot_sum = DVec3::ZERO;
@@ -127,7 +127,7 @@ impl StudioDoc {
             )
         } else {
             format!(
-                "Scaled {} bodies by ({:.2}, {:.2}, {:.2})",
+                "Scaled {} objects by ({:.2}, {:.2}, {:.2})",
                 ids.len(),
                 factor.x,
                 factor.y,
@@ -144,7 +144,7 @@ impl StudioDoc {
             json_f64(json, "dz", 0.0),
         );
         if ids.is_empty() {
-            return Err("No body id provided for duplicate".into());
+            return Err("No object id provided for duplicate".into());
         }
         let mut clones = Vec::with_capacity(ids.len());
         for id in &ids {
@@ -167,7 +167,7 @@ impl StudioDoc {
         Ok(if n == 1 {
             format!("Duplicated #{} -> #{first_new}", ids[0])
         } else {
-            format!("Duplicated {n} bodies")
+            format!("Duplicated {n} objects")
         })
     }
 
@@ -242,7 +242,7 @@ impl StudioDoc {
             json_f64(json, "dz", 0.0),
         );
         if ids.is_empty() {
-            return Err("Select one or more bodies for Rectangular Array".into());
+            return Err("Select one or more objects for Rectangular Array".into());
         }
         let mut src_bodies = Vec::new();
         for id in &ids {
@@ -283,7 +283,7 @@ impl StudioDoc {
         );
         let axis = json_axis(&axis_str);
         if ids.is_empty() {
-            return Err("Select one or more bodies for Radial Array".into());
+            return Err("Select one or more objects for Radial Array".into());
         }
         let mut src_bodies = Vec::new();
         for id in &ids {
@@ -333,7 +333,7 @@ impl StudioDoc {
         let b_idx = self.find_idx(body_id)?;
         let c_idx = self.find_idx(curve_id)?;
         let BodyKind::Curve3D { curve, .. } = &self.bodies[c_idx].kind else {
-            return Err("Curve Array requires 1 body + 1 3D Curve selected".into());
+            return Err("Select an object and a curve".into());
         };
         let frames =
             compute_bishop_frames(curve, count).map_err(|e| format!("Curve frame error: {e:?}"))?;

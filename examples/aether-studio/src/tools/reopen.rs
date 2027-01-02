@@ -5,7 +5,7 @@ use crate::document::features::ParametricFeature;
 use crate::document::nodes::Node;
 use crate::selection::modal::{ModalKind, ModalOp};
 use crate::tools::create::create_tool;
-use crate::tools::live::surface_tool;
+use crate::tools::live::{pivot_of, surface_tool};
 use crate::tools::modal_options::modal_from_json;
 use crate::tools::surface::SurfaceToolParams;
 
@@ -16,6 +16,13 @@ fn op_title(op: &str) -> String {
         "move_cv" => "move points",
         "array_linear" | "array_radial" => "pattern",
         "apply" => "fixed shape",
+        "square_patch" => "four-sided patch",
+        "network_surface" => "curve network",
+        "revolve_curve" => "revolve",
+        "xnurbs_patch" => "energy patch",
+        "unjoin_body" => "take apart",
+        "join_bodies" => "join",
+        "align_symmetry" => "symmetry",
         op => op.strip_prefix("create_").unwrap_or(op),
     };
     let mut text = plain.replace('_', " ");
@@ -106,6 +113,12 @@ impl StudioApp {
                 let points = self.doc.body(*body_id).map(|b| &b.cache.cv_points);
                 *pivot = (points.and_then(|p| p.get(*cv_index).copied())).unwrap_or_default();
             }
+            if let ModalKind::Move { ids, pivot, .. }
+            | ModalKind::Rotate { ids, pivot, .. }
+            | ModalKind::Scale { ids, pivot, .. } = &mut kind
+            {
+                *pivot = pivot_of(&json).unwrap_or_else(|| self.compute_selection_pivot(ids));
+            }
             self.modal = Some(ModalOp {
                 kind,
                 start_pos: self.last_pointer,
@@ -181,5 +194,80 @@ impl StudioApp {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel_math::DVec3;
+
+    fn middle(app: &StudioApp) -> DVec3 {
+        let c = &app.doc.bodies[0].cache;
+        (c.aabb_min + c.aabb_max) * 0.5
+    }
+
+    #[test]
+    fn moves_turns_and_scales_are_changed_with_their_dialogs() {
+        let mut app = StudioApp::new_headless();
+        app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false);
+        app.exec_cmd(
+            r#"{"op":"create_box","w":1,"h":1,"d":1,"x":4,"y":0,"z":0}"#,
+            false,
+        );
+        let id = app.doc.bodies[0].id;
+        let start = middle(&app);
+        app.selected_ids = vec![id];
+
+        // A free move, exactly along each direction.
+        app.start_modal_move();
+        for (name, v) in [("x", 1.0), ("y", -2.0), ("z", 0.00001)] {
+            app.set_command_value(name, v);
+        }
+        app.confirm_modal();
+        let by = DVec3::new(1.0, -2.0, 0.00001);
+        assert!((middle(&app) - start - by).length() < 1e-9);
+
+        // Around the origin, by very little.
+        app.pivot_mode = 3;
+        app.start_modal_rotate();
+        app.set_command_value("angle", 0.01);
+        app.confirm_modal();
+        let turned = middle(&app);
+        assert!((turned - start - by).length() > 5e-4, "{}", app.toast);
+        app.pivot_mode = 0;
+        app.start_modal_scale();
+        app.set_command_value("factor", 2.0);
+        app.confirm_modal();
+        let steps: Vec<u64> = app.doc.features.iter().map(|f| f.id).collect();
+        assert_eq!(steps.len(), 4);
+
+        let shown = |app: &StudioApp, id: &str| app.live_spec().unwrap().get(id).map(|p| p.value);
+        app.reopen_feature(steps[1]);
+        assert_eq!(shown(&app, "x"), Some(1.0));
+        assert_eq!(shown(&app, "y"), Some(-2.0));
+        app.set_command_value("x", 0.0);
+        app.confirm_modal();
+        assert!(app.modal.is_none(), "{}", app.toast);
+
+        // It still turns around the origin, whatever the pivot is now.
+        app.reopen_feature(steps[2]);
+        assert_eq!(shown(&app, "angle"), Some(0.01));
+        assert_eq!(shown(&app, "pivot"), None);
+        app.set_command_value("angle", 90.0);
+        app.confirm_modal();
+        let want = DVec3::new(2.0, start.x, start.z + 0.00001);
+        assert!((middle(&app) - want).length() < 1e-6, "{:?}", middle(&app));
+
+        app.reopen_feature(steps[3]);
+        assert_eq!(shown(&app, "factor"), Some(2.0));
+        app.set_command_value("factor", 1.0);
+        app.confirm_modal();
+        assert!(app.modal.is_some() && app.toast.contains("do nothing"));
+        app.set_command_value("factor", 3.0);
+        app.confirm_modal();
+        let c = &app.doc.bodies[0].cache;
+        assert!((c.aabb_max.x - c.aabb_min.x - 3.0).abs() < 1e-6);
+        assert_eq!(app.doc.features.len(), 4);
     }
 }

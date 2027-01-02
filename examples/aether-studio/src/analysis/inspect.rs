@@ -60,7 +60,8 @@ impl Default for InspectState {
             mesh_diag: None,
             min_angle_deg: None,
             last_summary:
-                "Select 1 body to inspect its mass and mesh, or 2 bodies to Measure Distance".into(),
+                "Select 1 object to inspect its mass and mesh, or 2 objects to Measure Distance"
+                    .into(),
         }
     }
 }
@@ -85,7 +86,7 @@ impl InspectState {
             &b.cache.positions,
             &b.cache.triangles,
         )
-        .ok_or_else(|| "Selected bodies have no triangles to measure".to_string())?;
+        .ok_or_else(|| "These objects have no triangles to measure".to_string())?;
         let msg = format!(
             "Shortest distance '{}' ↔ '{}' = {:.4}",
             a.name, b.name, res.distance
@@ -138,7 +139,7 @@ impl InspectState {
             .bodies
             .iter()
             .find(|b| b.id == id)
-            .ok_or_else(|| "Select a body to decimate".to_string())?;
+            .ok_or_else(|| "Select an object to decimate".to_string())?;
         let (wp, wt, _) = repair_mesh(&body.cache.positions, &body.cache.triangles, 1e-5);
         let target = ((wt.len() as f64) * self.qem_keep_ratio.clamp(0.10, 0.90)).round() as usize;
         let (qp, qt) = simplify_mesh_qem(&wp, &wt, target.max(12));
@@ -153,7 +154,7 @@ impl InspectState {
             .bodies
             .iter()
             .find(|b| b.id == id)
-            .ok_or_else(|| "Select a body to remesh".to_string())?;
+            .ok_or_else(|| "Select an object to remesh".to_string())?;
         let (wp, wt, _) = repair_mesh(&body.cache.positions, &body.cache.triangles, 1e-5);
         let (rp, rt) = remesh_isotropic(&wp, &wt, self.remesh_target_edge.clamp(0.15, 4.0), 2);
         let ang = min_triangle_angle_deg(&rp, &rt);
@@ -174,7 +175,7 @@ impl InspectState {
             .bodies
             .iter()
             .find(|b| b.id == id)
-            .ok_or_else(|| "Select a body to repair".to_string())?;
+            .ok_or_else(|| "Select an object to repair".to_string())?;
         let (rp, rt, diag) = repair_mesh(&body.cache.positions, &body.cache.triangles, 1e-5);
         let msg = format!(
             "Repaired Mesh: {} tris · watertight={} · open={}",

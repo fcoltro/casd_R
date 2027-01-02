@@ -7,10 +7,11 @@
 //! sets of values; all of that is kept in the preferences ([`CommandPrefs`]).
 
 use eframe::egui::{self, Key, Pos2};
+use kernel_math::DVec3;
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
-use crate::document::json::{json_str, target_ids_from_json};
+use crate::document::json::{json_f64, json_str, target_ids_from_json};
 use crate::selection::modal::ModalKind;
 use crate::tools::live_keys::{Armed, Typing};
 use crate::tools::param::{Kind, Param, Spec};
@@ -49,6 +50,23 @@ pub(crate) fn surface_tool(json: &str) -> Option<CreateTool> {
     })
 }
 
+/// The same command around a fixed point.
+fn around(json: &str, p: DVec3) -> String {
+    let rest = json.trim_end_matches('}');
+    format!(
+        r#"{rest},"px":{:.8},"py":{:.8},"pz":{:.8}}}"#,
+        p.x, p.y, p.z
+    )
+}
+
+/// The fixed point of a command, if it names one.
+pub(crate) fn pivot_of(json: &str) -> Option<DVec3> {
+    let p = ["px", "py", "pz"].map(|k| json_f64(json, k, f64::NAN));
+    p.iter()
+        .all(|x| x.is_finite())
+        .then(|| DVec3::new(p[0], p[1], p[2]))
+}
+
 impl StudioApp {
     /// The running command with the user's arrangement, if there is one.
     pub fn live_spec(&self) -> Option<Spec> {
@@ -61,7 +79,7 @@ impl StudioApp {
                 .or_else(|| self.create_spec(tool))?,
             _ => return None,
         };
-        if matches!(spec.tool, "rotate" | "scale") {
+        if matches!(spec.tool, "rotate" | "scale") && self.changed_feature().is_none() {
             const PIVOTS: &[&str] = &["Middle", "First", "Last", "Origin", "Picked"];
             let pivot = Param::new(
                 "pivot",
@@ -83,7 +101,7 @@ impl StudioApp {
                 .find(|id| self.doc.bodies.iter().any(|b| b.id == **id));
             let nodes = body.map(|id| self.doc.nodes_of(*id)).unwrap_or_default();
             let n = nodes.iter().position(|n| n.index == step).unwrap_or(step);
-            spec.title = format!("{} · node {}", spec.title, n + 1);
+            spec.title = format!("{} · step {}", spec.title, n + 1);
             spec.hint = "Changes this step of the history. The later ones follow.";
             spec.apply = "Update";
         }
@@ -94,15 +112,21 @@ impl StudioApp {
     /// The document command of a modal, turning and scaling around the chosen pivot.
     pub fn command_json(&self, kind: &ModalKind) -> Option<String> {
         let json = Self::modal_json(kind)?;
+        // A step that is changed keeps its middle.
+        let made = self.changed_json();
+        if let Some(made) = &made {
+            return Some(match pivot_of(made) {
+                Some(p) if matches!(kind, ModalKind::Rotate { .. } | ModalKind::Scale { .. }) => {
+                    around(&json, p)
+                }
+                _ => json,
+            });
+        }
         Some(match kind {
             ModalKind::Rotate { pivot: p, .. } | ModalKind::Scale { pivot: p, .. }
                 if self.pivot_mode != 0 =>
             {
-                let rest = json.trim_end_matches('}');
-                format!(
-                    r#"{rest},"px":{:.6},"py":{:.6},"pz":{:.6}}}"#,
-                    p.x, p.y, p.z
-                )
+                around(&json, *p)
             }
             _ => json,
         })
@@ -302,6 +326,7 @@ impl StudioApp {
             .live_command_json()
             .filter(|(ids, _)| {
                 !matches!(tool, "move" | "rotate" | "scale")
+                    || self.changed_feature().is_some()
                     || self.changes_inside(ids)
                     || self.doc.leads(ids)
             })
@@ -322,7 +347,6 @@ mod tests {
     use super::*;
     use eframe::egui::{Event, Modifiers};
     use eframe::egui::{Rect, Vec2};
-    use kernel_math::DVec3;
 
     use crate::app::workbench::LengthUnit;
     use crate::document::state::StudioDoc;
@@ -499,7 +523,7 @@ mod tests {
 
         app.reopen_feature(step);
         assert_eq!(value(&app, "depth"), 0.3);
-        assert!(app.live_spec().unwrap().title.contains("node 2"));
+        assert!(app.live_spec().unwrap().title.contains("step 2"));
         app.set_command_value("depth", 0.8);
         app.confirm_live_command();
         assert!(app.modal.is_none() && !app.toast_err, "{}", app.toast);

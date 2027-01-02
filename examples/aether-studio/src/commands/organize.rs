@@ -10,7 +10,7 @@ impl StudioDoc {
     pub(crate) fn run_delete(&mut self, json: &str) -> Result<String, String> {
         let ids = target_ids_from_json(json);
         if ids.is_empty() {
-            return Err("No body id provided for delete".into());
+            return Err("No object id provided for delete".into());
         }
         for id in &ids {
             let _ = self.find_idx(*id)?;
@@ -18,9 +18,9 @@ impl StudioDoc {
         self.push_undo();
         self.bodies.retain(|b| !ids.contains(&b.id));
         Ok(if ids.len() == 1 {
-            format!("Deleted body #{}", ids[0])
+            format!("Deleted #{}", ids[0])
         } else {
-            format!("Deleted {} bodies", ids.len())
+            format!("Deleted {} objects", ids.len())
         })
     }
 
@@ -47,7 +47,7 @@ impl StudioDoc {
     pub(crate) fn run_group(&mut self, json: &str) -> Result<String, String> {
         let ids = target_ids_from_json(json);
         if ids.is_empty() {
-            return Err("Select one or more bodies to group".into());
+            return Err("Select one or more objects to group".into());
         }
         let raw_name = json_str(json, "name", "");
         let gname = if raw_name.trim().is_empty() {
@@ -69,13 +69,13 @@ impl StudioDoc {
                 count += 1;
             }
         }
-        Ok(format!("Grouped {count} body(s) into '{gname}'"))
+        Ok(format!("Grouped {count} into “{gname}”"))
     }
 
     pub(crate) fn run_ungroup(&mut self, json: &str) -> Result<String, String> {
         let ids = target_ids_from_json(json);
         if ids.is_empty() {
-            return Err("Select bodies to ungroup".into());
+            return Err("Select objects to ungroup".into());
         }
         self.push_undo();
         let mut count = 0usize;
@@ -85,7 +85,7 @@ impl StudioDoc {
                 count += 1;
             }
         }
-        Ok(format!("Ungrouped {count} body(s)"))
+        Ok(format!("Ungrouped: {count}"))
     }
 
     pub(crate) fn run_hide_selected(&mut self, json: &str) -> Result<String, String> {
@@ -99,10 +99,7 @@ impl StudioDoc {
                 b.visible = false;
             }
         }
-        Ok(format!(
-            "Hidden {} body(s) (Alt+H to unhide all)",
-            ids.len()
-        ))
+        Ok(format!("Hidden: {} (Alt+H shows everything)", ids.len()))
     }
 
     pub(crate) fn run_show_all(&mut self) -> Result<String, String> {
@@ -110,13 +107,13 @@ impl StudioDoc {
         for b in &mut self.bodies {
             b.visible = true;
         }
-        Ok("Unhid all bodies".into())
+        Ok("Everything is shown".into())
     }
 
     pub(crate) fn run_isolate(&mut self, json: &str) -> Result<String, String> {
         let ids = target_ids_from_json(json);
         if ids.is_empty() {
-            return Err("Select one or more bodies to isolate".into());
+            return Err("Select one or more objects to isolate".into());
         }
         let others_already_hidden = self
             .bodies
@@ -128,15 +125,12 @@ impl StudioDoc {
             for b in &mut self.bodies {
                 b.visible = true;
             }
-            "Exited Isolate mode — all bodies visible".into()
+            "Everything is shown again".into()
         } else {
             for b in &mut self.bodies {
                 b.visible = b.inside.is_some() || ids.contains(&b.id);
             }
-            format!(
-                "Isolated {} body(s) (press . again to restore all)",
-                ids.len()
-            )
+            format!("Isolated: {} (. again shows everything)", ids.len())
         })
     }
 
@@ -205,11 +199,7 @@ impl StudioDoc {
                 self.bodies[indices[0]].name
             )
         } else {
-            format!(
-                "Applied PBR material '{}' to {} bodies",
-                preset.label(),
-                indices.len()
-            )
+            format!("{} on {} objects", preset.label(), indices.len())
         })
     }
 }

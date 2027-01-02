@@ -162,8 +162,8 @@ impl StudioApp {
                             (SelectMode::Cv,   "1 Point",   "1", theme.accent, "Control points (1): drag one, or pick several and press G"),
                             (SelectMode::Edge, "2 Edge", "2", theme.accent,   "Edge Mode (2) — Edges become curves, or blend between them"),
                             (SelectMode::Face, "3 Face", "3", theme.accent, "Face Mode (3) — Fillet (B), CPlane (Space)"),
-                            (SelectMode::Body, "4 Body", "4", theme.accent, "Body Mode (4) — Move (G), Rotate (R), Scale (S)"),
-                            (SelectMode::All,  "5 All",  "5", theme.accent,  "Smart All Mode (5) — Auto-picks Edges, Curves, Faces & Bodies"),
+                            (SelectMode::Body, "4 Object", "4", theme.accent, "Pick objects (4): G moves, R turns, S scales"),
+                            (SelectMode::All,  "5 All",  "5", theme.accent,  "Pick whatever is under the cursor (5)"),
                         ];
                         for (mode, lbl_full, lbl_short, col, tip) in modes {
                             let active = self.select_mode == mode;

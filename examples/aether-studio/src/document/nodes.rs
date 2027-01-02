@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use crate::document::features::{FeatureRecipe, ParametricFeature};
 use crate::document::state::{SceneBody, StudioDoc};
 use crate::parameters::sheet::FormulaSheetState;
+use crate::tools::reopen::step_title;
 
 /// What a step did to the objects when it last ran.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -126,18 +127,18 @@ impl StudioDoc {
             .iter()
             .find(|f| f.id == id)
             .ok_or("This step is no longer in the history")?;
-        let name = feature.name.clone();
+        let name = step_title(feature);
         let broken = |doc: &Self| doc.features.iter().filter(|f| f.status.is_error()).count();
         let was_broken = usize::from(feature.status.is_error());
         let (errors, bodies) = (
             broken(self) - was_broken,
-            self.bodies.iter().map(|b| b.id).collect::<Vec<_>>(),
+            (self.bodies.iter().map(|b| (b.id, b.name.clone()))).collect::<Vec<_>>(),
         );
         self.delete_feature(id, formulas);
         let gone: Vec<_> = bodies
             .into_iter()
-            .filter(|id| self.bodies.iter().all(|b| b.id != *id))
-            .map(|id| format!("#{id}"))
+            .filter(|(id, _)| self.bodies.iter().all(|b| b.id != *id))
+            .map(|(_, name)| format!("“{name}”"))
             .collect();
         let mut message = format!("Removed {name}");
         if !gone.is_empty() {

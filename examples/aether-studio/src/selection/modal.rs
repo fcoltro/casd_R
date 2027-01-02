@@ -244,7 +244,7 @@ impl StudioApp {
 
     pub fn start_modal_rotate(&mut self) {
         if self.selected_ids.is_empty() {
-            self.set_toast("Select a body first", true);
+            self.set_toast("Select an object first", true);
             return;
         }
         if self.refuses_change(&self.selected_ids.clone()) {
@@ -269,7 +269,7 @@ impl StudioApp {
 
     pub fn start_modal_scale(&mut self) {
         if self.selected_ids.is_empty() {
-            self.set_toast("Select a body first", true);
+            self.set_toast("Select an object first", true);
             return;
         }
         if self.refuses_change(&self.selected_ids.clone()) {
@@ -348,10 +348,12 @@ impl StudioApp {
     /// Runs the modal command. It stays open if it fails, so that another value can be tried.
     pub fn confirm_modal(&mut self) {
         self.active_snap_pt = None;
-        let Some(m) = self.modal.take() else {
+        let json = (self.modal.as_ref()).and_then(|m| self.command_json(&m.kind));
+        if json.is_none() && self.changed_feature().is_some() {
+            self.set_toast("This step would do nothing. Delete it instead", true);
             return;
-        };
-        let Some(json) = self.command_json(&m.kind) else {
+        }
+        let (Some(m), Some(json)) = (self.modal.take(), json) else {
             return;
         };
         let done = match m.feature {
@@ -383,9 +385,9 @@ impl StudioApp {
             _ => "z",
         };
         match kind {
-            ModalKind::Move { ids, vec, .. } => (vec.length() >= 1e-4).then(|| {
+            ModalKind::Move { ids, vec, .. } => (vec.length() >= 1e-7).then(|| {
                 format!(
-                    r#"{{"op":"translate","ids":{},"dx":{:.5},"dy":{:.5},"dz":{:.5}}}"#,
+                    r#"{{"op":"translate","ids":{},"dx":{:.8},"dy":{:.8},"dz":{:.8}}}"#,
                     Self::ids_json(ids),
                     vec.x,
                     vec.y,
@@ -395,7 +397,7 @@ impl StudioApp {
             ModalKind::MoveCv { body_id, cv_index, vec, value, axis, .. } => {
                 let far = axis.along().map_or(vec.length(), |_| value.abs());
                 let (picked, push) = kind.push()?;
-                (far >= 1e-4).then(|| {
+                (far >= 1e-7).then(|| {
                     format!(
                         r#"{{"op":"move_cv","id":{body_id},"cv_index":{cv_index},"cv_indices":{},{}}}"#,
                         Self::usize_json(&picked),
@@ -403,9 +405,9 @@ impl StudioApp {
                     )
                 })
             }
-            ModalKind::Rotate { ids, axis, deg, .. } => (deg.abs() >= 0.05).then(|| {
+            ModalKind::Rotate { ids, axis, deg, .. } => (deg.abs() >= 1e-6).then(|| {
                 format!(
-                    r#"{{"op":"rotate","ids":{},"axis":"{}","deg":{deg:.3}}}"#,
+                    r#"{{"op":"rotate","ids":{},"axis":"{}","deg":{deg:.7}}}"#,
                     Self::ids_json(ids),
                     axis_name(axis)
                 )
@@ -414,23 +416,23 @@ impl StudioApp {
                 let s = factor.clamp(0.05, 20.0);
                 let on = |a: ModalAxis| if matches!(axis, ModalAxis::Xyz) || *axis == a { s } else { 1.0 };
                 let (sx, sy, sz) = (on(ModalAxis::X), on(ModalAxis::Y), on(ModalAxis::Z));
-                ((s - 1.0).abs() >= 1e-3).then(|| {
+                ((s - 1.0).abs() >= 1e-7).then(|| {
                     format!(
-                        r#"{{"op":"scale","ids":{},"sx":{sx:.4},"sy":{sy:.4},"sz":{sz:.4}}}"#,
+                        r#"{{"op":"scale","ids":{},"sx":{sx:.8},"sy":{sy:.8},"sz":{sz:.8}}}"#,
                         Self::ids_json(ids)
                     )
                 })
             }
-            ModalKind::ExtrudeCurve { body_id, depth, draft_deg, both, ends } => (depth.abs() >= 0.01).then(|| {
+            ModalKind::ExtrudeCurve { body_id, depth, draft_deg, both, ends } => (depth.abs() >= 1e-6).then(|| {
                 format!(
-                    r#"{{"op":"extrude_curve","id":{body_id},"depth":{depth:.4},"draft_deg":{draft_deg:.2},"symmetric":{both},"solid":{ends}}}"#
+                    r#"{{"op":"extrude_curve","id":{body_id},"depth":{depth:.7},"draft_deg":{draft_deg:.5},"symmetric":{both},"solid":{ends}}}"#
                 )
             }),
             ModalKind::Pipe { body_id, radius, ends } => {
-                Some(format!(r#"{{"op":"pipe","curve_id":{body_id},"radius":{radius:.4},"solid":{ends}}}"#))
+                Some(format!(r#"{{"op":"pipe","curve_id":{body_id},"radius":{radius:.7},"solid":{ends}}}"#))
             }
-            ModalKind::OffsetCurve { body_id, distance } => (distance.abs() >= 0.01)
-                .then(|| format!(r#"{{"op":"offset_curve","id":{body_id},"distance":{distance:.4}}}"#)),
+            ModalKind::OffsetCurve { body_id, distance } => (distance.abs() >= 1e-6)
+                .then(|| format!(r#"{{"op":"offset_curve","id":{body_id},"distance":{distance:.7}}}"#)),
         }
     }
 

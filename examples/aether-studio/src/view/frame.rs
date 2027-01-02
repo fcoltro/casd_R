@@ -52,7 +52,8 @@ impl StudioApp {
                 GizmoKind::ExtrudeCurve | GizmoKind::SectionPlane { .. } => {}
             }
         }
-        if let Some(m) = &self.modal {
+        // A step that is changed has a preview of its own.
+        if let Some(m) = self.modal.as_ref().filter(|m| m.feature.is_none()) {
             match &m.kind {
                 ModalKind::Move { ids, vec, .. } if ids.contains(&id) => {
                     return mat4_translate(*vec);

@@ -59,7 +59,7 @@ impl StudioDoc {
             } = &mut self.bodies[idx].kind
             {
                 if patches.len() < 2 {
-                    return Err("Class-A alignment requires a 2-patch seam body".into());
+                    return Err("Class-A alignment requires a 2-patch seam object".into());
                 }
                 if mode == "symmetric" && cont != "RAW" {
                     // Symmetric Edge Align: blend shared seam curve to midpoint before enforcing continuity on both sides
@@ -88,7 +88,7 @@ impl StudioDoc {
                     rep.max_normal_angle_deg, rep.max_cross_curvature_diff
                 )
             } else {
-                return Err("Selected body is not a Class-A patch pair".into());
+                return Err("Selected object is not a Class-A patch pair".into());
             },
         )
     }
@@ -253,7 +253,7 @@ impl StudioDoc {
         let ti = self.find_idx(target_id)?;
         let si = self.find_idx(slave_id)?;
         if ti == si {
-            return Err("Select two distinct surface bodies to match across bodies".into());
+            return Err("Select two surfaces".into());
         }
 
         // Extract target & slave Class-A Bezier patches (auto-promoting NURBS sheets cleanly)
@@ -263,7 +263,7 @@ impl StudioDoc {
                 .iter()
                 .map(|f| nurbs_to_single_span_bezier(&f.surface, 5, 5).map_err(|e| format!("{e}")))
                 .collect::<Result<Vec<_>, _>>()?,
-            _ => return Err("Target body must be a Class-A Bézier or NURBS surface".into()),
+            _ => return Err("The second object has to be a surface".into()),
         };
         let mut slave_patches: Vec<BezierSurface> = match &self.bodies[si].kind {
             BodyKind::BezierGroup { patches, .. } if !patches.is_empty() => patches.clone(),
@@ -278,7 +278,7 @@ impl StudioDoc {
                     .map_err(|e| format!("{e}"))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-            _ => return Err("Slave body must be a Class-A Bézier or NURBS surface".into()),
+            _ => return Err("The first object has to be a surface".into()),
         };
 
         // Auto-detect closest patch pair & boundary edges across Target <-> Slave

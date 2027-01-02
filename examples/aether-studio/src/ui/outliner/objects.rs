@@ -100,9 +100,9 @@ impl StudioApp {
                     let feat_n = self.doc.features.len();
                     let has_feat_err = self.doc.features.iter().any(|f| f.status.is_error());
                     let feat_tab_lbl = if feat_n > 0 {
-                        format!("Features ({feat_n})")
+                        format!("Steps ({feat_n})")
                     } else {
-                        "Features".into()
+                        "Steps".into()
                     };
                     let feat_tab_lbl = if has_feat_err { format!("⚠ {feat_tab_lbl}") } else { feat_tab_lbl };
                     let tabs = [
@@ -151,7 +151,7 @@ impl StudioApp {
                                         24.0,
                                         Some(theme.muted),
                                         false,
-                                        "Expand / Collapse Document Nodes (Origin, fx Parameters, Named Views)",
+                                        "Origin, parameters and saved views",
                                     )
                                     .clicked()
                                     {

@@ -127,7 +127,7 @@ impl StudioApp {
                 if !self.selected_ids.is_empty() {
                     self.open_tool(CreateTool::Mirror);
                 } else {
-                    self.set_toast("Select a body to mirror (Alt+X)", true);
+                    self.set_toast("Select an object to mirror (Alt+X)", true);
                 }
                 continue;
             }

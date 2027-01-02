@@ -54,10 +54,10 @@ impl StudioApp {
                     let msg = self.eng.inspect.compute_mass(&body);
                     self.set_toast(msg, false);
                 } else {
-                    self.set_toast("Select a body first", true);
+                    self.set_toast("Select an object first", true);
                 }
             }
-            if soft_button(&mut c[1], "Measure 2 Bodies").clicked() {
+            if soft_button(&mut c[1], "Measure 2 Objects").clicked() {
                 if self.selected_ids.len() >= 2
                     && let (Some(a), Some(b)) = (
                         self.doc
@@ -77,7 +77,10 @@ impl StudioApp {
                         Err(e) => self.set_toast(e, true),
                     }
                 } else {
-                    self.set_toast("Shift+Click 2 bodies to measure shortest 3D distance", true);
+                    self.set_toast(
+                        "Shift+Click 2 objects to measure shortest 3D distance",
+                        true,
+                    );
                 }
             }
         });

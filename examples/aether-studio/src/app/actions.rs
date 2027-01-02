@@ -240,7 +240,7 @@ impl StudioApp {
             a if a.starts_with("mat_") => {
                 let key = &a[4..];
                 if self.selected_ids.is_empty() {
-                    self.set_toast("Select one or more bodies to assign a PBR material", true);
+                    self.set_toast("Select one or more objects to assign a PBR material", true);
                 } else {
                     self.shader_mode = 0;
                     self.exec_cmd(
@@ -450,7 +450,7 @@ impl StudioApp {
 
     pub(crate) fn save_selected_asset(&mut self) {
         if self.selected_ids.len() != 1 {
-            self.set_toast("Select 1 body to save into Assets Library", true);
+            self.set_toast("Select 1 object to save into Assets Library", true);
             return;
         }
         let id = self.selected_ids[0];

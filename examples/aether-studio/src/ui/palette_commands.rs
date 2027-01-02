@@ -40,7 +40,7 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Transform",
-        name: "Curve Path Array (Body + Curve)",
+        name: "Curve Path Array (Object + Curve)",
         kbd: "",
         action: "array_curve",
     },
@@ -58,7 +58,7 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Select",
-        name: "Select All Visible Bodies",
+        name: "Select Everything Visible",
         kbd: "Ctrl+A",
         action: "select_all",
     },
@@ -298,7 +298,7 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Assets",
-        name: "Save Selected Body to Assets Library",
+        name: "Save Selected Object to Assets Library",
         kbd: "",
         action: "save_asset",
     },
@@ -358,31 +358,31 @@ pub(crate) const PALETTE_CMDS: &[PaletteCmd] = &[
     },
     PaletteCmd {
         cat: "Outliner",
-        name: "Group Selected Bodies",
+        name: "Group Selected Objects",
         kbd: "Ctrl+G",
         action: "group",
     },
     PaletteCmd {
         cat: "Outliner",
-        name: "Ungroup Selected Bodies",
+        name: "Ungroup Selected Objects",
         kbd: "Alt+G",
         action: "ungroup",
     },
     PaletteCmd {
         cat: "Outliner",
-        name: "Hide Selected Bodies",
+        name: "Hide Selected Objects",
         kbd: "H",
         action: "hide",
     },
     PaletteCmd {
         cat: "Outliner",
-        name: "Unhide All Bodies",
+        name: "Show Everything",
         kbd: "Alt+H",
         action: "show_all",
     },
     PaletteCmd {
         cat: "Outliner",
-        name: "Isolate Selected Bodies",
+        name: "Isolate Selected Objects",
         kbd: ".",
         action: "isolate",
     },

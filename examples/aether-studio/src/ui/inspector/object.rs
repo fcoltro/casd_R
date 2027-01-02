@@ -177,7 +177,7 @@ impl StudioApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("Rename")
-                    .on_hover_text("Rename Body inline (F2)")
+                    .on_hover_text("Rename Object inline (F2)")
                     .clicked()
                 {
                     self.start_rename_body(b.id);

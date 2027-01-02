@@ -67,7 +67,7 @@ impl StudioApp {
         } else if self.create_tool.is_some() {
             "Tool"
         } else if self.editing_feature_id.is_some() {
-            "Edit Feature"
+            "Step"
         } else if self.eng.workbench != ActiveWorkbench::Modeling {
             self.eng.workbench.title()
         } else {

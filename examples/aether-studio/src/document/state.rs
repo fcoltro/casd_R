@@ -288,7 +288,7 @@ impl StudioDoc {
         self.bodies
             .iter()
             .position(|b| b.id == id)
-            .ok_or_else(|| format!("Body #{id} not found"))
+            .ok_or_else(|| format!("Object #{id} not found"))
     }
 }
 

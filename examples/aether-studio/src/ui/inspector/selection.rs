@@ -86,7 +86,7 @@ impl StudioApp {
                 .find(|b| b.id == self.selected_ids[1])
                 .cloned();
             if let (Some(a), Some(b)) = (a, b) {
-                if selection_banner(ui, theme, "2 Bodies Selected [A / B]", ORANGE) {
+                if selection_banner(ui, theme, "2 Objects [A / B]", ORANGE) {
                     self.clear_selection();
                     return true;
                 }
@@ -186,7 +186,7 @@ impl StudioApp {
                         self.selected_ids.reverse();
                     }
                 });
-                if soft_button(ui, "Join Selected Bodies").clicked() {
+                if soft_button(ui, "Join Selected Objects").clicked() {
                     self.run_action("join");
                 }
                 return true;
@@ -341,7 +341,7 @@ impl StudioApp {
             if selection_banner(
                 ui,
                 theme,
-                &format!("{} Bodies Selected", self.selected_ids.len()),
+                &format!("{} Objects", self.selected_ids.len()),
                 theme.accent,
             ) {
                 self.clear_selection();
@@ -359,7 +359,7 @@ impl StudioApp {
                 }
             });
             button_row(ui, 2, |c| {
-                if soft_button(&mut c[0], "Join Bodies").clicked() {
+                if soft_button(&mut c[0], "Join Objects").clicked() {
                     self.run_action("join");
                 }
                 if c[1].button("Mirror (Alt+X)").clicked() {

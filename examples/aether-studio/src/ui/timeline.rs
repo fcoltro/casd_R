@@ -7,6 +7,7 @@ use eframe::egui::{
 
 use crate::app::state::{StudioApp, TimelineMode};
 use crate::document::features::FeatureStatus;
+use crate::tools::reopen::step_title;
 use crate::ui::icons::studio::{StudioIcon, icon_for_body_kind, paint_studio_icon};
 use crate::ui::ribbon::tabs::{HISTORY_BAR_H, flat_svg_btn_enabled};
 use crate::ui::theme::font;
@@ -111,7 +112,7 @@ impl StudioApp {
 
                         // Features | Undo | Bodies mode switch pill
                         let mode_lbl = match self.timeline_mode {
-                            TimelineMode::Features if feat_count > 0 => "Features",
+                            TimelineMode::Features if feat_count > 0 => "Steps",
                             TimelineMode::Features => "Objects",
                             TimelineMode::Undo => "Undo",
                             TimelineMode::Bodies => "Objects",
@@ -142,7 +143,7 @@ impl StudioApp {
                                     active_feat_limit > 0,
                                     egui::Button::new(RichText::new("|◀").monospace().size(font::SMALL)).corner_radius(CornerRadius::same(4)),
                                 )
-                                .on_hover_text("Roll Back Feature Tree to Base Seed")
+                                .on_hover_text("Back to the start")
                                 .clicked()
                             {
                                 set_rollback = Some(Some(0));
@@ -199,7 +200,7 @@ impl StudioApp {
                                     self.doc.rollback_limit.is_some(),
                                     egui::Button::new(RichText::new("▶|").monospace().size(font::SMALL)).corner_radius(CornerRadius::same(4)),
                                 )
-                                .on_hover_text("Roll Forward Feature Tree to End")
+                                .on_hover_text("Forward to the last step")
                                 .clicked()
                             {
                                 set_rollback = Some(None);
@@ -216,7 +217,7 @@ impl StudioApp {
                                     !future_ops.is_empty(),
                                     egui::Button::new(RichText::new("▶|").monospace().size(font::SMALL)).corner_radius(CornerRadius::same(4)),
                                 )
-                                .on_hover_text("Roll Forward to Latest (Redo All)")
+                                .on_hover_text("Forward to the latest change")
                                 .clicked()
                             {
                                 jump_target = Some(total_ops);
@@ -320,10 +321,10 @@ impl StudioApp {
                                 }
 
                                 let status_line = match &feat.status {
-                                    FeatureStatus::Ok => "Status: Active".to_string(),
-                                    FeatureStatus::Suppressed => "Status: Suppressed".to_string(),
-                                    FeatureStatus::RolledBack => "Status: Rolled Back".to_string(),
-                                    FeatureStatus::Error(e) => format!("Rebuild Error: {e}"),
+                                    FeatureStatus::Ok => "Works".to_string(),
+                                    FeatureStatus::Suppressed => "Left out".to_string(),
+                                    FeatureStatus::RolledBack => "Behind the rollback bar".to_string(),
+                                    FeatureStatus::Error(e) => e.clone(),
                                 };
                                 let fx_line = if has_fx {
                                     let keys: Vec<String> = feat
@@ -336,9 +337,9 @@ impl StudioApp {
                                     String::new()
                                 };
                                 let tip = format!(
-                                    "#{}: {} — {}\n{}{}\nClick to Edit Feature · Right-click for Suppress / Rollback / Delete",
+                                    "{}. {} · {}\n{}{}\nClick to see its values · Right-click for more",
                                     idx + 1,
-                                    feat.name,
+                                    step_title(feat),
                                     feat.summary_text(),
                                     status_line,
                                     fx_line,
@@ -349,29 +350,29 @@ impl StudioApp {
                                     open_edit_feat = Some(fid);
                                 }
                                 resp.context_menu(|ui| {
-                                    if ui.button("Edit Feature").clicked() {
+                                    if ui.button("Values…").clicked() {
                                         open_edit_feat = Some(fid);
                                         ui.close();
                                     }
                                     if ui
-                                        .button(if is_sup { "Unsuppress Feature" } else { "Suppress Feature" })
+                                        .button(if is_sup { "Use Again" } else { "Leave Out" })
                                         .clicked()
                                     {
                                         toggle_suppress_feat = Some(fid);
                                         ui.close();
                                     }
-                                    if ui.button("Roll Back Here").clicked() {
+                                    if ui.button("Go Back Here").clicked() {
                                         set_rollback = Some(Some(idx + 1));
                                         ui.close();
                                     }
                                     if self.doc.rollback_limit.is_some()
-                                        && ui.button("Roll Forward to End").clicked()
+                                        && ui.button("Forward to the End").clicked()
                                     {
                                         set_rollback = Some(None);
                                         ui.close();
                                     }
                                     ui.separator();
-                                    if ui.button(RichText::new("Delete Feature").color(RED)).clicked() {
+                                    if ui.button(RichText::new("Remove").color(RED)).clicked() {
                                         delete_feat = Some(fid);
                                         ui.close();
                                     }

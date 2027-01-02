@@ -313,15 +313,15 @@ impl StudioApp {
                             }
                         } else if self.selected_ids.len() == 2 {
                             badge(ui, "2 objects", ORANGE);
-                            if ctx_btn(ui, StudioIcon::MeasureDist, "Distance", "", "Compute exact shortest 3D distance between both bodies") { run_insp_dist = true; }
-                            if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Move both selected bodies (G)") { act = Some("move"); }
+                            if ctx_btn(ui, StudioIcon::MeasureDist, "Distance", "", "Compute exact shortest 3D distance between both objects") { run_insp_dist = true; }
+                            if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Move both selected objects (G)") { act = Some("move"); }
                         } else if self.selected_ids.len() > 2 {
                             badge(ui, &format!("{} objects", self.selected_ids.len()), theme.accent);
-                            if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Move selected bodies (G)") { act = Some("move"); }
-                            if ctx_btn(ui, StudioIcon::Rotate, "Rotate", "R", "Rotate selected bodies (R)") { act = Some("rotate"); }
-                            if ctx_btn(ui, StudioIcon::Scale, "Scale", "S", "Scale selected bodies (S)") { act = Some("scale"); }
-                            if ctx_btn(ui, StudioIcon::Group, "Group", "Ctrl+G", "Group selected bodies in Outliner (Ctrl+G)") { act = Some("group"); }
-                            if ctx_btn(ui, StudioIcon::Box, "Duplicate", "Shift+D", "Duplicate selected bodies (Shift+D)") { act = Some("duplicate"); }
+                            if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Move selected objects (G)") { act = Some("move"); }
+                            if ctx_btn(ui, StudioIcon::Rotate, "Rotate", "R", "Rotate selected objects (R)") { act = Some("rotate"); }
+                            if ctx_btn(ui, StudioIcon::Scale, "Scale", "S", "Scale selected objects (S)") { act = Some("scale"); }
+                            if ctx_btn(ui, StudioIcon::Group, "Group", "Ctrl+G", "Group selected objects in Outliner (Ctrl+G)") { act = Some("group"); }
+                            if ctx_btn(ui, StudioIcon::Box, "Duplicate", "Shift+D", "Duplicate selected objects (Shift+D)") { act = Some("duplicate"); }
                         } else if let Some(&bid) = self.selected_ids.first() {
                             let bname = self
                                 .doc
@@ -344,7 +344,7 @@ impl StudioApp {
                             if ctx_btn(ui, StudioIcon::Scale, "Scale", "S", "Interactive Scale (S)") { act = Some("scale"); }
                             if ctx_btn(ui, StudioIcon::Mirror, "Mirror", "Alt+X", "Mirror across symmetry plane (Alt+X)") { act = Some("tool_mirror"); }
                             if !compact && ctx_btn(ui, StudioIcon::Array, "Pattern", "", "Linear / Radial Pattern Array") { act = Some("tool_array"); }
-                            if !compact && ctx_btn(ui, StudioIcon::Box, "Duplicate", "Shift+D", "Duplicate Body (Shift+D)") { act = Some("duplicate"); }
+                            if !compact && ctx_btn(ui, StudioIcon::Box, "Duplicate", "Shift+D", "Duplicate Object (Shift+D)") { act = Some("duplicate"); }
                         }
 
                         // Trailing "More ⋯" button opening full selection context menu right above!

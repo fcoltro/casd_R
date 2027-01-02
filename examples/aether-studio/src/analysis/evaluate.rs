@@ -64,7 +64,7 @@ impl Measurement {
             Self::Continuity => {
                 "Finds where the selected curves and surfaces meet and how smoothly (G0–G3)"
             }
-            Self::Deviation => "Distance of the first selected body from the second",
+            Self::Deviation => "Distance of the first selected object from the second",
             Self::Comb => "Curvature comb, inflections and tightest bend of the selected curves",
             Self::Radius => "Tightest bend of the selected curves and surfaces",
             Self::Draft => "Draft angle and undercuts for the chosen pull direction",
@@ -435,7 +435,7 @@ fn deviation(
 ) -> Result<(), String> {
     let [a, b] = targets else {
         return Err(
-            "Select two bodies: the one to measure, then the reference (Shift+Click)".into(),
+            "Select two objects: the one to measure, then the reference (Shift+Click)".into(),
         );
     };
     let o = DeviationOptions {
@@ -459,7 +459,7 @@ fn deviation(
             );
         }
     }
-    .ok_or("The two bodies do not lie over each other")?;
+    .ok_or("The two objects do not lie over each other")?;
     out.row(format!("{} from {}", a.name, b.name), None);
     out.row(format!("Largest: {}", length(report.max.distance)), None);
     out.row(format!("Mean: {}", length(report.mean)), None);

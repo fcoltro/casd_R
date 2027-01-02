@@ -738,7 +738,7 @@ impl StudioApp {
                 (
                     "mirror",
                     "Mirror",
-                    "Mirrors the selected bodies. Ctrl+click adds more.",
+                    "Mirrors the selected objects. Ctrl+click adds more.",
                     "Mirror",
                     params,
                 )
@@ -774,7 +774,7 @@ impl StudioApp {
                 (
                     "pattern",
                     "Pattern",
-                    "Repeats the selected bodies. Ctrl+click adds more.",
+                    "Repeats the selected objects. Ctrl+click adds more.",
                     "Create Pattern",
                     params,
                 )
@@ -1044,7 +1044,7 @@ impl StudioApp {
             CreateTool::TrimSurface if !note.is_empty() => note,
             _ if tool.uses_curves() => many(ids.len(), "curve"),
             _ if tool.changes_curves() => many(ids.len(), "curve"),
-            _ if tool.needs_body() && ids.is_empty() => "Select a body first".into(),
+            _ if tool.needs_body() && ids.is_empty() => "Select an object first".into(),
             CreateTool::Mirror | CreateTool::Array => {
                 many(ids.len(), "body").replace("bodys", "bodies")
             }

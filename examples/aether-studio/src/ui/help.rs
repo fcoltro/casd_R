@@ -95,7 +95,7 @@ impl StudioApp {
                             ("B", "Fillet Between Two Surfaces"),
                             ("L / Shift+P", "Loft / Sweep"),
                             ("T / W", "Rep Colors / Wireframe Overlay"),
-                            ("F2 / Dbl-Click", "Inline Rename Body"),
+                            ("F2 / Dbl-Click", "Inline Rename Object"),
                             ("Alt+1 / Alt+2", "Curves & Surfaces / Inspect"),
                             ("Ctrl+T / Ctrl+W", "New Document Tab / Close Tab"),
                             ("Ctrl+S / Ctrl+O", "Save / Open .aetherproj"),

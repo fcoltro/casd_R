@@ -149,12 +149,9 @@ impl StudioApp {
             .map(|b| b.id)
             .collect();
         if self.selected_ids.is_empty() {
-            self.set_toast("No selectable bodies in scene", false);
+            self.set_toast("There is nothing to select", false);
         } else {
-            self.set_toast(
-                format!("Selected all {} body(s) (Ctrl+A)", self.selected_ids.len()),
-                false,
-            );
+            self.set_toast(format!("Selected: {}", self.selected_ids.len()), false);
         }
     }
 
@@ -263,9 +260,7 @@ impl StudioApp {
             SelectMode::Face => {
                 "Face Mode (3): Click a face → put the construction plane on it (Space)"
             }
-            SelectMode::Body => {
-                "Body Mode (4): Move (G), Rotate (R), Scale (S), Mirror (Alt+X), Fillet (B), Loft (L), Pipe (P)"
-            }
+            SelectMode::Body => "Picks objects: G moves, R turns, S scales",
             SelectMode::All => "Smart All Mode (5): Picks edges, curves, faces and objects",
         };
         self.set_toast(msg, false);

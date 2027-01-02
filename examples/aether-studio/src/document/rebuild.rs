@@ -11,6 +11,7 @@ use crate::document::nodes::StepEffect;
 use crate::document::state::StudioDoc;
 use crate::objects::display::build_display_cache;
 use crate::parameters::sheet::FormulaSheetState;
+use crate::tools::reopen::step_title;
 
 impl StudioDoc {
     /// Pushes a labelled undo snapshot before editing, suppressing, or deleting a parametric feature.
@@ -264,13 +265,13 @@ impl StudioDoc {
     ) -> Option<(usize, usize)> {
         let idx = self.features.iter().position(|f| f.id == feat_id)?;
         let next_sup = !self.features[idx].suppressed;
-        let fname = self.features[idx].name.clone();
+        let name = step_title(&self.features[idx]);
         self.push_feature_edit_undo(
             "feature_edit",
             if next_sup {
-                format!("Suppress {fname}")
+                format!("Leave out {name}")
             } else {
-                format!("Unsuppress {fname}")
+                format!("Use {name} again")
             },
         );
         self.features[idx].suppressed = next_sup;
@@ -284,8 +285,8 @@ impl StudioDoc {
         formulas: &FormulaSheetState,
     ) -> Option<(usize, usize)> {
         let idx = self.features.iter().position(|f| f.id == feat_id)?;
-        let fname = self.features[idx].name.clone();
-        self.push_feature_edit_undo("delete", format!("Delete Feature: {fname}"));
+        let name = step_title(&self.features[idx]);
+        self.push_feature_edit_undo("delete", format!("Remove {name}"));
         self.features.remove(idx);
         if let Some(lim) = self.rollback_limit {
             self.rollback_limit = Some(lim.min(self.features.len()));

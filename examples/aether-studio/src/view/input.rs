@@ -754,10 +754,7 @@ impl StudioApp {
                 self.picked_face = None;
                 self.picked_edges = None;
                 self.picked_cv = None;
-                self.set_toast(
-                    format!("{mode_name} selected {} body(s)", self.selected_ids.len()),
-                    false,
-                );
+                self.set_toast(format!("Selected: {}", self.selected_ids.len()), false);
             }
         }
     }

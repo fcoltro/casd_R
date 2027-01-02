@@ -6,7 +6,7 @@ use eframe::egui::Key;
 use kernel_math::DVec3;
 
 use crate::document::json::{
-    json_bool, json_f64, json_str, json_u64, json_usize, json_usize_array,
+    json_bool, json_f64, json_str, json_u64, json_usize, json_usize_array, target_ids_from_json,
 };
 use crate::selection::modal::{ModalAxis, ModalKind};
 use crate::selection::points::Push;
@@ -71,11 +71,94 @@ pub(crate) fn along(axis: ModalAxis, d: f64) -> DVec3 {
     }
 }
 
+/// The axis that a vector goes along.
+fn main_axis(v: DVec3) -> Option<ModalAxis> {
+    let zero = |v: f64| v.abs() < 1e-9;
+    match (zero(v.x), zero(v.y), zero(v.z)) {
+        (false, true, true) => Some(ModalAxis::X),
+        (true, false, true) => Some(ModalAxis::Y),
+        (true, true, false) => Some(ModalAxis::Z),
+        _ => None,
+    }
+}
+
+fn length_along(axis: ModalAxis, v: DVec3) -> f64 {
+    match axis {
+        ModalAxis::X => v.x,
+        ModalAxis::Y => v.y,
+        ModalAxis::Z => v.z,
+        _ => v.length(),
+    }
+}
+
+/// The part of `v` that an axis or plane allows.
+fn within(axis: ModalAxis, v: DVec3) -> DVec3 {
+    let on = allowed(axis);
+    DVec3::new(
+        if on[0] { v.x } else { 0.0 },
+        if on[1] { v.y } else { 0.0 },
+        if on[2] { v.z } else { 0.0 },
+    )
+}
+
+/// Which of X, Y and Z it allows.
+fn allowed(axis: ModalAxis) -> [bool; 3] {
+    match axis {
+        ModalAxis::X => [true, false, false],
+        ModalAxis::Y => [false, true, false],
+        ModalAxis::Z => [false, false, true],
+        ModalAxis::Xy => [true, true, false],
+        ModalAxis::Yz => [false, true, true],
+        ModalAxis::Xz => [true, false, true],
+        _ => [true; 3],
+    }
+}
+
 /// The modal that makes a command. `None` also if the modal lacks some of its options.
 pub(crate) fn modal_from_json(json: &str) -> Option<ModalKind> {
     let body_id = json_u64(json, "id", 0);
     let num = |key: &str| json_f64(json, key, 0.0);
+    let ids = target_ids_from_json(json);
     Some(match json_str(json, "op", "").as_str() {
+        "translate" => {
+            let vec = DVec3::new(num("dx"), num("dy"), num("dz"));
+            let axis = main_axis(vec).unwrap_or(ModalAxis::Free);
+            ModalKind::Move {
+                ids,
+                pivot: DVec3::ZERO,
+                axis,
+                vec,
+                value: length_along(axis, vec),
+            }
+        }
+        "rotate" => ModalKind::Rotate {
+            ids,
+            pivot: DVec3::ZERO,
+            axis: match json_str(json, "axis", "z").as_str() {
+                "x" => ModalAxis::X,
+                "y" => ModalAxis::Y,
+                "z" => ModalAxis::Z,
+                _ => return None,
+            },
+            deg: json_f64(json, "deg", 90.0),
+        },
+        "scale" => {
+            let by = ["sx", "sy", "sz"].map(|k| json_f64(json, k, 1.0));
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+            let (axis, factor) = match by {
+                [x, y, z] if near(x, y) && near(y, z) => (ModalAxis::Xyz, x),
+                [x, y, z] if near(y, 1.0) && near(z, 1.0) => (ModalAxis::X, x),
+                [x, y, z] if near(x, 1.0) && near(z, 1.0) => (ModalAxis::Y, y),
+                [x, y, z] if near(x, 1.0) && near(y, 1.0) => (ModalAxis::Z, z),
+                _ => return None,
+            };
+            ModalKind::Scale {
+                ids,
+                pivot: DVec3::ZERO,
+                axis,
+                factor,
+            }
+        }
         "extrude_curve" => ModalKind::ExtrudeCurve {
             body_id,
             depth: num("depth"),
@@ -97,19 +180,14 @@ pub(crate) fn modal_from_json(json: &str) -> Option<ModalKind> {
             let mut picked = json_usize_array(json, "cv_indices");
             let first = json_usize(json, "cv_index", picked.first().copied().unwrap_or(0));
             picked.retain(|i| *i != first);
-            let (by, near) = (push.by, |v: f64| v.abs() < 1e-9);
-            let axis = match (push.axis, near(by.x), near(by.y), near(by.z)) {
-                (ModalAxis::Free, false, true, true) => ModalAxis::X,
-                (ModalAxis::Free, true, false, true) => ModalAxis::Y,
-                (ModalAxis::Free, true, true, false) => ModalAxis::Z,
-                (axis, ..) => axis,
+            let by = push.by;
+            let axis = match push.axis {
+                ModalAxis::Free => main_axis(by).unwrap_or(ModalAxis::Free),
+                axis => axis,
             };
             let value = match axis {
-                ModalAxis::X => by.x,
-                ModalAxis::Y => by.y,
-                ModalAxis::Z => by.z,
-                ModalAxis::Free => by.length(),
-                _ => push.value,
+                ModalAxis::Normal | ModalAxis::AlongU | ModalAxis::AlongV => push.value,
+                _ => length_along(axis, by),
             };
             ModalKind::MoveCv {
                 body_id,
@@ -133,17 +211,34 @@ impl ModalKind {
     pub(crate) fn spec(&self) -> Spec {
         use Kind::{Angle, Length, Number};
         let (tool, title, hint, apply, params): (_, String, _, _, _) = match self {
-            Self::Move { axis, value, .. } => (
-                "move",
-                "Move".into(),
-                "Follows the cursor. Click places it.",
-                "Move",
-                vec![
+            Self::Move {
+                axis, value, vec, ..
+            } => {
+                let mut params = vec![
                     Param::new("distance", "Distance", Key::D, Length, *value)
                         .quick(&[-1.0, -0.5, 0.5, 1.0, 2.0]),
                     axis_param(&AXES, &["Free", "X", "Y", "Z", "XY", "YZ", "XZ"], *axis),
-                ],
-            ),
+                ];
+                // More than one direction: each of them exactly.
+                let on = allowed(*axis);
+                if on.iter().filter(|o| **o).count() > 1 {
+                    let parts = [
+                        ("x", "Along X", Key::I, vec.x),
+                        ("y", "Along Y", Key::J, vec.y),
+                        ("z", "Along Z", Key::K, vec.z),
+                    ];
+                    for ((id, name, key, v), _) in parts.into_iter().zip(on).filter(|p| p.1) {
+                        params.push(Param::new(id, name, key, Length, v));
+                    }
+                }
+                (
+                    "move",
+                    "Move".into(),
+                    "Follows the cursor. Click places it.",
+                    "Move",
+                    params,
+                )
+            }
             Self::MoveCv {
                 axis,
                 value,
@@ -311,14 +406,22 @@ impl ModalKind {
             Self::Move {
                 axis, vec, value, ..
             } => {
-                if id == "axis" {
-                    *axis = AXES.get(at).copied().unwrap_or(ModalAxis::Free);
-                } else {
-                    *value = v;
+                match id {
+                    "x" => vec.x = v,
+                    "y" => vec.y = v,
+                    "z" => vec.z = v,
+                    "axis" => *axis = AXES.get(at).copied().unwrap_or(ModalAxis::Free),
+                    _ => *value = v,
                 }
-                // A free move keeps its direction.
-                *vec = if *axis == ModalAxis::Free && vec.length() > 1e-9 {
-                    vec.normalize() * *value
+                if matches!(id, "x" | "y" | "z") {
+                    *value = vec.length();
+                    return;
+                }
+                // The direction stays, as far as the axis or plane allows it.
+                let way = within(*axis, *vec);
+                let one = allowed(*axis).iter().filter(|o| **o).count() == 1;
+                *vec = if !one && way.length() > 1e-9 {
+                    way.normalize() * *value
                 } else {
                     along(*axis, *value)
                 };

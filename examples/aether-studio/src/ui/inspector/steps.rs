@@ -8,7 +8,7 @@ use crate::app::state::StudioApp;
 use crate::app::workbench::LengthUnit;
 use crate::document::features::FeatureStatus;
 use crate::parameters::sheet::FormulaSheetState;
-use crate::tools::reopen::can_reopen;
+use crate::tools::reopen::{can_reopen, step_title};
 use crate::ui::controls::button_row;
 use crate::ui::outliner::steps::number_label;
 use crate::ui::theme::font;
@@ -37,18 +37,13 @@ impl StudioApp {
         let formulas = self.eng.formulas.clone();
 
         let (badge_txt, badge_col) = match &draft.status {
-            FeatureStatus::Ok if draft.has_fx_bindings() => ("fx LIVE", TEAL),
-            FeatureStatus::Ok => ("ACTIVE", GREEN),
-            FeatureStatus::Suppressed => ("SUPPRESSED", ORANGE),
-            FeatureStatus::RolledBack => ("ROLLED BACK", GOLD),
-            FeatureStatus::Error(_) => ("ERROR", RED),
+            FeatureStatus::Ok if draft.has_fx_bindings() => ("Follows a formula", TEAL),
+            FeatureStatus::Ok => ("Works", GREEN),
+            FeatureStatus::Suppressed => ("Left out", ORANGE),
+            FeatureStatus::RolledBack => ("Behind the bar", GOLD),
+            FeatureStatus::Error(_) => ("Problem", RED),
         };
-        card_header_band(
-            ui,
-            theme,
-            draft.recipe.title(),
-            Some((badge_txt, badge_col)),
-        );
+        card_header_band(ui, theme, &step_title(&draft), Some((badge_txt, badge_col)));
 
         if let Some(err) = draft.status.error_msg() {
             egui::Frame::NONE
@@ -71,27 +66,18 @@ impl StudioApp {
             ui.add_space(4.0);
         }
 
-        if can_reopen(&draft) && main_button(ui, "Reopen Tool with Live Preview").clicked() {
+        if can_reopen(&draft) && main_button(ui, "Open Its Tool").clicked() {
             self.reopen_feature(feat_id);
             return;
         }
 
-        let mut dirty_meta = false;
         let mut commit_rebuild = false;
         let mut do_toggle_sup = false;
         let mut do_rollback_here = false;
         let mut do_delete = false;
         let mut do_close = false;
 
-        prop_row(ui, theme, "Feature Name", |ui| {
-            let te = ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(152.0));
-            if te.changed() {
-                dirty_meta = true;
-            }
-        });
-
-        hairline(ui, theme);
-        section_header(ui, "Parameters & Live fx Bindings", None);
+        section_header(ui, "Values", None);
 
         let salt_base = format!("feat_{feat_id}");
         let numbers = draft.recipe.numbers();
@@ -121,17 +107,17 @@ impl StudioApp {
         hairline(ui, theme);
         button_row(ui, 3, |c| {
             let sup_lbl = if draft.suppressed {
-                "Unsuppress"
+                "Use Again"
             } else {
-                "Suppress"
+                "Leave Out"
             };
             if soft_button(&mut c[0], sup_lbl).clicked() {
                 do_toggle_sup = true;
             }
-            if soft_button(&mut c[1], "Roll Here").clicked() {
+            if soft_button(&mut c[1], "Go Back Here").clicked() {
                 do_rollback_here = true;
             }
-            if soft_button(&mut c[2], "Delete").clicked() {
+            if soft_button(&mut c[2], "Remove").clicked() {
                 do_delete = true;
             }
         });
@@ -142,13 +128,11 @@ impl StudioApp {
         }
 
         if commit_rebuild || do_rebuild_btn {
-            let fname = draft.name.clone();
+            let name = step_title(&draft);
             self.doc
-                .push_feature_edit_undo("feature_edit", format!("Edit {fname}"));
+                .push_feature_edit_undo("feature_edit", format!("Edit {name}"));
             self.doc.features[feat_idx] = draft;
             self.rebuild_parametric_features();
-        } else if dirty_meta {
-            self.doc.features[feat_idx].name = draft.name;
         }
 
         if do_toggle_sup
@@ -166,10 +150,9 @@ impl StudioApp {
             self.sync_doc_changed();
             self.set_toast(self.doc.last_message.clone(), err > 0);
         }
-        if do_delete && let Some((_, err)) = self.doc.delete_feature(feat_id, &self.eng.formulas) {
+        if do_delete {
             self.editing_feature_id = None;
-            self.sync_doc_changed();
-            self.set_toast(self.doc.last_message.clone(), err > 0);
+            self.remove_node(feat_id);
         }
         if do_close {
             self.editing_feature_id = None;
@@ -276,7 +259,7 @@ fn feature_fx_bind_popover(
     let menu_resp = ui.menu_button(btn_txt, |ui| {
         ui.set_min_width(220.0);
         ui.label(
-            RichText::new(format!("LIVE fx BINDING FOR '{param_key}'"))
+            RichText::new(format!("Formula for {}", number_label(param_key).0))
                 .size(font::SMALL)
                 .strong()
                 .color(theme.muted),
@@ -297,7 +280,7 @@ fn feature_fx_bind_popover(
             if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 apply_expr = true;
             }
-            if ui.button("Bind").clicked() {
+            if ui.button("Use").clicked() {
                 apply_expr = true;
             }
         });
@@ -319,7 +302,7 @@ fn feature_fx_bind_popover(
         }
         if is_bound
             && ui
-                .button(RichText::new("× Unbind fx").color(ORANGE))
+                .button(RichText::new("× Remove Formula").color(ORANGE))
                 .clicked()
         {
             bindings.remove(param_key);
@@ -369,7 +352,7 @@ fn feature_fx_bind_popover(
     });
     let hover = match bindings.get(param_key) {
         Some(expr) => {
-            format!("Bound to live fx formula: '{param_key} = {expr}'\nClick to edit or unbind")
+            format!("Follows the formula {expr}\nClick to change it")
         }
         None => {
             "Bind this parameter live to an fx Formula Sheet variable or expression".to_string()

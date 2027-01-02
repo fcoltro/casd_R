@@ -223,49 +223,6 @@ impl FeatureRecipe {
             *json = with_field(json, name, &format!("{value:?}"));
         }
     }
-
-    /// What kind of step it is.
-    pub fn title(&self) -> &'static str {
-        let op = match self {
-            Self::Command(json) => json_str(json, "op", ""),
-            Self::SnapshotBodies { .. } => return "Fixed shape",
-            Self::ReplaceBodySnapshot { .. } => return "New shape",
-        };
-        match op.as_str() {
-            "create_box" => "Box",
-            "create_cylinder" => "Cylinder",
-            "create_sphere" => "Sphere",
-            "create_curve" => "Curve",
-            "mirror" => "Mirror",
-            "array_linear" => "Linear pattern",
-            "array_radial" => "Radial pattern",
-            "array_curve" => "Pattern along a curve",
-            "translate" => "Move",
-            "rotate" => "Rotate",
-            "scale" => "Scale",
-            "thicken" => "Thicken",
-            "pipe" => "Pipe",
-            "extrude_curve" => "Extrude",
-            "revolve_curve" => "Revolve",
-            "loft" => "Loft",
-            "sweep" => "Sweep",
-            "square_patch" => "Four-sided patch",
-            "network_surface" => "Curve network",
-            "extend_surface" => "Extend surface",
-            "rebuild_surface" => "Rebuild surface",
-            "trim_surface" => "Trim surface",
-            "align_symmetry" => "Symmetry",
-            "match_surface" => "Match",
-            "smooth" => "Smooth",
-            "xnurbs_patch" => "Energy patch",
-            "surface_fillet" => "Fillet",
-            "freeform_blend" => "Blend",
-            "tube_offset" => "Tube offset",
-            "corner_blend" => "Corner blend",
-            "fill_surface" => "Energy patch",
-            _ => "Step",
-        }
-    }
 }
 
 /// A command with the value of a field changed, or added at the end. `value` is JSON.

@@ -284,7 +284,7 @@ impl StudioApp {
                                                             .sense(Sense::click()),
                                                         )
                                                         .on_hover_cursor(CursorIcon::PointingHand)
-                                                        .on_hover_text(format!("{} ({} bodies) — Click to switch", tab.title, tab.body_count));
+                                                        .on_hover_text(format!("{} ({} objects) — Click to switch", tab.title, tab.body_count));
                                                     if title_resp.clicked() && !tab.active {
                                                         switch_tab = Some(tab.id);
                                                     }

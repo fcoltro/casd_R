@@ -415,7 +415,7 @@ impl StudioApp {
                     action: "tool_fill",
                 },
                 PieItem {
-                    label: "Parent Body",
+                    label: "Parent Object",
                     kbd: "Ctrl+4",
                     action: "conv_body",
                 },
@@ -468,7 +468,7 @@ impl StudioApp {
                     action: "conv_edge",
                 },
                 PieItem {
-                    label: "Parent Body",
+                    label: "Parent Object",
                     kbd: "Ctrl+4",
                     action: "conv_body",
                 },
