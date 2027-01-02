@@ -63,7 +63,7 @@ impl StudioDoc {
                 (
                     NurbsCurve::circle(frame, r).map_err(failed)?,
                     true,
-                    format!("Circle R{r:.2}"),
+                    "Circle",
                 )
             }
             "rect" | "rectangle" => {
@@ -71,7 +71,7 @@ impl StudioDoc {
                 let h = size("h", 2.4);
                 let corner = json_f64(json, "corner", 0.0).clamp(0.0, 0.5 * w.min(h));
                 let c = NurbsCurve::rectangle(frame, w, h, corner).map_err(failed)?;
-                (c, true, format!("Rect {w:.1}×{h:.1}"))
+                (c, true, "Rectangle")
             }
             "polygon" => {
                 let sides = json_u64(json, "sides", 6).clamp(3, 64) as usize;
@@ -80,13 +80,13 @@ impl StudioDoc {
                     r /= (TAU / 2.0 / sides as f64).cos();
                 }
                 let c = NurbsCurve::polygon(frame, r, sides).map_err(failed)?;
-                (c, true, format!("Polygon, {sides} sides"))
+                (c, true, "Polygon")
             }
             "ellipse" => {
                 let r = size("r", 1.8);
                 let r2 = size("r2", 1.1);
                 let c = NurbsCurve::ellipse(frame, r, r2).map_err(failed)?;
-                (c, true, format!("Ellipse {:.1}×{:.1}", 2.0 * r, 2.0 * r2))
+                (c, true, "Ellipse")
             }
             "slot" => {
                 let len = size("len", 4.2);
@@ -94,7 +94,7 @@ impl StudioDoc {
                 (
                     NurbsCurve::rectangle(frame, len, w, 0.5 * w).map_err(failed)?,
                     true,
-                    format!("Slot {len:.1}×{w:.1}"),
+                    "Slot",
                 )
             }
             "line" | "polyline" if points.len() > 1 => {
@@ -104,11 +104,7 @@ impl StudioDoc {
                     points.push(points[0]);
                 }
                 let name = if points.len() > 2 { "Polyline" } else { "Line" };
-                (
-                    shape::through(&points, 1)?,
-                    closed,
-                    format!("{name} #{}", self.next_id),
-                )
+                (shape::through(&points, 1)?, closed, name)
             }
             "polyline" => return Err("A polyline needs at least two points".into()),
             "spline" if points.len() > 1 => {
@@ -121,7 +117,7 @@ impl StudioDoc {
                 } else {
                     shape::through(&points, 3)?
                 };
-                (curve, closed, format!("Spline #{}", self.next_id))
+                (curve, closed, "Spline")
             }
             "line" => {
                 let pts2 = json_vec2_array(json, "points");
@@ -139,13 +135,13 @@ impl StudioDoc {
                     )
                     .map_err(failed)?
                 };
-                (c, false, format!("Line #{}", self.next_id))
+                (c, false, "Line")
             }
             "arc" => {
                 let r = size("r", 2.0);
                 let deg = json_f64(json, "sweep_deg", 120.0).clamp(0.1, 359.9);
                 let c = NurbsCurve::arc(frame, r, 0.0, deg.to_radians()).map_err(failed)?;
-                (c, false, format!("Arc {deg:.0}°"))
+                (c, false, "Arc")
             }
             "helix" => {
                 let r = size("r", 1.2);
@@ -159,11 +155,7 @@ impl StudioDoc {
                     turns,
                     right_handed: !json_bool(json, "left", false),
                 };
-                (
-                    NurbsCurve::helix(spec).map_err(failed)?,
-                    false,
-                    format!("Helix {turns:.1}T"),
-                )
+                (NurbsCurve::helix(spec).map_err(failed)?, false, "Helix")
             }
             _ => {
                 let pts2 = json_vec2_array(json, "points");
@@ -178,19 +170,12 @@ impl StudioDoc {
                     let amp = json_f64(json, "amp", 0.9).clamp(0.0, 6.0);
                     shape::wave(frame, span, amp)?
                 };
-                (c, false, format!("Spline #{}", self.next_id))
+                (c, false, "Spline")
             }
         };
         self.push_undo();
-        let id = self.add_body(label.clone(), BodyKind::Curve3D { curve, closed });
-        Ok(format!(
-            "Created {label}{}",
-            if label.contains('#') {
-                String::new()
-            } else {
-                format!(" #{id}")
-            }
-        ))
+        let id = self.add_body(label, BodyKind::Curve3D { curve, closed });
+        Ok(format!("Created {label} #{id}"))
     }
 
     pub(crate) fn run_split_curve(&mut self, json: &str) -> Result<String, String> {
@@ -310,7 +295,7 @@ impl StudioDoc {
                 } else {
                     self.set_curve(i, a);
                     self.set_curve(j, b);
-                    let name = format!("Corner #{}", self.next_id);
+                    let name = "Corner";
                     self.add_body(
                         name,
                         BodyKind::Curve3D {
@@ -348,7 +333,7 @@ impl StudioDoc {
         let is_closed = (joined.evaluate(t0).point - joined.evaluate(t1).point).length() < tol;
         self.push_undo();
         let new_id = self.add_body(
-            format!("Joined Curve #{}", self.next_id),
+            "Joined Curve",
             BodyKind::Curve3D {
                 curve: joined,
                 closed: is_closed,
@@ -450,7 +435,7 @@ impl StudioDoc {
         let text = format!("between #{ia} and #{ib} ({level:?})");
         self.push_undo();
         let id = self.add_body(
-            format!("Bridge #{}", self.next_id),
+            "Bridge",
             BodyKind::Curve3D {
                 curve,
                 closed: false,

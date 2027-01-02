@@ -160,7 +160,7 @@ pub(crate) fn picked(doc: &StudioDoc, json: &str) -> Result<Vec<Picked>, String>
 }
 
 /// A face by its body and its place in that body.
-type FaceAt = (u64, usize);
+pub(crate) type FaceAt = (u64, usize);
 
 pub(crate) fn faces_of(picks: &[Picked]) -> Vec<(FaceAt, &TrimmedNurbsSurface)> {
     picks

@@ -211,7 +211,7 @@ impl SurfaceToolParams {
             CreateTool::CornerBlend => (
                 "corner_blend",
                 "Corner Blend",
-                "Click the fillets in order around the corner, then the same number of surfaces between them.",
+                "Click the three or more fillets that meet at the corner, in any order.",
                 "Close Corner",
                 vec![
                     Param::new("setback", "Setback", Key::D, Length, self.setback)
@@ -594,11 +594,15 @@ impl StudioApp {
             edges + curves >= 3
         } else if self.create_tool == Some(CreateTool::EnergyPatch) && surfaces == 0 {
             curves >= 3
+        } else if self.create_tool == Some(CreateTool::CornerBlend) {
+            surfaces >= 3
         } else {
             between.is_none() || self.params.surf.between.len() != 1
         };
         if blends && !enough && surfaces + curves == 1 {
             text += ", click the second side";
+        } else if self.create_tool == Some(CreateTool::CornerBlend) && surfaces == 1 {
+            text += ", click the next fillet";
         } else if surfaces + curves > 0
             && !enough
             && self.create_tool == Some(CreateTool::EnergyPatch)

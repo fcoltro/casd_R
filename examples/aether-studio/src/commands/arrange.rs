@@ -154,7 +154,7 @@ impl StudioDoc {
             cloned.id = new_id;
             cloned.locked = false;
             cloned.inside = None;
-            cloned.name = format!("{} Copy", cloned.name);
+            cloned.name = self.free_name(&format!("{} Copy", cloned.name));
             cloned.color = self.next_color();
             cloned.kind.translate(shift);
             cloned.cache = build_display_cache(&cloned.kind);
@@ -213,7 +213,7 @@ impl StudioDoc {
                 copy.id = self.alloc_id();
                 copy.locked = false;
                 copy.inside = None;
-                copy.name = format!("{} Mirror", copy.name);
+                copy.name = self.free_name(&format!("{} Mirror", copy.name));
                 copy.color = self.next_color();
                 copy.cache = build_display_cache(&copy.kind);
                 self.bodies.push(copy);

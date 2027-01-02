@@ -233,13 +233,26 @@ impl StudioDoc {
         PALETTE[(last as usize) % PALETTE.len()]
     }
 
-    pub(crate) fn add_body(&mut self, name: impl Into<String>, kind: BodyKind) -> u64 {
+    /// A name that no object has yet: this one, or else with a number after it.
+    pub(crate) fn free_name(&self, wanted: &str) -> String {
+        let taken = |name: &str| self.bodies.iter().any(|b| b.name == name);
+        if !taken(wanted) {
+            return wanted.to_owned();
+        }
+        (2..)
+            .map(|n| format!("{wanted} {n}"))
+            .find(|name| !taken(name))
+            .expect("there are more numbers than objects")
+    }
+
+    pub(crate) fn add_body(&mut self, name: impl AsRef<str>, kind: BodyKind) -> u64 {
+        let name = self.free_name(name.as_ref());
         let id = self.alloc_id();
         let color = self.next_color();
         let cache = build_display_cache(&kind);
         self.bodies.push(SceneBody {
             id,
-            name: name.into(),
+            name,
             visible: true,
             locked: false,
             group: None,

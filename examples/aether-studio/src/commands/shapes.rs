@@ -15,10 +15,7 @@ impl StudioDoc {
         let from = p - DVec3::new(0.5 * w, 0.5 * d, 0.0);
         let faces = box_faces(from, from + DVec3::new(w, d, h)).map_err(|e| e.to_string())?;
         self.push_undo();
-        let id = self.add_body(
-            format!("Box #{}", self.next_id),
-            BodyKind::Surfaces { faces },
-        );
+        let id = self.add_body("Box", BodyKind::Surfaces { faces });
         Ok(format!("Created Box #{id} ({w:.1}×{d:.1}×{h:.1})"))
     }
 
@@ -28,10 +25,7 @@ impl StudioDoc {
             .map_err(|e| e.to_string())?;
         let faces = extrude_faces(&circle, DVec3::Z * h, true).map_err(|e| e.to_string())?;
         self.push_undo();
-        let id = self.add_body(
-            format!("Cylinder #{}", self.next_id),
-            BodyKind::Surfaces { faces },
-        );
+        let id = self.add_body("Cylinder", BodyKind::Surfaces { faces });
         Ok(format!("Created Cylinder #{id} (R={r:.2}, H={h:.2})"))
     }
 
@@ -40,10 +34,7 @@ impl StudioDoc {
         let sphere = NurbsSurface::sphere(Axis3::world(json_position(json, r)), r)
             .map_err(|e| e.to_string())?;
         self.push_undo();
-        let id = self.add_body(
-            format!("Sphere #{}", self.next_id),
-            BodyKind::surface(sphere),
-        );
+        let id = self.add_body("Sphere", BodyKind::surface(sphere));
         Ok(format!("Created Sphere #{id} (R={r:.2})"))
     }
 }

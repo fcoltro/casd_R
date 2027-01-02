@@ -468,7 +468,19 @@ mod tests {
             }
             doc.execute_command(r#"{"op":"undo"}"#).unwrap();
         }
-        assert!(command(&mut doc, "corner_blend", &fillets, "").is_err());
+        // The fillets alone will do as well, in any order.
+        for order in [[0, 1, 2], [2, 0, 1], [1, 0, 2]] {
+            let ids = order.map(|k| fillets[k]);
+            let msg = command(&mut doc, "corner_blend", &ids, r#","continuity":"G1""#).unwrap();
+            assert!(!msg.contains("WARNING"), "{msg}");
+            let corner = last(&doc);
+            for id in &fillets {
+                assert!(graded(&doc, &[*id, corner], Continuity::G1)[0].1);
+            }
+            doc.execute_command(r#"{"op":"undo"}"#).unwrap();
+        }
+        assert!(command(&mut doc, "corner_blend", &fillets[..2], "").is_err());
+        assert!(command(&mut doc, "corner_blend", &walls, "").is_err());
     }
 
     /// Four walls of a box without floor and lid.

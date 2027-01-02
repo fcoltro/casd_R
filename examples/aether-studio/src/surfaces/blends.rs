@@ -6,7 +6,9 @@ use kernel_fillet::{
     FreeformBlendOptions, SizeLaw, SurfaceFilletOptions, corner_blend, freeform_blend,
     surface_fillet, tubular_offset,
 };
-use kernel_geom::{EdgeSide, ParametricCurve, TrimmedNurbsSurface};
+use kernel_geom::{
+    EdgeSide, NurbsSurface, ParametricCurve, ParametricSurface, TrimmedNurbsSurface,
+};
 use kernel_math::DVec3;
 use kernel_variational::FillBoundary;
 
@@ -14,7 +16,7 @@ use crate::document::json::{json_bool, json_f64, json_str, json_u64_array, json_
 use crate::document::state::StudioDoc;
 use crate::objects::kind::BodyKind;
 use crate::surfaces::edges::{
-    Picked, edge_gap, edge_point, edges, faces_of, parse_edge, replace_faces, trim_to_rails,
+    FaceAt, Picked, edge_gap, edge_point, edges, faces_of, parse_edge, replace_faces, trim_to_rails,
 };
 use crate::surfaces::energy::{EdgePick, any_boundary_at};
 use crate::surfaces::tools::{parse_continuity, positive, verdict};
@@ -311,21 +313,113 @@ pub(crate) fn run_tube_offset(
     ))
 }
 
+/// Fillets in their order around a corner, and the surface after each of them.
+type Corner<'a> = (Vec<(FaceAt, &'a TrimmedNurbsSurface)>, Vec<NurbsSurface>);
+
+/// Of these faces the fillets that go around one corner, in their order, and the surface between
+/// each of them and the next, wherever in the document it is. `None` if they do not.
+fn around_corner<'a>(
+    doc: &StudioDoc,
+    faces: &[(FaceAt, &'a TrimmedNurbsSurface)],
+) -> Option<Corner<'a>> {
+    let all: Vec<(FaceAt, TrimmedNurbsSurface)> = (doc.bodies.iter())
+        .filter(|b| b.visible)
+        .flat_map(|b| {
+            let faces = b.kind.faces().into_iter().enumerate();
+            faces.map(|(k, f)| ((b.id, k), f)).collect::<Vec<_>>()
+        })
+        .collect();
+    // The surface that runs on smoothly from a long side of a fillet.
+    let beside = |(at, f): &(FaceAt, &TrimmedNurbsSurface), side: EdgeSide| -> Option<usize> {
+        let size = f.surface.bounding_box().diagonal_len();
+        let (p, normals): (Vec<DVec3>, Vec<Option<DVec3>>) = [0.3, 0.5, 0.7]
+            .map(|t| {
+                let p = edge_point(&f.surface, side, t);
+                let (u, v, ..) = f.surface.closest_point(p);
+                (p, f.surface.evaluate(u, v).normal())
+            })
+            .into_iter()
+            .unzip();
+        let fits = |g: &TrimmedNurbsSurface| {
+            let b = g.surface.bounding_box();
+            let near = 1e-3 * size;
+            let out = (b.min() - p[1]).max(p[1] - b.max());
+            out.x.max(out.y).max(out.z) < near
+                && p.iter().zip(&normals).all(|(p, n)| {
+                    let (u, v, _, d) = g.surface.closest_point(*p);
+                    let other = g.surface.evaluate(u, v).normal();
+                    d < near && (n.zip(other)).is_some_and(|(n, m)| n.dot(m).abs() > 1.0 - 1e-3)
+                })
+        };
+        all.iter().position(|(other, g)| other != at && fits(g))
+    };
+    let fillets: Vec<(usize, [usize; 2])> = (faces.iter().enumerate())
+        .filter_map(|(k, f)| {
+            let sides = [beside(f, EdgeSide::U0)?, beside(f, EdgeSide::U1)?];
+            (sides[0] != sides[1]).then_some((k, sides))
+        })
+        .collect();
+    let (first, rest) = fillets.split_first()?;
+    let (mut left, mut order, mut between) = (rest.to_vec(), vec![first.0], vec![first.1[1]]);
+    while !left.is_empty() {
+        let now = *between.last()?;
+        let (k, sides) = left.remove(left.iter().position(|f| f.1.contains(&now))?);
+        order.push(k);
+        between.push(if sides[0] == now { sides[1] } else { sides[0] });
+    }
+    let goes_around = order.len() >= 3 && between.last() == Some(&first.1[0]);
+    goes_around.then(|| {
+        let surfaces = between.iter().map(|k| all[*k].1.surface.clone());
+        (
+            order.iter().map(|k| faces[*k]).collect(),
+            surfaces.collect(),
+        )
+    })
+}
+
+/// The fillets in the order in which they were picked, with the surfaces after them.
+fn as_picked<'a>(faces: &[(FaceAt, &'a TrimmedNurbsSurface)]) -> Result<Corner<'a>, String> {
+    let n = faces.len() / 2;
+    if n < 3 || faces.len() != 2 * n {
+        return Err(if faces.len() < 3 {
+            "Click the three or more fillets that meet at the corner".into()
+        } else {
+            "These fillets do not go around one corner. Each has to run into the same surface as \
+             the next"
+                .into()
+        });
+    }
+    let (fillets, between) = faces.split_at(n);
+    // Between fillets `i` and `i + 1` lies the surface that both touch. That is looked up half-way
+    // along the fillets, as at the corner they also end on a surface they do not touch.
+    let touch = |i: usize, f: &TrimmedNurbsSurface| -> f64 {
+        let fillet = &fillets[i].1.surface;
+        [EdgeSide::U0, EdgeSide::U1]
+            .into_iter()
+            .map(|e| f.surface.closest_point(edge_point(fillet, e, 0.5)).3)
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut free: Vec<usize> = (0..n).collect();
+    let mut ordered = Vec::with_capacity(n);
+    for i in 0..n {
+        let cost = |k: usize| touch(i, between[k].1) + touch((i + 1) % n, between[k].1);
+        let best = (0..free.len()).min_by(|&x, &y| cost(free[x]).total_cmp(&cost(free[y])));
+        ordered.push(between[free.remove(best.unwrap_or(0))].1.surface.clone());
+    }
+    Ok((fillets.to_vec(), ordered))
+}
+
 pub(crate) fn run_corner_blend(
     doc: &mut StudioDoc,
     picks: &[Picked],
     json: &str,
 ) -> Result<String, String> {
     let faces = faces_of(picks);
-    let n = faces.len() / 2;
-    if n < 3 || faces.len() != 2 * n {
-        return Err(format!(
-            "Select the fillets in order around the corner, then as many surfaces between them \
-             (3 + 3 for a box corner; {} selected)",
-            faces.len()
-        ));
-    }
-    let (fillets, between) = faces.split_at(n);
+    let (fillets, ordered) = match around_corner(doc, &faces) {
+        Some(found) => found,
+        None => as_picked(&faces)?,
+    };
+    let n = fillets.len();
     let setback = json_f64(json, "setback", 0.0).max(0.0);
     // The corner is where the ends of all fillets are closest together.
     let ends: Vec<[[DVec3; 3]; 2]> = fillets
@@ -349,22 +443,6 @@ pub(crate) fn run_corner_blend(
         usize::from(reach(1) < reach(0))
     };
     let at: Vec<usize> = (0..n).map(end_of).collect();
-    // Between fillets `i` and `i + 1` lies the surface that both touch. That is looked up half-way
-    // along the fillets, as at the corner they also end on a surface they do not touch.
-    let touch = |i: usize, f: &TrimmedNurbsSurface| -> f64 {
-        let fillet = &fillets[i].1.surface;
-        [EdgeSide::U0, EdgeSide::U1]
-            .into_iter()
-            .map(|e| f.surface.closest_point(edge_point(fillet, e, 0.5)).3)
-            .fold(f64::INFINITY, f64::min)
-    };
-    let mut free: Vec<usize> = (0..n).collect();
-    let mut ordered = Vec::with_capacity(n);
-    for i in 0..n {
-        let cost = |k: usize| touch(i, between[k].1) + touch((i + 1) % n, between[k].1);
-        let best = (0..free.len()).min_by(|&x, &y| cost(free[x]).total_cmp(&cost(free[y])));
-        ordered.push(between[free.remove(best.unwrap_or(0))].1.surface.clone());
-    }
     let specs: Vec<CornerFillet> = fillets
         .iter()
         .zip(&at)

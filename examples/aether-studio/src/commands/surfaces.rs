@@ -188,10 +188,7 @@ impl StudioDoc {
         };
         let faces = from_curves::loft(&curves, wishes).map_err(|e| format!("No loft: {e}"))?;
         self.push_undo();
-        let id = self.add_body(
-            format!("Loft #{}", self.next_id),
-            BodyKind::Surfaces { faces },
-        );
+        let id = self.add_body("Loft", BodyKind::Surfaces { faces });
         Ok(format!(
             "Created Loft #{id} through {} curves",
             curves.len()
@@ -238,10 +235,7 @@ impl StudioDoc {
             String::new()
         };
         self.push_undo();
-        let id = self.add_body(
-            format!("Sweep #{}", self.next_id),
-            BodyKind::Surfaces { faces },
-        );
+        let id = self.add_body("Sweep", BodyKind::Surfaces { faces });
         Ok(format!("Created Sweep #{id}{note}"))
     }
 
@@ -257,10 +251,7 @@ impl StudioDoc {
         let size = net.surface.bounding_box().diagonal_len();
         let coarse = net.max_deviation > 1e-4 * size;
         self.push_undo();
-        let id = self.add_body(
-            format!("Network #{}", self.next_id),
-            BodyKind::surface(net.surface),
-        );
+        let id = self.add_body("Network", BodyKind::surface(net.surface));
         Ok(format!(
             "Created Network #{id} through {} × {} curves · off by at most {:.5}{}",
             net.counts.0,
@@ -294,7 +285,7 @@ impl StudioDoc {
         if json_bool(json, "energy", false) {
             let (kind, converged) = energy::inside_of(&curves, 0.0, 0.0, None)?;
             self.push_undo();
-            let id = self.add_body(format!("Patch #{}", self.next_id), kind);
+            let id = self.add_body("Patch", kind);
             return Ok(format!(
                 "Created four-sided Patch #{id} of least bending{}",
                 verdict(converged)
@@ -304,10 +295,7 @@ impl StudioDoc {
         let surface =
             coons_patch(a, b, c, d, 1e-6 * size).map_err(|e| format!("Patch failed: {e}"))?;
         self.push_undo();
-        let id = self.add_body(
-            format!("Patch #{}", self.next_id),
-            BodyKind::surface(surface),
-        );
+        let id = self.add_body("Patch", BodyKind::surface(surface));
         Ok(format!("Created four-sided Patch #{id}"))
     }
 }

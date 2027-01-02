@@ -30,7 +30,17 @@ pub(crate) fn with_names(message: &str, docs: &[&StudioDoc]) -> String {
         let id = number.parse::<u64>().ok();
         let name = id.and_then(|id| docs.iter().find_map(|d| Some(&d.body(id)?.name)));
         match name {
-            // "Box #4" is its name already.
+            // "Sweep “Sweep 2”" says it twice.
+            Some(name)
+                if name
+                    .trim_end_matches(|c: char| c.is_ascii_digit())
+                    .strip_suffix(' ')
+                    .is_some_and(|base| !base.is_empty() && out.trim_end().ends_with(base)) =>
+            {
+                let number = name.rsplit(' ').next().unwrap_or_default();
+                out += number;
+            }
+            // "Box #4" is its name already, in older files.
             Some(name) if name.contains('#') && out.ends_with(name.split('#').next().unwrap()) => {
                 out += &format!("#{number}");
             }
@@ -217,7 +227,10 @@ mod tests {
         app.exec_cmd(r#"{"op":"preset","preset":"empty"}"#, false);
         app.exec_cmd(r#"{"op":"create_box","w":1,"h":1,"d":1}"#, false);
         let id = app.doc.bodies[0].id;
-        assert!(app.toast.contains(&format!("Box #{id} (")), "{}", app.toast);
+        assert!(app.toast.starts_with("Created Box ("), "{}", app.toast);
+        app.exec_cmd(r#"{"op":"create_box","w":1,"h":1,"d":1}"#, false);
+        assert!(app.toast.starts_with("Created Box 2 ("), "{}", app.toast);
+        assert_eq!(app.doc.bodies[1].name, "Box 2");
         app.exec_cmd(
             &format!(r#"{{"op":"rename","id":{id},"name":"Roof"}}"#),
             false,

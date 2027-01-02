@@ -312,7 +312,7 @@ mod tests {
         );
         let color = doc.bodies[1].color;
         let message = doc.remove_node(first, &fx).unwrap();
-        assert!(message.contains(&format!("#{a}")), "{message}");
+        assert!(message.contains("“Box”") && doc.body(a).is_none(), "{message}");
         assert_eq!(doc.bodies.len(), 1);
         assert_eq!(min_x(&doc, b), 14.0);
         assert_eq!(doc.bodies[0].color, color);
