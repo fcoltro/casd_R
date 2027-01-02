@@ -43,6 +43,31 @@ fn segments_cross(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
     side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0
 }
 
+/// Turns the axes of the loop plane so that the sides run along them as much as they can. Each row
+/// of control points then serves a side over its whole length.
+fn along_the_sides(loop_points: &[DVec3], ex: DVec3, ey: DVec3) -> (DVec3, DVec3) {
+    let n = loop_points.len();
+    let steps: Vec<DVec2> = (0..n)
+        .map(|k| loop_points[(k + 1) % n] - loop_points[k])
+        .map(|d| DVec2::new(d.dot(ex), d.dot(ey)))
+        .collect();
+    let turned = |degrees: u32| f64::from(degrees).to_radians().sin_cos();
+    let astray = |degrees: u32| -> f64 {
+        let (s, c) = turned(degrees);
+        (steps.iter())
+            .map(|d| (d.x * c + d.y * s).abs() + (d.y * c - d.x * s).abs())
+            .sum()
+    };
+    let best = (1..90).fold((0, astray(0)), |best, k| {
+        let a = astray(k);
+        if a < best.1 { (k, a) } else { best }
+    });
+    // A round loop has no direction of its own.
+    let degrees = if best.1 < 0.95 * astray(0) { best.0 } else { 0 };
+    let (s, c) = turned(degrees);
+    (ex * c + ey * s, ey * c - ex * s)
+}
+
 fn is_simple_loop(pts: &[DVec2]) -> bool {
     let n = pts.len();
     for i in 0..n {
@@ -144,6 +169,7 @@ impl Boundary {
             normal,
         );
         let ey = normal.cross(ex);
+        let (ex, ey) = along_the_sides(&pts, ex, ey);
         let flat: Vec<DVec2> = pts
             .iter()
             .map(|&p| DVec2::new((p - origin).dot(ex), (p - origin).dot(ey)))

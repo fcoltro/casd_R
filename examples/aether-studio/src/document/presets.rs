@@ -46,7 +46,7 @@ impl StudioDoc {
                 self.last_message =
                     "Loaded Class-A G3 Fender Pair (switch to Zebra shader!)".into();
             }
-            "mouse" => {}
+            "mouse" | "fender" => {}
             "surface_tools" => {
                 for (name, kind) in crate::surfaces::tools::sample_scene() {
                     self.add_body(name, kind);
@@ -117,11 +117,15 @@ impl StudioDoc {
         self.features.clear();
         self.rollback_limit = None;
         self.next_param_feat_id = 1;
-        if preset == "mouse" {
-            self.make_mouse()?;
+        if let Some((make, what)) = match preset {
+            "mouse" => Some((Self::make_mouse as fn(&mut Self) -> _, "mouse")),
+            "fender" => Some((Self::make_fender as fn(&mut Self) -> _, "car fender")),
+            _ => None,
+        } {
+            let made: Result<(), String> = make(self);
+            made?;
             self.last_message =
-                "Loaded a computer mouse. Double-click a step to change it, the rest follows"
-                    .into();
+                format!("Loaded a {what}. Double-click a step to change it, the rest follows");
         }
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(self.last_message.clone())

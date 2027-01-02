@@ -181,6 +181,7 @@ impl StudioApp {
             "class_a" => "Class-A G3 Fender",
             "surface_tools" => "Surface Tools",
             "mouse" => "Computer Mouse",
+            "fender" => "Car Fender",
             "empty" => "Untitled Part",
             _ => "Starter Scene",
         }

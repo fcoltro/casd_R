@@ -10,6 +10,7 @@ use kernel_math::{DVec2, DVec3};
 
 mod cutting;
 mod energy;
+mod fender;
 mod joining;
 mod making;
 mod mouse;

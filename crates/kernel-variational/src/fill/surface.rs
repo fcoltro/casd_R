@@ -49,7 +49,10 @@ pub struct FillOptions {
     pub max_refinements: usize,
     pub tol_position: f64,
     pub tol_angle_deg: f64,
+    /// As a share of the strongest bending of the surfaces around the loop, or of a ball
+    /// about as large as the loop where that bends more.
     pub tol_curvature: f64,
+    /// As a share of the same over the size of the loop.
     pub tol_curvature_rate: f64,
     /// Membrane weight. `0` gives the smoothest fill, larger values pull it taut.
     pub tension: f64,
@@ -70,12 +73,12 @@ impl Default for FillOptions {
             degree: 4,
             domain: FillDomain::Auto,
             initial_spans: 4,
-            max_spans: 20,
-            max_refinements: 6,
+            max_spans: 32,
+            max_refinements: 9,
             tol_position: 1e-4,
             tol_angle_deg: 0.05,
             tol_curvature: 1e-2,
-            tol_curvature_rate: 5e-2,
+            tol_curvature_rate: 0.15,
             tension: 0.0,
             bubble: 0.0,
             guide_points: Vec::new(),
@@ -431,7 +434,8 @@ pub fn fill_surface(sides: &[FillSide], options: &FillOptions) -> Result<FillRes
         options.max_refinements
     };
     let mut previous: Option<NurbsSurface> = None;
-    let mut best: Option<FillResult> = None;
+    // The best so far with its largest error: a finer grid is not always better.
+    let mut best: Option<(FillResult, f64)> = None;
     let mut level = 0;
     loop {
         level += 1;
@@ -453,11 +457,11 @@ pub fn fill_surface(sides: &[FillSide], options: &FillOptions) -> Result<FillRes
         }
         let surface = match (
             solve_level(&b, &grid, options, &stations, &trim),
-            best.take(),
+            best.as_ref(),
         ) {
             (Ok(s), _) => s,
             // A finer grid can be too much for sides that contradict each other.
-            (Err(FillError::SolverFailed(_)), Some(found)) => return Ok(found),
+            (Err(FillError::SolverFailed(_)), Some(found)) => return Ok(found.0.clone()),
             (Err(e), _) => return Err(e),
         };
         let (reports, marks) = certify(&b, &surface, &grid, options);
@@ -482,10 +486,19 @@ pub fn fill_surface(sides: &[FillSide], options: &FillOptions) -> Result<FillRes
             max_corner_mismatch_deg: corner_mismatch,
             boundary: b.clone(),
         };
-        if converged || level > refinements || !refine(&mut grid, &marks, options.max_spans) {
+        let error =
+            (marks.iter().map(|m| m.score)).fold(guide_gap / options.tol_position, f64::max);
+        if converged {
             return Ok(found);
         }
-        best = Some(found);
+        if best.as_ref().is_none_or(|b| error < b.1) {
+            best = Some((found, error));
+        }
+        if level > refinements || !refine(&mut grid, &marks, options.max_spans) {
+            return best
+                .map(|b| b.0)
+                .ok_or(FillError::SolverFailed("no grid worked"));
+        }
         previous = Some(surface);
     }
 }

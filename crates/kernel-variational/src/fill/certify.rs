@@ -1,7 +1,7 @@
 //! Measuring the result at its sides, and where the grid has to be finer.
 
 use kernel_class_a::{Continuity, SurfaceSeamReport, measure_boundary_mismatch};
-use kernel_geom::{NurbsSurface, ParametricSurface};
+use kernel_geom::{NurbsSurface, ParametricSurface, principal_curvatures};
 use kernel_math::{DVec2, find_knot_span};
 
 use crate::fill::boundary::Boundary;
@@ -21,7 +21,7 @@ pub struct FillSideReport {
 pub(super) struct Indicator {
     uv: DVec2,
     dir: DVec2,
-    score: f64,
+    pub(super) score: f64,
 }
 
 pub(super) fn certify(
@@ -33,6 +33,15 @@ pub(super) fn certify(
     let mut reports = Vec::new();
     let mut marks = Vec::new();
     let samples = (6 * grid.nu().max(grid.nv()) + 1).max(65);
+    // Errors in the bending count against how strongly the surfaces around the loop bend, or a
+    // ball about as large as the loop, so that the size of the model and its unit make no difference.
+    let bend = (0..b.sides.len())
+        .flat_map(|i| (0..=32).map(move |k| b.sample(i, f64::from(k) / 32.0)))
+        .filter_map(|e| principal_curvatures(&e.target?.0))
+        .fold(2.5, |most: f64, (x, y)| x.abs().max(y.abs()).max(most))
+        / b.scale;
+    let tol_curvature = options.tol_curvature * bend;
+    let tol_rate = options.tol_curvature_rate * bend / b.scale;
     for (i, side) in b.sides.iter().enumerate() {
         let mut r = SurfaceSeamReport::empty(samples);
         let level = side.spec.continuity;
@@ -55,10 +64,10 @@ pub(super) fn certify(
                     score = score.max(m.normal_angle_deg / options.tol_angle_deg);
                 }
                 if level >= Continuity::G2 {
-                    score = score.max(m.normal_curvature / options.tol_curvature);
+                    score = score.max(m.normal_curvature / tol_curvature);
                 }
                 if level >= Continuity::G3 {
-                    score = score.max(m.curvature_rate / options.tol_curvature_rate);
+                    score = score.max(m.curvature_rate / tol_rate);
                 }
             }
             marks.push(Indicator {
@@ -69,9 +78,8 @@ pub(super) fn certify(
         }
         let ok = r.max_position_gap <= options.tol_position
             && (level < Continuity::G1 || r.max_normal_angle_deg <= options.tol_angle_deg)
-            && (level < Continuity::G2 || r.max_normal_curvature_diff <= options.tol_curvature)
-            && (level < Continuity::G3
-                || r.max_cross_curvature_rate_diff <= options.tol_curvature_rate);
+            && (level < Continuity::G2 || r.max_normal_curvature_diff <= tol_curvature)
+            && (level < Continuity::G3 || r.max_cross_curvature_rate_diff <= tol_rate);
         reports.push(FillSideReport {
             requested: level,
             seam: r,
@@ -84,6 +92,8 @@ pub(super) fn certify(
 /// Dörfler marking: bisects the fewest spans per direction that carry most of the error.
 pub(super) fn refine(grid: &mut Grid, marks: &[Indicator], max_spans: usize) -> bool {
     const THETA: f64 = 0.8;
+    /// What a single place can count: on a coarse grid the patch can fold over at a few.
+    const MOST: f64 = 30.0;
     let p = grid.deg;
     let mut changed = false;
     for axis in 0..2 {
@@ -97,7 +107,7 @@ pub(super) fn refine(grid: &mut Grid, marks: &[Indicator], max_spans: usize) -> 
         for m in marks.iter().filter(|m| m.score > 0.5) {
             let span = find_knot_span(n, p, m.uv[axis], knots);
             // Error along an edge is resolved mainly by knots crossing that edge.
-            eta[span] += m.score.min(1e3).powi(2) * (0.05 + m.dir[axis].powi(2));
+            eta[span] += m.score.min(MOST).powi(2) * (0.05 + m.dir[axis].powi(2));
         }
         let total: f64 = eta.iter().sum();
         let mut order: Vec<usize> = (p..n).filter(|&s| eta[s] > 0.0).collect();
@@ -115,6 +125,24 @@ pub(super) fn refine(grid: &mut Grid, marks: &[Indicator], max_spans: usize) -> 
         changed |= !mids.is_empty();
         knots.extend(mids);
         knots.sort_by(f64::total_cmp);
+        // No span is much longer than the one next to it.
+        while knots.len() - 2 * p - 1 < max_spans {
+            let spans: Vec<(f64, f64)> = (knots[p..knots.len() - p].windows(2))
+                .map(|w| (w[0], w[1]))
+                .collect();
+            let length = |k: usize| spans[k].1 - spans[k].0;
+            let uneven = |k: &usize| {
+                let shortest = (k.saturating_sub(1)..=(k + 1).min(spans.len() - 1))
+                    .map(length)
+                    .fold(f64::INFINITY, f64::min);
+                length(*k) > 2.5 * shortest
+            };
+            let Some(k) = (0..spans.len()).find(uneven) else {
+                break;
+            };
+            knots.push(0.5 * (spans[k].0 + spans[k].1));
+            knots.sort_by(f64::total_cmp);
+        }
     }
     changed
 }

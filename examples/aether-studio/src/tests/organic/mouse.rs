@@ -3,7 +3,7 @@
 use super::*;
 use crate::document::features::FeatureRecipe;
 
-fn named(doc: &StudioDoc, name: &str) -> u64 {
+pub(super) fn named(doc: &StudioDoc, name: &str) -> u64 {
     let b = doc.bodies.iter().find(|b| b.name == name);
     b.unwrap_or_else(|| panic!("no {name}")).id
 }

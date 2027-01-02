@@ -13,11 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kernel_math::DVec3;
 
-use crate::document::features::{FeatureRecipe, FeatureStatus, ParametricFeature};
+use crate::document::features::{FeatureRecipe, FeatureStatus, ParametricFeature, with_field};
 use crate::document::inside::bodies_in;
 use crate::document::json::{
-    json_bool, json_f64, json_find_val, json_str, json_u64, json_u64_array, json_usize_array,
-    target_ids_from_json,
+    json_bool, json_f64, json_fields, json_find_val, json_str, json_u64, json_u64_array,
+    json_usize_array, target_ids_from_json,
 };
 use crate::document::nodes::is_fixed_shape;
 use crate::document::state::{SceneBody, StudioDoc};
@@ -69,10 +69,20 @@ const FROM_CURVES: [&str; 5] = [
     "flat_surface",
 ];
 
+/// Steps that follow by themselves when one of their curves is an edge of a surface.
+const FROM_EDGES: [&str; 5] = [
+    "extrude_curve",
+    "revolve_curve",
+    "pipe",
+    "offset_curve",
+    "bridge_curves",
+];
+
 /// Whether steps of this kind can follow other objects.
 fn can_follow(op: &str) -> bool {
     matches!(op, "trim_surface" | "surface_curves" | "extract_edge_curve")
         || FROM_CURVES.contains(&op)
+        || FROM_EDGES.contains(&op)
         || OPS.contains(&op)
 }
 
@@ -238,17 +248,36 @@ impl StudioDoc {
         })
     }
 
-    /// The surfaces that these curves are the edges of, as far as the curves follow them.
+    /// The surfaces that these curves are the edges of, or are made from the edges of, as far as
+    /// the curves follow them.
     pub(crate) fn edges_of(&self, curves: &[u64]) -> Vec<u64> {
         let mut of: Vec<u64> = (0..self.steps_in_use())
-            .filter(|i| self.features[*i].op == "extract_edge_curve")
+            .filter(|i| {
+                let op = self.features[*i].op.as_str();
+                matches!(op, "extract_edge_curve" | "offset_curve" | "bridge_curves")
+            })
             .filter_map(|i| self.link(i))
             .filter(|l| l.made.iter().any(|id| curves.contains(id)))
             .flat_map(|l| l.sources)
+            .filter(|id| self.face_count(*id) > 0)
             .collect();
         of.sort_unstable();
         of.dedup();
         of
+    }
+
+    /// A command that makes something from edges of surfaces, as one that follows them.
+    fn with_edges(&self, json: &str) -> String {
+        if !FROM_EDGES.contains(&json_str(json, "op", "").as_str())
+            || json_find_val(json, "live").is_some()
+        {
+            return json.to_owned();
+        }
+        let on = self.edges_of(&named_in(json));
+        if on.is_empty() {
+            return json.to_owned();
+        }
+        with_field(&with_field(json, "live", "true"), "on", &format!("{on:?}"))
     }
 
     /// The links that hold at the step `at`, with the places of their steps.
@@ -310,7 +339,7 @@ impl StudioDoc {
         json: &str,
         formulas: &FormulaSheetState,
     ) -> Result<String, String> {
-        let json = &self.with_sides(json);
+        let json = &self.with_edges(&self.with_sides(json));
         let ids = reshaped(json);
         let held = if ids.is_empty() {
             Vec::new()
@@ -675,6 +704,17 @@ fn command_of(f: &ParametricFeature, formulas: &FormulaSheetState) -> Option<Str
 /// A link that is switched off: `new` is the changed command of the step `old`. What followed
 /// until now stays where it is, so the command remembers the last step it has followed.
 pub(crate) fn keep_what_followed(new: &mut String, old: &ParametricFeature, last: u64) {
+    // These follow by themselves, so their dialogs know nothing of it.
+    if FROM_EDGES.contains(&old.op.as_str())
+        && json_find_val(new, "live").is_none()
+        && let Some(json) = old.recipe.command()
+    {
+        for name in ["live", "on"] {
+            if let Some((_, value)) = json_fields(json).into_iter().find(|f| f.0 == name) {
+                *new = with_field(new, name, value);
+            }
+        }
+    }
     if !can_follow(&old.op)
         || json_bool(new, "live", false)
         || json_find_val(new, "until").is_some()

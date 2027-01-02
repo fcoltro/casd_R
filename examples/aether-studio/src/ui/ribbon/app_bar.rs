@@ -97,6 +97,7 @@ impl StudioApp {
                                         ("class_a", "Class-A G3 Fender"),
                                         ("surface_tools", "Surface Tools: Blend & Fill"),
                                         ("mouse", "Computer Mouse, Step by Step"),
+("fender", "Car Fender, Step by Step"),
                                         ("empty", "Empty Canvas"),
                                     ] {
                                         let mark = if self.preset_name == key { "✓" } else { "" };
