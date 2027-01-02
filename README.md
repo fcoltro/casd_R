@@ -36,6 +36,7 @@ Each curve is an object of its own, drawn straight into the view. There is no sk
 - A **curve that makes a surface goes into it**. It leaves the scene and moves with the surface.
 - **Double-click an object to edit it on its own.** All else fades, its curves appear with their points, and the object follows while you drag them. `Esc` goes back.
 - **Live blends** follow their surfaces when these are moved or reshaped. *Apply* ends that.
+- **Live trims** follow what cuts them: move or reshape the curve or surface, and the edge goes with it. The trimmed surface can still be moved and takes its edge along. Switch *Live* off in the step to keep it as it is.
 - Each object has its **own history**. Every step can be opened again with its values, taken out, or applied. Numbers can follow formulas, and a design can have variants in a table.
 
 ### Commands

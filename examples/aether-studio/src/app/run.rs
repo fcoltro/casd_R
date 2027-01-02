@@ -137,6 +137,7 @@ impl StudioApp {
         self.tool_feature = None;
         // New ones are linked, whatever the step has that was open before.
         self.params.surf.live = true;
+        self.params.trim_live = true;
         self.start_placing(tool);
         self.insp_collapsed = false;
         self.params.surf.between = if tool == CreateTool::SurfaceFillet {

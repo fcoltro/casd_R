@@ -3,14 +3,14 @@
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use eframe::egui::{self, CursorIcon, Pos2, Rect};
-use kernel_geom::{DividedFace, ParametricSurface, nearest_on_surface};
+use kernel_geom::{ParametricSurface, nearest_on_surface};
 use kernel_math::DVec3;
 
 use crate::app::options::CreateTool;
 use crate::app::state::StudioApp;
 use crate::objects::kind::BodyKind;
 use crate::selection::pick::pick_face_hit;
-use crate::surfaces::trimming::{divide, lies_on};
+use crate::surfaces::trimming::{Cut, divide, lies_on};
 
 /// A piece of a surface, and what cuts it.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,8 +18,10 @@ pub struct TrimPiece {
     pub id: u64,
     /// Counted from 1.
     pub face: usize,
-    /// A point in the middle of the piece.
-    pub at: DVec3,
+    /// A point in the middle of the piece, as shares of the parameters.
+    pub at: [f64; 2],
+    /// On which sides of what cuts it lies.
+    pub sides: Vec<u64>,
     pub by: Vec<u64>,
     number: usize,
 }
@@ -38,10 +40,9 @@ struct Job {
 
 #[derive(Debug)]
 struct Pieces {
-    divided: DividedFace,
+    cut: Cut,
     /// The lines around each piece.
     rims: Vec<Vec<[DVec3; 2]>>,
-    by: Vec<u64>,
 }
 
 type Outcome = Result<Pieces, String>;
@@ -127,9 +128,9 @@ impl StudioApp {
                 let by: Vec<_> = (by.into_iter())
                     .filter(|(_, kind)| !touching || counts(kind))
                     .collect();
-                let found = divide(&surface, &by, &along).map(|(divided, by)| {
+                let found = divide(&surface, &by, &along).map(|cut| {
                     let rim = |k: usize| {
-                        let faces = divided.faces(|j| j == k).unwrap_or_default();
+                        let faces = cut.pieces.faces(|j| j == k).unwrap_or_default();
                         (faces.iter().flat_map(|f| f.loops()))
                             .flat_map(|l| {
                                 let p = &l.points_uv;
@@ -141,8 +142,8 @@ impl StudioApp {
                             })
                             .collect()
                     };
-                    let rims = (0..divided.len()).map(rim).collect();
-                    Pieces { divided, rims, by }
+                    let rims = (0..cut.pieces.len()).map(rim).collect();
+                    Pieces { cut, rims }
                 });
                 // Nobody listens any more if the window has closed.
                 let _ = send.send(found);
@@ -176,19 +177,23 @@ impl StudioApp {
             Some(Err(why)) => return Err(why.clone()),
             Some(Ok(found)) => found,
         };
-        if found.divided.len() < 2 {
+        if found.cut.pieces.len() < 2 {
             return Err(
                 "Nothing cuts this surface. A cut has to go all the way across, or close".into(),
             );
         }
         let uv = nearest_on_surface(&surface.surface, p).0;
-        let piece = (found.divided.piece_at(uv))
-            .and_then(|k| Some((k, found.divided.point_in(k)?)))
+        let (u, v) = (surface.surface.domain_u(), surface.surface.domain_v());
+        let share = |x: f64, d: (f64, f64)| (x - d.0) / (d.1 - d.0);
+        let pieces = &found.cut.pieces;
+        let piece = (pieces.piece_at(uv))
+            .and_then(|k| Some((k, pieces.point_in(k)?)))
             .map(|(number, q)| TrimPiece {
                 id,
                 face: face + 1,
-                at: surface.surface.evaluate(q.x, q.y).point,
-                by: found.by.clone(),
+                at: [share(q.x, u), share(q.y, v)],
+                sides: found.cut.sides_of(number),
+                by: found.cut.by.clone(),
                 number,
             });
         Ok(piece)
@@ -292,7 +297,7 @@ mod tests {
         let inside = on(&app, 0.2, 0.1);
         let disc = app.piece_under(rect, inside, true, &ctx).unwrap().unwrap();
         assert_eq!((disc.id, &disc.by), (ids[0], &vec![ids[1]]));
-        assert!(disc.at.x.hypot(disc.at.y) < 1.0 && (disc.at.z - top).abs() < 1e-9);
+        assert!(disc.at.iter().all(|x| (0.25..0.75).contains(x)) && disc.sides.len() == 3);
         // The same piece gives the same command, wherever the cursor is on it.
         let beside = on(&app, -0.4, 0.3);
         let again = app.piece_under(rect, beside, true, &ctx).unwrap();
@@ -317,6 +322,7 @@ mod tests {
         // Its step opens again with its values, and can keep the piece instead.
         app.reopen_feature(app.doc.features.last().unwrap().id);
         assert_eq!(app.create_tool, Some(CreateTool::TrimSurface));
+        assert!(app.params.trim_live);
         app.set_command_value("keep", 1.0);
         app.confirm_live_command();
         assert!(!app.toast_err, "{}", app.toast);

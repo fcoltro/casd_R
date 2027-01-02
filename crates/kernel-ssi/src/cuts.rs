@@ -61,7 +61,8 @@ fn crossings(face: &TrimmedNurbsSurface, a: DVec2, b: DVec2) -> Vec<f64> {
     at
 }
 
-/// Where a face cuts a surface, as curves in the parameter plane of the surface.
+/// Where a face cuts a surface, as curves in the parameter plane of the surface. What lies on their
+/// left is behind the face, seen from where its normal points.
 pub fn cuts_by_face(surface: &NurbsSurface, cutter: &TrimmedNurbsSurface) -> Vec<Vec<DVec2>> {
     let (box_a, box_b) = (surface.bounding_box(), cutter.surface.bounding_box());
     let size = extent(surface).min(extent(&cutter.surface));
@@ -83,6 +84,18 @@ pub fn cuts_by_face(surface: &NurbsSurface, cutter: &TrimmedNurbsSurface) -> Vec
     let closed = [surface, &cutter.surface].map(NurbsSurface::closed_directions);
     for found in intersect_surfaces(surface, &cutter.surface, config).curves {
         let mut ends = found.points;
+        // Along the normal of the surface times that of the face.
+        let k = ends.len() / 2;
+        let way = ends[k].point - ends[k.saturating_sub(1)].point;
+        let normals = (
+            surface.evaluate(ends[k].ua, ends[k].va).normal(),
+            cutter.surface.evaluate(ends[k].ub, ends[k].vb).normal(),
+        );
+        if let (Some(a), Some(b)) = normals
+            && a.cross(b).dot(way) < 0.0
+        {
+            ends.reverse();
+        }
         if found.is_closed {
             ends.push(ends[0]);
         }
@@ -367,5 +380,23 @@ mod tests {
         let all = pieces(&round, &cuts_by_curve(&round.surface, &ring, None).unwrap());
         assert_eq!(all.len(), 2);
         assert!((all[0] - std::f64::consts::TAU).abs() < 1e-2, "{all:?}");
+    }
+
+    #[test]
+    fn what_is_behind_the_cutter_lies_on_the_left() {
+        let flat = sheet(DVec3::new(-3.0, -3.0, 2.0), DVec3::X * 6.0, DVec3::Y * 6.0);
+        for turned in [false, true] {
+            let wall = sheet(DVec3::new(-4.0, 1.0, 0.0), DVec3::X * 8.0, DVec3::Z * 4.0);
+            let wall = TrimmedNurbsSurface::untrimmed(wall);
+            let wall = if turned { wall.reversed() } else { wall };
+            let back = -wall.surface.evaluate(0.5, 0.5).normal().unwrap();
+            for cut in cuts_by_face(&flat, &wall) {
+                let (a, b) = (cut[0], cut[cut.len() - 1]);
+                let m = (a + b) * 0.5;
+                let left = m + DVec2::new(a.y - b.y, b.x - a.x) * 0.1;
+                let [m, left] = [m, left].map(|q| flat.evaluate(q.x, q.y).point);
+                assert!((left - m).dot(back) > 0.0, "{turned}");
+            }
+        }
     }
 }
