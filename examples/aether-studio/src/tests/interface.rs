@@ -154,11 +154,11 @@ fn files_inspection_and_both_workbenches() {
 
     // 3. Mass, sections, distances and mesh tools
     app.set_workbench(ActiveWorkbench::Inspect);
-    let _ = app.eng.inspect.compute_mass(&block);
-    let _ = app.eng.inspect.compute_section(&block);
+    app.eng.inspect.measure_volume(&block).expect("volume");
+    app.eng.inspect.measure_section(&block).expect("section");
     app.eng
         .inspect
-        .measure_between(&block, &vase)
+        .measure_distance(&block, &vase)
         .expect("shortest distance");
     assert!(!app.build_viewport_frame(vp_rect).dyn_lines.is_empty());
     app.eng

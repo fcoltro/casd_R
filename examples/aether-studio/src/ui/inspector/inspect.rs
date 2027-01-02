@@ -7,12 +7,29 @@ use eframe::egui::{
 use crate::analysis::inspect::turbo_rgba;
 use crate::app::state::StudioApp;
 use crate::app::workbench::ActiveWorkbench;
+use crate::objects::kind::BodyKind;
 use crate::ui::controls::button_row;
 use crate::ui::theme::font;
 use crate::ui::theme::{
-    StudioTheme, TEAL, card_header_band, hairline, main_button, section_header, soft_button,
-    toggle_button,
+    StudioTheme, card_header_band, hairline, prop_row, section_header, soft_button, toggle_button,
 };
+
+/// Measured values, one in a line, under the name of what they belong to.
+fn result_box(ui: &mut egui::Ui, theme: &StudioTheme, title: &str, lines: &[(&str, String)]) {
+    theme.metric_frame().show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        let small = |text: &str| RichText::new(text).size(font::SMALL);
+        ui.add(egui::Label::new(small(title).color(theme.muted)).truncate());
+        for (name, value) in lines {
+            ui.horizontal(|ui| {
+                ui.label(small(name).color(theme.muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(small(value).color(theme.text));
+                });
+            });
+        }
+    });
+}
 
 impl StudioApp {
     /// Returns the currently selected body (or first visible body if none selected).
@@ -32,192 +49,192 @@ impl StudioApp {
     }
 
     fn show_inspect_inspector(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
-        card_header_band(ui, theme, "Inspect & Mesh", None);
+        self.eng.inspect.follow(&self.doc, self.doc_rev);
+        let target = self
+            .active_target_body_id()
+            .and_then(|id| self.doc.body(id))
+            .cloned();
+        let name = target.as_ref().map_or("Nothing here yet", |b| &b.name);
+        card_header_band(ui, theme, name, None);
 
-        let target_id = self.active_target_body_id();
-
-        section_header(ui, "Physical Mass, Distance & Section", None);
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::DragValue::new(&mut self.eng.inspect.density)
-                    .range(0.1..=25.0)
-                    .speed(0.05)
-                    .prefix("ρ: "),
-            );
-            ui.checkbox(&mut self.eng.inspect.show_principal_axes, "3D Axes");
-        });
+        section_header(ui, "Measure", None);
         button_row(ui, 2, |c| {
-            if main_button(&mut c[0], "Mass & Inertia").clicked() {
-                if let Some(id) = target_id
-                    && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
-                {
-                    let msg = self.eng.inspect.compute_mass(&body);
-                    self.set_toast(msg, false);
-                } else {
-                    self.set_toast("Select an object first", true);
-                }
-            }
-            if soft_button(&mut c[1], "Measure 2 Objects").clicked() {
-                if self.selected_ids.len() >= 2
-                    && let (Some(a), Some(b)) = (
-                        self.doc
-                            .bodies
-                            .iter()
-                            .find(|x| x.id == self.selected_ids[0])
-                            .cloned(),
-                        self.doc
-                            .bodies
-                            .iter()
-                            .find(|x| x.id == self.selected_ids[1])
-                            .cloned(),
-                    )
-                {
-                    match self.eng.inspect.measure_between(&a, &b) {
-                        Ok(msg) => self.set_toast(msg, false),
-                        Err(e) => self.set_toast(e, true),
-                    }
-                } else {
-                    self.set_toast(
-                        "Shift+Click 2 objects to measure shortest 3D distance",
-                        true,
-                    );
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::DragValue::new(&mut self.eng.inspect.section_z)
-                    .speed(0.1)
-                    .prefix("Section Z: "),
-            );
-            if ui.button("Slice Area").clicked()
-                && let Some(id) = target_id
-                && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+            if soft_button(&mut c[0], "Volume")
+                .on_hover_text("Volume, mass and centre of a closed object")
+                .clicked()
             {
-                let msg = self.eng.inspect.compute_section(&body);
-                self.set_toast(msg, false);
+                self.exec_workbench_ribbon_op("insp_mass");
+            }
+            if soft_button(&mut c[1], "Distance")
+                .on_hover_text("The shortest way between two selected objects")
+                .clicked()
+            {
+                self.exec_workbench_ribbon_op("insp_dist");
             }
         });
+        self.show_distance(ui, theme);
+        self.show_volume(ui, theme);
 
-        if let Some(mp) = &self.eng.inspect.mass_props {
-            theme.metric_frame().show(ui, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Vol: {:.4} · Mass: {:.3} · Area: {:.3}",
-                        mp.volume, mp.mass, mp.surface_area
-                    ))
-                    .monospace()
-                    .size(font::SMALL),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "CoM: ({:.3}, {:.3}, {:.3})",
-                        mp.centroid.x, mp.centroid.y, mp.centroid.z
-                    ))
-                    .monospace()
-                    .size(font::SMALL),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "I_p: [{:.2}, {:.2}, {:.2}]",
-                        mp.principal_moments[0], mp.principal_moments[1], mp.principal_moments[2]
-                    ))
-                    .monospace()
-                    .size(font::SMALL)
-                    .color(theme.readable_accent(TEAL)),
-                );
-            });
+        hairline(ui, theme);
+        let unit = self.eng.unit;
+        let (k, suffix) = (unit.factor(), unit.suffix());
+        section_header(ui, "Section", None);
+        let mut height = self.eng.inspect.section_z * k;
+        prop_row(ui, theme, "Height", |ui| {
+            let value = egui::DragValue::new(&mut height)
+                .speed(0.05 * k)
+                .max_decimals(4)
+                .suffix(format!(" {suffix}"));
+            if ui.add(value).changed() {
+                self.eng.inspect.section_z = height / k;
+            }
+            if soft_button(ui, "Cut")
+                .on_hover_text("The outline of the object at this height, and its area")
+                .clicked()
+                && let Some(b) = &target
+                && let Err(e) = self.eng.inspect.measure_section(b)
+            {
+                self.set_toast(e, true);
+            }
+        });
+        if let Some((id, cut)) = &self.eng.inspect.section {
+            let loops = match cut.loops_3d.len() {
+                0 => "Nothing at this height".to_owned(),
+                1 => "1 outline".to_owned(),
+                n => format!("{n} outlines"),
+            };
+            let name = self.doc.body(*id).map_or("", |b| &b.name);
+            let area = format!("{:.4} {suffix}²", cut.total_area * k * k);
+            result_box(ui, theme, name, &[("Outlines", loops), ("Area", area)]);
         }
 
         hairline(ui, theme);
         section_header(ui, "Draft", None);
-        ui.horizontal(|ui| {
-            let draft_on = self.shader_mode == 11;
-            if toggle_button(ui, theme, "Live GPU Draft (+Z)", draft_on).clicked() {
-                self.shader_mode = if draft_on { 0 } else { 11 };
-            }
+        prop_row(ui, theme, "At least", |ui| {
             ui.add(
                 egui::DragValue::new(&mut self.eng.inspect.min_draft_deg)
                     .range(0.5..=15.0)
                     .speed(0.1)
-                    .prefix("Min: ")
                     .suffix("°"),
             );
-        });
-        hairline(ui, theme);
-        section_header(ui, "Mesh QEM Decimation, Remesh & Repair", None);
-        button_row(ui, 2, |c| {
-            c[0].add(
-                egui::DragValue::new(&mut self.eng.inspect.qem_keep_ratio)
-                    .range(0.10..=0.90)
-                    .speed(0.05)
-                    .prefix("QEM: "),
-            );
-            c[1].add(
-                egui::DragValue::new(&mut self.eng.inspect.remesh_target_edge)
-                    .range(0.2..=3.0)
-                    .speed(0.05)
-                    .prefix("Edge: "),
-            );
-        });
-        button_row(ui, 3, |c| {
-            if c[0].button("Inspect").clicked()
-                && let Some(id) = target_id
-                && let Some(body) = self.doc.bodies.iter().find(|b| b.id == id).cloned()
+            let on = self.shader_mode == 11;
+            if toggle_button(ui, theme, "Show", on)
+                .on_hover_text("Colors what leans enough to leave a mould upwards")
+                .clicked()
             {
-                let msg = self.eng.inspect.inspect_mesh_quality(&body);
-                self.set_toast(msg, false);
-            }
-            if soft_button(&mut c[1], "QEM").clicked()
-                && let Some(id) = target_id
-            {
-                match self.eng.inspect.run_qem_decimate(&mut self.doc, id) {
-                    Ok(msg) => {
-                        self.sync_doc_changed();
-                        self.set_toast(msg, false);
-                    }
-                    Err(e) => self.set_toast(e, true),
-                }
-            }
-            if soft_button(&mut c[2], "Remesh").clicked()
-                && let Some(id) = target_id
-            {
-                match self.eng.inspect.run_isotropic_remesh(&mut self.doc, id) {
-                    Ok(msg) => {
-                        self.sync_doc_changed();
-                        self.set_toast(msg, false);
-                    }
-                    Err(e) => self.set_toast(e, true),
-                }
+                self.shader_mode = if on { 0 } else { 11 };
             }
         });
-        if ui.button("Auto-Repair Watertight Mesh").clicked()
-            && let Some(id) = target_id
-        {
-            match self.eng.inspect.run_mesh_repair(&mut self.doc, id) {
-                Ok(msg) => {
-                    self.sync_doc_changed();
-                    self.set_toast(msg, false);
-                }
-                Err(e) => self.set_toast(e, true),
-            }
-        }
 
+        if let Some(b) = target.filter(|b| matches!(b.kind, BodyKind::PolygonMesh { .. })) {
+            self.show_mesh_tools(ui, theme, b.id);
+        }
+    }
+
+    /// The last measured distance.
+    pub(crate) fn show_distance(&self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        let Some((ids, way)) = &self.eng.inspect.distance else {
+            return;
+        };
+        let (k, suffix) = (self.eng.unit.factor(), self.eng.unit.suffix());
+        let name = |id: &u64| self.doc.body(*id).map_or("", |b| &b.name);
+        let about = if way.exact { "" } else { "≈ " };
+        let far = match way.length() {
+            d if d < 1e-7 => "0, they touch".to_owned(),
+            d => format!("{about}{:.4} {suffix}", d * k),
+        };
+        let by = (way.to - way.from) * k;
+        let along = format!("{:.3} · {:.3} · {:.3}", by.x, by.y, by.z);
+        let title = format!("{} to {}", name(&ids[0]), name(&ids[1]));
+        result_box(
+            ui,
+            theme,
+            &title,
+            &[("Shortest", far), ("X · Y · Z", along)],
+        );
+    }
+
+    fn show_volume(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        let Some((id, found)) = &self.eng.inspect.volume else {
+            return;
+        };
+        let (k, suffix) = (self.eng.unit.factor(), self.eng.unit.suffix());
+        let at = found.centroid * k;
+        let lines = [
+            (
+                "Volume",
+                format!("{:.4} {suffix}³", found.volume.abs() * k * k * k),
+            ),
+            (
+                "Area",
+                format!("{:.4} {suffix}²", found.surface_area * k * k),
+            ),
+            ("Mass", format!("{:.4} g", found.mass.abs())),
+            ("Centre", format!("{:.3} · {:.3} · {:.3}", at.x, at.y, at.z)),
+        ];
+        let name = self.doc.body(*id).map_or("", |b| &b.name);
+        result_box(ui, theme, name, &lines);
+        let inspect = &mut self.eng.inspect;
+        prop_row(ui, theme, "Density", |ui| {
+            ui.add(
+                egui::DragValue::new(&mut inspect.density)
+                    .range(0.01..=25.0)
+                    .speed(0.02)
+                    .suffix(" g/cm³"),
+            );
+        });
+        ui.checkbox(&mut inspect.show_principal_axes, "Show its main axes");
+    }
+
+    /// What can be done with a mesh. Surfaces stay surfaces.
+    fn show_mesh_tools(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, id: u64) {
         hairline(ui, theme);
-        if soft_button(ui, "Check Continuity")
-            .on_hover_text("How smoothly these surfaces meet, kept up to date")
+        section_header(ui, "Mesh", None);
+        let mut result = None;
+        let inspect = &mut self.eng.inspect;
+        let doc = &mut self.doc;
+        prop_row(ui, theme, "Keep", |ui| {
+            let mut percent = inspect.qem_keep_ratio * 100.0;
+            let value = egui::DragValue::new(&mut percent)
+                .range(10.0..=90.0)
+                .max_decimals(0)
+                .suffix(" %");
+            if ui.add(value).changed() {
+                inspect.qem_keep_ratio = percent / 100.0;
+            }
+            if soft_button(ui, "Fewer Triangles").clicked() {
+                result = Some(inspect.run_qem_decimate(doc, id));
+            }
+        });
+        let unit = self.eng.unit;
+        prop_row(ui, theme, "Edges", |ui| {
+            let k = unit.factor();
+            let mut edge = inspect.remesh_target_edge * k;
+            let value = egui::DragValue::new(&mut edge)
+                .range(0.15 * k..=4.0 * k)
+                .speed(0.01 * k)
+                .suffix(format!(" {}", unit.suffix()));
+            if ui.add(value).changed() {
+                inspect.remesh_target_edge = edge / k;
+            }
+            if soft_button(ui, "Even Triangles").clicked() {
+                result = Some(inspect.run_isotropic_remesh(doc, id));
+            }
+        });
+        if soft_button(ui, "Repair")
+            .on_hover_text("Joins points that lie together and turns all triangles outwards")
             .clicked()
         {
-            self.run_action("class_a_analyze");
+            result = Some(inspect.run_mesh_repair(doc, id));
         }
-
-        theme.metric_frame().show(ui, |ui| {
-            ui.label(
-                RichText::new(&self.eng.inspect.last_summary)
-                    .size(font::SMALL)
-                    .color(theme.muted),
-            );
-        });
+        match result {
+            Some(Ok(message)) => {
+                self.sync_doc_changed();
+                self.set_toast(message, false);
+            }
+            Some(Err(e)) => self.set_toast(e, true),
+            None => {}
+        }
     }
 
     /// A color bar in the bottom-left viewport corner

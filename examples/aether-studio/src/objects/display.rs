@@ -336,7 +336,10 @@ fn faces_cache(faces: &[TrimmedNurbsSurface]) -> DisplayCache {
         });
         let (points, lines) = control_net(s);
         c.cv_points.extend(points);
-        c.cage_lines.extend(lines);
+        // The net of a flat face with straight edges is its outline.
+        if s.deg_u() > 1 || s.deg_v() > 1 {
+            c.cage_lines.extend(lines);
+        }
     }
     (c.aabb_min, c.aabb_max) = compute_aabb(&c.positions);
     let size = (c.aabb_max - c.aabb_min).length();
@@ -605,8 +608,8 @@ fn build_curve_cache(curve: &NurbsCurve, closed: bool) -> DisplayCache {
         })
         .collect();
     let mut cage_lines = Vec::with_capacity(cv_points.len().saturating_sub(1));
-    for w in cv_points.windows(2) {
-        cage_lines.push([w[0], w[1]]);
+    if curve.degree() > 1 {
+        cage_lines.extend(cv_points.windows(2).map(|w| [w[0], w[1]]));
     }
 
     let (aabb_min, aabb_max) = compute_aabb(&pts);

@@ -101,9 +101,7 @@ impl StudioApp {
                     });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if soft_button(ui, &format!("Table ({cfg_count})"))
-                        .on_hover_text(
-                            "Open Multi-Variant Design Configurations / Part Family Table",
-                        )
+                        .on_hover_text("Variants of the design in a table")
                         .clicked()
                     {
                         self.eng.configs.open = true;

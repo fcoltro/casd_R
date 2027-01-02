@@ -275,7 +275,7 @@ impl StudioApp {
                 draw_tangent_edges: self.show_edges && self.show_tangent_edges && !is_curve,
                 draw_wire: self.show_wire,
                 // The points of its curves are what is changed here.
-                draw_cage: self.show_cage && !shows_curves,
+                draw_cage: self.show_cage && !shows_curves && (s_idx.is_some() || draw_cvs),
                 draw_combs: self.show_combs,
                 draw_cvs,
                 cv_size: if self.select_mode == SelectMode::Cv {
@@ -649,8 +649,12 @@ impl StudioApp {
         }
 
         let mut dyn_color_tris = Vec::new();
-        self.eng
-            .emit_3d_overlays(&self.doc, &mut dyn_lines, &mut dyn_points);
+        self.eng.emit_3d_overlays(
+            &self.doc,
+            &self.selected_ids,
+            &mut dyn_lines,
+            &mut dyn_points,
+        );
 
         self.eng
             .evaluate

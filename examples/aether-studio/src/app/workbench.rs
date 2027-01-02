@@ -26,7 +26,7 @@ impl ActiveWorkbench {
     pub fn title(self) -> &'static str {
         match self {
             Self::Modeling => "Curves & Surfaces",
-            Self::Inspect => "Inspect & Mesh",
+            Self::Inspect => "Inspect",
         }
     }
 

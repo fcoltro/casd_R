@@ -214,7 +214,7 @@ impl StudioApp {
                                 self.show_edges = !self.show_edges;
                             }
                             if toggle_button(&mut c[1], &theme, "Tan", self.show_tangent_edges)
-                                .on_hover_text("Toggle Smooth Tangent Seam Edges (Fillet & Curved Surface Boundaries)")
+                                .on_hover_text("Seams where surfaces run smoothly into each other")
                                 .clicked()
                             {
                                 self.show_tangent_edges = !self.show_tangent_edges;

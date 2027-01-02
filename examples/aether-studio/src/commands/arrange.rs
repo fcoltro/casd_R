@@ -358,9 +358,7 @@ impl StudioDoc {
             self.bodies.push(c);
             created += 1;
         }
-        Ok(format!(
-            "Curve Array: placed {created} Bishop-frame oriented instances along Curve #{curve_id}"
-        ))
+        Ok(format!("Placed {created} copies along #{curve_id}"))
     }
 }
 

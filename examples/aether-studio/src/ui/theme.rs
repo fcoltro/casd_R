@@ -302,7 +302,7 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.handle_min_length = 24.0;
     style.spacing.scroll.floating_width = 3.0;
-    style.spacing.scroll.floating_allocated_width = 0.0;
+    style.spacing.scroll.floating_allocated_width = 7.0;
 
     let mut v = match t.mode {
         ThemeMode::Dark => Visuals::dark(),
@@ -591,14 +591,13 @@ pub fn prop_row<R>(
     add_control: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     ui.horizontal(|ui| {
-        ui.add_sized(
-            egui::Vec2::new(96.0, 20.0),
-            egui::Label::new(
-                egui::RichText::new(label)
-                    .size(font::TEXT)
-                    .color(theme.muted),
-            ),
-        );
+        let room = egui::Vec2::new(96.0, 20.0);
+        let left = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(room, left, |ui| {
+            ui.set_min_size(room);
+            let text = egui::RichText::new(label).size(font::TEXT);
+            ui.add(egui::Label::new(text.color(theme.muted)).truncate());
+        });
         add_control(ui)
     })
     .inner

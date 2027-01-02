@@ -16,8 +16,6 @@ pub struct MeasureReport {
     pub curve_length: Option<f64>,
     pub curve_closed: Option<bool>,
     pub edge_length: Option<f64>,
-    pub pair_distance: Option<f64>,
-    pub pair_min_clearance: Option<f64>,
 }
 
 impl StudioDoc {
@@ -33,27 +31,6 @@ impl StudioDoc {
             && let Some(em) = body.cache.edges_meta.iter().find(|e| e.edge_index == ei)
         {
             rep.edge_length = Some(em.length);
-        }
-        if selected_ids.len() >= 2
-            && let (Some(a), Some(b)) = (
-                self.bodies.iter().find(|x| x.id == selected_ids[0]),
-                self.bodies.iter().find(|x| x.id == selected_ids[1]),
-            )
-        {
-            let ca = (a.cache.aabb_min + a.cache.aabb_max) * 0.5;
-            let cb = (b.cache.aabb_min + b.cache.aabb_max) * 0.5;
-            rep.pair_distance = Some((cb - ca).length());
-            // Exact AABB minimum separation distance (0 if overlapping)
-            let dx = (a.cache.aabb_min.x - b.cache.aabb_max.x)
-                .max(b.cache.aabb_min.x - a.cache.aabb_max.x)
-                .max(0.0);
-            let dy = (a.cache.aabb_min.y - b.cache.aabb_max.y)
-                .max(b.cache.aabb_min.y - a.cache.aabb_max.y)
-                .max(0.0);
-            let dz = (a.cache.aabb_min.z - b.cache.aabb_max.z)
-                .max(b.cache.aabb_min.z - a.cache.aabb_max.z)
-                .max(0.0);
-            rep.pair_min_clearance = Some((dx * dx + dy * dy + dz * dz).sqrt());
         }
         let Some(first_id) = selected_ids.first().copied() else {
             return rep;

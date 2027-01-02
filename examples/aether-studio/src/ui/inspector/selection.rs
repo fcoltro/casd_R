@@ -15,6 +15,25 @@ use crate::ui::theme::{
 };
 
 impl StudioApp {
+    /// The shortest way between two objects, once it is asked for.
+    fn distance_row(&mut self, ui: &mut egui::Ui, theme: &StudioTheme, pair: [u64; 2]) {
+        self.eng.inspect.follow(&self.doc, self.doc_rev);
+        let known = self
+            .eng
+            .inspect
+            .distance
+            .as_ref()
+            .is_some_and(|(ids, _)| *ids == pair || *ids == [pair[1], pair[0]]);
+        if known {
+            self.show_distance(ui, theme);
+        } else if soft_button(ui, "Measure Distance")
+            .on_hover_text("The shortest way between the two")
+            .clicked()
+        {
+            self.exec_workbench_ribbon_op("insp_dist");
+        }
+    }
+
     /// Several curves: what can be made of them.
     pub(crate) fn curves_card(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) -> bool {
         let curve_ids = self.selected_curve_ids();
@@ -37,7 +56,7 @@ impl StudioApp {
                 if curve_ids.len() >= 3 {
                     "2-Rail Sweep (Shift+P)"
                 } else {
-                    "1-Rail Bishop-RMF Sweep (Shift+P)"
+                    "Lead the first curve along the second (Shift+P)"
                 },
             )
             .clicked()
@@ -70,8 +89,6 @@ impl StudioApp {
 
     /// Two objects: matching, distances and joining.
     pub(crate) fn pair_card(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) -> bool {
-        let u_scale = self.eng.unit.factor();
-        let u_lbl = self.eng.unit.suffix();
         if self.selected_ids.len() == 2 {
             let a = self
                 .doc
@@ -86,22 +103,24 @@ impl StudioApp {
                 .find(|b| b.id == self.selected_ids[1])
                 .cloned();
             if let (Some(a), Some(b)) = (a, b) {
-                if selection_banner(ui, theme, "2 Objects [A / B]", ORANGE) {
+                if selection_banner(ui, theme, "2 Objects", ORANGE) {
                     self.clear_selection();
                     return true;
                 }
                 if matches!(a.kind, BodyKind::Curve3D { .. })
                     != matches!(b.kind, BodyKind::Curve3D { .. })
                 {
-                    section_header(ui, "Curve Path Array", Some(("Bishop RMF", TEAL)));
+                    section_header(ui, "Pattern Along a Curve", None);
                     ui.label(format!("{} → {}", a.name, b.name));
                     ui.add(
                         egui::Slider::new(&mut self.params.curve_array_count, 2..=16)
-                            .text("Instances"),
+                            .text("Copies"),
                     );
-                    if main_button(ui, "Place Along 3D Curve").clicked() {
+                    if main_button(ui, "Place Along the Curve").clicked() {
                         self.run_action("array_curve");
                     }
+                    hairline(ui, theme);
+                    self.distance_row(ui, theme, [a.id, b.id]);
                     return true;
                 }
                 let a_is_surf = matches!(
@@ -130,6 +149,7 @@ impl StudioApp {
                             self.open_tool(CreateTool::FreeformBlend);
                         }
                     });
+                    self.distance_row(ui, theme, [a.id, b.id]);
                     hairline(ui, theme);
                     if soft_button(ui, "Check Continuity")
                         .on_hover_text("How smoothly these surfaces meet, kept up to date")
@@ -154,33 +174,7 @@ impl StudioApp {
                         rep_pill(ui, b.kind.rep_info());
                     });
                 });
-                let m = self.doc.measure_selection(&self.selected_ids, None);
-                if let (Some(cd), Some(gap)) = (m.pair_distance, m.pair_min_clearance) {
-                    theme.metric_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("Center Δ = {:.3} {u_lbl}", cd * u_scale))
-                                    .monospace()
-                                    .size(font::SMALL),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(if gap <= 1e-4 {
-                                            "Overlap".into()
-                                        } else {
-                                            format!("Gap = {:.3} {u_lbl}", gap * u_scale)
-                                        })
-                                        .monospace()
-                                        .size(font::SMALL)
-                                        .color(if gap <= 1e-4 { GREEN } else { TEAL }),
-                                    );
-                                },
-                            );
-                        });
-                    });
-                }
+                self.distance_row(ui, theme, [a.id, b.id]);
                 ui.horizontal(|ui| {
                     if icon_label_button(ui, theme, CadIcon::Swap, "Swap", false, None).clicked() {
                         self.selected_ids.reverse();

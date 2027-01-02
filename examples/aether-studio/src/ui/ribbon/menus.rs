@@ -55,13 +55,7 @@ impl StudioApp {
                             {
                                 *pending_action = Some("revolve_curve");
                             }
-                            if dropdown_cmd_row(
-                                ui,
-                                theme,
-                                StudioIcon::Sweep,
-                                "1/2-Rail Sweep",
-                                "Shift+P",
-                            ) {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Sweep, "Sweep", "Shift+P") {
                                 *pending_action = Some("sweep");
                             }
                             hairline(ui, theme);
@@ -149,7 +143,7 @@ impl StudioApp {
                                 ui,
                                 theme,
                                 StudioIcon::Array,
-                                "Rectangular / Radial Array",
+                                "Pattern in Rows or a Circle",
                                 "",
                             ) {
                                 *pending_tool = Some(CreateTool::Array);
@@ -158,36 +152,24 @@ impl StudioApp {
                                 ui,
                                 theme,
                                 StudioIcon::Spline,
-                                "Curve Path Array",
+                                "Pattern Along a Curve",
                                 "",
                             ) {
                                 *pending_action = Some("array_curve");
                             }
                         }
                         "Surface" => {
-                            if dropdown_cmd_row(
-                                ui,
-                                theme,
-                                StudioIcon::Loft,
-                                "NURBS Loft Surface",
-                                "L",
-                            ) {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Loft, "Loft", "L") {
                                 *pending_action = Some("loft");
                             }
-                            if dropdown_cmd_row(
-                                ui,
-                                theme,
-                                StudioIcon::Sweep,
-                                "1/2-Rail Sweep Surface",
-                                "Shift+P",
-                            ) {
+                            if dropdown_cmd_row(ui, theme, StudioIcon::Sweep, "Sweep", "Shift+P") {
                                 *pending_action = Some("sweep");
                             }
                             if dropdown_cmd_row(
                                 ui,
                                 theme,
                                 StudioIcon::CoonsSquare,
-                                "4-Sided Coons Square Patch",
+                                "Patch Between Four Curves",
                                 "",
                             ) {
                                 *pending_action = Some("square");
@@ -205,7 +187,7 @@ impl StudioApp {
                                 ui,
                                 theme,
                                 StudioIcon::Spline,
-                                "Bridge Two Curves (G1)",
+                                "Bridge Two Curves",
                                 "",
                             ) {
                                 *pending_action = Some("bridge_curves");
@@ -234,7 +216,7 @@ impl StudioApp {
                                 ui,
                                 theme,
                                 StudioIcon::TubeOffset,
-                                "Tubular Offset Rails",
+                                "Tube Offset",
                                 "",
                             ) {
                                 *pending_tool = Some(CreateTool::TubeOffset);
@@ -387,7 +369,7 @@ impl StudioApp {
                                 ui,
                                 theme,
                                 StudioIcon::FlatDisplay,
-                                "Gaussian Curvature K",
+                                "Gaussian Curvature",
                                 "",
                             ) {
                                 *pending_action = Some("sh_3");
@@ -396,7 +378,7 @@ impl StudioApp {
                                 ui,
                                 theme,
                                 StudioIcon::FlatDisplay,
-                                "Mean Curvature H",
+                                "Mean Curvature",
                                 "",
                             ) {
                                 *pending_action = Some("sh_9");

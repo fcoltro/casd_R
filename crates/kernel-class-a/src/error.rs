@@ -25,7 +25,7 @@ impl From<kernel_geom::GeomError> for ClassAError {
 impl fmt::Display for ClassAError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Geom(e) => write!(f, "geometry error: {e}"),
+            Self::Geom(e) => e.fmt(f),
             Self::DegenerateTangent => write!(f, "degenerate tangent vector at alignment boundary"),
             Self::InsufficientDegree {
                 continuity,

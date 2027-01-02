@@ -31,7 +31,7 @@ impl fmt::Display for GeomError {
             }
             Self::NonMonotonicKnots => write!(f, "knot vector must be non-decreasing"),
             Self::NonPositiveWeight => write!(f, "all NURBS weights must be strictly positive"),
-            Self::InvalidParameter(msg) => write!(f, "invalid geometric parameter: {msg}"),
+            Self::InvalidParameter(msg) => f.write_str(msg),
         }
     }
 }

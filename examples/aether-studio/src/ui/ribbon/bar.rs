@@ -258,7 +258,7 @@ impl StudioApp {
 
                                                 // Group 2: Surfaces from curves, and basic shapes
                                                 ribbon_group(ui, &theme, Some("Create"), "Create", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Extrude, Some(IconAccent::Blue), "Extrude", false, "Extrude curves into a surface, straight or with a draft angle, with or without ends (E)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Extrude, Some(IconAccent::Blue), "Extrude", false, "Pull curves into a surface, straight or leaning, open or closed at the ends (E)").clicked() {
                                                         pending_action = Some("extrude_curve");
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Revolve, Some(IconAccent::Blue), "Revolve", self.create_tool == Some(CreateTool::Revolve), "Revolve curves around an axis").clicked() {
@@ -295,13 +295,13 @@ impl StudioApp {
 
                                                 // Group 4: Transform & Arrange
                                                 ribbon_group(ui, &theme, Some("Arrange"), "Arrange", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Move, Some(IconAccent::Blue), "Move", false, "Modal Translate / Drag CV (G)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Move, Some(IconAccent::Blue), "Move", false, "Move objects or points (G)").clicked() {
                                                         pending_action = Some("move");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Mirror, Some(IconAccent::Teal), "Mirror", self.create_tool == Some(CreateTool::Mirror), "Mirror Across Symmetry Plane (Alt+X)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Mirror, Some(IconAccent::Teal), "Mirror", self.create_tool == Some(CreateTool::Mirror), "Mirror across a plane (Alt+X)").clicked() {
                                                         pending_tool = Some(CreateTool::Mirror);
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Array, Some(IconAccent::Teal), "Pattern", self.create_tool == Some(CreateTool::Array), "Rectangular / Radial Pattern Array").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Array, Some(IconAccent::Teal), "Pattern", self.create_tool == Some(CreateTool::Array), "Copies in rows, in a circle or along a curve").clicked() {
                                                         pending_tool = Some(CreateTool::Array);
                                                     }
                                                 });
@@ -312,23 +312,23 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Gold), "Measure", self.measure.active, "Measure between two points (M)").clicked() {
                                                         pending_action = Some("measure");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FormulaFx, Some(IconAccent::Teal), "fx Sheet", self.eng.formulas.open, "Open fx Symbolic Formula & Parameter Sheet").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::FormulaFx, Some(IconAccent::Teal), "fx Sheet", self.eng.formulas.open, "Named numbers and formulas").clicked() {
                                                         pending_action = Some("toggle_formulas");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::BomTable, Some(IconAccent::Blue), "Configs", self.eng.configs.open, "Open Multi-Variant Design Configurations / Part Family Table").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::BomTable, Some(IconAccent::Blue), "Configs", self.eng.configs.open, "Variants of the design in a table").clicked() {
                                                         pending_action = Some("toggle_configs");
                                                     }
                                                 });
                                             }
                                             RibbonTab::Surface => {
                                                 ribbon_group(ui, &theme, Some("Surface"), "Freeform", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Loft, Some(IconAccent::Orange), "Loft", self.create_tool == Some(CreateTool::Loft), "NURBS Multi-Section Loft (L)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Loft, Some(IconAccent::Orange), "Loft", self.create_tool == Some(CreateTool::Loft), "A surface through curves, one after the other (L)").clicked() {
                                                         pending_action = Some("loft");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Sweep, Some(IconAccent::Orange), "Sweep", self.create_tool == Some(CreateTool::Sweep), "1/2-Rail Bishop RMF Sweep (Shift+P)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Sweep, Some(IconAccent::Orange), "Sweep", self.create_tool == Some(CreateTool::Sweep), "Lead a curve along one or two others (Shift+P)").clicked() {
                                                         pending_action = Some("sweep");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CoonsSquare, Some(IconAccent::Orange), "Square", self.create_tool == Some(CreateTool::Square), "4-Sided Coons Boundary Patch").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CoonsSquare, Some(IconAccent::Orange), "Square", self.create_tool == Some(CreateTool::Square), "A surface between four curves").clicked() {
                                                         pending_action = Some("square");
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::CurveNetwork, Some(IconAccent::Orange), "Network", self.create_tool == Some(CreateTool::Network), "Surface through curves that run in two directions and cross each other").clicked() {
@@ -370,7 +370,7 @@ impl StudioApp {
                                                 });
                                                 ribbon_group_divider(ui, &theme);
                                                 ribbon_group(ui, &theme, Some("ClassA"), "Class-A", &mut open_group, &mut open_x, |ui| {
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ClassA, Some(IconAccent::Orange), "Class-A", self.create_tool == Some(CreateTool::ClassA), "Class-A G3 Fender Surface Pair").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ClassA, Some(IconAccent::Orange), "Class-A", self.create_tool == Some(CreateTool::ClassA), "Example of two surfaces that meet G3").clicked() {
                                                         pending_tool = Some(CreateTool::ClassA);
                                                     }
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::SurfaceMatch, Some(IconAccent::Teal), "Match", self.create_tool == Some(CreateTool::Match), "Let an edge of a surface run smoothly into another one (G0–G3)").clicked() {
@@ -391,38 +391,35 @@ impl StudioApp {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::ContinuityCheck, Some(IconAccent::Green), "Continuity", self.eng.evaluate.result.as_ref().is_some_and(|r| r.1.kind == crate::analysis::evaluate::Measurement::Continuity), "How smoothly the selected surfaces and curves meet, kept up to date").clicked() {
                                                         pending_action = Some("class_a_analyze");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ZebraStripes, Some(IconAccent::Violet), "Zebra", self.shader_mode == 1, "Toggle Rotatable GPU Zebra Reflection Stripes").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::ZebraStripes, Some(IconAccent::Violet), "Zebra", self.shader_mode == 1, "Stripes that mirror in the surfaces and show how they run into each other").clicked() {
                                                         self.shader_mode = if self.shader_mode == 1 { 0 } else { 1 };
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Isophotes, Some(IconAccent::Blue), "Isophotes", self.shader_mode == 12, "Toggle Real-Time GPU Class-A Isophote Contour Lines").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Isophotes, Some(IconAccent::Blue), "Isophotes", self.shader_mode == 12, "Lines of the same brightness: their kinks show where surfaces meet badly").clicked() {
                                                         pending_action = Some("sh_12");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CurvatureComb, Some(IconAccent::Teal), "Combs", self.show_combs, "Toggle Auto-Scale 3D Curvature Combs").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::CurvatureComb, Some(IconAccent::Teal), "Combs", self.show_combs, "Curvature combs on and off").clicked() {
                                                         pending_action = Some("toggle_combs");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::IsoGrid, Some(IconAccent::Gold), "Iso-Grid", self.eng.class_a.show_iso_grid, "Toggle Parametric U/V Surface Iso-Curve Grid").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::IsoGrid, Some(IconAccent::Gold), "Iso-Grid", self.eng.class_a.show_iso_grid, "Lines along U and V on and off").clicked() {
                                                         pending_action = Some("toggle_iso_grid");
                                                     }
                                                 });
                                             }
                                             RibbonTab::Inspect => {
-                                                ribbon_group(ui, &theme, None, "Inspection & Remesh", &mut open_group, &mut open_x, |ui| {
+                                                ribbon_group(ui, &theme, None, "Inspect", &mut open_group, &mut open_x, |ui| {
                                                     if ribbon_tool_btn(ui, &theme, StudioIcon::Evaluate, Some(IconAccent::Green), "Evaluate", self.create_tool == Some(CreateTool::Evaluate), "Measure continuity, deviation, curvature combs, radius, draft and highlight lines").clicked() {
                                                         pending_tool = Some(CreateTool::Evaluate);
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MassProps, Some(IconAccent::Green), "Mass Props", false, "Compute Exact Volume, Area, Centroid & Inertia").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MassProps, Some(IconAccent::Green), "Volume", false, "Volume, mass and centre of a closed object").clicked() {
                                                         pending_wb_op = Some("insp_mass");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Teal), "Distance", false, "Compute Exact BVH Shortest Distance").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::MeasureDist, Some(IconAccent::Teal), "Distance", false, "The shortest way between two selected objects").clicked() {
                                                         pending_wb_op = Some("insp_dist");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::DraftMap, Some(IconAccent::Green), "Draft Map", self.shader_mode == 11, "Toggle the draft angle map (+Z Pull)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::DraftMap, Some(IconAccent::Green), "Draft Map", self.shader_mode == 11, "Colors what leans enough to leave a mould upwards").clicked() {
                                                         pending_action = Some("sh_11");
                                                     }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::Remesh, Some(IconAccent::Blue), "Remesh", false, "Run Botsch–Kobbelt Isotropic Remeshing").clicked() {
-                                                        pending_wb_op = Some("insp_remesh");
-                                                    }
-                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::RepColors, Some(IconAccent::Violet), "Rep Colors", self.shader_mode == 6, "Toggle Geometry Rep Type Colors (T)").clicked() {
+                                                    if ribbon_tool_btn(ui, &theme, StudioIcon::RepColors, Some(IconAccent::Violet), "Kinds", self.shader_mode == 6, "Colors objects by their kind: curve, surface or mesh (T)").clicked() {
                                                         pending_action = Some("toggle_rep");
                                                     }
                                                 });
@@ -469,53 +466,20 @@ impl StudioApp {
     pub(crate) fn exec_workbench_ribbon_op(&mut self, op: &str) {
         let target = self
             .active_target_body_id()
-            .and_then(|id| self.doc.bodies.iter().find(|b| b.id == id).cloned());
-        match op {
-            "insp_mass" => {
-                if let Some(body) = target {
-                    let msg = self.eng.inspect.compute_mass(&body);
-                    self.set_toast(msg, false);
-                } else {
-                    self.set_toast("Create or select a 3D object first", true);
-                }
-            }
-            "insp_dist" => {
-                if self.selected_ids.len() >= 2
-                    && let (Some(a), Some(b)) = (
-                        self.doc
-                            .bodies
-                            .iter()
-                            .find(|x| x.id == self.selected_ids[0])
-                            .cloned(),
-                        self.doc
-                            .bodies
-                            .iter()
-                            .find(|x| x.id == self.selected_ids[1])
-                            .cloned(),
-                    )
-                {
-                    match self.eng.inspect.measure_between(&a, &b) {
-                        Ok(msg) => self.set_toast(msg, false),
-                        Err(e) => self.set_toast(e, true),
-                    }
-                } else {
-                    self.set_toast("Shift-click 2 objects to measure shortest distance", true);
-                }
-            }
-            "insp_remesh" => {
-                if let Some(id) = self.active_target_body_id() {
-                    match self.eng.inspect.run_isotropic_remesh(&mut self.doc, id) {
-                        Ok(msg) => {
-                            self.sync_doc_changed();
-                            self.set_toast(msg, false);
-                        }
-                        Err(e) => self.set_toast(e, true),
-                    }
-                } else {
-                    self.set_toast("Select an object to remesh", true);
-                }
-            }
-            _ => {}
+            .and_then(|id| self.doc.body(id));
+        let pair = match self.selected_ids[..] {
+            [a, b, ..] => self.doc.body(a).zip(self.doc.body(b)),
+            _ => None,
+        };
+        let inspect = &mut self.eng.inspect;
+        let found = match (op, target, pair) {
+            ("insp_mass", Some(b), _) => inspect.measure_volume(b),
+            ("insp_dist", _, Some((a, b))) => inspect.measure_distance(a, b),
+            ("insp_dist", ..) => Err("Select two objects (Shift+Click)".into()),
+            _ => Err("Select an object first".into()),
+        };
+        if let Err(e) = found {
+            self.set_toast(e, true);
         }
     }
 }

@@ -37,7 +37,7 @@ impl fmt::Display for FilletError {
             Self::RailDoesNotDivideSurface => write!(f, "the rail does not divide the surface"),
             Self::TrimSplitBySeam => write!(f, "the surface's seam divides the trimmed part"),
             Self::Fill(e) => write!(f, "corner fill failed: {e}"),
-            Self::Geom(e) => write!(f, "geometry error: {e}"),
+            Self::Geom(e) => e.fmt(f),
         }
     }
 }

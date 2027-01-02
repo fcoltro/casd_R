@@ -263,8 +263,8 @@ impl StudioApp {
                                 format!("{} faces", pf.len())
                             };
                             badge(ui, &f_badge, ORANGE);
-                            if ctx_btn(ui, StudioIcon::FlatCPlane, "CPlane", "Space", "Align temporary Construction Plane to this Face (Space)") { act = Some("cplane"); }
-                            if ctx_btn(ui, StudioIcon::Fillet, "Edges", "Ctrl+2", "Select boundary edges of this Face (Ctrl+2)") { act = Some("conv_edge"); }
+                            if ctx_btn(ui, StudioIcon::FlatCPlane, "CPlane", "Space", "Draw on this face (Space)") { act = Some("cplane"); }
+                            if ctx_btn(ui, StudioIcon::Fillet, "Edges", "Ctrl+2", "Select the edges of this face (Ctrl+2)") { act = Some("conv_edge"); }
                         } else if let Some(pe) = &self.picked_edges
                             && !pe.edge_indices.is_empty()
                         {
@@ -274,7 +274,7 @@ impl StudioApp {
                                 format!("{} edges", pe.edge_indices.len())
                             };
                             badge(ui, &lbl, GOLD);
-                            if ctx_btn(ui, StudioIcon::Spline, "Extract", "", "Extract selected edges as a standalone 3D Curve") { act = Some("extract_edge_curve"); }
+                            if ctx_btn(ui, StudioIcon::Spline, "Extract", "", "Make curves of these edges") { act = Some("extract_edge_curve"); }
                             if ctx_btn(ui, StudioIcon::Box, "Body", "Ctrl+4", "Select the whole object (Ctrl+4)") { act = Some("conv_body"); }
                         } else if let Some(cv) = &self.picked_cv {
                             let cv_badge = if cv.len() == 1 {
@@ -293,17 +293,17 @@ impl StudioApp {
                         } else if !sel_curves.is_empty() && sel_curves.len() == self.selected_ids.len() {
                             if sel_curves.len() >= 2 {
                                 badge(ui, &format!("{} curves", sel_curves.len()), TEAL);
-                                if ctx_btn(ui, StudioIcon::Loft, "Loft", "L", "Loft smooth NURBS skin across selected curves (L)") { act = Some("loft"); }
-                                if ctx_btn(ui, StudioIcon::Sweep, "Sweep", "Shift+P", "Sweep profile curve along rail curve (Shift+P)") { act = Some("sweep"); }
-                                if ctx_btn(ui, StudioIcon::G2Fillet, "Bridge", "", "Bridge selected curves with smooth G2 blend") { act = Some("bridge_curves"); }
-                                if ctx_btn(ui, StudioIcon::Spline, "Join", "", "Join selected curves into a composite curve") { act = Some("join_curves"); }
+                                if ctx_btn(ui, StudioIcon::Loft, "Loft", "L", "A surface through these curves (L)") { act = Some("loft"); }
+                                if ctx_btn(ui, StudioIcon::Sweep, "Sweep", "Shift+P", "Lead the first curve along the second (Shift+P)") { act = Some("sweep"); }
+                                if ctx_btn(ui, StudioIcon::G2Fillet, "Bridge", "", "A smooth curve between the two (G2)") { act = Some("bridge_curves"); }
+                                if ctx_btn(ui, StudioIcon::Spline, "Join", "", "Make one curve of them") { act = Some("join_curves"); }
                                 if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Move selected curves (G)") { act = Some("move"); }
                             } else {
                                 badge(ui, "Curve", TEAL);
                                 if ctx_btn(ui, StudioIcon::Extrude, "Extrude", "E", "Extrude this curve into a surface (E)") { act = Some("extrude_curve"); }
-                                if ctx_btn(ui, StudioIcon::Sweep, "Pipe", "P", "Sweep circular Pipe tube along Curve (P)") { act = Some("pipe"); }
-                                if ctx_btn(ui, StudioIcon::CurveOffset, "Offset", "O", "Offset 3D Curve (O)") { act = Some("offset_curve"); }
-                                if ctx_btn(ui, StudioIcon::Revolve, "Revolve", "", "Revolve Curve around Z axis") { act = Some("revolve_curve"); }
+                                if ctx_btn(ui, StudioIcon::Sweep, "Pipe", "P", "A round tube along the curve (P)") { act = Some("pipe"); }
+                                if ctx_btn(ui, StudioIcon::CurveOffset, "Offset", "O", "A curve at a fixed distance (O)") { act = Some("offset_curve"); }
+                                if ctx_btn(ui, StudioIcon::Revolve, "Revolve", "", "Turn it around an axis into a surface") { act = Some("revolve_curve"); }
                                 if ctx_btn(ui, StudioIcon::CurvatureComb, "Points", "1", "Change its control points (1)") { act = Some("mode_cv"); }
                             if self.changes_inside(&self.selected_ids)
                                 && ctx_btn(ui, StudioIcon::Box, "Take Out", "Shift+D", "Put a copy of this curve into the scene (Shift+D)")
@@ -313,7 +313,7 @@ impl StudioApp {
                             }
                         } else if self.selected_ids.len() == 2 {
                             badge(ui, "2 objects", ORANGE);
-                            if ctx_btn(ui, StudioIcon::MeasureDist, "Distance", "", "Compute exact shortest 3D distance between both objects") { run_insp_dist = true; }
+                            if ctx_btn(ui, StudioIcon::MeasureDist, "Distance", "", "The shortest way between the two") { run_insp_dist = true; }
                             if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Move both selected objects (G)") { act = Some("move"); }
                         } else if self.selected_ids.len() > 2 {
                             badge(ui, &format!("{} objects", self.selected_ids.len()), theme.accent);
@@ -339,11 +339,11 @@ impl StudioApp {
                                     act = Some("apply_shape");
                                 }
                             }
-                            if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Interactive Move (G)") { act = Some("move"); }
-                            if ctx_btn(ui, StudioIcon::Rotate, "Rotate", "R", "Interactive Rotate (R)") { act = Some("rotate"); }
-                            if ctx_btn(ui, StudioIcon::Scale, "Scale", "S", "Interactive Scale (S)") { act = Some("scale"); }
-                            if ctx_btn(ui, StudioIcon::Mirror, "Mirror", "Alt+X", "Mirror across symmetry plane (Alt+X)") { act = Some("tool_mirror"); }
-                            if !compact && ctx_btn(ui, StudioIcon::Array, "Pattern", "", "Linear / Radial Pattern Array") { act = Some("tool_array"); }
+                            if ctx_btn(ui, StudioIcon::Move, "Move", "G", "Move (G)") { act = Some("move"); }
+                            if ctx_btn(ui, StudioIcon::Rotate, "Rotate", "R", "Rotate (R)") { act = Some("rotate"); }
+                            if ctx_btn(ui, StudioIcon::Scale, "Scale", "S", "Scale (S)") { act = Some("scale"); }
+                            if ctx_btn(ui, StudioIcon::Mirror, "Mirror", "Alt+X", "Mirror across a plane (Alt+X)") { act = Some("tool_mirror"); }
+                            if !compact && ctx_btn(ui, StudioIcon::Array, "Pattern", "", "Copies in rows or in a circle") { act = Some("tool_array"); }
                             if !compact && ctx_btn(ui, StudioIcon::Box, "Duplicate", "Shift+D", "Duplicate Object (Shift+D)") { act = Some("duplicate"); }
                         }
 

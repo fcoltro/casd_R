@@ -497,7 +497,7 @@ fn curve_commands_arrays_mirrors_patches_and_measures() {
     let m1 = doc.measure_selection(&[mb1], None);
     assert!((m1.volume.unwrap() - 24.0).abs() < 1e-4);
     assert!((m1.surface_area.unwrap() - 52.0).abs() < 1e-4);
-    let m12 = doc.measure_selection(&[mb1, mb2], None);
-    assert!((m12.pair_distance.unwrap() - 5.0).abs() < 1e-4);
-    assert!((m12.pair_min_clearance.unwrap() - 3.0).abs() < 1e-4);
+    let [b1, b2] = [mb1, mb2].map(|id| doc.body(id).unwrap());
+    let way = crate::analysis::distance::shortest(b1, b2).unwrap();
+    assert!((way.length() - 3.0).abs() < 1e-9 && way.exact);
 }

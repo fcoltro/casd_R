@@ -164,7 +164,7 @@ impl CadGpuRenderer {
                 line_draws_depth.push((LineSource::BodyTanEdges(b.id), slot));
             }
             if b.draw_cage && gb.cage_count > 0 {
-                let slot = push_line_u(&b.model, [0.96, 0.66, 0.16, 0.80], 1.4);
+                let slot = push_line_u(&b.model, [0.78, 0.58, 1.0, 0.62], 1.2);
                 line_draws_depth.push((LineSource::BodyCage(b.id), slot));
             }
             if b.draw_combs && gb.comb_count > 0 {

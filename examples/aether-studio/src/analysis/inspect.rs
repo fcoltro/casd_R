@@ -3,14 +3,15 @@
 use eframe::egui::Color32;
 use kernel_math::DVec3;
 use kernel_mesh::{
-    DistanceQueryResult, MassProperties, MeshDiagnostics, SectionSlice, compute_mass_properties,
-    inspect_mesh, min_triangle_angle_deg, remesh_isotropic, repair_mesh, section_slice_mesh,
-    shortest_distance_meshes, simplify_mesh_qem,
+    MassProperties, SectionSlice, compute_mass_properties, inspect_mesh, remesh_isotropic,
+    repair_mesh, section_slice_mesh, simplify_mesh_qem,
 };
 
+use crate::analysis::distance::{Shortest, shortest};
 use crate::analysis::seams::ClassADiagState;
 use crate::app::workbench::{ActiveWorkbench, LengthUnit};
 use crate::document::state::{SceneBody, StudioDoc};
+use crate::objects::kind::BodyKind;
 use crate::parameters::sheet::FormulaSheetState;
 use crate::render::uploads::{DynamicLineBatch, DynamicPointBatch};
 use crate::ui::theme::{GREEN, VIOLET};
@@ -28,110 +29,104 @@ pub struct ContourLegendInfo {
     pub badge: Option<(String, Color32)>,
 }
 
-/// Interactive Inspect, Moldability, Defeaturing & Mesh Processing workbench state.
+/// The measurements of the workbench *Inspect*, and the values of its mesh tools.
 #[derive(Debug, Clone)]
 pub struct InspectState {
+    /// In grams per cubic centimetre.
     pub density: f64,
-    pub mass_props: Option<MassProperties>,
     pub show_principal_axes: bool,
-    pub distance_res: Option<DistanceQueryResult>,
     pub section_z: f64,
-    pub section_slice: Option<SectionSlice>,
     pub min_draft_deg: f64,
+    /// Each with the objects it belongs to.
+    pub volume: Option<(u64, MassProperties)>,
+    pub distance: Option<([u64; 2], Shortest)>,
+    pub section: Option<(u64, SectionSlice)>,
+    /// What they were measured with.
+    taken: (u64, f64, f64),
+    /// The share of the triangles that stays.
     pub qem_keep_ratio: f64,
     pub remesh_target_edge: f64,
-    pub mesh_diag: Option<MeshDiagnostics>,
-    pub min_angle_deg: Option<f64>,
-    pub last_summary: String,
 }
 
 impl Default for InspectState {
     fn default() -> Self {
         Self {
             density: 7.85,
-            mass_props: None,
             show_principal_axes: true,
-            distance_res: None,
             section_z: 1.0,
-            section_slice: None,
             min_draft_deg: 2.0,
+            volume: None,
+            distance: None,
+            section: None,
+            taken: (0, 0.0, 0.0),
             qem_keep_ratio: 0.35,
             remesh_target_edge: 0.75,
-            mesh_diag: None,
-            min_angle_deg: None,
-            last_summary:
-                "Select 1 object to inspect its mass and mesh, or 2 objects to Measure Distance"
-                    .into(),
         }
     }
 }
 
+/// Whether the object encloses a volume.
+fn is_closed(b: &SceneBody) -> bool {
+    match &b.kind {
+        BodyKind::PolygonMesh {
+            positions,
+            triangles,
+            ..
+        } => inspect_mesh(positions, triangles).is_watertight_manifold,
+        _ => b.cache.closed,
+    }
+}
+
 impl InspectState {
-    pub fn compute_mass(&mut self, body: &SceneBody) -> String {
-        let mp =
-            compute_mass_properties(&body.cache.positions, &body.cache.triangles, self.density);
-        let msg = format!(
-            "Mass {:.2} · Vol {:.3} · Area {:.2} · CoM ({:.2}, {:.2}, {:.2})",
-            mp.mass, mp.volume, mp.surface_area, mp.centroid.x, mp.centroid.y, mp.centroid.z
-        );
-        self.mass_props = Some(mp);
-        self.last_summary = msg.clone();
-        msg
+    pub fn measure_volume(&mut self, b: &SceneBody) -> Result<(), String> {
+        if !is_closed(b) {
+            return Err("Only a closed object has a volume".into());
+        }
+        // Lengths are in millimetres, a cubic centimetre has 1000 cubic ones.
+        let density = self.density / 1000.0;
+        let found = compute_mass_properties(&b.cache.positions, &b.cache.triangles, density);
+        self.volume = Some((b.id, found));
+        Ok(())
     }
 
-    pub fn measure_between(&mut self, a: &SceneBody, b: &SceneBody) -> Result<String, String> {
-        let res = shortest_distance_meshes(
-            &a.cache.positions,
-            &a.cache.triangles,
-            &b.cache.positions,
-            &b.cache.triangles,
-        )
-        .ok_or_else(|| "These objects have no triangles to measure".to_string())?;
-        let msg = format!(
-            "Shortest distance '{}' ↔ '{}' = {:.4}",
-            a.name, b.name, res.distance
-        );
-        self.distance_res = Some(res);
-        self.last_summary = msg.clone();
-        Ok(msg)
+    pub fn measure_distance(&mut self, a: &SceneBody, b: &SceneBody) -> Result<(), String> {
+        let found = shortest(a, b).ok_or("There is nothing to measure on these objects")?;
+        self.distance = Some(([a.id, b.id], found));
+        Ok(())
     }
 
-    pub fn compute_section(&mut self, body: &SceneBody) -> String {
-        let slice = section_slice_mesh(
-            &body.cache.positions,
-            &body.cache.triangles,
-            DVec3::new(0.0, 0.0, self.section_z),
-            DVec3::Z,
-        );
-        let msg = format!(
-            "Section Z={:.2}: {} loops · area={:.3}",
-            self.section_z,
-            slice.loops_3d.len(),
-            slice.total_area
-        );
-        self.section_slice = Some(slice);
-        self.last_summary = msg.clone();
-        msg
+    pub fn measure_section(&mut self, b: &SceneBody) -> Result<(), String> {
+        if b.cache.triangles.is_empty() {
+            return Err("A curve has no section. Select a surface".into());
+        }
+        let at = DVec3::Z * self.section_z;
+        let cut = section_slice_mesh(&b.cache.positions, &b.cache.triangles, at, DVec3::Z);
+        self.section = Some((b.id, cut));
+        Ok(())
     }
 
-    pub fn inspect_mesh_quality(&mut self, body: &SceneBody) -> String {
-        let diag = inspect_mesh(&body.cache.positions, &body.cache.triangles);
-        let ang = min_triangle_angle_deg(&body.cache.positions, &body.cache.triangles);
-        let msg = format!(
-            "Mesh: {} tris · {} · open={} · min_ang={:.1}°",
-            diag.triangle_count,
-            if diag.is_watertight_manifold {
-                "Watertight"
-            } else {
-                "Open/Non-Manifold"
-            },
-            diag.open_boundary_edges,
-            ang
-        );
-        self.mesh_diag = Some(diag);
-        self.min_angle_deg = Some(ang);
-        self.last_summary = msg.clone();
-        msg
+    /// Measures again what has changed. Without the object its measurement goes too.
+    pub fn follow(&mut self, doc: &StudioDoc, doc_rev: u64) {
+        let now = (doc_rev, self.density, self.section_z);
+        if self.taken == now {
+            return;
+        }
+        self.taken = now;
+        if let Some((id, _)) = self.volume.take()
+            && let Some(b) = doc.body(id)
+        {
+            let _ = self.measure_volume(b);
+        }
+        if let Some(([a, b], _)) = self.distance.take()
+            && let (Some(a), Some(b)) = (doc.body(a), doc.body(b))
+        {
+            let _ = self.measure_distance(a, b);
+        }
+        if let Some((id, _)) = self.section.take()
+            && let Some(b) = doc.body(id)
+        {
+            let _ = self.measure_section(b);
+        }
     }
 
     pub fn run_qem_decimate(&mut self, doc: &mut StudioDoc, id: u64) -> Result<String, String> {
@@ -143,9 +138,8 @@ impl InspectState {
         let (wp, wt, _) = repair_mesh(&body.cache.positions, &body.cache.triangles, 1e-5);
         let target = ((wt.len() as f64) * self.qem_keep_ratio.clamp(0.10, 0.90)).round() as usize;
         let (qp, qt) = simplify_mesh_qem(&wp, &wt, target.max(12));
-        let msg = format!("QEM Decimated {} → {} triangles", wt.len(), qt.len());
-        doc.replace_body_mesh(id, qp, Vec::new(), qt, "QEM Decimated Mesh", msg.clone())?;
-        self.last_summary = msg.clone();
+        let msg = format!("{} triangles became {}", wt.len(), qt.len());
+        doc.replace_body_mesh(id, qp, Vec::new(), qt, "Reduced mesh", msg.clone())?;
         Ok(msg)
     }
 
@@ -157,16 +151,8 @@ impl InspectState {
             .ok_or_else(|| "Select an object to remesh".to_string())?;
         let (wp, wt, _) = repair_mesh(&body.cache.positions, &body.cache.triangles, 1e-5);
         let (rp, rt) = remesh_isotropic(&wp, &wt, self.remesh_target_edge.clamp(0.15, 4.0), 2);
-        let ang = min_triangle_angle_deg(&rp, &rt);
-        let msg = format!(
-            "Isotropic Remesh: {} → {} tris (min angle {:.1}°)",
-            wt.len(),
-            rt.len(),
-            ang
-        );
-        doc.replace_body_mesh(id, rp, Vec::new(), rt, "Botsch-Kobbelt Remesh", msg.clone())?;
-        self.min_angle_deg = Some(ang);
-        self.last_summary = msg.clone();
+        let msg = format!("{} triangles became {} even ones", wt.len(), rt.len());
+        doc.replace_body_mesh(id, rp, Vec::new(), rt, "Even mesh", msg.clone())?;
         Ok(msg)
     }
 
@@ -177,22 +163,11 @@ impl InspectState {
             .find(|b| b.id == id)
             .ok_or_else(|| "Select an object to repair".to_string())?;
         let (rp, rt, diag) = repair_mesh(&body.cache.positions, &body.cache.triangles, 1e-5);
-        let msg = format!(
-            "Repaired Mesh: {} tris · watertight={} · open={}",
-            rt.len(),
-            diag.is_watertight_manifold,
-            diag.open_boundary_edges
-        );
-        doc.replace_body_mesh(
-            id,
-            rp,
-            Vec::new(),
-            rt,
-            "Watertight Repaired Mesh",
-            msg.clone(),
-        )?;
-        self.mesh_diag = Some(diag);
-        self.last_summary = msg.clone();
+        let msg = match diag.open_boundary_edges {
+            0 => "The mesh is closed".to_owned(),
+            n => format!("Repaired, but {n} edges are still open"),
+        };
+        doc.replace_body_mesh(id, rp, Vec::new(), rt, "Repaired mesh", msg.clone())?;
         Ok(msg)
     }
 }
@@ -216,7 +191,7 @@ impl EngineeringState {
     pub fn active_contour_legend(&self, shader_mode: i32) -> Option<ContourLegendInfo> {
         if shader_mode == 11 {
             return Some(ContourLegendInfo {
-                title: "Mold Draft Analysis (+Z Pull)".into(),
+                title: "Draft Angle".into(),
                 unit_label: "deg".into(),
                 min_val: -self.inspect.min_draft_deg,
                 max_val: self.inspect.min_draft_deg,
@@ -228,9 +203,9 @@ impl EngineeringState {
         if matches!(shader_mode, 3 | 9 | 10) {
             let g = (self.class_a.curv_gain as f64).max(0.1);
             let (title, span) = match shader_mode {
-                3 => ("Gaussian Curvature K", 1.0 / (8.0 * g)),
-                9 => ("Mean Curvature H", 1.0 / (3.5 * g)),
-                _ => ("Max Principal Curvature κ₁", 1.0 / (2.2 * g)),
+                3 => ("Gaussian Curvature", 1.0 / (8.0 * g)),
+                9 => ("Mean Curvature", 1.0 / (3.5 * g)),
+                _ => ("Largest Curvature", 1.0 / (2.2 * g)),
             };
             return Some(ContourLegendInfo {
                 title: title.into(),
@@ -250,12 +225,30 @@ impl EngineeringState {
     pub fn emit_3d_overlays(
         &self,
         doc: &StudioDoc,
+        selected: &[u64],
         dyn_lines: &mut Vec<DynamicLineBatch>,
         dyn_points: &mut Vec<DynamicPointBatch>,
     ) {
+        if let Some((ids, way)) = &self.inspect.distance
+            && (self.workbench == ActiveWorkbench::Inspect
+                || ids.iter().all(|id| selected.contains(id)))
+        {
+            dyn_lines.push(DynamicLineBatch {
+                segments: vec![[way.from, way.to]],
+                model: MAT4_IDENTITY,
+                color: [0.18, 0.98, 0.82, 1.0],
+                width_px: 3.0,
+                depth_test: false,
+            });
+            dyn_points.push(DynamicPointBatch {
+                points: vec![way.from, way.to],
+                color: [0.18, 0.98, 0.82, 1.0],
+                size_px: 11.0,
+            });
+        }
         if self.workbench == ActiveWorkbench::Inspect {
             if self.inspect.show_principal_axes
-                && let Some(mp) = &self.inspect.mass_props
+                && let Some((_, mp)) = &self.inspect.volume
             {
                 let c = mp.centroid;
                 let len = mp.volume.abs().cbrt().max(0.8) * 0.85;
@@ -282,21 +275,7 @@ impl EngineeringState {
                     size_px: 12.0,
                 });
             }
-            if let Some(dist) = &self.inspect.distance_res {
-                dyn_lines.push(DynamicLineBatch {
-                    segments: vec![[dist.point_a, dist.point_b]],
-                    model: MAT4_IDENTITY,
-                    color: [0.18, 0.98, 0.82, 1.0],
-                    width_px: 3.0,
-                    depth_test: false,
-                });
-                dyn_points.push(DynamicPointBatch {
-                    points: vec![dist.point_a, dist.point_b],
-                    color: [0.18, 0.98, 0.82, 1.0],
-                    size_px: 11.0,
-                });
-            }
-            if let Some(slice) = &self.inspect.section_slice {
+            if let Some((_, slice)) = &self.inspect.section {
                 let mut segs = Vec::new();
                 for lp in &slice.loops_3d {
                     for k in 0..lp.len() {
