@@ -35,6 +35,8 @@ pub struct EdgeMeta {
     pub face_index: usize,
     /// The side of the surface that it is, if it is a whole one.
     pub side: Option<EdgeSide>,
+    /// A place on it, as shares of the parameters of the surface.
+    pub at: DVec2,
     pub points: Vec<DVec3>,
     pub length: f64,
 }
@@ -89,34 +91,6 @@ pub struct DisplayCache {
 
 /// Indexed triangle mesh `(positions, normals, triangles)`.
 pub type IndexedMeshData = (Vec<DVec3>, Vec<DVec3>, Vec<[u32; 3]>);
-
-/// The corners of a loop, as places in its list of points.
-pub(crate) fn corners(surface: &NurbsSurface, uv: &[DVec2], points: &[DVec3]) -> Vec<usize> {
-    let n = uv.len();
-    let (us, vs) = (surface.domain_u(), surface.domain_v());
-    let on = |k: usize| {
-        let p = uv[k];
-        let near = |x: f64, at: f64, d: (f64, f64)| (x - at).abs() <= 1e-9 * (d.1 - d.0);
-        [
-            near(p.x, us.0, us),
-            near(p.x, us.1, us),
-            near(p.y, vs.0, vs),
-            near(p.y, vs.1, vs),
-        ]
-    };
-    (0..n)
-        .filter(|&k| {
-            let (before, after) = ((k + n - 1) % n, (k + 1) % n);
-            // Where the loop comes to a side of the surface or leaves it.
-            let side = |a: usize, b: usize| (0..4).find(|&s| on(a)[s] && on(b)[s]);
-            if side(before, k) != side(k, after) {
-                return true;
-            }
-            let (a, b) = (points[k] - points[before], points[after] - points[k]);
-            a.length() > 0.0 && b.length() > 0.0 && a.normalize().dot(b.normalize()) < 0.85
-        })
-        .collect()
-}
 
 /// An edge of one face.
 pub(crate) struct FaceEdge {
@@ -189,6 +163,14 @@ fn half_way(points: &[DVec3], length: f64) -> DVec3 {
     points[points.len() - 1]
 }
 
+/// The middle of a line in the parameter plane, as shares of the parameters.
+fn place_on(s: &NurbsSurface, uv: &[DVec2]) -> DVec2 {
+    let (u, v, n) = (s.domain_u(), s.domain_v(), uv.len());
+    let k = n / 2;
+    let p = (uv[k - 1] + uv[k]) * 0.5;
+    DVec2::new((p.x - u.0) / (u.1 - u.0), (p.y - v.0) / (v.1 - v.0))
+}
+
 /// The edges of a face, but for sides of the surface that are a point.
 pub(crate) fn face_edges(face: &TrimmedNurbsSurface, tolerance: f64) -> Vec<FaceEdge> {
     let mut all = all_face_edges(face, tolerance);
@@ -241,7 +223,7 @@ fn all_face_edges(face: &TrimmedNurbsSurface, tolerance: f64) -> Vec<FaceEdge> {
             continue;
         }
         let points: Vec<DVec3> = uv.iter().map(|p| s.evaluate(p.x, p.y).point).collect();
-        let mut at = corners(s, &uv, &points);
+        let mut at = kernel_geom::loop_corners(s, &uv, &points);
         if at.is_empty() {
             at.push(0);
         }
@@ -417,6 +399,7 @@ fn add_edges(c: &mut DisplayCache, faces: &[TrimmedNurbsSurface]) {
                 edge_index,
                 face_index: index,
                 side: e.side,
+                at: place_on(&faces[index].surface, &e.uv),
                 points,
                 length,
             });

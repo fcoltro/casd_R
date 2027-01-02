@@ -41,6 +41,7 @@ pub use surfaces::draft::{FlangeEdge, draft_surface, flange_surface};
 pub use surfaces::extend::{SurfaceExtendMode, extend_surface};
 pub use surfaces::extrude::extrude_curve_to_nurbs;
 pub use surfaces::faces::{box_faces, extrude_faces, flat_face, revolve_faces};
+pub use surfaces::grow::{GrowAt, loop_corners};
 pub use surfaces::loft::loft_curves;
 pub use surfaces::network::{NetworkSurface, coons_patch, network_surface};
 pub use surfaces::nurbs::NurbsSurface;

@@ -141,6 +141,8 @@ pub struct ToolParams {
     /// The curve under the cursor and where on it, from 0 to 1. What lies there is cut off.
     pub trim_at: Option<(u64, f64)>,
     /// The piece of a surface under the cursor.
+    /// A place on the edge that was clicked, as shares of the parameters.
+    pub edge_at: Option<[f64; 2]>,
     pub trim_piece: Option<crate::tools::trim_surface::TrimPiece>,
     pub trim_along: String,
     pub trim_keep: String,
@@ -221,6 +223,7 @@ impl Default for ToolParams {
             round_section: "arc".into(),
             round_join: true,
             trim_at: None,
+            edge_at: None,
             trim_piece: None,
             trim_along: "auto".into(),
             trim_keep: "rest".into(),

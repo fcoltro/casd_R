@@ -646,7 +646,28 @@ impl DividedFace {
         if (0..self.pieces).all(&keep) {
             return Ok(vec![self.face.clone()]);
         }
-        let kept = |h: &Half| h.cell.is_some_and(|c| keep(self.cells[c].piece));
+        self.faces_of(&|c| keep(c.piece))
+    }
+
+    /// Faces of the areas between the cuts for which `keep` says so at a point well inside.
+    pub fn faces_where(
+        &self,
+        keep: impl Fn(DVec2) -> bool,
+    ) -> Result<Vec<TrimmedNurbsSurface>, GeomError> {
+        self.faces_of(&|c| {
+            keep(DVec2::new(
+                self.low.x + c.inside.x * self.size.x,
+                self.low.y + c.inside.y * self.size.y,
+            ))
+        })
+    }
+
+    fn faces_of(
+        &self,
+        keep: &dyn Fn(&Cell) -> bool,
+    ) -> Result<Vec<TrimmedNurbsSurface>, GeomError> {
+        let kept: Vec<bool> = self.cells.iter().map(keep).collect();
+        let kept = |h: &Half| h.cell.is_some_and(|c| kept[c]);
         let chosen: Vec<bool> = (0..self.halves.len())
             .map(|h| kept(&self.halves[h]) && !kept(&self.halves[h ^ 1]))
             .collect();
